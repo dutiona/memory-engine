@@ -512,10 +512,11 @@ impl HttpEmbeddingProvider {
     /// POST one embed request for `input` (a string or an array of them) and parse its body.
     fn post_embed(
         &self,
+        endpoint: &str,
         input: &(impl serde::Serialize + ?Sized),
     ) -> Result<serde_json::Value, SendError> {
         let payload = serde_json::json!({ "model": &self.model, "input": input });
-        let bytes = self.send_request(&self.endpoint, &payload)?;
+        let bytes = self.send_request(endpoint, &payload)?;
         serde_json::from_slice(&bytes).map_err(|e| {
             MemoryError::Internal(format!("embedding response parse error: {e}")).into()
         })
@@ -530,13 +531,14 @@ impl HttpEmbeddingProvider {
     /// pooled. `tokenize` counts at llama-server's `/tokenize`.
     fn embed_within(
         &self,
+        endpoint: &str,
         text: &str,
         limit: usize,
         tokenize: bool,
     ) -> Result<Vec<f32>, SendError> {
-        match self.split(text, limit, tokenize)?.as_slice() {
-            [(whole, _)] => self.embed_one(whole),
-            pieces => self.pool(pieces),
+        match self.split(endpoint, text, limit, tokenize)?.as_slice() {
+            [(whole, _)] => self.embed_one(endpoint, whole),
+            pieces => self.pool(endpoint, pieces),
         }
     }
 
@@ -545,14 +547,15 @@ impl HttpEmbeddingProvider {
     /// server's own limit; any other refusal is the error.
     fn within_served(
         &self,
+        endpoint: &str,
         text: &str,
         limit: usize,
         refused: SendError,
     ) -> Result<Vec<f32>, MemoryError> {
         match refused.recorded_limit() {
-            Some(served) if served < limit => {
-                self.embed_within(text, served, true).map_err(|e| e.error)
-            }
+            Some(served) if served < limit => self
+                .embed_within(endpoint, text, served, true)
+                .map_err(|e| e.error),
             _ => Err(refused.error),
         }
     }
@@ -561,6 +564,7 @@ impl HttpEmbeddingProvider {
     /// short text costs no extra request.
     fn split<'t>(
         &self,
+        endpoint: &str,
         text: &'t str,
         limit: usize,
         mut tokenize: bool,
@@ -568,7 +572,7 @@ impl HttpEmbeddingProvider {
         if byte_bound(text) <= limit {
             return Ok(vec![(text, byte_bound(text))]);
         }
-        let base = self.endpoint.trim_end_matches('/');
+        let base = endpoint.trim_end_matches('/');
         let url = format!(
             "{}/tokenize",
             base.strip_suffix("/v1/embeddings").unwrap_or(base)
@@ -617,10 +621,10 @@ impl HttpEmbeddingProvider {
     /// non-finite L2 norm.
     // A count is far below 2^52; the sum accumulates in f64 and is stored as f32.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn pool(&self, pieces: &[(&str, usize)]) -> Result<Vec<f32>, SendError> {
+    fn pool(&self, endpoint: &str, pieces: &[(&str, usize)]) -> Result<Vec<f32>, SendError> {
         let mut sum: Vec<f64> = Vec::new();
         for &(piece, weight) in pieces {
-            let vector = self.embed_one(piece)?;
+            let vector = self.embed_one(endpoint, piece)?;
             sum.resize(vector.len(), 0.0);
             for (s, x) in sum.iter_mut().zip(&vector) {
                 *s = (weight as f64).mul_add(f64::from(*x), *s);
@@ -648,8 +652,8 @@ impl HttpEmbeddingProvider {
 
     /// Embed `text` in one request, as sent: [`embed`](EmbeddingProvider::embed) without the
     /// limit.
-    fn embed_one(&self, text: &str) -> Result<Vec<f32>, SendError> {
-        let body = self.post_embed(text)?;
+    fn embed_one(&self, endpoint: &str, text: &str) -> Result<Vec<f32>, SendError> {
+        let body = self.post_embed(endpoint, text)?;
 
         let no_format = || {
             MemoryError::Internal(format!(
@@ -687,12 +691,12 @@ impl HttpEmbeddingProvider {
 
     /// Embed `texts` in one request, as sent: [`embed_batch`](EmbeddingProvider::embed_batch)
     /// without the limit.
-    fn embed_many(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, SendError> {
+    fn embed_many(&self, endpoint: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>, SendError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
 
-        let body = self.post_embed(texts)?;
+        let body = self.post_embed(endpoint, texts)?;
 
         // Dispatch on the typed response shape and extract all embeddings:
         // OpenAI: { "data": [{ "index": 0, "embedding": [...] }, ...] }
@@ -742,6 +746,76 @@ impl HttpEmbeddingProvider {
     }
 }
 
+impl HttpEmbeddingProvider {
+    /// [`embed`](EmbeddingProvider::embed) against `endpoint`: one whole call on one URL.
+    fn embed_at(&self, endpoint: &str, text: &str) -> Result<Vec<f32>, MemoryError> {
+        if let Some(limit) = self.declared_limit() {
+            return self
+                .embed_within(endpoint, text, limit, self.provider == "llama.cpp")
+                .or_else(|refused| self.within_served(endpoint, text, limit, refused));
+        }
+        self.embed_one(endpoint, text)
+            .or_else(|refused| match refused.recorded_limit() {
+                Some(limit) => self
+                    .embed_within(endpoint, text, limit, true)
+                    .map_err(|e| e.error),
+                None => Err(refused.error),
+            })
+    }
+
+    /// [`embed_batch`](EmbeddingProvider::embed_batch) against `endpoint`: one whole call on one URL.
+    fn embed_batch_at(&self, endpoint: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        let Some(limit) = self.declared_limit() else {
+            return self.embed_many(endpoint, texts).or_else(|refused| {
+                if refused.recorded_limit().is_some() {
+                    // The answer does not say which input is long.
+                    texts.iter().map(|t| self.embed_at(endpoint, t)).collect()
+                } else {
+                    Err(refused.error)
+                }
+            });
+        };
+        let tokenize = self.provider == "llama.cpp";
+        let mut pooled = Vec::with_capacity(texts.len());
+        for text in texts {
+            let pieces = self.split(endpoint, text, limit, tokenize)?;
+            pooled.push(if pieces.len() > 1 {
+                Some(
+                    self.pool(endpoint, &pieces)
+                        .or_else(|refused| self.within_served(endpoint, text, limit, refused))?,
+                )
+            } else {
+                None
+            });
+        }
+        let whole: Vec<&str> = texts
+            .iter()
+            .zip(&pooled)
+            .filter_map(|(text, vector)| vector.is_none().then_some(*text))
+            .collect();
+        let mut whole = match self.embed_many(endpoint, &whole) {
+            Ok(vectors) => vectors,
+            // The answer does not say which input is long.
+            Err(refused) => match refused.recorded_limit() {
+                Some(served) if served < limit => whole
+                    .iter()
+                    .map(|t| {
+                        self.embed_within(endpoint, t, served, true)
+                            .map_err(|e| e.error)
+                    })
+                    .collect::<Result<_, _>>()?,
+                _ => return Err(refused.error),
+            },
+        }
+        .into_iter();
+        pooled
+            .into_iter()
+            .map(|vector| vector.or_else(|| whole.next()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| MemoryError::Internal("batch embedding: a text got no vector".into()))
+    }
+}
+
 impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Embed a single text: one HTTP POST to the configured endpoint, or one per piece when
     /// the text is longer than the embedder takes (#1021).
@@ -788,16 +862,7 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Returns [`MemoryError::EmbeddingDimension`] if the (pre-truncation) vector
     /// length does not match the native `expected_dim` supplied at construction.
     fn embed(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
-        if let Some(limit) = self.declared_limit() {
-            return self
-                .embed_within(text, limit, self.provider == "llama.cpp")
-                .or_else(|refused| self.within_served(text, limit, refused));
-        }
-        self.embed_one(text)
-            .or_else(|refused| match refused.recorded_limit() {
-                Some(limit) => self.embed_within(text, limit, true).map_err(|e| e.error),
-                None => Err(refused.error),
-            })
+        self.embed_at(&self.endpoint, text)
     }
 
     /// Embed multiple texts in a single HTTP POST to the configured endpoint.
@@ -836,51 +901,7 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Returns [`MemoryError::EmbeddingDimension`] if any (pre-truncation) vector
     /// length does not match the native `expected_dim` supplied at construction.
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, MemoryError> {
-        let Some(limit) = self.declared_limit() else {
-            return self.embed_many(texts).or_else(|refused| {
-                if refused.recorded_limit().is_some() {
-                    // The answer does not say which input is long.
-                    texts.iter().map(|t| self.embed(t)).collect()
-                } else {
-                    Err(refused.error)
-                }
-            });
-        };
-        let tokenize = self.provider == "llama.cpp";
-        let mut pooled = Vec::with_capacity(texts.len());
-        for text in texts {
-            let pieces = self.split(text, limit, tokenize)?;
-            pooled.push(if pieces.len() > 1 {
-                Some(
-                    self.pool(&pieces)
-                        .or_else(|refused| self.within_served(text, limit, refused))?,
-                )
-            } else {
-                None
-            });
-        }
-        let whole: Vec<&str> = texts
-            .iter()
-            .zip(&pooled)
-            .filter_map(|(text, vector)| vector.is_none().then_some(*text))
-            .collect();
-        let mut whole = match self.embed_many(&whole) {
-            Ok(vectors) => vectors,
-            // The answer does not say which input is long.
-            Err(refused) => match refused.recorded_limit() {
-                Some(served) if served < limit => whole
-                    .iter()
-                    .map(|t| self.embed_within(t, served, true).map_err(|e| e.error))
-                    .collect::<Result<_, _>>()?,
-                _ => return Err(refused.error),
-            },
-        }
-        .into_iter();
-        pooled
-            .into_iter()
-            .map(|vector| vector.or_else(|| whole.next()))
-            .collect::<Option<_>>()
-            .ok_or_else(|| MemoryError::Internal("batch embedding: a text got no vector".into()))
+        self.embed_batch_at(&self.endpoint, texts)
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
