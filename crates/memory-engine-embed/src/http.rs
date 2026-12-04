@@ -333,7 +333,8 @@ impl HttpEmbeddingProvider {
         Ok(self)
     }
 
-    /// Add fallback URLs, tried in order after the endpoint given to [`new`](Self::new).
+    /// Set the fallback URLs, tried in order after the endpoint given to [`new`](Self::new). The list is that
+    /// endpoint followed by `fallbacks`: a second call replaces the fallbacks of the first, it never adds to them.
     ///
     /// See the `# Failover` section of the type for the rule. Every URL of the list (the first
     /// included) must be an absolute `http` or `https` URL with a host, and no two may be the
@@ -373,14 +374,17 @@ impl HttpEmbeddingProvider {
         let mut urls = vec![self.failover.primary().to_owned()];
         urls.extend(fallbacks);
         self.failover = Failover::new(urls)?;
-        if self.failover.len() > 1 {
-            // A black-holed URL would otherwise hold a call for the whole request timeout.
-            self.client = reqwest::blocking::ClientBuilder::new()
-                .timeout(self.timeout)
-                .connect_timeout(crate::failover::CONNECT_TIMEOUT)
-                .build()
-                .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
-        }
+        // Two or more URLs: a black-holed one would otherwise hold a call for the whole request timeout. One URL
+        // is today's plain request, with no connect bound, however it got there (a second call may shrink the list).
+        let builder = reqwest::blocking::ClientBuilder::new().timeout(self.timeout);
+        let builder = if self.failover.len() > 1 {
+            builder.connect_timeout(crate::failover::CONNECT_TIMEOUT)
+        } else {
+            builder
+        };
+        self.client = builder
+            .build()
+            .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
         Ok(self)
     }
 

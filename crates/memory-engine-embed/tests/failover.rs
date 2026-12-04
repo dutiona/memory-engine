@@ -529,3 +529,48 @@ async fn an_empty_batch_sends_nothing_and_changes_no_health() {
         "the failure and one trial; the empty batch claimed nothing"
     );
 }
+
+#[tokio::test]
+async fn with_fallbacks_sets_the_list_and_a_one_url_list_has_no_connect_bound() {
+    let (_held, silent) = silent_https_uri();
+    let (a, b, c) = (
+        answering(A).await,
+        answering(B).await,
+        answering([0.0, 0.0, 1.0, 0.0]).await,
+    );
+    // A second call replaces the fallbacks of the first: the list is the endpoint, then the last fallbacks.
+    let (uris, ok_uri) = ([a.uri(), b.uri(), c.uri()], silent.clone());
+    blocking(move || {
+        let provider =
+            HttpEmbeddingProvider::new(endpoint(&uris[0]), "m".into(), "tei".into(), None, 4, 5)
+                .unwrap()
+                .with_fallbacks(vec![endpoint(&uris[1])])
+                .unwrap()
+                .with_fallbacks(vec![endpoint(&uris[2])])
+                .unwrap();
+        assert_eq!(provider.embed("x").unwrap(), A);
+        // A list reduced to one URL is today's plain request: no 250 ms connect bound.
+        let start = std::time::Instant::now();
+        let single =
+            HttpEmbeddingProvider::new(endpoint(&ok_uri), "m".into(), "tei".into(), None, 4, 2)
+                .unwrap()
+                .with_fallbacks(vec![endpoint(&uris[1])])
+                .unwrap()
+                .with_fallbacks(vec![])
+                .unwrap();
+        let err = single.embed("x").unwrap_err();
+        assert_eq!(kind(&err), "no answer", "{err}");
+        assert!(
+            start.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    })
+    .await;
+    assert_eq!(hits(&a).await, 1);
+    assert_eq!(
+        hits(&b).await + hits(&c).await,
+        0,
+        "the replaced fallback is never asked, nor is the unused one"
+    );
+}
