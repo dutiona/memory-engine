@@ -885,8 +885,9 @@ impl HttpEmbeddingProvider {
 }
 
 impl EmbeddingProvider for HttpEmbeddingProvider {
-    /// Embed a single text: one HTTP POST to the configured endpoint, or one per piece when
-    /// the text is longer than the embedder takes (#1021).
+    /// Embed a single text: one HTTP POST to the configured endpoint (the first URL that
+    /// answers, with [`with_fallbacks`](Self::with_fallbacks)), or one per piece when the text
+    /// is longer than the embedder takes (#1021).
     ///
     /// The limit is the served `max_input_tokens` ([`with_served_artifact`](Self::with_served_artifact),
     /// ADR-0015 §1). With none declared, it is llama-server's own: when the server answers its
@@ -913,6 +914,11 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     ///
     /// # Errors
     ///
+    /// With a list of URLs the call is retried whole on the next URL for every failure but an
+    /// [`InputRejected`](EmbedderError::InputRejected) answer, which ends it; when every URL
+    /// fails the error is the one that asks the most of a retry (a rejected key, then an answer
+    /// with no vector, then no answer, then no connection), unchanged.
+    ///
     /// Returns [`MemoryError::Embedder`] if a request (an embed or a count) gets no answer
     /// or a non-2xx one (status and capped body included), classified as in
     /// [`EmbedderError`]; an over-length answer for a piece counted to fit the server's own
@@ -933,7 +939,9 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
         self.failover.run(|url| self.embed_at(url, text))
     }
 
-    /// Embed multiple texts in a single HTTP POST to the configured endpoint.
+    /// Embed multiple texts in a single HTTP POST to the configured endpoint (the first URL that
+    /// answers, with [`with_fallbacks`](Self::with_fallbacks): a failure restarts the whole batch
+    /// on the next URL).
     ///
     /// Overrides the trait default (which loops [`embed`](Self::embed)) to make
     /// **one round-trip** for the whole batch — materially cheaper for providers
@@ -955,7 +963,8 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     ///
     /// # Errors
     ///
-    /// As [`embed`](Self::embed) for each text, and [`MemoryError::Internal`] if:
+    /// As [`embed`](Self::embed) for each text (the list's error included), and
+    /// [`MemoryError::Internal`] if:
     /// - the response body exceeds the 32 MiB size cap;
     /// - the body is not valid JSON, or matches no recognised batch format;
     /// - the server returns a different number of embeddings than `texts.len()`,

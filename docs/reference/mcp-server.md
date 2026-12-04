@@ -90,7 +90,7 @@ Each embed call (and so each `recall` query and each queue item) runs whole on o
 | 400, 413 or 422 | The call ends with that answer, the input being at fault; the URL is up and no other URL is tried |
 | No connection, no answer, 401 or 403, any other non-2xx, or a 2xx with no usable vector (wrong width, bad shape) | The URL failed: the same call tries the next URL at once |
 
-A failed URL is ordered after the ones that are up, never skipped, so a call fails only after asking every URL once. It rests for 1 s, doubling to 60 s (the embedding queue's own schedule) and is retried by a real call, one claimed per step: nothing probes on its own, so one embed stays in flight (ADR-0020 §6). It leads again when it answers. When every URL fails, the error that asks the most of a retry is the answer, unchanged: a rejected key, then an answer with no vector, then no answer, then no connection. A client with two or more URLs gives up connecting (TCP and TLS, not DNS) after 250 ms, so a black-holed URL fails over; one URL keeps today's client and logs nothing.
+A failed URL is ordered after the ones that are up, never skipped, so a call fails only after asking every URL once. It rests for 1 s, doubling to 60 s (the embedding queue's own schedule) and is retried by a real call, one claimed per step: nothing probes on its own, so one embed stays in flight (ADR-0020 §6). It leads again when it answers. When every URL fails, the error that asks the most of a retry is the answer, unchanged: a rejected key, then an answer with no vector, then no answer, then no connection. A client with two or more URLs gives up connecting (DNS, TCP and TLS) after 250 ms, so a black-holed URL fails over; one URL keeps today's client and logs nothing.
 
 What a stopped first URL costs a `recall`:
 
@@ -101,7 +101,7 @@ What a stopped first URL costs a `recall`:
 | Host off under a pooled connection | the call on it waits `timeout_secs` (a recall answers `embedder slow`, once); its abandoned call then marks the URL down and finishes on the next | other calls take new connections |
 | Accepts and never answers (a gateway bug) | each call waits `timeout_secs` until the first timeout marks it down | a trial that lands on a recall answers `embedder slow` |
 
-Only state changes are logged, as a WARN: `an embedder URL failed; it is tried after the others until it answers again` and `an embedder URL answers again`, naming the URL by its position (`entry 1 of 2`) and `host:port`, never the URL. A server older than the list refuses `endpoints` (an unknown TOML field), and in the deployed shape, with the model and key settings present, finds no URL in `MEMORY_MCP_EMBED_URLS` and refuses to start; remove the list before reverting to it.
+Only state changes are logged, as a WARN: `an embedder URL failed; it is tried after the others until it answers again` and `an embedder URL answers again`, naming the URL by its position (`entry 1 of 2`) and `host:port`, never the URL. A server older than the list refuses `endpoints` (an unknown TOML field), and in the deployed shape, with the model and key settings present, finds no URL in `MEMORY_MCP_EMBED_URLS` and refuses to start. Two shapes do not refuse: `MEMORY_MCP_EMBED_URLS` alone, with no other embedder setting, starts the older server with no embedder, and an `endpoint` left in the TOML stays in effect. Revert the image only together with the configuration.
 
 #### Query instruction
 
