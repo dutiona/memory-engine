@@ -978,6 +978,10 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Returns [`MemoryError::EmbeddingDimension`] if any (pre-truncation) vector
     /// length does not match the native `expected_dim` supplied at construction.
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        if texts.is_empty() {
+            // Nothing is sent, so nothing answered: a list's health must not change.
+            return Ok(Vec::new());
+        }
         self.failover.run(|url| self.embed_batch_at(url, texts))
     }
 

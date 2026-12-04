@@ -504,3 +504,28 @@ async fn the_connect_bound_is_off_for_a_single_url() {
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn an_empty_batch_sends_nothing_and_changes_no_health() {
+    // The first URL fails once (1 s cooldown) and keeps failing, and is due again after 1.1 s. An empty
+    // batch sends nothing, so it must not claim that trial and record the URL as answering: the failed
+    // trial that follows has to double the cooldown to 2 s.
+    let a = answering_status(503).await;
+    let b = answering(B).await;
+    let uris = [a.uri(), b.uri()];
+    blocking(move || {
+        let provider = list(&uris, 5);
+        assert_eq!(provider.embed("x").unwrap(), B); // the first URL fails: failures 1, due in 1 s
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(provider.embed_batch(&[]).unwrap(), Vec::<Vec<f32>>::new());
+        assert_eq!(provider.embed("x").unwrap(), B); // the trial at the first URL fails: failures 2, due in 2 s
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(provider.embed("x").unwrap(), B); // still cooling: the first URL is not asked
+    })
+    .await;
+    assert_eq!(
+        hits(&a).await,
+        2,
+        "the failure and one trial; the empty batch claimed nothing"
+    );
+}
