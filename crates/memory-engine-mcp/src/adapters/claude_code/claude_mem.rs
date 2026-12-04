@@ -24,7 +24,7 @@ use crate::adapters::{
 const KIND: &str = "claude-mem";
 
 /// The concepts that mark an observation as a how-to note (#1026 decision 2): it starts at
-/// [`HOW_TO_IMPORTANCE`], still decayable, as a nudge for ME's promotion cycle.
+/// `HOW_TO_IMPORTANCE` (below), still decayable, as a nudge for ME's promotion cycle.
 pub const HOW_TO: [&str; 3] = ["problem-solution", "pattern", "gotcha"];
 
 /// A how-to note's starting importance: a hand-written memory file's, never above it.

@@ -239,7 +239,7 @@ fn replays(objects: &[(usize, Value)]) -> HashSet<usize> {
 /// Read a Claude Code transcript into neutral records keyed for the backfill route (#1026).
 ///
 /// Every prompt, finished tool call, completed final message, API error and compaction summary
-/// becomes one [`ImportEvent`], in file order; everything else is counted in the census by
+/// becomes one [`ImportEvent`](memory_engine::types::lifecycle::ImportEvent), in file order; everything else is counted in the census by
 /// reason. A record's event ID is `bf.<entry uuid>.<tag>` (`p`, `s`, `c`, or `t<k>` for the
 /// `k`-th `tool_use` block of an entry, from 0), and its digest the SHA-256 of its canonical
 /// JSON without its session ID and working directory, so a forked session repeating an entry
