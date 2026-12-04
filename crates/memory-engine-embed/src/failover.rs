@@ -195,7 +195,7 @@ impl Failover {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 

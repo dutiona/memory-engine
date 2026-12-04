@@ -37,7 +37,19 @@ pub struct EngineSection {
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingSection {
     /// OpenAI-compatible embedding endpoint URL (e.g. `http://localhost:11434/v1/embeddings`).
-    pub endpoint: String,
+    /// One URL, never split: a comma in it stays in it. Never beside
+    /// [`endpoints`](Self::endpoints); with neither, the embedder needs the URL from a flag or
+    /// the environment.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+
+    /// An ordered list of embedding endpoint URLs, tried first to last (see the `# Failover`
+    /// section of
+    /// [`HttpEmbeddingProvider`](memory_engine_embed::HttpEmbeddingProvider)). Every URL shares
+    /// this section's model, key, provider, dimensions and the rest: parity between them is
+    /// the operator's declaration. Never beside [`endpoint`](Self::endpoint).
+    #[serde(default)]
+    pub endpoints: Option<Vec<String>>,
 
     /// Model name to request (e.g. `nomic-embed-text`).
     pub model: String,
@@ -102,9 +114,20 @@ pub struct EmbeddingSection {
 /// Deliberately no `Debug`: it holds the embedding API key in clear text.
 #[derive(clap::Args, Clone, Default)]
 pub struct EmbeddingOverrides {
-    /// Embedding endpoint URL (OpenAI-compatible).
+    /// Embedding endpoint URL (OpenAI-compatible): one URL, never split. Never beside
+    /// `--embed-urls`.
     #[arg(long = "embed-url", env = "MEMORY_MCP_EMBED_URL")]
     pub url: Option<String>,
+
+    /// Ordered embedding endpoint URLs, comma-separated (spaces around a comma are ignored; a
+    /// comma inside a URL is written `%2C`), tried first to last. Never beside `--embed-url`;
+    /// it replaces the `[embedding]` URL, whichever spelling that uses, whole.
+    #[arg(
+        long = "embed-urls",
+        env = "MEMORY_MCP_EMBED_URLS",
+        value_delimiter = ','
+    )]
+    pub urls: Vec<String>,
 
     /// Embedding model name.
     #[arg(long = "embed-model", env = "MEMORY_MCP_EMBED_MODEL")]
@@ -164,8 +187,11 @@ pub struct EmbeddingOverrides {
 /// Deliberately no `Debug`: it holds the embedding API key in clear text.
 #[derive(Clone)]
 pub struct ResolvedEmbedding {
-    /// Endpoint URL.
+    /// Endpoint URL: the first of the list when a list was declared.
     pub endpoint: String,
+    /// The URLs tried after `endpoint`, in order: `None` for the single-URL spelling, `Some`
+    /// (empty for a one-entry list) for the list spelling, which is validated even at one entry.
+    pub fallbacks: Option<Vec<String>>,
     /// Model name, stamped into the fingerprint.
     pub model: String,
     /// API key, if any.
@@ -192,7 +218,8 @@ pub struct ResolvedEmbedding {
 ///
 /// # Errors
 ///
-/// [`MemoryError::Conflict`] (`PolicyParameter`) when the key is set twice (the key file
+/// [`MemoryError::Conflict`] (`PolicyParameter`) when the URL is set twice (`--embed-url` beside
+/// `--embed-urls`, or `endpoint` beside `endpoints`), when the key is set twice (the key file
 /// beside the key, from a flag, the environment or `api_key`), when the key file cannot be
 /// read ([`read_api_key_file`](memory_engine_embed::read_api_key_file)), when any embedder
 /// setting is given without both a URL and a model, when the served artifact is partial or
@@ -211,6 +238,7 @@ pub struct ResolvedEmbedding {
 ///     ..EmbeddingOverrides::default()
 /// };
 /// let resolved = resolve_embedding(&overrides, None, 1024).unwrap().unwrap();
+/// assert_eq!(resolved.fallbacks, None); // the single-URL spelling
 /// assert_eq!(resolved.native_dim, 1024);
 /// assert!(resolved.served.is_none());
 /// ```
@@ -221,7 +249,10 @@ pub fn resolve_embedding(
 ) -> EngineResult<Option<ResolvedEmbedding>> {
     let invalid = |msg: String| MemoryError::Conflict(ConflictError::PolicyParameter(msg));
     let pick = |cli: &Option<String>, toml: Option<String>| cli.clone().or(toml);
-    let url = pick(&overrides.url, section.map(|b| b.endpoint.clone()));
+    let (url, fallbacks) = match url_setting(overrides, section)? {
+        Some((first, rest)) => (Some(first), rest),
+        None => (None, None),
+    };
     let model = pick(&overrides.model, section.map(|b| b.model.clone()));
     let api_key = match &overrides.api_key_file {
         Some(file) => {
@@ -276,8 +307,8 @@ pub fn resolve_embedding(
         // operator believes one is configured.
         _ => {
             return Err(invalid(
-                "the embedder needs both a url (--embed-url / MEMORY_MCP_EMBED_URL) and a \
-                 model (--embed-model / MEMORY_MCP_EMBED_MODEL); other embedder settings were \
+                "the embedder needs both a url (--embed-url / MEMORY_MCP_EMBED_URL, or \
+                 --embed-urls / MEMORY_MCP_EMBED_URLS) and a model (--embed-model / MEMORY_MCP_EMBED_MODEL); other embedder settings were \
                  given without them"
                     .into(),
             ));
@@ -308,6 +339,7 @@ pub fn resolve_embedding(
 
     Ok(Some(ResolvedEmbedding {
         endpoint,
+        fallbacks,
         model,
         api_key,
         provider: provider.unwrap_or_else(default_provider),
@@ -319,6 +351,53 @@ pub fn resolve_embedding(
     }))
 }
 
+/// The embedder URL setting: an override, in either spelling, replaces the `[embedding]` one
+/// whole. The first URL, and the rest when it is a list (`None` for the single-URL spelling,
+/// which is never split). An empty list is no URL.
+///
+/// # Errors
+///
+/// The two spellings given at once, in the overrides or in `[embedding]`.
+fn url_setting(
+    overrides: &EmbeddingOverrides,
+    section: Option<&EmbeddingSection>,
+) -> EngineResult<Option<(String, Option<Vec<String>>)>> {
+    let invalid = |msg: &str| MemoryError::Conflict(ConflictError::PolicyParameter(msg.into()));
+    if overrides.url.is_some() && !overrides.urls.is_empty() {
+        return Err(invalid(
+            "the embedder URL is set twice: --embed-url / MEMORY_MCP_EMBED_URL and \
+             --embed-urls / MEMORY_MCP_EMBED_URLS; set one",
+        ));
+    }
+    if section.is_some_and(|b| b.endpoint.is_some() && b.endpoints.is_some()) {
+        return Err(invalid(
+            "endpoint and endpoints are both set in [embedding]; keep one",
+        ));
+    }
+    let single = |url: &String| Some((url.clone(), None));
+    let list = |urls: &[String]| {
+        let urls: Vec<String> = urls.iter().map(|u| u.trim().to_owned()).collect();
+        match urls.as_slice() {
+            [] => None,
+            [only] if only.is_empty() => None, // `--embed-urls ''`: no URL
+            [first, rest @ ..] => Some((first.clone(), Some(rest.to_vec()))),
+        }
+    };
+    if let Some(url) = &overrides.url {
+        return Ok(single(url));
+    }
+    if !overrides.urls.is_empty() {
+        return Ok(list(&overrides.urls));
+    }
+    Ok(
+        section.and_then(|section| match (&section.endpoint, &section.endpoints) {
+            (Some(url), _) => single(url),
+            (None, Some(urls)) => list(urls),
+            (None, None) => None,
+        }),
+    )
+}
+
 /// Shown in place of a present API key, so `Debug` says whether one is set but never shows it.
 const REDACTED: &str = "<redacted>";
 
@@ -326,6 +405,7 @@ impl std::fmt::Debug for EmbeddingSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmbeddingSection")
             .field("endpoint", &self.endpoint)
+            .field("endpoints", &self.endpoints)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .field("provider", &self.provider)

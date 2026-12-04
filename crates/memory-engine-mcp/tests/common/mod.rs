@@ -124,6 +124,41 @@ enum FirstHold {
     Listener(#[allow(dead_code)] std::net::TcpListener),
 }
 
+/// The URL a [`FirstUrl`] list leads with, and what keeps it alive.
+async fn first_url_endpoint(first: Option<FirstUrl>) -> (Option<String>, Option<FirstHold>) {
+    match first {
+        None => (None, None),
+        Some(FirstUrl::Stopped) => {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            (
+                Some(format!("http://127.0.0.1:{port}/v1/embeddings")),
+                Some(FirstHold::Socket(socket)),
+            )
+        }
+        Some(FirstUrl::Silent) => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (
+                Some(format!("https://127.0.0.1:{port}/v1/embeddings")),
+                Some(FirstHold::Listener(listener)),
+            )
+        }
+        Some(FirstUrl::Status(code)) => {
+            let gateway = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&gateway)
+                .await;
+            (
+                Some(format!("{}/v1/embeddings", gateway.uri())),
+                Some(FirstHold::Gateway(gateway)),
+            )
+        }
+    }
+}
+
 /// llama-server's `/tokenize`, counting one token per two bytes of `content`.
 struct HalfByteTokens;
 
@@ -439,6 +474,7 @@ impl TestServer {
         .await
     }
 
+    #[allow(clippy::too_many_lines)] // one linear setup: each part is a field of `Setup`
     async fn start_with(setup: Setup) -> Self {
         let dir = setup.store_in.as_deref().map_or_else(
             || tempfile::tempdir().unwrap(),
@@ -471,37 +507,7 @@ impl TestServer {
                 )
             },
         );
-        let (first_endpoint, first) = match setup.first_url {
-            None => (None, None),
-            Some(FirstUrl::Stopped) => {
-                let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-                let port = socket.local_addr().unwrap().port();
-                (
-                    Some(format!("http://127.0.0.1:{port}/v1/embeddings")),
-                    Some(FirstHold::Socket(socket)),
-                )
-            }
-            Some(FirstUrl::Silent) => {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                (
-                    Some(format!("https://127.0.0.1:{port}/v1/embeddings")),
-                    Some(FirstHold::Listener(listener)),
-                )
-            }
-            Some(FirstUrl::Status(code)) => {
-                let gateway = MockServer::start().await;
-                Mock::given(method("POST"))
-                    .respond_with(ResponseTemplate::new(code))
-                    .mount(&gateway)
-                    .await;
-                (
-                    Some(format!("{}/v1/embeddings", gateway.uri())),
-                    Some(FirstHold::Gateway(gateway)),
-                )
-            }
-        };
+        let (first_endpoint, first) = first_url_endpoint(setup.first_url).await;
         let db = dir.path().join("memory.db");
         let Setup {
             allowed_hosts,

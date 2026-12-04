@@ -207,6 +207,7 @@ fn every_override_wins_over_toml_field_by_field() {
         pooling: Some("mean".into()),
         normalization: Some("none".into()),
         max_input_tokens: Some(512),
+        urls: Vec::new(),
     };
     let r = resolve(&overrides, Some(&base));
     assert_eq!(r.endpoint, "http://cli-host:8080/embed");
@@ -451,4 +452,168 @@ fn a_lone_key_file_is_refused_by_the_url_and_model_rule() {
     };
     let err = resolve_embedding(&lone, None, 8).err().unwrap().to_string();
     assert!(err.contains("needs both a url"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// The ordered embedder URL list (#1182)
+// ---------------------------------------------------------------------------
+
+fn listed(endpoints: &str) -> EmbeddingSection {
+    toml::from_str(&format!(
+        "endpoints = {endpoints}\nmodel = \"toml-model\"\ndimensions = 8\n"
+    ))
+    .unwrap()
+}
+
+fn urls(entries: &[&str]) -> EmbeddingOverrides {
+    EmbeddingOverrides {
+        urls: entries.iter().map(|u| (*u).to_owned()).collect(),
+        model: Some("m".into()),
+        ..EmbeddingOverrides::default()
+    }
+}
+
+#[test]
+fn an_endpoint_list_resolves_in_order() {
+    let r = resolve(
+        &EmbeddingOverrides::default(),
+        Some(&listed(
+            r#"["http://a/v1/embeddings", "http://b/v1/embeddings", "http://c/v1/embeddings"]"#,
+        )),
+    );
+    assert_eq!(r.endpoint, "http://a/v1/embeddings");
+    assert_eq!(
+        r.fallbacks.as_deref(),
+        Some(
+            [
+                "http://b/v1/embeddings".to_owned(),
+                "http://c/v1/embeddings".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+}
+
+#[test]
+fn a_single_url_spelling_resolves_to_no_list() {
+    let r = resolve(&EmbeddingOverrides::default(), Some(&section("")));
+    assert_eq!(r.fallbacks, None);
+    let r = resolve(
+        &EmbeddingOverrides {
+            url: Some("http://cli-host:8080/embed".into()),
+            ..EmbeddingOverrides::default()
+        },
+        Some(&section("")),
+    );
+    assert_eq!(
+        (r.endpoint.as_str(), r.fallbacks),
+        ("http://cli-host:8080/embed", None)
+    );
+}
+
+#[test]
+fn a_single_endpoint_never_splits_on_a_comma() {
+    let base: EmbeddingSection = toml::from_str(
+        "endpoint = \"http://h/v1/embeddings?x=1,2\"\nmodel = \"m\"\ndimensions = 8\n",
+    )
+    .unwrap();
+    let r = resolve(&EmbeddingOverrides::default(), Some(&base));
+    assert_eq!(r.endpoint, "http://h/v1/embeddings?x=1,2");
+    assert_eq!(r.fallbacks, None);
+    let r = resolve(
+        &EmbeddingOverrides {
+            url: Some("http://h/v1/embeddings?x=1,2".into()),
+            ..EmbeddingOverrides::default()
+        },
+        Some(&base),
+    );
+    assert_eq!(
+        (r.endpoint.as_str(), r.fallbacks),
+        ("http://h/v1/embeddings?x=1,2", None)
+    );
+}
+
+#[test]
+fn a_one_entry_list_resolves_to_an_empty_list() {
+    let r = resolve(
+        &EmbeddingOverrides::default(),
+        Some(&listed(r#"["http://a/v1/embeddings"]"#)),
+    );
+    assert_eq!(r.endpoint, "http://a/v1/embeddings");
+    assert_eq!(r.fallbacks, Some(vec![]));
+}
+
+#[test]
+fn an_override_list_replaces_the_toml_url_whole() {
+    for base in [section(""), listed(r#"["http://x/e", "http://y/e"]"#)] {
+        let r = resolve(&urls(&["http://c/e", "http://d/e"]), Some(&base));
+        assert_eq!(r.endpoint, "http://c/e");
+        assert_eq!(r.fallbacks, Some(vec!["http://d/e".to_owned()]));
+    }
+    // The single-URL override replaces a TOML list too, and is no list itself.
+    let overrides = EmbeddingOverrides {
+        url: Some("http://c/e".into()),
+        ..EmbeddingOverrides::default()
+    };
+    let r = resolve(&overrides, Some(&listed(r#"["http://x/e", "http://y/e"]"#)));
+    assert_eq!((r.endpoint.as_str(), r.fallbacks), ("http://c/e", None));
+}
+
+#[test]
+fn endpoint_and_endpoints_together_are_refused() {
+    let base: EmbeddingSection = toml::from_str(
+        "endpoint = \"http://a/e\"\nendpoints = [\"http://b/e\"]\nmodel = \"m\"\ndimensions = 8\n",
+    )
+    .unwrap();
+    let err = resolve_embedding(&EmbeddingOverrides::default(), Some(&base), 8)
+        .err()
+        .expect("two spellings are refused")
+        .to_string();
+    assert!(
+        err.contains("endpoint") && err.contains("endpoints"),
+        "{err}"
+    );
+    assert!(!err.contains("http://"), "no URL text: {err}");
+}
+
+#[test]
+fn the_url_and_the_url_list_together_are_refused_naming_both() {
+    let overrides = EmbeddingOverrides {
+        url: Some("http://a/e?key=url-secret".into()),
+        ..urls(&["http://b/e"])
+    };
+    let err = resolve_embedding(&overrides, None, 8)
+        .err()
+        .expect("two spellings are refused")
+        .to_string();
+    for named in [
+        "--embed-url",
+        "MEMORY_MCP_EMBED_URL",
+        "--embed-urls",
+        "MEMORY_MCP_EMBED_URLS",
+    ] {
+        assert!(err.contains(named), "{err}");
+    }
+    assert!(!err.contains("url-secret"), "{err}");
+}
+
+#[test]
+fn an_empty_url_list_is_refused_as_no_url() {
+    for (overrides, base) in [
+        (EmbeddingOverrides::default(), Some(listed("[]"))),
+        (urls(&[""]), None),
+    ] {
+        let err = resolve_embedding(&overrides, base.as_ref(), 8)
+            .err()
+            .expect("an empty list is no URL")
+            .to_string();
+        assert!(err.contains("url") && err.contains("model"), "{err}");
+    }
+}
+
+#[test]
+fn a_list_entry_is_trimmed() {
+    let r = resolve(&urls(&[" http://a/e ", "http://b/e\t"]), None);
+    assert_eq!(r.endpoint, "http://a/e");
+    assert_eq!(r.fallbacks, Some(vec!["http://b/e".to_owned()]));
 }
