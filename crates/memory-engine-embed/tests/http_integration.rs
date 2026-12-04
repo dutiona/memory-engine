@@ -7,6 +7,8 @@
 //! nested-runtime panic — mirroring `asymmetric_embedding.rs`.
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
+mod common;
+
 use memory_engine::ServedArtifact;
 use memory_engine::error::{EmbedderError, MemoryError};
 use memory_engine::traits::EmbeddingProvider;
@@ -229,12 +231,7 @@ async fn a_status_maps_to_its_embedder_error() {
 
 #[tokio::test]
 async fn a_closed_port_is_unreachable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let uri = format!("http://127.0.0.1:{port}");
+    let uri = format!("http://127.0.0.1:{}", common::closed_port());
     let err = tokio::task::spawn_blocking(move || provider_for(&uri, 4).embed("hello"))
         .await
         .unwrap()
@@ -329,6 +326,47 @@ async fn a_connection_that_breaks_off_is_no_answer() {
             .expect_err("a connection closed before its answer ends is no answer");
         assert_eq!(kind(&err), "no answer", "{err}");
         assert!(err.to_string().contains(says), "{err}");
+    }
+}
+
+/// A transport error never quotes the endpoint URL: reqwest's own text appends it, query included.
+#[tokio::test]
+async fn a_transport_error_never_names_its_url() {
+    let sentinel = format!("url-secret-{}", std::process::id());
+    let closed = common::closed_port();
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "embedding": [0.1, 0.2, 0.3, 0.4] }] }))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .mount(&slow)
+        .await;
+    let broken =
+        answers_then_closes(&b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\""[..]);
+    for (base, says) in [
+        (
+            format!("http://127.0.0.1:{closed}"),
+            "embedding HTTP request failed",
+        ),
+        (slow.uri(), "embedding HTTP request failed"),
+        (broken, "embedding response read failed"),
+    ] {
+        let endpoint = format!("{base}/v1/embeddings?key={sentinel}");
+        let err = tokio::task::spawn_blocking(move || {
+            HttpEmbeddingProvider::new(endpoint, "m".into(), "tei".into(), None, 4, 1)
+                .unwrap()
+                .embed("hello")
+        })
+        .await
+        .unwrap()
+        .expect_err("every one of these fails");
+        let text = err.to_string();
+        assert!(text.contains(says), "{text}");
+        assert!(!text.contains(&sentinel), "{text}");
+        assert!(!text.contains("?key="), "{text}");
     }
 }
 
@@ -581,6 +619,41 @@ async fn over_length_input_is_chunked_by_the_servers_count() {
     assert_eq!(
         counted[0].headers.get("authorization").unwrap(),
         "Bearer test-key"
+    );
+}
+
+/// A URL's query (a gateway key) travels with the count request too: the `/tokenize` URL is the
+/// endpoint's with its path replaced, not the endpoint's text with a suffix cut.
+#[tokio::test]
+async fn the_count_request_keeps_the_endpoints_query() {
+    let server = MockServer::start().await;
+    mount_tokenize(&server).await;
+    mount_embed(&server, 8, letters).await;
+    let endpoint = format!("{}/v1/embeddings?key=gateway-key", server.uri());
+    blocking(move || {
+        HttpEmbeddingProvider::new(endpoint, "m".into(), "llama.cpp".into(), None, DIM, 5)
+            .unwrap()
+            .with_served_artifact(ServedArtifact {
+                artifact_sha256: "0".repeat(64),
+                pooling: "last".into(),
+                normalization: "l2".into(),
+                max_input_tokens: 8,
+            })
+            .embed(&abc())
+            .unwrap()
+    })
+    .await;
+    let counted = requests(&server, "/tokenize").await;
+    assert!(!counted.is_empty(), "the text was counted at /tokenize");
+    assert!(
+        counted
+            .iter()
+            .all(|r| r.url.query() == Some("key=gateway-key")),
+        "{:?}",
+        counted
+            .iter()
+            .map(|r| r.url.to_string())
+            .collect::<Vec<_>>()
     );
 }
 

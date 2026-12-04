@@ -251,6 +251,11 @@ fn build_embedder(
         r.timeout_secs,
     )
     .map_err(|e| format!("failed to create embedding provider: {e}"))?;
+    if let Some(fallbacks) = r.fallbacks {
+        provider = provider
+            .with_fallbacks(fallbacks)
+            .map_err(|e| format!("invalid embedder URL list: {e}"))?;
+    }
     if let Some(instruction) = r.query_instruction {
         provider = provider.with_query_instruction(instruction);
     }

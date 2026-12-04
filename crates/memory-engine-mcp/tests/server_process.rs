@@ -208,6 +208,110 @@ fn starts_with_an_embedder() {
     assert!(server.terminate().success(), "stderr:\n{}", server.stderr());
 }
 
+/// #1182: a list from the environment fails over past a stopped first URL, so recall stays
+/// hybrid; the transition is logged once by position and `host:port`, never the URL.
+#[test]
+fn starts_with_an_embedder_url_list_from_the_environment() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mock = runtime.block_on(wiremock::MockServer::start());
+    runtime.block_on(
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/embeddings"))
+            .respond_with(common::an_embedding())
+            .mount(&mock),
+    );
+    let closed = common::closed_port();
+    let sentinel = format!("url-secret-{}", std::process::id());
+    let list = format!(
+        "http://127.0.0.1:{closed}/v1/embeddings?key={sentinel},{}/v1/embeddings",
+        mock.uri()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ServerProcess::spawn(
+        dir.path(),
+        &[],
+        &[
+            ("MEMORY_MCP_EMBED_URLS", &list),
+            ("MEMORY_MCP_EMBED_MODEL", "m"),
+        ],
+    );
+    assert!(server.wait_ready().is_ok(), "stderr:\n{}", server.stderr());
+    for _ in 0..2 {
+        let recalled = answer(&server.tool("laptop", "recall", &json!({ "query": "kestrel" })));
+        let recalled: Value = serde_json::from_str(&recalled).unwrap();
+        assert_eq!(recalled["search"], "hybrid", "{recalled}");
+        assert!(recalled.get("degraded").is_none(), "{recalled}");
+    }
+    assert!(server.terminate().success(), "stderr:\n{}", server.stderr());
+    let log = server.stderr();
+    assert_eq!(log.matches("an embedder URL failed").count(), 1, "{log}");
+    assert!(log.contains(&format!("127.0.0.1:{closed}")), "{log}");
+    assert!(!log.contains(&sentinel), "the URL is in the log:\n{log}");
+}
+
+/// #1182: a bad list entry stops the start before the store opens, naming its position and
+/// never the URL; so does a one-entry list that is no URL.
+#[test]
+fn a_bad_entry_in_the_url_list_stops_startup_before_the_store_opens() {
+    let sentinel = format!("url-secret-{}", std::process::id());
+    for (list, says) in [
+        (
+            format!("http://127.0.0.1:9/v1/embeddings?key={sentinel},not a url"),
+            "URL 2",
+        ),
+        ("not-a-url".to_owned(), "URL 1"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = ServerProcess::spawn(
+            dir.path(),
+            &[],
+            &[
+                ("MEMORY_MCP_EMBED_URLS", &list),
+                ("MEMORY_MCP_EMBED_MODEL", "m"),
+            ],
+        );
+        let status = server.wait_exit(Duration::from_secs(20));
+        let stderr = server.stderr();
+        assert_eq!(status.code(), Some(1), "stderr:\n{stderr}");
+        assert!(stderr.contains(says), "stderr:\n{stderr}");
+        assert!(!stderr.contains(&sentinel), "stderr:\n{stderr}");
+        assert!(
+            !dir.path().join("memory.db").exists(),
+            "refused before the store opens"
+        );
+    }
+}
+
+/// #1182: the single-URL and the list spelling at once are refused, naming both.
+#[test]
+fn the_url_and_the_url_list_at_once_stop_startup_before_the_store_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = ServerProcess::spawn(
+        dir.path(),
+        &[],
+        &[
+            ("MEMORY_MCP_EMBED_URL", "http://127.0.0.1:9/v1/embeddings"),
+            ("MEMORY_MCP_EMBED_URLS", "http://127.0.0.1:10/v1/embeddings"),
+            ("MEMORY_MCP_EMBED_MODEL", "m"),
+        ],
+    );
+    let status = server.wait_exit(Duration::from_secs(20));
+    let stderr = server.stderr();
+    assert_eq!(status.code(), Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("MEMORY_MCP_EMBED_URLS"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("MEMORY_MCP_EMBED_URL "),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join("memory.db").exists(),
+        "refused before the store opens"
+    );
+}
+
 /// #1101: the key and the key file at once refuse to start, before the store opens, naming
 /// both settings and neither secret.
 #[test]

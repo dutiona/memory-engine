@@ -50,7 +50,8 @@ MEMORY_MCP_LISTEN=127.0.0.1:<port> MEMORY_MCP_TOKEN_FILE=/path/to/tokens MEMORY_
 | `--allowed-host` (repeatable) | `MEMORY_MCP_ALLOWED_HOSTS` (comma list, no spaces) | A `Host` value served besides loopback |
 | `--backup-dir` | `MEMORY_MCP_BACKUP_DIR` | Overrides `engine.backup_dir` |
 | `--embed-dim` | `MEMORY_MCP_EMBED_DIM` | Overrides `engine.embed_dim` (lets a blank store start without a TOML file) |
-| `--embed-url`, `--embed-model`, `--embed-api-key`, `--embed-provider` | `MEMORY_MCP_EMBED_URL`, `_MODEL`, `_API_KEY`, `_PROVIDER` | Override the `[embedding]` keys of the same meaning |
+| `--embed-url`, `--embed-model`, `--embed-api-key`, `--embed-provider` | `MEMORY_MCP_EMBED_URL`, `_MODEL`, `_API_KEY`, `_PROVIDER` | Override the `[embedding]` keys of the same meaning. The URL is one URL, never split |
+| `--embed-urls` | `MEMORY_MCP_EMBED_URLS` | An ordered list of embedder URLs, comma-separated, spaces around a comma ignored; a comma inside a URL is written `%2C`. Overrides the `[embedding]` URL (`endpoint` or `endpoints`) whole. Never beside `--embed-url` / `MEMORY_MCP_EMBED_URL`: the server refuses to start, naming both (the embedder list, under Configuration) |
 | `--embed-query-instruction` | `MEMORY_MCP_EMBED_QUERY_INSTRUCTION` | Overrides `query_instruction`; `''` for a symmetric model |
 | `--embed-artifact-sha256`, `--embed-pooling`, `--embed-normalization`, `--embed-max-input-tokens` | `MEMORY_MCP_EMBED_ARTIFACT_SHA256`, `_POOLING`, `_NORMALIZATION`, `_MAX_INPUT_TOKENS` | Override the served-artifact keys (below) |
 | — | `RUST_LOG` | The log filter, on stderr. Unset: WARN for every crate. A bare level (`RUST_LOG=debug`) applies to every crate, dependencies included (hyper, rusqlite, tokio). A crate directive (`RUST_LOG=memory_engine_mcp=debug`) raises that crate only; every other crate stays at WARN |
@@ -64,7 +65,7 @@ embed_dim = 384  # Optional — probed from existing DB if omitted
 backup_dir = "/path/to/backups"  # Optional — an existing directory; a migration first writes <db>.v<N>.bak there
 
 [embedding]
-endpoint = "http://localhost:11434/v1/embeddings"
+endpoint = "http://localhost:11434/v1/embeddings"  # One URL; or `endpoints = ["...", "..."]`, an ordered list, never both
 model = "nomic-embed-text"
 api_key = "sk-..."   # Optional — for authenticated endpoints; or --embed-api-key-file, never both
 provider = "ollama"  # Serving backend, e.g. llama.cpp | ollama | tei | openai (default: ollama). Free-form; feeds the fingerprint.
@@ -74,6 +75,33 @@ timeout_secs = 30
 ```
 
 CLI flags and environment variables override TOML values field-by-field (e.g., `--embed-api-key` overrides `api_key` in TOML while keeping `endpoint` and `model` from TOML; `--embed-provider` overrides `provider`). The merge and its checks run before the store opens, so a configuration error creates no database and migrates nothing. Any embedder setting given without both a URL and a model is refused, never silently dropped.
+
+#### The embedder list
+
+`endpoints` (TOML), `--embed-urls` and `MEMORY_MCP_EMBED_URLS` give an ordered list of embedder URLs where `endpoint`, `--embed-url` and `MEMORY_MCP_EMBED_URL` give one. The single-URL names are untouched and never split, so no existing value changes meaning, and a list is the one step beside it: the Jetson gateway, the Mac gateway, then the direct embedder, say. Within a layer the two spellings exclude each other (the server refuses to start, naming both); an override, in either spelling, replaces the `[embedding]` URL whole. Every URL is validated before the store opens (an absolute `http` or `https` URL with a host, no two the same, even for one entry); a refusal names the URL's position and never the URL, which may carry a credential.
+
+All URLs share one identity: the model, the key (`api_key` / `--embed-api-key-file`), the provider, the dimensions, `mrl_dim`, the query instruction, the served artifact and `timeout_secs`. That the URLs serve the same vectors is the operator's declaration (dutiona/infra#201); the embedder identity check (below) never reads a URL and never compares them. Gateways in front of one embedder must route `/tokenize`, answer 502, 503 or 504 promptly when their upstream is gone, and never answer 400, 413 or 422 for their own failures.
+
+Each embed call (and so each `recall` query and each queue item) runs whole on one URL, its `/tokenize` counts, chunks and pooling included, and a failure part-way restarts the whole call on the next URL: a vector never mixes URLs.
+
+| The URL answers | What happens |
+|---|---|
+| A vector | The call ends; the URL is up |
+| 400, 413 or 422 | The call ends with that answer, the input being at fault; the URL is up and no other URL is tried |
+| No connection, no answer, 401 or 403, any other non-2xx, or a 2xx with no usable vector (wrong width, bad shape) | The URL failed: the same call tries the next URL at once |
+
+A failed URL is ordered after the ones that are up, never skipped, so a call fails only after asking every URL once. It rests for 1 s, doubling to 60 s (the embedding queue's own schedule) and is retried by a real call, one claimed per step: nothing probes on its own, so one embed stays in flight (ADR-0020 §6). It leads again when it answers. When every URL fails, the error that asks the most of a retry is the answer, unchanged: a rejected key, then an answer with no vector, then no answer, then no connection. A client with two or more URLs gives up connecting (DNS, TCP and TLS) after 250 ms, so a black-holed URL fails over; one URL keeps today's client and logs nothing.
+
+What a stopped first URL costs a `recall`:
+
+| The first URL | The call that meets it | While it stays down |
+|---|---|---|
+| Process gone (refused), or a gateway answering 502 or 503 | one round trip more, then the next URL: usually inside 500 ms | ordered last; one trial per cooldown step costs one round trip |
+| Host off, new connection | 250 ms more, then the next URL: can exceed 500 ms once | a trial costs 250 ms |
+| Host off under a pooled connection | the call on it waits `timeout_secs` (a recall answers `embedder slow`, once); its abandoned call then marks the URL down and finishes on the next | other calls take new connections |
+| Accepts and never answers (a gateway bug) | each call waits `timeout_secs` until the first timeout marks it down | a trial that lands on a recall answers `embedder slow` |
+
+Only state changes are logged, as a WARN: `an embedder URL failed; it is tried after the others until it answers again` and `an embedder URL answers again`, naming the URL by its position (`entry 1 of 2`) and `host:port`, never the URL. A server older than the list refuses `endpoints` (an unknown TOML field), and in the deployed shape, with the model and key settings present, finds no URL in `MEMORY_MCP_EMBED_URLS` and refuses to start. Two shapes do not refuse: `MEMORY_MCP_EMBED_URLS` alone, with no other embedder setting, starts the older server with no embedder, and an `endpoint` left in the TOML stays in effect. Revert the image only together with the configuration.
 
 #### Query instruction
 
@@ -316,8 +344,9 @@ When the query embed falls back, the answer names why:
   `embedder key rejected` (401 or 403) or `embedder down` (anything else: no connection, a connection that broke off
 before its answer, another error answer). A
   query with no word then has nothing to search and answers `"results":[]`. With no embedder configured there is no
-  `degraded`: that is configuration, not a fallback. An embed call left behind at 500 ms ends at the provider's own
-  timeout and its answer is dropped.
+  `degraded`: that is configuration, not a fallback. With an embedder list (under Configuration) `embedder down` means every
+  URL failed. An embed call left behind at 500 ms ends when the provider's attempts end (an answer from any URL, or the last
+  URL's failure) and its answer is dropped.
 - `scope`: the project key, `user`, or `unscoped` (the bucket).
 - `date`: when the memory became true (its valid time, else when it was stored), UTC.
 - `machine`: the machine that stored it, or `null`.
@@ -666,7 +695,7 @@ and the error class, never a byte of the body and never a sample.
 Each memory `remember` stores, and each memory a session's final message or compaction summary becomes, waits in the store's `embed_queue` table (schema v17) for its vector. One drain, started
 with the server when it has an embedder, embeds the queue one input at a time: one embed call in flight is its whole
 rate rule, shared with `recall`'s query embeds and with knowledge-base (ADR-0020 §6). Each write wakes it. What the
-embedder answers decides what happens to the item:
+embedder answers decides what happens to the item (with an embedder list (under Configuration) the answer is the list's: the first vector, else the error that asks the most of a retry):
 
 | Answer | Item | Queue |
 |---|---|---|
