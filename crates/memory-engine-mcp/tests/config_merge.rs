@@ -617,3 +617,11 @@ fn a_list_entry_is_trimmed() {
     assert_eq!(r.endpoint, "http://a/e");
     assert_eq!(r.fallbacks, Some(vec!["http://b/e".to_owned()]));
 }
+
+#[test]
+fn an_empty_toml_entry_is_a_bad_entry_not_no_url() {
+    // `endpoints = [""]` reaches the provider's validation, which refuses entry 1 by position;
+    // only an override's lone empty value (`--embed-urls ''`) means "no URL".
+    let r = resolve(&EmbeddingOverrides::default(), Some(&listed(r#"[""]"#)));
+    assert_eq!((r.endpoint.as_str(), r.fallbacks), ("", Some(vec![])));
+}

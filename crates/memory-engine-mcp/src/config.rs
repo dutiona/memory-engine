@@ -375,11 +375,13 @@ fn url_setting(
         ));
     }
     let single = |url: &String| Some((url.clone(), None));
-    let list = |urls: &[String]| {
+    // `empty_is_none`: an override's lone empty value is no URL (`--embed-urls ''`, an empty
+    // variable); the same entry in TOML is a bad one, refused by position later.
+    let list = |urls: &[String], empty_is_none: bool| {
         let urls: Vec<String> = urls.iter().map(|u| u.trim().to_owned()).collect();
         match urls.as_slice() {
             [] => None,
-            [only] if only.is_empty() => None, // `--embed-urls ''`: no URL
+            [only] if only.is_empty() && empty_is_none => None,
             [first, rest @ ..] => Some((first.clone(), Some(rest.to_vec()))),
         }
     };
@@ -387,12 +389,12 @@ fn url_setting(
         return Ok(single(url));
     }
     if !overrides.urls.is_empty() {
-        return Ok(list(&overrides.urls));
+        return Ok(list(&overrides.urls, true));
     }
     Ok(
         section.and_then(|section| match (&section.endpoint, &section.endpoints) {
             (Some(url), _) => single(url),
-            (None, Some(urls)) => list(urls),
+            (None, Some(urls)) => list(urls, false),
             (None, None) => None,
         }),
     )
