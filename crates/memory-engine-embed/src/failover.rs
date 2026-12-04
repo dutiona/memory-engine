@@ -26,7 +26,7 @@ use std::time::Instant;
 use memory_engine::Backoff;
 use memory_engine::error::{EmbedderError, MemoryError};
 
-/// How long a list's client waits to connect (TCP and TLS, not DNS) before the call moves on.
+/// How long a list's client waits to connect (DNS, TCP and TLS) before the call moves on.
 ///
 /// dutiona is about 104 ms from the home gateways (infra `docs/inventory.md`), so a fresh
 /// connection costs one RTT or more: 250 ms is 2.4 RTT, far enough from a healthy connect not
@@ -92,6 +92,15 @@ impl State {
             Some(_) => Kind::LastResort,
         };
         (kind, h.epoch)
+    }
+
+    /// The next URL a call that has tried `tried` should ask, with its kind and epoch: the best of
+    /// the others by the order of this instant, claimed under the same lock, so a URL another call
+    /// claimed meanwhile is ordered last for this one too.
+    fn next(&mut self, tried: &[bool], now: Instant) -> Option<(usize, Kind, u64)> {
+        let i = self.order(now).into_iter().find(|&i| !tried[i])?;
+        let (kind, epoch) = self.begin(i, now);
+        Some((i, kind, epoch))
     }
 
     /// URL `i` answered: its state clears. True when it was down.
@@ -230,10 +239,13 @@ impl Failover {
         if let [only] = self.entries.as_slice() {
             return attempt(&only.url);
         }
-        let order = self.lock().order(now());
+        let mut tried = vec![false; self.entries.len()];
         let mut worst: Option<(u8, MemoryError)> = None;
-        for i in order {
-            let (kind, epoch) = self.lock().begin(i, now());
+        loop {
+            // A statement of its own: the lock is never held across the attempt.
+            let step = self.lock().next(&tried, now());
+            let Some((i, kind, epoch)) = step else { break };
+            tried[i] = true;
             let result = attempt(&self.entries[i].url);
             match result {
                 Ok(value) => {
@@ -323,6 +335,40 @@ mod tests {
         let (second, _) = s.begin(0, secs(t0, 1));
         assert_eq!((first, second), (Kind::Trial, Kind::LastResort));
         assert_eq!(s.order(secs(t0, 1)), vec![1, 0], "the claim orders it last");
+    }
+
+    #[test]
+    fn the_next_url_is_chosen_under_the_claim() {
+        let t0 = Instant::now();
+        let mut s = State::new(3);
+        let (k, e) = s.begin(0, t0);
+        s.failed(0, k, e, t0);
+        // Two calls meet the due first URL: one claims its trial, the other is sent to the
+        // URLs that are up first, though both asked at the same instant.
+        let due = secs(t0, 1);
+        let mut one = [false; 3];
+        let mut two = [false; 3];
+        assert_eq!(
+            s.next(&one, due).map(|(i, k, _)| (i, k)),
+            Some((0, Kind::Trial))
+        );
+        assert_eq!(
+            s.next(&two, due).map(|(i, k, _)| (i, k)),
+            Some((1, Kind::Normal))
+        );
+        // Each then asks every URL once, the cooling one last.
+        one[0] = true;
+        two[1] = true;
+        assert_eq!(s.next(&one, due).map(|(i, _, _)| i), Some(1));
+        assert_eq!(
+            s.next(&two, due).map(|(i, k, _)| (i, k)),
+            Some((2, Kind::Normal))
+        );
+        two[2] = true;
+        assert_eq!(
+            s.next(&two, due).map(|(i, k, _)| (i, k)),
+            Some((0, Kind::LastResort))
+        );
     }
 
     #[test]
@@ -530,8 +576,9 @@ mod tests {
                 Err::<(), _>(EmbedderError::Failed(u.to_owned()).into())
             })
             .unwrap_err();
+        // Every URL fails alike: the tie goes to the earliest attempt, a.
         assert!(
-            matches!(err, MemoryError::Embedder(EmbedderError::Failed(m)) if m.contains("a.test") || m.contains("b.test") || m.contains("c.test"))
+            matches!(err, MemoryError::Embedder(EmbedderError::Failed(m)) if m.contains("a.test")),
         );
     }
 

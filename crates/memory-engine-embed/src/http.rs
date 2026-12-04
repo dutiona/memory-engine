@@ -134,7 +134,7 @@ const fn byte_bound(text: &str) -> usize {
 /// again when it answers. When every URL fails the error that asks the most of a retry is returned
 /// unchanged: a rejected key, then an answer with no vector, then no answer, then no connection.
 /// Only state changes are logged, naming a URL by its position and `host:port`. With two or more
-/// URLs the client also gives up connecting (TCP and TLS, not DNS) after 250 ms, so a black-holed
+/// URLs the client also gives up connecting (DNS, TCP and TLS) after 250 ms, so a black-holed
 /// URL fails over inside the 500 ms of a `recall`. One URL has no state, no logs and no bound.
 ///
 /// # Examples
