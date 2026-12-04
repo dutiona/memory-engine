@@ -533,12 +533,14 @@ async fn an_empty_batch_sends_nothing_and_changes_no_health() {
 #[tokio::test]
 async fn with_fallbacks_sets_the_list_and_a_one_url_list_has_no_connect_bound() {
     let (_held, silent) = silent_https_uri();
+    let third = [0.0, 0.0, 1.0, 0.0];
     let (a, b, c) = (
-        answering(A).await,
+        answering_status(503).await,
         answering(B).await,
-        answering([0.0, 0.0, 1.0, 0.0]).await,
+        answering(third).await,
     );
-    // A second call replaces the fallbacks of the first: the list is the endpoint, then the last fallbacks.
+    // A second call replaces the fallbacks of the first: the list is the endpoint, then the last fallbacks. The
+    // endpoint fails, so the answer says which fallback follows it.
     let (uris, ok_uri) = ([a.uri(), b.uri(), c.uri()], silent.clone());
     blocking(move || {
         let provider =
@@ -548,9 +550,8 @@ async fn with_fallbacks_sets_the_list_and_a_one_url_list_has_no_connect_bound() 
                 .unwrap()
                 .with_fallbacks(vec![endpoint(&uris[2])])
                 .unwrap();
-        assert_eq!(provider.embed("x").unwrap(), A);
+        assert_eq!(provider.embed("x").unwrap(), third);
         // A list reduced to one URL is today's plain request: no 250 ms connect bound.
-        let start = std::time::Instant::now();
         let single =
             HttpEmbeddingProvider::new(endpoint(&ok_uri), "m".into(), "tei".into(), None, 4, 2)
                 .unwrap()
@@ -558,6 +559,7 @@ async fn with_fallbacks_sets_the_list_and_a_one_url_list_has_no_connect_bound() 
                 .unwrap()
                 .with_fallbacks(vec![])
                 .unwrap();
+        let start = std::time::Instant::now();
         let err = single.embed("x").unwrap_err();
         assert_eq!(kind(&err), "no answer", "{err}");
         assert!(
@@ -568,9 +570,6 @@ async fn with_fallbacks_sets_the_list_and_a_one_url_list_has_no_connect_bound() 
     })
     .await;
     assert_eq!(hits(&a).await, 1);
-    assert_eq!(
-        hits(&b).await + hits(&c).await,
-        0,
-        "the replaced fallback is never asked, nor is the unused one"
-    );
+    assert_eq!(hits(&b).await, 0, "the replaced fallback is never asked");
+    assert_eq!(hits(&c).await, 1);
 }
