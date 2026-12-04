@@ -8,7 +8,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{DIM, TestServer, an_embedding};
+use common::{DIM, FirstUrl, TestServer, an_embedding};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
@@ -455,4 +455,51 @@ async fn the_queue_survives_a_restart() {
     server.bring_embedder_up().await;
     server.wait_drained().await;
     assert!(server.has_vector(id).await);
+}
+
+// --- an ordered embedder list (#1182) ---
+
+#[tokio::test]
+async fn list_recall_is_not_degraded_when_the_first_url_is_stopped() {
+    for first in [FirstUrl::Stopped, FirstUrl::Status(503)] {
+        let server = TestServer::start_behind(first).await;
+        server.mount_embedder(an_embedding(), an_embedding()).await;
+        let id = server
+            .seed(
+                Some("unscoped:laptop"),
+                "the kestrel nests on the cliff",
+                json!({}),
+            )
+            .await;
+        let answer = recall(&server, "kestrel").await;
+        assert_eq!(answer["search"], "hybrid", "{answer}");
+        assert!(answer.get("degraded").is_none(), "{answer}");
+        assert_eq!(ids(&answer), [id]);
+    }
+}
+
+#[tokio::test]
+async fn list_recall_falls_back_only_when_every_url_fails() {
+    let server = TestServer::start_behind(FirstUrl::Stopped).await;
+    server
+        .mount_embedder(ResponseTemplate::new(503), ResponseTemplate::new(503))
+        .await;
+    let id = server
+        .seed(
+            Some("unscoped:laptop"),
+            "the kestrel nests on the cliff",
+            json!({}),
+        )
+        .await;
+    let answer = recall(&server, "kestrel").await;
+    assert_eq!(answer["search"], "full-text only", "{answer}");
+    assert_eq!(answer["degraded"], "embedder down", "{answer}");
+    assert_eq!(ids(&answer), [id]);
+}
+
+#[tokio::test]
+async fn list_a_remembered_fact_is_embedded_through_the_next_url() {
+    let server = TestServer::start_behind(FirstUrl::Stopped).await;
+    let id = remember(&server, "the kestrel nests on the cliff").await;
+    wait_for_vectors(&server, &[id], Duration::from_secs(10)).await;
 }

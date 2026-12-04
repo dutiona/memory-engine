@@ -97,10 +97,27 @@ struct Setup {
     timeout_secs: Option<u64>,
     /// Provider `llama.cpp`, declaring this `max_input_tokens`, beside a `/tokenize`.
     input_limit: Option<usize>,
+    /// The provider's list leads with this URL, the mock embedder being its fallback.
+    first_url: Option<FirstUrl>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
+}
+
+/// What a provider's list leads with, ahead of the mock embedder (#1182).
+#[derive(Clone, Copy)]
+pub enum FirstUrl {
+    /// A port bound and not listening: connections are refused.
+    Stopped,
+    /// A gateway answering this status to everything, as one whose upstream stopped does.
+    Status(u16),
+}
+
+/// What keeps a [`FirstUrl`] alive for the server's life.
+enum FirstHold {
+    Socket(#[allow(dead_code)] tokio::net::TcpSocket),
+    Gateway(#[allow(dead_code)] MockServer),
 }
 
 /// llama-server's `/tokenize`, counting one token per two bytes of `content`.
@@ -302,6 +319,8 @@ pub struct TestServer {
     /// Bound, not listening: connections are refused and no other bind can take the port until
     /// [`bring_embedder_up`](Self::bring_embedder_up) listens on it.
     closed: Option<tokio::net::TcpSocket>,
+    /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
+    _first: Option<FirstHold>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -407,6 +426,15 @@ impl TestServer {
         .await
     }
 
+    /// A server whose provider's list leads with `first`, the mock embedder being the fallback.
+    pub async fn start_behind(first: FirstUrl) -> Self {
+        Self::start_with(Setup {
+            first_url: Some(first),
+            ..Setup::default()
+        })
+        .await
+    }
+
     async fn start_with(setup: Setup) -> Self {
         let dir = setup.store_in.as_deref().map_or_else(
             || tempfile::tempdir().unwrap(),
@@ -439,6 +467,29 @@ impl TestServer {
                 )
             },
         );
+        let (first_endpoint, first) = match setup.first_url {
+            None => (None, None),
+            Some(FirstUrl::Stopped) => {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let port = socket.local_addr().unwrap().port();
+                (
+                    Some(format!("http://127.0.0.1:{port}/v1/embeddings")),
+                    Some(FirstHold::Socket(socket)),
+                )
+            }
+            Some(FirstUrl::Status(code)) => {
+                let gateway = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(code))
+                    .mount(&gateway)
+                    .await;
+                (
+                    Some(format!("{}/v1/embeddings", gateway.uri())),
+                    Some(FirstHold::Gateway(gateway)),
+                )
+            }
+        };
         let db = dir.path().join("memory.db");
         let Setup {
             allowed_hosts,
@@ -457,8 +508,12 @@ impl TestServer {
                 } else {
                     "tei"
                 };
+                let (primary, fallbacks) = match first_endpoint {
+                    Some(first) => (first, vec![endpoint]),
+                    None => (endpoint, vec![]),
+                };
                 let mut provider = HttpEmbeddingProvider::new(
-                    endpoint,
+                    primary,
                     "m".into(),
                     label.into(),
                     None,
@@ -466,6 +521,9 @@ impl TestServer {
                     timeout_secs.unwrap_or(10),
                 )
                 .unwrap();
+                if !fallbacks.is_empty() {
+                    provider = provider.with_fallbacks(fallbacks).unwrap();
+                }
                 if let Some(i) = instruction {
                     provider = provider.with_query_instruction(i);
                 }
@@ -494,6 +552,7 @@ impl TestServer {
             allowed_hosts,
             denylist,
             closed,
+            _first: first,
             shutdown: None,
             task: None,
         };
