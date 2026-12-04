@@ -110,6 +110,9 @@ struct Setup {
 pub enum FirstUrl {
     /// A port bound and not listening: connections are refused.
     Stopped,
+    /// An https listener that never accepts: TCP connects and the TLS handshake never completes,
+    /// a black hole that needs no dropped packets.
+    Silent,
     /// A gateway answering this status to everything, as one whose upstream stopped does.
     Status(u16),
 }
@@ -118,6 +121,7 @@ pub enum FirstUrl {
 enum FirstHold {
     Socket(#[allow(dead_code)] tokio::net::TcpSocket),
     Gateway(#[allow(dead_code)] MockServer),
+    Listener(#[allow(dead_code)] std::net::TcpListener),
 }
 
 /// llama-server's `/tokenize`, counting one token per two bytes of `content`.
@@ -476,6 +480,14 @@ impl TestServer {
                 (
                     Some(format!("http://127.0.0.1:{port}/v1/embeddings")),
                     Some(FirstHold::Socket(socket)),
+                )
+            }
+            Some(FirstUrl::Silent) => {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                (
+                    Some(format!("https://127.0.0.1:{port}/v1/embeddings")),
+                    Some(FirstHold::Listener(listener)),
                 )
             }
             Some(FirstUrl::Status(code)) => {

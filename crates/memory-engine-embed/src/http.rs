@@ -133,8 +133,9 @@ const fn byte_bound(text: &str) -> usize {
 /// (1 s doubling to 60 s, the embedding queue's schedule) and is retried by a real call; it leads
 /// again when it answers. When every URL fails the error that asks the most of a retry is returned
 /// unchanged: a rejected key, then an answer with no vector, then no answer, then no connection.
-/// Only state changes are logged, naming a URL by its position and `host:port`. One URL has no
-/// state and no logs.
+/// Only state changes are logged, naming a URL by its position and `host:port`. With two or more
+/// URLs the client also gives up connecting (TCP and TLS, not DNS) after 250 ms, so a black-holed
+/// URL fails over inside the 500 ms of a `recall`. One URL has no state, no logs and no bound.
 ///
 /// # Examples
 ///
@@ -169,6 +170,8 @@ const fn byte_bound(text: &str) -> usize {
 /// ```
 pub struct HttpEmbeddingProvider {
     client: reqwest::blocking::Client,
+    /// The per-request timeout the client was built with, kept to rebuild it for a list.
+    timeout: std::time::Duration,
     failover: Failover,
     model: String,
     provider: String,
@@ -221,12 +224,14 @@ impl HttpEmbeddingProvider {
         expected_dim: usize,
         timeout_secs: u64,
     ) -> Result<Self, MemoryError> {
+        let timeout = std::time::Duration::from_secs(timeout_secs);
         let client = reqwest::blocking::ClientBuilder::new()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .timeout(timeout)
             .build()
             .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             client,
+            timeout,
             failover: Failover::single(endpoint),
             model,
             provider,
@@ -368,6 +373,14 @@ impl HttpEmbeddingProvider {
         let mut urls = vec![self.failover.primary().to_owned()];
         urls.extend(fallbacks);
         self.failover = Failover::new(urls)?;
+        if self.failover.len() > 1 {
+            // A black-holed URL would otherwise hold a call for the whole request timeout.
+            self.client = reqwest::blocking::ClientBuilder::new()
+                .timeout(self.timeout)
+                .connect_timeout(crate::failover::CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
+        }
         Ok(self)
     }
 

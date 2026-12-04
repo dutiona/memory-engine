@@ -461,3 +461,49 @@ async fn a_bad_url_list_is_refused_by_position() {
         assert!(!text.contains(&sentinel), "{text}");
     }
 }
+
+/// A listener that never accepts: TCP connects into its backlog and a TLS handshake never
+/// completes, a deterministic black hole with no SYN dropping and no external address.
+fn silent_https_uri() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    (listener, uri)
+}
+
+#[tokio::test]
+async fn the_connect_bound_fails_over_a_silent_url_fast() {
+    let (_held, silent) = silent_https_uri();
+    let b = answering(B).await;
+    let uris = [silent, b.uri()];
+    let start = std::time::Instant::now();
+    // `timeout_secs` 10: without a connect bound the first URL would hold the call 10 s.
+    let vector = blocking(move || list(&uris, 10).embed("x").unwrap()).await;
+    assert_eq!(vector, B);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn the_connect_bound_is_off_for_a_single_url() {
+    let (_held, silent) = silent_https_uri();
+    let start = std::time::Instant::now();
+    let err = blocking(move || {
+        HttpEmbeddingProvider::new(endpoint(&silent), "m".into(), "tei".into(), None, 4, 2)
+            .unwrap()
+            .embed("x")
+            .unwrap_err()
+    })
+    .await;
+    assert_eq!(kind(&err), "no answer", "{err}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}

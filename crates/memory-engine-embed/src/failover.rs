@@ -26,6 +26,17 @@ use std::time::Instant;
 use memory_engine::Backoff;
 use memory_engine::error::{EmbedderError, MemoryError};
 
+/// How long a list's client waits to connect (TCP and TLS, not DNS) before the call moves on.
+///
+/// dutiona is about 104 ms from the home gateways (infra `docs/inventory.md`), so a fresh
+/// connection costs one RTT or more: 250 ms is 2.4 RTT, far enough from a healthy connect not
+/// to flap. Without it a black-holed URL holds a call for the whole request timeout. ADR-0020
+/// section 10 gives a recall 500 ms for its embed and section 6 measures a query's p95 under drain
+/// load at 120 to 321 ms: the first call that meets a black hole and the trial claimed per
+/// cooldown step can still exceed the budget, flagged `embedder slow`; every other call costs the
+/// next URL alone. Whoever changes those numbers revisits this one.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// One URL of the list and the label it is logged under (`host:port`, never the URL itself: it
 /// may carry a query credential).
 struct Entry {
@@ -182,6 +193,10 @@ impl Failover {
             entries,
             state: Mutex::new(State::new(len)),
         })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// The first URL: where the list leads while every URL is up.

@@ -503,3 +503,27 @@ async fn list_a_remembered_fact_is_embedded_through_the_next_url() {
     let id = remember(&server, "the kestrel nests on the cliff").await;
     wait_for_vectors(&server, &[id], Duration::from_secs(10)).await;
 }
+
+#[tokio::test]
+async fn list_recall_is_not_degraded_when_the_first_url_never_completes_its_handshake() {
+    let server = TestServer::start_behind(FirstUrl::Silent).await;
+    server.mount_embedder(an_embedding(), an_embedding()).await;
+    let id = server
+        .seed(
+            Some("unscoped:laptop"),
+            "the kestrel nests on the cliff",
+            json!({}),
+        )
+        .await;
+    let start = Instant::now();
+    let answer = recall(&server, "kestrel").await;
+    // The 250 ms connect bound leaves the loopback fallback well inside recall's 500 ms.
+    assert_eq!(answer["search"], "hybrid", "{answer}");
+    assert!(answer.get("degraded").is_none(), "{answer}");
+    assert_eq!(ids(&answer), [id]);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
