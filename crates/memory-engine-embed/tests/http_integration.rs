@@ -332,6 +332,51 @@ async fn a_connection_that_breaks_off_is_no_answer() {
     }
 }
 
+/// A transport error never quotes the endpoint URL: reqwest's own text appends it, query included.
+#[tokio::test]
+async fn a_transport_error_never_names_its_url() {
+    let sentinel = format!("url-secret-{}", std::process::id());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "embedding": [0.1, 0.2, 0.3, 0.4] }] }))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .mount(&slow)
+        .await;
+    let broken =
+        answers_then_closes(&b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\""[..]);
+    for (base, says) in [
+        (
+            format!("http://127.0.0.1:{closed}"),
+            "embedding HTTP request failed",
+        ),
+        (slow.uri(), "embedding HTTP request failed"),
+        (broken, "embedding response read failed"),
+    ] {
+        let endpoint = format!("{base}/v1/embeddings?key={sentinel}");
+        let err = tokio::task::spawn_blocking(move || {
+            HttpEmbeddingProvider::new(endpoint, "m".into(), "tei".into(), None, 4, 1)
+                .unwrap()
+                .embed("hello")
+        })
+        .await
+        .unwrap()
+        .expect_err("every one of these fails");
+        let text = err.to_string();
+        assert!(text.contains(says), "{text}");
+        assert!(!text.contains(&sentinel), "{text}");
+        assert!(!text.contains("?key="), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn embed_direct_format_roundtrip() {
     // `{"embedding": [...]}`, the shape some servers answer with.

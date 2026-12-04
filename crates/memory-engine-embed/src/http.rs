@@ -479,9 +479,11 @@ impl HttpEmbeddingProvider {
         }
 
         let resp = req.send().map_err(|e| {
-            let message = format!("embedding HTTP request failed: {e}");
+            // Classify on `e` first: `is_connect` and `is_timeout` do not read the URL.
+            let unreachable = e.is_connect() && !e.is_timeout();
+            let message = format!("embedding HTTP request failed: {}", transport_error(e));
             // Only a request that never left can be no input's fault.
-            MemoryError::from(if e.is_connect() && !e.is_timeout() {
+            MemoryError::from(if unreachable {
                 EmbedderError::Unreachable(message)
             } else {
                 EmbedderError::NoAnswer(message)
@@ -942,13 +944,40 @@ pub fn read_body_capped(
     let read = resp
         .take(MAX_BODY + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| EmbedderError::NoAnswer(format!("{what} read failed: {e}")))?;
+        .map_err(|e| EmbedderError::NoAnswer(format!("{what} read failed: {}", io_text(e))))?;
     if read as u64 > MAX_BODY {
         return Err(MemoryError::Internal(format!(
             "{what} too large: exceeds {MAX_BODY}-byte cap"
         )));
     }
     Ok(buf)
+}
+
+/// A reqwest error's text without the request URL, which its `Display` appends (query included):
+/// its `source()` chain follows, so the OS cause ("connection refused") replaces the URL.
+pub(crate) fn transport_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// A body-read `io::Error`'s text; one wrapping a [`reqwest::Error`] goes through [`transport_error`].
+fn io_text(e: std::io::Error) -> String {
+    if e.get_ref()
+        .is_some_and(|inner| inner.is::<reqwest::Error>())
+    {
+        return e
+            .into_inner()
+            .and_then(|inner| inner.downcast::<reqwest::Error>().ok())
+            .map_or_else(String::new, |wrapped| transport_error(*wrapped));
+    }
+    e.to_string()
 }
 
 /// The largest upstream body a diagnostic scans.
