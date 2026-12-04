@@ -5,6 +5,7 @@ use memory_engine::traits::EmbeddingProvider;
 use memory_engine::{EmbeddingFingerprint, ServedArtifact};
 
 use crate::chunk;
+use crate::failover::Failover;
 
 /// Maximum embedding-response body the provider will buffer, in bytes (32 MiB).
 ///
@@ -120,6 +121,21 @@ const fn byte_bound(text: &str) -> usize {
 ///   dimension while the engine stores (and [`fingerprint`](EmbeddingProvider::fingerprint)
 ///   reports) the truncated `mrl_dim`.
 ///
+/// # Failover
+///
+/// [`with_fallbacks`](Self::with_fallbacks) makes the endpoint an ordered list. Each
+/// [`embed`](EmbeddingProvider::embed) or [`embed_batch`](EmbeddingProvider::embed_batch) call (and
+/// so `embed_query*`) runs whole on one URL, its `/tokenize` counts, chunks and pooling included, and
+/// a failure part-way restarts the whole call on the next URL: a vector never mixes URLs. A
+/// success, or a 400, 413 or 422 (the input is at fault), ends the call and counts as an answer;
+/// every other failure is the URL's: no connection, no answer, 401 or 403, any other non-2xx and
+/// any 2xx with no usable vector. A failed URL is ordered after the others until its cooldown ends
+/// (1 s doubling to 60 s, the embedding queue's schedule) and is retried by a real call; it leads
+/// again when it answers. When every URL fails the error that asks the most of a retry is returned
+/// unchanged: a rejected key, then an answer with no vector, then no answer, then no connection.
+/// Only state changes are logged, naming a URL by its position and `host:port`. One URL has no
+/// state and no logs.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -153,7 +169,7 @@ const fn byte_bound(text: &str) -> usize {
 /// ```
 pub struct HttpEmbeddingProvider {
     client: reqwest::blocking::Client,
-    endpoint: String,
+    failover: Failover,
     model: String,
     provider: String,
     api_key: Option<String>,
@@ -211,7 +227,7 @@ impl HttpEmbeddingProvider {
             .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             client,
-            endpoint,
+            failover: Failover::single(endpoint),
             model,
             provider,
             api_key,
@@ -309,6 +325,49 @@ impl HttpEmbeddingProvider {
             )));
         }
         self.mrl_dim = Some(mrl_dim);
+        Ok(self)
+    }
+
+    /// Add fallback URLs, tried in order after the endpoint given to [`new`](Self::new).
+    ///
+    /// See the `# Failover` section of the type for the rule. Every URL of the list (the first
+    /// included) must be an absolute `http` or `https` URL with a host, and no two may be the
+    /// same URL; this holds even for an empty `fallbacks`, so a list spelling is always
+    /// validated. One valid URL is the plain single-URL provider. The model, key, dimensions,
+    /// query instruction, served artifact and timeout are shared by the whole list: parity
+    /// between the URLs is the operator's declaration, and the
+    /// [`fingerprint`](EmbeddingProvider::fingerprint) never reads a URL. Chainable.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Internal`] when a URL is not an `http` or `https` URL with a host, or two
+    /// are the same, naming the position and never the URL (it may carry a credential).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::traits::EmbeddingProvider;
+    /// use memory_engine_embed::HttpEmbeddingProvider;
+    ///
+    /// let one = HttpEmbeddingProvider::new(
+    ///     "http://gateway-1.example:8020/v1/embeddings".to_string(),
+    ///     "Qwen/Qwen3-Embedding-0.6B".to_string(),
+    ///     "llama.cpp".to_string(),
+    ///     None,
+    ///     1024,
+    ///     30,
+    /// )
+    /// .expect("failed to build HTTP client");
+    /// let fingerprint = one.fingerprint();
+    /// let list = one
+    ///     .with_fallbacks(vec!["http://gateway-2.example:8020/v1/embeddings".to_string()])
+    ///     .expect("two distinct http URLs");
+    /// assert_eq!(list.fingerprint(), fingerprint);
+    /// ```
+    pub fn with_fallbacks(mut self, fallbacks: Vec<String>) -> Result<Self, MemoryError> {
+        let mut urls = vec![self.failover.primary().to_owned()];
+        urls.extend(fallbacks);
+        self.failover = Failover::new(urls)?;
         Ok(self)
     }
 
@@ -862,7 +921,7 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Returns [`MemoryError::EmbeddingDimension`] if the (pre-truncation) vector
     /// length does not match the native `expected_dim` supplied at construction.
     fn embed(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
-        self.embed_at(&self.endpoint, text)
+        self.failover.run(|url| self.embed_at(url, text))
     }
 
     /// Embed multiple texts in a single HTTP POST to the configured endpoint.
@@ -901,7 +960,7 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
     /// Returns [`MemoryError::EmbeddingDimension`] if any (pre-truncation) vector
     /// length does not match the native `expected_dim` supplied at construction.
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, MemoryError> {
-        self.embed_batch_at(&self.endpoint, texts)
+        self.failover.run(|url| self.embed_batch_at(url, texts))
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
@@ -976,7 +1035,7 @@ pub fn read_body_capped(
 
 /// A reqwest error's text without the request URL, which its `Display` appends (query included):
 /// its `source()` chain follows, so the OS cause ("connection refused") replaces the URL.
-pub(crate) fn transport_error(e: reqwest::Error) -> String {
+pub fn transport_error(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut source = std::error::Error::source(&e);
@@ -991,7 +1050,7 @@ pub(crate) fn transport_error(e: reqwest::Error) -> String {
 /// A body-read `io::Error`'s text; one wrapping a [`reqwest::Error`] goes through [`transport_error`].
 fn io_text(e: std::io::Error) -> String {
     if e.get_ref()
-        .is_some_and(|inner| inner.is::<reqwest::Error>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<reqwest::Error>)
     {
         return e
             .into_inner()

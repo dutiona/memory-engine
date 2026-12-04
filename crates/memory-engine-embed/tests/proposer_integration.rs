@@ -221,9 +221,9 @@ async fn a_malformed_merge_preview_is_redacted_before_it_is_cut() {
 async fn a_proposer_transport_error_never_names_its_url() {
     let sentinel = format!("url-secret-{}", std::process::id());
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
+        .expect("bind")
         .local_addr()
-        .unwrap()
+        .expect("addr")
         .port();
     let url = format!("http://127.0.0.1:{closed}/api/generate?key={sentinel}");
     let err = tokio::task::spawn_blocking(move || {

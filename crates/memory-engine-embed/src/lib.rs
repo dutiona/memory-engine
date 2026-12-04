@@ -32,6 +32,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod chunk;
+mod failover;
 mod http;
 mod key_file;
 mod proposer;
