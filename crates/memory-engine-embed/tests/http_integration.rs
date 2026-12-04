@@ -7,6 +7,8 @@
 //! nested-runtime panic — mirroring `asymmetric_embedding.rs`.
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
+mod common;
+
 use memory_engine::ServedArtifact;
 use memory_engine::error::{EmbedderError, MemoryError};
 use memory_engine::traits::EmbeddingProvider;
@@ -229,12 +231,7 @@ async fn a_status_maps_to_its_embedder_error() {
 
 #[tokio::test]
 async fn a_closed_port_is_unreachable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let uri = format!("http://127.0.0.1:{port}");
+    let uri = format!("http://127.0.0.1:{}", common::closed_port());
     let err = tokio::task::spawn_blocking(move || provider_for(&uri, 4).embed("hello"))
         .await
         .unwrap()
@@ -336,11 +333,7 @@ async fn a_connection_that_breaks_off_is_no_answer() {
 #[tokio::test]
 async fn a_transport_error_never_names_its_url() {
     let sentinel = format!("url-secret-{}", std::process::id());
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let closed = common::closed_port();
     let slow = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/embeddings"))

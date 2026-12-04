@@ -6,6 +6,8 @@
 //! `spawn_blocking`.
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 
+mod common;
+
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -45,12 +47,7 @@ async fn answering_status(status: u16) -> MockServer {
 }
 
 fn closed_port_uri() -> String {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    format!("http://127.0.0.1:{port}")
+    format!("http://127.0.0.1:{}", common::closed_port())
 }
 
 fn endpoint(uri: &str) -> String {

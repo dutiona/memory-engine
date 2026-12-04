@@ -105,6 +105,19 @@ struct Setup {
     denylist: Option<Vec<String>>,
 }
 
+/// Every port handed out by [`closed_port`], held for the life of the test binary.
+static HELD_PORTS: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
+
+/// A loopback port where connections are refused and that no parallel test can take: a socket bound and never
+/// listening refuses every connection and keeps the port (a dropped listener's port can be taken at once).
+pub fn closed_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    HELD_PORTS.lock().unwrap().push(socket);
+    port
+}
+
 /// What a provider's list leads with, ahead of the mock embedder (#1182).
 #[derive(Clone, Copy)]
 pub enum FirstUrl {

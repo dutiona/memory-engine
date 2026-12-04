@@ -220,11 +220,7 @@ fn starts_with_an_embedder_url_list_from_the_environment() {
             .respond_with(common::an_embedding())
             .mount(&mock),
     );
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let closed = common::closed_port();
     let sentinel = format!("url-secret-{}", std::process::id());
     let list = format!(
         "http://127.0.0.1:{closed}/v1/embeddings?key={sentinel},{}/v1/embeddings",
