@@ -47,7 +47,8 @@ impl Degraded {
 /// Embed the query `text`, giving the embedder [`RECALL_EMBED_LIMIT`] to answer.
 ///
 /// The blocking call runs off the async executor. One still running at the limit is left
-/// behind: it ends at the provider's own timeout and its result is dropped.
+/// behind: it ends when the provider's attempts end (an answer from any URL of its list, or the
+/// last URL's failure) and its result is dropped.
 ///
 /// # Errors
 ///

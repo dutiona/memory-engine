@@ -39,6 +39,10 @@ for a counter's precision. The turn such a prompt starts is unchanged: its `Stop
 and since a skip writes no event it refreshes no segment's receipt time, so a notification-only stretch longer
 than §5's idle threshold is a gap like any other silence.
 
+### The #1182 amendment
+
+The embedder may be an ordered list of URLs for one identity (dutiona/infra#219: the Jetson gateway, the Mac gateway, then the direct embedder). §6 holds: a call tries the URLs one after another, a failed URL is retried only by a real call, never by a probe of its own, so one embed stays in flight. §10's 500 ms covers the list, and `degraded` appears only when no URL gave a vector in time: the call that meets a failed first URL, and the one trial claimed per cooldown step, add the failing attempt to the next URL's latency and can still answer `embedder slow`; every other call costs the next URL alone. The three causes do not change. The 250 ms bound on connecting, with two or more URLs, is derived from §6's measured query p95 under drain load (120 to 321 ms) and §10's budget, and from dutiona being about 104 ms from the home gateways: whoever changes those numbers revisits it. The rule and its schedule are in [the embedder list](../../reference/mcp-server.md#configuration).
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
