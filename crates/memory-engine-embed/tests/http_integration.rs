@@ -629,6 +629,41 @@ async fn over_length_input_is_chunked_by_the_servers_count() {
     );
 }
 
+/// A URL's query (a gateway key) travels with the count request too: the `/tokenize` URL is the
+/// endpoint's with its path replaced, not the endpoint's text with a suffix cut.
+#[tokio::test]
+async fn the_count_request_keeps_the_endpoints_query() {
+    let server = MockServer::start().await;
+    mount_tokenize(&server).await;
+    mount_embed(&server, 8, letters).await;
+    let endpoint = format!("{}/v1/embeddings?key=gateway-key", server.uri());
+    blocking(move || {
+        HttpEmbeddingProvider::new(endpoint, "m".into(), "llama.cpp".into(), None, DIM, 5)
+            .unwrap()
+            .with_served_artifact(ServedArtifact {
+                artifact_sha256: "0".repeat(64),
+                pooling: "last".into(),
+                normalization: "l2".into(),
+                max_input_tokens: 8,
+            })
+            .embed(&abc())
+            .unwrap()
+    })
+    .await;
+    let counted = requests(&server, "/tokenize").await;
+    assert!(!counted.is_empty(), "the text was counted at /tokenize");
+    assert!(
+        counted
+            .iter()
+            .all(|r| r.url.query() == Some("key=gateway-key")),
+        "{:?}",
+        counted
+            .iter()
+            .map(|r| r.url.to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test]
 async fn over_length_short_input_is_never_counted() {
     let server = MockServer::start().await;

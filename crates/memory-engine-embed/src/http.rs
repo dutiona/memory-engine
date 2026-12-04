@@ -644,11 +644,7 @@ impl HttpEmbeddingProvider {
         if byte_bound(text) <= limit {
             return Ok(vec![(text, byte_bound(text))]);
         }
-        let base = endpoint.trim_end_matches('/');
-        let url = format!(
-            "{}/tokenize",
-            base.strip_suffix("/v1/embeddings").unwrap_or(base)
-        );
+        let url = tokenize_url(endpoint);
         chunk::split_to_limit(text, limit, &mut |piece| {
             if tokenize {
                 if let Some(n) = self.count_tokens(&url, piece)? {
@@ -1044,6 +1040,27 @@ pub fn read_body_capped(
         )));
     }
     Ok(buf)
+}
+
+/// The `/tokenize` URL beside an embeddings `endpoint`: its path with a trailing `/v1/embeddings`
+/// replaced, its query kept (a gateway key travels with it). An endpoint that is no URL gets the
+/// same cut on its text.
+fn tokenize_url(endpoint: &str) -> String {
+    let beside = |path: &str| {
+        let base = path.trim_end_matches('/');
+        format!(
+            "{}/tokenize",
+            base.strip_suffix("/v1/embeddings").unwrap_or(base)
+        )
+    };
+    reqwest::Url::parse(endpoint).map_or_else(
+        |_| beside(endpoint),
+        |mut url| {
+            let path = beside(url.path());
+            url.set_path(&path);
+            url.to_string()
+        },
+    )
 }
 
 /// A reqwest error's text without the request URL, which its `Display` appends (query included):
