@@ -216,3 +216,26 @@ async fn a_malformed_merge_preview_is_redacted_before_it_is_cut() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_proposer_transport_error_never_names_its_url() {
+    let sentinel = format!("url-secret-{}", std::process::id());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{closed}/api/generate?key={sentinel}");
+    let err = tokio::task::spawn_blocking(move || {
+        HttpDeltaProposer::new(url, "m".to_string(), None, 5)
+            .expect("client build")
+            .propose(&[], &[])
+    })
+    .await
+    .expect("spawn_blocking join")
+    .expect_err("nothing listens on a closed port");
+    let text = err.to_string();
+    assert!(text.contains("proposer HTTP request failed"), "{text}");
+    assert!(!text.contains(&sentinel), "{text}");
+    assert!(!text.contains("?key="), "{text}");
+}

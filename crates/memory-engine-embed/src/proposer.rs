@@ -196,9 +196,12 @@ impl DeltaProposer for HttpDeltaProposer {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .map_err(|e| MemoryError::Internal(format!("proposer HTTP request failed: {e}")))?;
+        let resp = req.send().map_err(|e| {
+            MemoryError::Internal(format!(
+                "proposer HTTP request failed: {}",
+                crate::http::transport_error(e)
+            ))
+        })?;
         // Both bodies are read through the crate's cap: an LLM endpoint is as untrusted as an
         // embedder, and ScrubbingProposer scans what this returns (#1024).
         let status = resp.status();
