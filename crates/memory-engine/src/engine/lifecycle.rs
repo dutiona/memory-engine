@@ -245,47 +245,106 @@ impl MemoryEngine {
     /// # Errors
     ///
     /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Conflict` when the session ID
-    /// is not 1 to 256 bytes or an identifier holds a machine token, or redaction does not settle
+    /// is not 1 to 256 bytes or the machine, the event ID or the session ID holds a machine token, or redaction does not settle
     /// (nothing is written); `MemoryError::Storage` on a write failure, `Unavailable` when the
     /// same call can work later.
-    pub async fn record_injection(&self, injection: &Injection) -> Result<bool> {
+    pub async fn record_injection(
+        &self,
+        injection: &Injection,
+        denylist: &[String],
+    ) -> Result<bool> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let refused = |what: &str| {
-            MemoryError::Conflict(ConflictError::PolicyParameter(format!(
-                "the injection is refused: {what}"
-            )))
-        };
-        if injection.session_id.is_empty() || injection.session_id.len() > MAX_SESSION_ID_BYTES {
-            return Err(refused("the session ID is not 1 to 256 bytes"));
-        }
-        if holds_a_token(&injection.event_id) || holds_a_token(&injection.session_id) {
-            return Err(refused("an identifier holds a machine token"));
-        }
-        let mut row = injection.clone();
-        let mut found = 0;
-        let mut text = |value: &mut String| -> Result<()> {
-            let (clean, n) = redact::scrub_with(value, &[])?;
-            *value = clean;
-            found += n;
-            Ok(())
-        };
-        text(&mut row.status)?;
-        for value in [&mut row.source, &mut row.project_key]
-            .into_iter()
-            .flatten()
-        {
-            text(value)?;
-        }
-        for value in [&mut row.settings, &mut row.candidates, &mut row.items] {
-            found += redact::scrub_json(value, &[])?;
-        }
+        let (row, found) = prepare_injection(injection, denylist)?;
         let written = self.storage.record_injection(&row).await?;
         if written {
             self.tally(found, 0).await;
         }
         Ok(written)
     }
+
+    /// [`record_injection`](Self::record_injection) with the row decided under the store's write
+    /// lock: once it is held, `serve` is called, and `true` writes `injection`, `false`
+    /// `otherwise`. Both rows are checked and redacted first. The session-start route uses it so
+    /// that the row matches what it answered when its deadline passed while it waited for the
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`record_injection`](Self::record_injection), for either row.
+    pub async fn record_injection_or(
+        &self,
+        injection: &Injection,
+        otherwise: &Injection,
+        serve: Box<dyn FnOnce() -> bool + Send>,
+        denylist: &[String],
+    ) -> Result<bool> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let (row, found) = prepare_injection(injection, denylist)?;
+        let (other, other_found) = prepare_injection(otherwise, denylist)?;
+        let written = self
+            .storage
+            .record_injection_or(&row, me_storage::lifecycle::Otherwise { row: other, serve })
+            .await?;
+        if written {
+            self.tally(found.max(other_found), 0).await;
+        }
+        Ok(written)
+    }
+
+    /// Whether the session start `(machine, event_id)` already has an injection row.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a read failure.
+    pub async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool> {
+        self.ensure_open()?;
+        self.storage.injection_held(machine, event_id).await
+    }
+}
+
+/// The identifier rules and the redaction of one injection row (ADR-0020 sections 6 and 9): the
+/// row to store and how many secrets redaction removed. `denylist` is the author's, as lifecycle
+/// captures take it.
+fn prepare_injection(injection: &Injection, denylist: &[String]) -> Result<(Injection, u64)> {
+    let refused = |what: &str| {
+        MemoryError::Conflict(ConflictError::PolicyParameter(format!(
+            "the injection is refused: {what}"
+        )))
+    };
+    if injection.session_id.is_empty() || injection.session_id.len() > MAX_SESSION_ID_BYTES {
+        return Err(refused("the session ID is not 1 to 256 bytes"));
+    }
+    if [
+        &injection.event_id,
+        &injection.session_id,
+        &injection.machine,
+    ]
+    .into_iter()
+    .any(|identifier| holds_a_token(identifier))
+    {
+        return Err(refused("an identifier holds a machine token"));
+    }
+    let mut row = injection.clone();
+    let mut found = 0;
+    let mut text = |value: &mut String| -> Result<()> {
+        let (clean, n) = redact::scrub_with(value, denylist)?;
+        *value = clean;
+        found += n;
+        Ok(())
+    };
+    text(&mut row.status)?;
+    for value in [&mut row.source, &mut row.project_key]
+        .into_iter()
+        .flatten()
+    {
+        text(value)?;
+    }
+    for value in [&mut row.settings, &mut row.candidates, &mut row.items] {
+        found += redact::scrub_json(value, denylist)?;
+    }
+    Ok((row, found))
 }
 
 /// The number of quarantine records the store holds (ADR-0020 §3).
@@ -976,7 +1035,7 @@ mod injections {
             ("e", &"s".repeat(257)),
         ] {
             let refused = engine
-                .record_injection(&injection(event_id, session_id))
+                .record_injection(&injection(event_id, session_id), &[])
                 .await
                 .expect_err("an off-contract identifier is refused");
             assert!(
@@ -985,11 +1044,17 @@ mod injections {
             );
         }
         assert!(
-            engine.record_injection(&injection("e", "s")).await.unwrap(),
+            engine
+                .record_injection(&injection("e", "s"), &[])
+                .await
+                .unwrap(),
             "nothing was written by the refusals, so the key is still free"
         );
         assert!(
-            !engine.record_injection(&injection("e", "s")).await.unwrap(),
+            !engine
+                .record_injection(&injection("e", "s"), &[])
+                .await
+                .unwrap(),
             "the second read of one key writes nothing"
         );
     }

@@ -58,6 +58,10 @@ const GATED: &[(&str, &str)] = &[
         "a_captured_event_redacts_its_texts",
     ),
     ("record_injection", "an_injection_redacts_every_free_value"),
+    (
+        "record_injection_or",
+        "an_injection_redacts_every_free_value",
+    ),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
         "preview_backfill_with_event_sample",
@@ -120,6 +124,9 @@ const EXEMPT: &[(&str, &str)] = &[
     ("set_config", "operator configuration"),
     ("ensure_scope_path", "a scope path is an identifier"),
     ("record_outcome", "an outcome is an enum"),
+    ("injection_held", "a read: no write"),
+    ("embed_queue_status", "a read: no write"),
+    ("newest_facts", "a read: no write"),
     ("link_session_facts", "edges between existing facts"),
     ("expire_edge", "no text"),
     ("pin_fact", "no text"),
@@ -1694,7 +1701,13 @@ async fn an_injection_redacts_every_free_value() {
         block_bytes: 0,
         status: c.text(),
     };
-    assert!(store.engine.record_injection(&injection).await.unwrap());
+    assert!(
+        store
+            .engine
+            .record_injection(&injection, &[])
+            .await
+            .unwrap()
+    );
     let (dir, db) = store.close().await;
     let conn = rusqlite::Connection::open(&db).unwrap();
     let row: [String; 6] = conn
@@ -1737,6 +1750,55 @@ async fn an_injection_redacts_every_free_value() {
     // candidate leaf and one item leaf.
     assert_eq!(read_redaction_counts(&db).unwrap().redacted, 28);
     assert_store_files_clean(dir.path(), &c);
+}
+
+/// The author denylist reaches an injection as it reaches a capture: a literal no signature rule
+/// matches is redacted in the free values of the row.
+#[tokio::test]
+async fn an_injection_redacts_the_author_denylist() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let literal = "orion-internal-codename";
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(format!("startup {literal}")),
+        project_key: None,
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "note": literal }),
+        candidates: json!([]),
+        items: json!([]),
+        block_bytes: 0,
+        status: "memory: OK".into(),
+    };
+    let denylist = [literal.to_owned()];
+    assert!(
+        store
+            .engine
+            .record_injection(&injection, &denylist)
+            .await
+            .unwrap()
+    );
+    let (_dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (source, settings): (String, String) = conn
+        .query_row("SELECT source, settings FROM recall_injections", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert!(
+        !source.contains(literal) && !settings.contains(literal),
+        "{source} {settings}"
+    );
 }
 
 /// A backfill import (#1026): every text it stores, the prompt, the tool input and result, the

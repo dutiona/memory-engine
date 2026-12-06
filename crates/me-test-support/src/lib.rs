@@ -156,6 +156,7 @@ macro_rules! all_behaviors_into {
             a_busy_store_is_unavailable => lifecycle::a_busy_store_is_unavailable,
             idle_segments_end_once => lifecycle::idle_segments_end_once,
             an_injection_is_held_once => lifecycle::an_injection_is_held_once,
+            an_injection_follows_its_decision => lifecycle::an_injection_follows_its_decision,
             a_tombstoned_text_makes_no_fact => lifecycle::a_tombstoned_text_makes_no_fact,
             a_batch_commits_whole_or_not_at_all => lifecycle::a_batch_commits_whole_or_not_at_all,
             a_dry_run_batch_changes_nothing => lifecycle::a_dry_run_batch_changes_nothing,

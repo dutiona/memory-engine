@@ -571,13 +571,17 @@ messages and compaction summaries), cut to 1,024 bytes, and up to 20 candidates 
 within 500 ms and full-text only otherwise. A Home with no memory lists the two Homes by importance instead. The rule is a
 server choice behind the fixed contract: its constants and the seed's fact IDs are logged with every read.
 
-**Budgets.** Retrieval has 800 ms; the handler, once the body is read and parsed, has 900 ms, which leaves 100 ms under
-ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
-`memory: degraded (context timed out)`. The task that does the read keeps the shutdown fence and goes on: the row it then
-writes stands. A block is answered only after its row commits, so no session receives a block the log does not hold.
+**Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100 ms
+under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
+`memory: degraded (context timed out)`. The task that does the read keeps the shutdown fence and goes on, and the row it
+writes is the one that matches the answer: whichever of the task (under the store's write lock) and the handler (at its
+deadline) decides first settles it, so a read answered "timed out" logs "timed out" with no candidate or item. If the task
+decided first, the answer waits for its commit. A block is answered only after its row commits, so no session receives a
+block the log does not hold.
 
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
-first or while the first is still running, is answered with `systemMessage` alone and writes nothing.
+first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with
+`systemMessage` alone.
 
 ### Recall log
 

@@ -909,8 +909,9 @@ impl MemoryEngine {
     /// The newest active facts filed at exactly the scope `scope_path`, newest first, at most `n`.
     ///
     /// The read is of that one node: neither its ancestors nor its descendants. A fact that is
-    /// not valid yet, or no longer, is left out, as the search path leaves it out, so fewer than
-    /// `n` can come back. An unknown path is an empty list, and nothing is created.
+    /// not valid yet, or no longer, is left out, as the search path leaves it out, and the read
+    /// widens until `n` eligible ones are found, so fewer than `n` come back only when the Home
+    /// (or the 1,024 newest of it) holds fewer. An unknown path is an empty list, and nothing is created.
     ///
     /// # Errors
     ///
@@ -931,12 +932,27 @@ impl MemoryEngine {
             return Ok(Vec::new());
         };
         let now = chrono::Utc::now();
-        let mut facts = self
-            .storage
-            .list_facts_by_scopes_recent(&[scope_id], n, &std::collections::HashSet::new())
-            .await?;
-        facts.retain(|f| f.t_valid.is_none_or(|v| v <= now) && f.t_invalid.is_none_or(|i| i > now));
-        Ok(facts)
+        // The store limits before the validity filter can run, so a limit full of facts that are
+        // not valid now is widened until `n` eligible ones are found or the Home is read out.
+        let mut limit = n;
+        loop {
+            let rows = self
+                .storage
+                .list_facts_by_scopes_recent(&[scope_id], limit, &std::collections::HashSet::new())
+                .await?;
+            let read_out = rows.len() < limit;
+            let facts: Vec<Fact> = rows
+                .into_iter()
+                .filter(|f| {
+                    f.t_valid.is_none_or(|v| v <= now) && f.t_invalid.is_none_or(|i| i > now)
+                })
+                .take(n)
+                .collect();
+            if facts.len() >= n || read_out || limit >= 1_024 {
+                return Ok(facts);
+            }
+            limit = limit.saturating_mul(4).min(1_024);
+        }
     }
 
     /// List active (non-expired) facts, optionally limited.

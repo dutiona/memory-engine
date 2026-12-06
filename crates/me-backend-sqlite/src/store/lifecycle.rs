@@ -430,6 +430,52 @@ fn linked_call(tx: &Transaction<'_>, call: &str, machine: &str) -> Result<Option
 ///
 /// `Storage(Unavailable)` when the store is busy, `Storage(Backend)` for any other SQL failure.
 pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
+    insert_injection(conn, injection)
+}
+
+/// [`record_injection`] after taking the write lock (`BEGIN IMMEDIATE`) and asking `otherwise`
+/// which row to write: the answer is taken while the lock is held, so it cannot be stale.
+///
+/// # Errors
+///
+/// As [`record_injection`].
+pub(crate) fn record_injection_or(
+    conn: &rusqlite::Connection,
+    injection: &Injection,
+    otherwise: me_storage::lifecycle::Otherwise,
+) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
+    let row = if (otherwise.serve)() {
+        injection
+    } else {
+        &otherwise.row
+    };
+    let written = insert_injection(&tx, row)?;
+    tx.commit().map_err(classify)?;
+    Ok(written)
+}
+
+/// Whether `(machine, event_id)` has an injection row.
+///
+/// # Errors
+///
+/// `Storage(Backend)` on a read failure.
+pub(crate) fn injection_held(
+    conn: &rusqlite::Connection,
+    machine: &str,
+    event_id: &str,
+) -> Result<bool> {
+    let held: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM recall_injections WHERE machine = ?1 AND event_id = ?2)",
+            params![machine, event_id],
+            |r| r.get(0),
+        )
+        .map_err(classify)?;
+    Ok(held)
+}
+
+fn insert_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
     let json = |value: &Value| value.to_string();
     let changed = conn
         .execute(

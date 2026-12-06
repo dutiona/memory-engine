@@ -6780,3 +6780,48 @@ async fn newest_facts_read_one_home_exactly() {
         "and nothing is created"
     );
 }
+
+#[tokio::test]
+async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
+    use crate::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let file = |content: &'static str, t_valid: Option<chrono::DateTime<chrono::Utc>>| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Semantic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        t_valid,
+                        ..AddFactOptions::default()
+                    }),
+                })
+                .await
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let later = Some(chrono::Utc::now() + chrono::Duration::days(1));
+    file("valid one", None).await;
+    file("valid two", None).await;
+    file("future one", later).await;
+    file("future two", later).await;
+    file("future three", later).await;
+
+    let contents: Vec<String> = engine
+        .newest_facts("user:a/project:p", 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(
+        contents,
+        ["valid two", "valid one"],
+        "the three newest are not valid yet, so the limit widens past them"
+    );
+}

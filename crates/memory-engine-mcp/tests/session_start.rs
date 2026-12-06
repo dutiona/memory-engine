@@ -443,6 +443,21 @@ fn lock_the_store(server: &TestServer) -> rusqlite::Connection {
     conn
 }
 
+/// Wait for read 1's task to write its row once the lock is gone, and return it.
+async fn row_after_release(server: &TestServer) -> Row {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while injections(server).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "read 1's task never wrote its row"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut rows = injections(server);
+    assert_eq!(rows.len(), 1);
+    rows.remove(0)
+}
+
 #[tokio::test]
 async fn a_blocked_store_answers_within_the_budget() {
     let server = TestServer::start().await;
@@ -462,6 +477,15 @@ async fn a_blocked_store_answers_within_the_budget() {
         "the block is the status line alone"
     );
     lock.execute_batch("ROLLBACK").unwrap();
+
+    // The log holds what was served: the timed-out status, and no candidate or item, though
+    // retrieval had found the seeded memory.
+    let row = row_after_release(&server).await;
+    assert_eq!(row.status, expected);
+    assert_eq!(row.items, json!([]));
+    assert_eq!(row.candidates, json!([]));
+    assert_eq!(row.settings["degraded"], "context timed out");
+    assert_eq!(row.block_bytes, expected.len());
 }
 
 #[tokio::test]
@@ -483,13 +507,44 @@ async fn an_overlapping_retry_gets_the_status_line_alone() {
     );
 
     lock.execute_batch("ROLLBACK").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.number("SELECT COUNT(*) FROM recall_injections") == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "read 1's task never wrote its row"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(server.number("SELECT COUNT(*) FROM recall_injections"), 1);
+    let row = row_after_release(&server).await;
+    assert!(row.status.contains("context timed out"), "{}", row.status);
+}
+
+#[tokio::test]
+async fn a_second_read_after_the_first_is_the_status_line_alone_even_when_the_store_is_blocked() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let first = server.read_context("laptop", &start(), None).await;
+    assert!(first.block().is_some());
+    let lock = lock_the_store(&server);
+
+    let began = Instant::now();
+    let second = server.read_context("laptop", &start(), None).await;
+    assert!(began.elapsed() < Duration::from_millis(1_000));
+    assert_eq!(second.status, 200);
+    assert!(
+        second.block().is_none(),
+        "a held key is answered before any retrieval or write: {second:?}"
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(injections(&server).len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_home_lists_the_user_level_by_importance() {
+    let server = TestServer::start().await;
+    server
+        .seed(
+            Some("user:alice"),
+            "kestrel user level",
+            json!({ "machine": "laptop" }),
+        )
+        .await;
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert!(answer.block().unwrap().contains("user level"), "{answer:?}");
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(row.settings["seed"]["facts"], json!([]));
+    assert_eq!(row.candidates.as_array().unwrap().len(), 1);
 }
