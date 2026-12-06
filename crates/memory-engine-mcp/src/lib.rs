@@ -8,6 +8,7 @@ pub mod adapters;
 pub mod auth;
 pub mod backfill;
 pub mod config;
+mod context;
 pub mod drain;
 pub mod embedding;
 pub mod home;

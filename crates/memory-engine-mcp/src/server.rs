@@ -37,6 +37,10 @@ pub struct MemoryMcpServer {
     pub(crate) denylist: Option<Arc<[String]>>,
     /// The one backfill upload slot: an upload holds it from before its body is read.
     pub(crate) uploads: Arc<tokio::sync::Semaphore>,
+    /// The `(machine, event ID)` of every session-start read still running: a second read of
+    /// one is a repeated read and gets the status line alone, so that overlapping reads of one
+    /// event cannot both be served a block (ADR-0020 section 3).
+    pub(crate) context_reads: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
 }
 
 impl MemoryMcpServer {
@@ -55,6 +59,7 @@ impl MemoryMcpServer {
             embed_backoff: Backoff::DEFAULT,
             denylist: None,
             uploads: Arc::new(tokio::sync::Semaphore::new(1)),
+            context_reads: Arc::default(),
         }
     }
 

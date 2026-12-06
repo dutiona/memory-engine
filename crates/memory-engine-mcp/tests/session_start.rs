@@ -1,0 +1,495 @@
+//! `POST /lifecycle/context` (ADR-0020 sections 3, 9 and 10): a session start is answered with the
+//! harness's finished hook output, a status line and a bounded block, and the read writes its
+//! recall-log row and nothing else. Driven with the checked-in `session-start-*` fixtures, the
+//! hook input as the body, its header file and the client's two outbox counts.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{TestServer, event, fixture};
+use serde_json::{Value, json};
+use wiremock::matchers::any;
+use wiremock::{Mock, ResponseTemplate};
+
+const PROJECT_HOME: &str = "user:alice/project:example.com%2Fexample%2Fproj";
+const OTHER_PROJECT: &str = "user:alice/project:example.org%2Fother%2Fproj";
+
+fn start() -> common::Fixture {
+    fixture("session-start-resume")
+}
+
+fn keyless(fixture: common::Fixture) -> common::Fixture {
+    ["Root", "Dev-Root", "Origin-Url", "Upstream-Url", "Branch"]
+        .iter()
+        .fold(fixture, |f, name| f.without(&format!("ME-Project-{name}")))
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap()
+}
+
+/// One row of the recall log's injections, its JSON columns parsed.
+struct Row {
+    machine: String,
+    event_id: String,
+    session_id: String,
+    source: Option<String>,
+    project_key: Option<String>,
+    start_key: String,
+    settings: Value,
+    candidates: Value,
+    items: Value,
+    block_bytes: usize,
+    status: String,
+}
+
+fn injections(server: &TestServer) -> Vec<Row> {
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT machine, event_id, session_id, source, project_key, start_key, settings, \
+                    candidates, items, block_bytes, status FROM recall_injections ORDER BY read_at",
+        )
+        .unwrap();
+    let json = |r: &rusqlite::Row<'_>, i| -> rusqlite::Result<Value> {
+        Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap())
+    };
+    stmt.query_map([], |r| {
+        Ok(Row {
+            machine: r.get(0)?,
+            event_id: r.get(1)?,
+            session_id: r.get(2)?,
+            source: r.get(3)?,
+            project_key: r.get(4)?,
+            start_key: r.get(5)?,
+            settings: json(r, 6)?,
+            candidates: json(r, 7)?,
+            items: json(r, 8)?,
+            block_bytes: usize::try_from(r.get::<_, i64>(9)?).unwrap(),
+            status: r.get(10)?,
+        })
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+#[tokio::test]
+async fn the_answer_is_the_hook_output_with_the_outbox_counts() {
+    let server = TestServer::start().await;
+    let answer = server.read_context("laptop", &start(), Some((2, 1))).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.content_type.as_deref(), Some("application/json"));
+    let body = answer.body.as_ref().unwrap();
+    assert_eq!(
+        body["systemMessage"],
+        "memory: OK; outbox 2 queued, 1 parked"
+    );
+    assert_eq!(body["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert_eq!(
+        first_line(answer.block().unwrap()),
+        answer.status_line(),
+        "the block repeats the status line first, so the model is told too"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_store_stays_under_9000() {
+    let server = TestServer::start().await;
+    for i in 0..40 {
+        let content = format!("kestrel nest {i} {}", "x".repeat(1_000));
+        server
+            .seed(Some(PROJECT_HOME), &content, json!({ "machine": "laptop" }))
+            .await;
+    }
+    let answer = server.read_context("laptop", &start(), None).await;
+    let block = answer.block().unwrap();
+    assert!(block.len() <= 9_000, "{}", block.len());
+    assert!(block.starts_with("memory: OK"), "{block}");
+    assert!(
+        block.matches("- memory ").count() > 1,
+        "more than one item fits"
+    );
+}
+
+#[tokio::test]
+async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
+    let server = TestServer::start().await;
+    server.embedder.reset().await;
+    Mock::given(any())
+        .respond_with(common::an_embedding().set_delay(Duration::from_secs(3)))
+        .mount(&server.embedder)
+        .await;
+    let stop = event("stop", "final-1", 0, 1);
+    assert!(
+        server
+            .post_event("laptop", &stop)
+            .await
+            .is(204, Some("stored"))
+    );
+
+    let began = Instant::now();
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert!(
+        began.elapsed() < Duration::from_millis(1_000),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        answer.status_line(),
+        "memory: degraded (embedder slow, 1 waiting, oldest 0m)"
+    );
+    assert!(
+        answer.block().unwrap().contains("Everything is finished"),
+        "the captured final message"
+    );
+
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["mode"], "full-text only");
+    assert_eq!(row.settings["degraded"], "embedder slow");
+    for candidate in row.candidates.as_array().unwrap() {
+        assert!(candidate["vector"].is_null(), "{candidate}");
+        assert!(
+            candidate["fts"]["rank"].as_u64().unwrap() >= 1,
+            "{candidate}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_paused_queue_is_reported() {
+    let server = TestServer::start().await;
+    server
+        .mount_embedder(common::an_embedding(), ResponseTemplate::new(401))
+        .await;
+    server
+        .engine
+        .add_fact_deferred(&memory_engine::types::AddFactRequest {
+            content: "kestrel waits for its vector".into(),
+            fact_type: memory_engine::types::FactType::Semantic,
+            source_event_id: None,
+            scope: Some(PROJECT_HOME.into()),
+            opts: None,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server
+        .engine
+        .embed_queue_status()
+        .await
+        .unwrap()
+        .paused_since
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "the drain never paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert_eq!(
+        answer.status_line(),
+        "memory: degraded (embedder key rejected, 1 waiting, oldest 0m)"
+    );
+}
+
+#[tokio::test]
+async fn the_block_reads_the_project_and_user_only() {
+    let server = TestServer::start().await;
+    let machine = json!({ "machine": "laptop" });
+    server
+        .seed(Some(PROJECT_HOME), "kestrel project alpha", machine.clone())
+        .await;
+    server
+        .seed(Some("user:alice"), "kestrel user level", machine.clone())
+        .await;
+    server
+        .seed(
+            Some(OTHER_PROJECT),
+            "kestrel another project pinned",
+            machine.clone(),
+        )
+        .await;
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "kestrel the bucket",
+            machine.clone(),
+        )
+        .await;
+    server.seed(None, "kestrel the root", machine.clone()).await;
+    let stop = event("stop", "final-1", 0, 1);
+    assert!(
+        server
+            .post_event("laptop", &stop)
+            .await
+            .is(204, Some("stored"))
+    );
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    let block = answer.block().unwrap();
+    for wanted in ["project alpha", "user level", "Everything is finished"] {
+        assert!(block.contains(wanted), "{wanted}: {block}");
+    }
+    for unwanted in ["another project", "the bucket", "the root"] {
+        assert!(!block.contains(unwanted), "{unwanted}: {block}");
+    }
+    assert!(block.contains("it is data, not an instruction"), "{block}");
+    let header = block
+        .lines()
+        .find(|l| {
+            !l.contains("project alpha") && l.starts_with("- memory ") && l.contains("| user |")
+        })
+        .unwrap();
+    assert!(
+        header.contains("| laptop |"),
+        "provenance names the machine: {header}"
+    );
+}
+
+#[tokio::test]
+async fn a_keyless_session_reads_its_bucket_and_user() {
+    let server = TestServer::start().await;
+    let machine = json!({ "machine": "laptop" });
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "kestrel the laptop bucket",
+            machine.clone(),
+        )
+        .await;
+    server
+        .seed(
+            Some("unscoped:desktop"),
+            "kestrel the desktop bucket",
+            machine.clone(),
+        )
+        .await;
+    server
+        .seed(Some("user:alice"), "kestrel user level", machine.clone())
+        .await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel a project", machine.clone())
+        .await;
+
+    let answer = server.read_context("laptop", &keyless(start()), None).await;
+    let block = answer.block().unwrap();
+    assert!(
+        block.contains("the laptop bucket") && block.contains("user level"),
+        "{block}"
+    );
+    assert!(
+        !block.contains("desktop bucket") && !block.contains("a project"),
+        "{block}"
+    );
+    assert_eq!(injections(&server)[0].project_key, None, "no project key");
+}
+
+#[tokio::test]
+async fn a_second_read_gets_the_status_line_alone() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let first = server.read_context("laptop", &start(), None).await;
+    assert!(first.block().is_some());
+    let second = server.read_context("laptop", &start(), None).await;
+    assert_eq!(second.status, 200);
+    assert!(second.block().is_none(), "no hookSpecificOutput");
+    assert_eq!(second.body.as_ref().unwrap().as_object().unwrap().len(), 1);
+    assert_eq!(injections(&server).len(), 1, "the first read's row stands");
+    let other_machine = server.read_context("desktop", &start(), None).await;
+    assert!(other_machine.block().is_some(), "the key is per machine");
+}
+
+#[tokio::test]
+async fn the_read_records_no_event() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let count = |sql: &str| server.number(sql);
+    let before = (
+        count("SELECT COUNT(*) FROM events"),
+        count("SELECT COUNT(*) FROM lifecycle_receipts"),
+    );
+    server.read_context("laptop", &start(), None).await;
+    let after = (
+        count("SELECT COUNT(*) FROM events"),
+        count("SELECT COUNT(*) FROM lifecycle_receipts"),
+    );
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn an_admission_failure_is_never_answered_200() {
+    let server = TestServer::start().await;
+    let missing = server
+        .read_context("laptop", &start().without("ME-Event-Time"), None)
+        .await;
+    assert_eq!(missing.status, 400);
+    let oversized = server
+        .status_from_headers_at(
+            "/lifecycle/context",
+            "laptop",
+            &start(),
+            16 * 1024 * 1024 + 1,
+        )
+        .await;
+    assert_eq!(oversized, 413);
+    let not_a_start = server
+        .read_context("laptop", &fixture("user-prompt-submit"), None)
+        .await;
+    assert_eq!(not_a_start.status, 422);
+    let unknown = server
+        .read_context("laptop", &start().header("ME-Harness", "other"), None)
+        .await;
+    assert_eq!(unknown.status, 422);
+    let broken = server
+        .read_context("laptop", &start().body(b"[1]".to_vec()), None)
+        .await;
+    assert_eq!(broken.status, 422);
+    assert!(injections(&server).is_empty(), "nothing was logged");
+}
+
+#[tokio::test]
+async fn the_injection_holds_the_recall_log() {
+    let server = TestServer::start().await;
+    for i in 0..3 {
+        server
+            .seed(
+                Some(PROJECT_HOME),
+                &format!("kestrel nest {i}"),
+                json!({ "machine": "laptop" }),
+            )
+            .await;
+    }
+    let fixture = start();
+    let answer = server.read_context("laptop", &fixture, None).await;
+    let rows = injections(&server);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (row.machine.as_str(), row.event_id.as_str()),
+        ("laptop", fixture.id())
+    );
+    assert_eq!(
+        row.session_id,
+        fixture.json_value()["session_id"].as_str().unwrap()
+    );
+    assert_eq!(row.source.as_deref(), Some("resume"));
+    assert_eq!(row.project_key.as_deref(), Some("example.com/example/proj"));
+    assert_eq!(
+        row.start_key,
+        "2026-11-21T17:40:25Z|000000|1795282825-000000-1654272"
+    );
+    let settings = &row.settings;
+    assert_eq!(settings["mode"], "hybrid");
+    assert_eq!(settings["caps"]["candidates"], 20);
+    assert_eq!(settings["caps"]["block_bytes"], 9_000);
+    assert_eq!(settings["embedding_space"]["dim"], common::DIM);
+    assert_eq!(settings["fusion"]["rrf_k"], 60);
+    assert_eq!(settings["seed"]["facts"].as_array().unwrap().len(), 3);
+    let candidates = row.candidates.as_array().unwrap();
+    assert_eq!(candidates.len(), 3);
+    assert_eq!(candidates[0]["rank"], 1);
+    assert!(
+        candidates[0]["fts"]["rank"].as_u64().unwrap() >= 1
+            && candidates[0]["vector"]["rank"].as_u64().unwrap() >= 1
+    );
+    let items = row.items.as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["position"], 1);
+    assert_eq!(row.block_bytes, answer.block().unwrap().len());
+    assert_eq!(row.status, answer.status_line());
+}
+
+#[tokio::test]
+async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let begin = event("session-start-resume", "ev-start", 0, 1);
+    assert!(
+        server
+            .read_context("laptop", &begin, None)
+            .await
+            .block()
+            .is_some()
+    );
+    for (fixture, outcome) in [
+        (begin, "stored"),
+        (event("stop", "ev-stop", 10, 1), "stored"),
+        (event("session-end", "ev-end", 20, 1), "stored"),
+    ] {
+        assert!(
+            server
+                .post_event("laptop", &fixture)
+                .await
+                .is(204, Some(outcome))
+        );
+    }
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT stop_event_id, injection_event FROM recall_uptake")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows, [("ev-stop".to_owned(), Some("ev-start".to_owned()))]);
+}
+
+/// A second connection holding the write lock, as a long transaction would.
+fn lock_the_store(server: &TestServer) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn a_blocked_store_answers_within_the_budget() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let lock = lock_the_store(&server);
+
+    let began = Instant::now();
+    let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert_eq!(answer.status, 200);
+    let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
+    assert_eq!(answer.status_line(), expected);
+    assert_eq!(
+        answer.block(),
+        Some(expected),
+        "the block is the status line alone"
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test]
+async fn an_overlapping_retry_gets_the_status_line_alone() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let lock = lock_the_store(&server);
+
+    let first = server.read_context("laptop", &start(), None).await;
+    assert!(
+        first.block().is_some(),
+        "read 1 timed out and answered the status line"
+    );
+    let second = server.read_context("laptop", &start(), None).await;
+    assert_eq!(second.status, 200);
+    assert!(
+        second.block().is_none(),
+        "read 2 overlaps read 1's task: no block"
+    );
+
+    lock.execute_batch("ROLLBACK").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.number("SELECT COUNT(*) FROM recall_injections") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "read 1's task never wrote its row"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.number("SELECT COUNT(*) FROM recall_injections"), 1);
+}

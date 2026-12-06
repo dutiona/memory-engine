@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 mod common;
 
-use common::{TestServer, fixture, fixture_names, holds, store_bytes};
+use common::{TestServer, event, fixture, fixture_names, holds, store_bytes};
 
 /// The fixtures every acceptance test draws from: one per ADR-0020 §11 hook, plus the variants the tests need.
 const REQUIRED_FIXTURES: [&str; 14] = [
@@ -450,22 +450,6 @@ async fn a_ten_megabyte_tool_result_is_stored_truncated() {
     }
 }
 // --- The capture contract over HTTP (ADR-0020 §5, §6, §8, §11) ---
-
-/// The client's clock, `secs` after a fixed second.
-fn at(secs: i64) -> String {
-    use chrono::TimeZone;
-    (chrono::Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap() + chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
-}
-
-/// Fixture `name` as event `id`, `secs` into the client's clock with tie-break `seq`.
-fn event(name: &str, id: &str, secs: i64, seq: u32) -> common::Fixture {
-    fixture(name)
-        .header("ME-Event-Id", id)
-        .header("ME-Event-Time", &at(secs))
-        .header("ME-Event-Seq", &seq.to_string())
-}
 
 fn saying(fixture: common::Fixture, member: &str, text: &str) -> common::Fixture {
     fixture.json(|v| v[member] = json!(text))

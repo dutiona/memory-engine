@@ -2,8 +2,8 @@
 
 use memory_engine::MemoryQuery;
 use memory_engine::traits::EmbeddingProvider as _;
-use memory_engine::types::search::{ChannelScore, RRF_K, SearchResult};
 use memory_engine::types::Fact;
+use memory_engine::types::search::{ChannelScore, RRF_K, SearchResult};
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -74,7 +74,7 @@ fn channel(score: Option<ChannelScore>) -> Value {
 /// The results as the recall log keeps them (ADR-0020 section 9): each fact's ID, its 1-based
 /// position, its fused score and each channel's rank and score. The context build logs its
 /// candidates the same way.
-pub(crate) fn results_log(results: &[SearchResult]) -> Value {
+pub fn results_log(results: &[SearchResult]) -> Value {
     results
         .iter()
         .enumerate()
@@ -93,22 +93,26 @@ pub(crate) fn results_log(results: &[SearchResult]) -> Value {
 /// The retrieval settings as run (ADR-0020 section 9): the mode, the cause of a degraded read,
 /// the embedding space (the whole ADR-0015 identity of the provider), the caps and, for a hybrid
 /// read, the fusion parameters.
-pub(crate) fn settings_log(
+pub fn settings_log(
     mode: &str,
     degraded: Option<&str>,
     space: Option<&memory_engine::EmbeddingFingerprint>,
     caps: Value,
 ) -> Value {
-    json!({
+    let mut settings = json!({
         "mode": mode,
         "degraded": degraded,
         "embedding_space": space.and_then(|f| serde_json::to_value(f).ok()),
-        "caps": caps,
         "fusion": (mode == "hybrid").then(|| json!({ "rrf_k": RRF_K })),
-    })
+    });
+    settings["caps"] = caps;
+    settings
 }
 
-async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Map<String, Value>), String> {
+async fn search(
+    ctx: &CallContext<'_>,
+    args: Value,
+) -> Result<(String, Map<String, Value>), String> {
     let Args { query, project } = serde_json::from_value(args).map_err(|e| e.to_string())?;
     if query.trim().is_empty() {
         return Err("query must be a non-empty string".to_owned());
@@ -222,7 +226,7 @@ async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Map<Strin
 /// The query's words for FTS5: each maximal run of alphanumerics, quoted and OR-ed (bm25
 /// ranks them), repeats dropped. A raw question is FTS5 syntax, and a syntax error reads as no
 /// result. This puts FTS5's phrase syntax above the storage port; the server is SQLite-only.
-fn fts_terms(query: &str) -> Option<String> {
+pub fn fts_terms(query: &str) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
     let terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
@@ -233,7 +237,7 @@ fn fts_terms(query: &str) -> Option<String> {
 }
 
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
-fn kind(fact: &Fact) -> &'static str {
+pub fn kind(fact: &Fact) -> &'static str {
     match fact.metadata.get("capture").and_then(Value::as_str) {
         Some("final_message") => "final message",
         Some("compaction_summary") => "compaction summary",
@@ -280,23 +284,41 @@ mod tests {
             .unwrap()
         };
         let sha = "a3f1b2c4d5e6f7a8".repeat(4);
-        let base = EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(&sha, "last", "l2", 512));
+        let base = EmbeddingFingerprint::new("m", "tei", 1024)
+            .with_served(served(&sha, "last", "l2", 512));
         let mut variants = vec![
-            EmbeddingFingerprint::new("m2", "tei", 1024).with_served(served(&sha, "last", "l2", 512)),
-            EmbeddingFingerprint::new("m", "tei2", 1024).with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m2", "tei", 1024)
+                .with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei2", 1024)
+                .with_served(served(&sha, "last", "l2", 512)),
             EmbeddingFingerprint::new("m", "tei", 512).with_served(served(&sha, "last", "l2", 512)),
-            EmbeddingFingerprint::with_matryoshka("m", "tei", 1024, 2048).with_served(served(&sha, "last", "l2", 512)),
-            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(&"b3f1b2c4d5e6f7a8".repeat(4), "last", "l2", 512)),
-            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(&sha, "mean", "l2", 512)),
-            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(&sha, "last", "none", 512)),
-            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(&sha, "last", "l2", 256)),
+            EmbeddingFingerprint::with_matryoshka("m", "tei", 1024, 2048)
+                .with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(
+                &"b3f1b2c4d5e6f7a8".repeat(4),
+                "last",
+                "l2",
+                512,
+            )),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "mean", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "last", "none", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "last", "l2", 256)),
         ];
         let mut element = base.clone();
         element.element_type = "int8".to_owned();
         variants.push(element);
-        let log = |f: &EmbeddingFingerprint| settings_log("hybrid", None, Some(f), json!({}))["embedding_space"].clone();
+        let log = |f: &EmbeddingFingerprint| {
+            settings_log("hybrid", None, Some(f), json!({}))["embedding_space"].clone()
+        };
         let base_log = log(&base);
-        assert_eq!(base_log["served"]["artifact_sha256"], sha.as_str(), "the whole digest is logged");
+        assert_eq!(
+            base_log["served"]["artifact_sha256"],
+            sha.as_str(),
+            "the whole digest is logged"
+        );
         for variant in &variants {
             assert_ne!(log(variant), base_log, "{variant:?}");
         }
@@ -304,8 +326,14 @@ mod tests {
 
     #[test]
     fn fusion_is_logged_for_a_hybrid_read_only() {
-        assert_eq!(settings_log("hybrid", None, None, json!({}))["fusion"]["rrf_k"], 60);
-        assert!(settings_log("full-text only", Some("embedder down"), None, json!({}))["fusion"].is_null());
+        assert_eq!(
+            settings_log("hybrid", None, None, json!({}))["fusion"]["rrf_k"],
+            60
+        );
+        assert!(
+            settings_log("full-text only", Some("embedder down"), None, json!({}))["fusion"]
+                .is_null()
+        );
     }
 
     #[test]
