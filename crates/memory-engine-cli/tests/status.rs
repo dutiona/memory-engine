@@ -244,7 +244,9 @@ async fn status_never_migrates_an_older_store() {
         .assert()
         .failure()
         .code(1)
-        .stderr(predicate::str::contains("17").and(predicate::str::contains("18")));
+        .stderr(predicate::str::contains("17").and(predicate::str::contains(
+            memory_engine::CURRENT_SCHEMA_VERSION.to_string(),
+        )));
 
     assert_eq!(std::fs::read(&db).unwrap(), before);
     let conn = rusqlite::Connection::open(&db).unwrap();

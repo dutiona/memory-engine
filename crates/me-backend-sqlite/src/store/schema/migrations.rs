@@ -666,3 +666,42 @@ CREATE INDEX IF NOT EXISTS idx_events_mcp_call ON events((CASE WHEN json_valid(p
     .map_err(StorageError::backend)?;
     Ok(())
 }
+
+/// The recall log (#1029, ADR-0020 section 9): one injection row per session-start event that
+/// was read, and one uptake row per main-agent completed stop. Two tables and one index, no data
+/// move; every statement is `IF NOT EXISTS`, so the step re-runs on a rolled-back fixture.
+pub(super) fn migrate_v18_to_v19(tx: &Transaction) -> Result<()> {
+    // Frozen snapshot of the v19 objects, never the live DDL constants.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recall_injections (
+    machine     TEXT    NOT NULL,
+    event_id    TEXT    NOT NULL,
+    session_id  TEXT    NOT NULL,
+    source      TEXT,
+    project_key TEXT,
+    start_key   TEXT    NOT NULL,
+    read_at     TEXT    NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    settings    TEXT    NOT NULL CHECK(json_valid(settings)),
+    candidates  TEXT    NOT NULL CHECK(json_valid(candidates)),
+    items       TEXT    NOT NULL CHECK(json_valid(items)),
+    block_bytes INTEGER NOT NULL,
+    status      TEXT    NOT NULL,
+    PRIMARY KEY (machine, event_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS recall_uptake (
+    machine         TEXT NOT NULL,
+    stop_event_id   TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    stop_key        TEXT NOT NULL,
+    injection_event TEXT,
+    written_at      TEXT NOT NULL,
+    PRIMARY KEY (machine, stop_event_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(machine, session_id, start_key);",
+    )
+    .map_err(StorageError::backend)?;
+    Ok(())
+}

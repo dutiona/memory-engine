@@ -116,6 +116,9 @@ CREATE INDEX idx_lifecycle_segments_open ON lifecycle_segments(received_at) WHER
 -- index: idx_lineage_wisdom_fact_id
 CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 
+-- index: idx_recall_injections_session
+CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
+
 -- index: idx_scopes_parent
 CREATE INDEX idx_scopes_parent ON scopes(parent_id);
 
@@ -178,6 +181,12 @@ CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL,
 
 -- table: lineage
 CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, source_fact_ids TEXT NOT NULL CHECK(json_valid(source_fact_ids)), provenance TEXT NOT NULL CHECK(json_valid(provenance)) );
+
+-- table: recall_injections
+CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
+
+-- table: recall_uptake
+CREATE TABLE recall_uptake ( machine TEXT NOT NULL, stop_event_id TEXT NOT NULL, session_id TEXT NOT NULL, stop_key TEXT NOT NULL, injection_event TEXT, written_at TEXT NOT NULL, PRIMARY KEY (machine, stop_event_id) ) WITHOUT ROWID;
 
 -- table: scopes
 CREATE TABLE scopes ( id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES scopes(id), label TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0 );
