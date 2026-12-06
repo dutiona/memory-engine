@@ -719,9 +719,15 @@ pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
             event,
             ..prompt("r", key(0, 1, "p1"))
         };
-        deliver(&be, machine, "p1", 1, DeliveryWrite::Capture(Box::new(stop)))
-            .await
-            .unwrap();
+        deliver(
+            &be,
+            machine,
+            "p1",
+            1,
+            DeliveryWrite::Capture(Box::new(stop)),
+        )
+        .await
+        .unwrap();
     }
     let later = Utc::now() + Duration::days(1);
     assert_eq!(

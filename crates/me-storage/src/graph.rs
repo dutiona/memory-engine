@@ -15,12 +15,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use me_types::error::Result;
+use me_types::types::EmbedQueueStatus;
 use me_types::types::EmbeddingFingerprint;
 use me_types::types::{
     Edge, EmbeddingFailure, EventFilter, Fact, FactScoringRow, FactType, NewEdge, NewEvent,
     NewFact, NextEmbedding, ScopeNode, SessionFact,
 };
-use me_types::types::EmbedQueueStatus;
 
 /// What [`FactGraph::select_archive_candidates`] reads, in one read transaction.
 #[derive(Debug, Clone, PartialEq)]

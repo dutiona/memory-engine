@@ -459,6 +459,10 @@ pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injectio
 }
 
 /// What the segment step needs of the delivered event.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent rule of the segment step"
+)]
 struct Seen {
     kind: Kind,
     /// A main-agent stop whose outcome is `completed`: it gets an uptake row (ADR-0020 section 9).
@@ -1494,7 +1498,13 @@ mod tests {
         held_injection(&h, 0, "other", "another-session");
         h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
         h.deliver("q", "s", 150, Kind::Stop, stop_as("main", "completed"));
-        h.deliver("sub", "s", 160, Kind::Stop, stop_as("subagent", "completed"));
+        h.deliver(
+            "sub",
+            "s",
+            160,
+            Kind::Stop,
+            stop_as("subagent", "completed"),
+        );
         h.deliver("err", "s", 170, Kind::Stop, stop_as("main", "api_error"));
         assert!(uptake(&h).is_empty(), "the segment is still open");
 

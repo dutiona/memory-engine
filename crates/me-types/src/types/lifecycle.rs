@@ -767,7 +767,7 @@ pub struct Imported {
 
 /// What one session-start read served, for the recall log (ADR-0020 section 9): the first read of
 /// `(machine, event_id)` writes it, and it is never replaced.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Injection {
     /// The machine the read came from, from its token.
     pub machine: String,

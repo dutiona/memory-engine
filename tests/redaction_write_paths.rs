@@ -1713,14 +1713,24 @@ async fn an_injection_redacts_every_free_value() {
             },
         )
         .unwrap();
-    for (field, value) in ["source", "project_key", "status", "settings", "candidates", "items"]
-        .into_iter()
-        .zip(&row)
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
     {
         for secret in c.secrets() {
             assert!(!value.contains(secret), "{field} holds {secret}: {value}");
         }
-        assert!(value.contains("[REDACTED:"), "{field} was not redacted: {value}");
+        assert!(
+            value.contains("[REDACTED:"),
+            "{field} was not redacted: {value}"
+        );
     }
     drop(conn);
     // Four secrets in each of the seven values: source, key, status, two settings leaves, one

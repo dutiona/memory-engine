@@ -11,13 +11,25 @@ use serde_json::json;
 async fn a_recall_record_holds_its_query_scope_settings_and_channels() {
     let server = TestServer::start().await;
     let first = server
-        .seed(Some("unscoped:laptop"), "kestrel nests on the north cliff", json!({}))
+        .seed(
+            Some("unscoped:laptop"),
+            "kestrel nests on the north cliff",
+            json!({}),
+        )
         .await;
     server
-        .seed(Some("user:alice"), "kestrel prefers the cold wind", json!({}))
+        .seed(
+            Some("user:alice"),
+            "kestrel prefers the cold wind",
+            json!({}),
+        )
         .await;
     server
-        .seed(Some("unscoped:laptop"), "unrelated words about a lock file", json!({}))
+        .seed(
+            Some("unscoped:laptop"),
+            "unrelated words about a lock file",
+            json!({}),
+        )
         .await;
 
     let reply = server
@@ -38,10 +50,14 @@ async fn a_recall_record_holds_its_query_scope_settings_and_channels() {
     assert_eq!(settings["fusion"]["rrf_k"], 60);
     assert_eq!(
         settings["embedding_space"]["model"],
-        server.provider.as_ref().map(|p| {
-            use memory_engine::traits::EmbeddingProvider as _;
-            p.fingerprint().model
-        }).unwrap(),
+        server
+            .provider
+            .as_ref()
+            .map(|p| {
+                use memory_engine::traits::EmbeddingProvider as _;
+                p.fingerprint().model
+            })
+            .unwrap(),
         "the space is the provider's identity"
     );
 
@@ -84,7 +100,10 @@ async fn a_degraded_recall_record_names_its_cause() {
     assert!(record["settings"]["fusion"].is_null(), "{record}");
     let result = &record["results"][0];
     assert_eq!(result["id"], id);
-    assert!(result["vector"].is_null(), "no vector channel ran: {result}");
+    assert!(
+        result["vector"].is_null(),
+        "no vector channel ran: {result}"
+    );
     assert!(result["fts"]["rank"].as_u64().unwrap() >= 1, "{result}");
 }
 

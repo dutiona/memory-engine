@@ -453,7 +453,10 @@ mod tests {
         // A channel's score is present exactly when that channel found the fact, and its rank is
         // the fact's 1-based position in that channel's own list.
         let ranks = |pick: fn(&SearchResult) -> Option<ChannelScore>| {
-            let mut ranks: Vec<usize> = results.iter().filter_map(|r| pick(r).map(|c| c.rank)).collect();
+            let mut ranks: Vec<usize> = results
+                .iter()
+                .filter_map(|r| pick(r).map(|c| c.rank))
+                .collect();
             ranks.sort_unstable();
             ranks
         };
@@ -465,10 +468,17 @@ mod tests {
         }
         let fts_ranks = ranks(|r| r.fts);
         let vec_ranks = ranks(|r| r.vector);
-        assert_eq!(fts_ranks, (1..=2).collect::<Vec<usize>>(), "two facts match the text");
+        assert_eq!(
+            fts_ranks,
+            (1..=2).collect::<Vec<usize>>(),
+            "two facts match the text"
+        );
         assert_eq!(vec_ranks[0], 1);
         // The best vector match is the fact whose vector equals the query's.
-        let best = results.iter().find(|r| r.vector.is_some_and(|c| c.rank == 1)).unwrap();
+        let best = results
+            .iter()
+            .find(|r| r.vector.is_some_and(|c| c.rank == 1))
+            .unwrap();
         assert_eq!(best.fact.content, "Rust systems programming");
     }
 

@@ -271,7 +271,10 @@ impl MemoryEngine {
             Ok(())
         };
         text(&mut row.status)?;
-        for value in [&mut row.source, &mut row.project_key].into_iter().flatten() {
+        for value in [&mut row.source, &mut row.project_key]
+            .into_iter()
+            .flatten()
+        {
             text(value)?;
         }
         for value in [&mut row.settings, &mut row.candidates, &mut row.items] {
@@ -982,17 +985,11 @@ mod injections {
             );
         }
         assert!(
-            engine
-                .record_injection(&injection("e", "s"))
-                .await
-                .unwrap(),
+            engine.record_injection(&injection("e", "s")).await.unwrap(),
             "nothing was written by the refusals, so the key is still free"
         );
         assert!(
-            !engine
-                .record_injection(&injection("e", "s"))
-                .await
-                .unwrap(),
+            !engine.record_injection(&injection("e", "s")).await.unwrap(),
             "the second read of one key writes nothing"
         );
     }

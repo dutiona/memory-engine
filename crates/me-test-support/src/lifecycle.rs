@@ -1188,9 +1188,12 @@ pub async fn an_injection_is_held_once<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let name = f.name();
     let first = injection("laptop", "s1", "sess", key(0, 1, "s1"));
-    assert!(be.record_injection(&first).await.unwrap(), "[{name}] written");
+    assert!(
+        be.record_injection(&first).await.unwrap(),
+        "[{name}] written"
+    );
     let mut other = first.clone();
-    other.status = "memory: degraded (embedder down)".to_owned();
+    "memory: degraded (embedder down)".clone_into(&mut other.status);
     other.candidates = serde_json::json!([{ "fact": 1 }]);
     assert!(
         !be.record_injection(&other).await.unwrap(),

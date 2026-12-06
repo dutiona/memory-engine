@@ -6774,7 +6774,9 @@ async fn newest_facts_read_one_home_exactly() {
         "an unknown path is empty"
     );
     assert!(
-        engine.resolve_scope_path("user:a/project:unknown").is_none(),
+        engine
+            .resolve_scope_path("user:a/project:unknown")
+            .is_none(),
         "and nothing is created"
     );
 }

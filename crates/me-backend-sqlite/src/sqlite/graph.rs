@@ -25,11 +25,11 @@ use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
 use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
 use me_types::error::Result;
+use me_types::types::EmbedQueueStatus;
 use me_types::types::{
     Edge, EmbeddingFailure, EmbeddingFingerprint, EventFilter, Fact, FactScoringRow, FactType,
     NewEdge, NewEvent, NewFact, NextEmbedding, RelationType, ScopeNode, SessionFact,
 };
-use me_types::types::EmbedQueueStatus;
 
 /// `(fact_ids, scope_ids_to_cache, embeddings)` — the result of the batch-insert
 /// savepoint. `embeddings` is aligned with `fact_ids` (ann only; empty otherwise).
