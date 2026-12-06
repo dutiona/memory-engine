@@ -357,6 +357,9 @@ fn capture_event(
     };
     let seen = Seen {
         kind: capture.kind,
+        completed_stop: capture.kind == Kind::Stop
+            && capture.main_turn
+            && capture.event.payload.get("outcome").and_then(Value::as_str) == Some("completed"),
         main_turn: capture.main_turn,
         boundary: capture.boundary,
         final_message: capture.final_message,
@@ -458,6 +461,8 @@ pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injectio
 /// What the segment step needs of the delivered event.
 struct Seen {
     kind: Kind,
+    /// A main-agent stop whose outcome is `completed`: it gets an uptake row (ADR-0020 section 9).
+    completed_stop: bool,
     main_turn: bool,
     boundary: bool,
     final_message: bool,
@@ -511,14 +516,102 @@ fn latest_segment(tx: &Transaction<'_>, machine: &str, session_id: &str) -> Resu
     }))
 }
 
-fn end_segment(tx: &Transaction<'_>, id: i64, by: EndedBy, at: &str) -> Result<()> {
+/// The main-agent completed stops of `session` on `machine`: their order keys, rebuilt from the
+/// event's time and its payload's sequence and event ID (the pattern of [`LIVE_EVENTS`]), whatever
+/// capture origin wrote them. `session_id` is the key of `idx_events_session`.
+const COMPLETED_STOPS: &str = "SELECT timestamp,
+            CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
+            CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
+       FROM events
+      WHERE session_id = ?1
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.machine') END = ?2
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind') END = 'stop'
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.actor') END = 'main'
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.outcome') END = 'completed'";
+
+/// The uptake row of one main-agent completed stop (ADR-0020 section 9): the injection of its
+/// session whose session start has the greatest order key below the stop's, among those held now,
+/// or none. A stop has one row, written once and never rewritten.
+fn write_uptake(
+    tx: &Transaction<'_>,
+    machine: &str,
+    session_id: &str,
+    stop: &OrderKey,
+    now: &str,
+) -> Result<()> {
+    let stop_key = stop.to_text();
     tx.execute(
-        "UPDATE lifecycle_segments SET ended_by = ?1, ended_at = ?2
-          WHERE id = ?3 AND ended_by IS NULL",
-        params![by.as_str(), at, id],
+        "INSERT INTO recall_uptake
+             (machine, stop_event_id, session_id, stop_key, injection_event, written_at)
+         VALUES (?1, ?2, ?3, ?4,
+                 (SELECT event_id FROM recall_injections
+                   WHERE machine = ?1 AND session_id = ?3 AND start_key < ?4
+                   ORDER BY start_key DESC LIMIT 1),
+                 ?5)
+         ON CONFLICT(machine, stop_event_id) DO NOTHING",
+        params![machine, stop.event_id, session_id, stop_key, now],
     )
     .map_err(classify)?;
     Ok(())
+}
+
+/// Write the uptake rows of the completed stops whose keys lie in `[start, last]`.
+fn write_segment_uptake(
+    tx: &Transaction<'_>,
+    machine: &str,
+    session_id: &str,
+    range: (&OrderKey, &OrderKey),
+    now: &str,
+) -> Result<()> {
+    let mut stmt = tx.prepare_cached(COMPLETED_STOPS).map_err(classify)?;
+    let mut rows = stmt.query(params![session_id, machine]).map_err(classify)?;
+    let mut stops = Vec::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        let time: String = row.get(0).map_err(classify)?;
+        let seq: Option<i64> = row.get(1).map_err(classify)?;
+        let event_id: Option<String> = row.get(2).map_err(classify)?;
+        let stop = OrderKey {
+            time: parse_timestamp(&time).map_err(classify)?,
+            seq: seq.and_then(|s| u32::try_from(s).ok()).unwrap_or_default(),
+            event_id: event_id.unwrap_or_default(),
+        };
+        if *range.0 <= stop && stop <= *range.1 {
+            stops.push(stop);
+        }
+    }
+    drop(rows);
+    for stop in &stops {
+        write_uptake(tx, machine, session_id, stop, now)?;
+    }
+    Ok(())
+}
+
+/// End segment `id` when it is open, and write the uptake rows of its completed stops in the
+/// same transaction, so a segment never ends without them (ADR-0020 sections 5 and 9).
+fn end_segment(tx: &Transaction<'_>, id: i64, by: EndedBy, at: &str) -> Result<()> {
+    let ended = tx
+        .execute(
+            "UPDATE lifecycle_segments SET ended_by = ?1, ended_at = ?2
+              WHERE id = ?3 AND ended_by IS NULL",
+            params![by.as_str(), at, id],
+        )
+        .map_err(classify)?;
+    if ended == 0 {
+        return Ok(());
+    }
+    let (machine, session_id, start, last): (String, String, String, String) = tx
+        .query_row(
+            "SELECT machine, session_id, start_key, last_key FROM lifecycle_segments WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(classify)?;
+    let corrupt = || MemoryError::Internal(format!("lifecycle segment {id} holds a malformed key"));
+    let (start, last) = (
+        OrderKey::from_text(&start).ok_or_else(corrupt)?,
+        OrderKey::from_text(&last).ok_or_else(corrupt)?,
+    );
+    write_segment_uptake(tx, &machine, &session_id, (&start, &last), at)
 }
 
 /// ADR-0020 §5: apply `step`'s verdict on `order` to the session's segments, then end the
@@ -541,6 +634,10 @@ fn step_segments(
         .unzip();
     let segment = match (verdict, latest) {
         (Step::Late, latest) => {
+            if seen.completed_stop {
+                // A late completed stop gets its row when it is applied (ADR-0020 section 9).
+                write_uptake(tx, key.machine, session_id, order, &now)?;
+            }
             if let Some(open) = latest.filter(|l| !l.state.ended) {
                 tx.execute(
                     "UPDATE lifecycle_segments SET received_at = ?1
@@ -769,15 +866,23 @@ pub(crate) fn end_idle_segments(
     now: DateTime<Utc>,
 ) -> Result<usize> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
-    let ended = tx
-        .execute(
-            "UPDATE lifecycle_segments SET ended_by = ?1, ended_at = ?2
-              WHERE ended_by IS NULL AND received_at < ?3",
-            params![EndedBy::Idle.as_str(), text(now), text(idle_before)],
-        )
-        .map_err(classify)?;
+    let idle: Vec<i64> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM lifecycle_segments WHERE ended_by IS NULL AND received_at < ?1",
+            )
+            .map_err(classify)?;
+        stmt.query_map(params![text(idle_before)], |r| r.get(0))
+            .map_err(classify)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(classify)?
+    };
+    let now = text(now);
+    for id in &idle {
+        end_segment(&tx, *id, EndedBy::Idle, &now)?;
+    }
     tx.commit().map_err(classify)?;
-    Ok(ended)
+    Ok(idle.len())
 }
 
 #[cfg(test)]
@@ -1322,6 +1427,129 @@ mod tests {
         assert!(
             plan.iter().any(|step| step.contains("idx_events_mcp_call")),
             "{plan:?}"
+        );
+    }
+
+    /// A stop as the engine writes it: its payload names the machine, the event, the key's
+    /// sequence, the kind, the actor and the outcome, and the event is stamped with the client's
+    /// time, so the uptake query can rebuild the order key.
+    fn stop_as(actor: &'static str, outcome: &'static str) -> impl FnOnce(&mut CaptureWrite) {
+        move |c| {
+            c.event.timestamp = c.key.time;
+            c.event.payload = json!({
+                "machine": "laptop",
+                "event_id": c.key.event_id,
+                "seq": c.key.seq,
+                "kind": "stop",
+                "actor": actor,
+                "outcome": outcome,
+            });
+            c.main_turn = actor == "main";
+        }
+    }
+
+    fn held_injection(h: &Harness, secs: i64, id: &str, session: &str) {
+        record_injection(
+            &h.conn,
+            &Injection {
+                machine: "laptop".into(),
+                event_id: id.into(),
+                session_id: session.into(),
+                source: None,
+                project_key: None,
+                start: key(secs, id),
+                read_at: t0(),
+                duration_ms: 1,
+                settings: json!({}),
+                candidates: json!([]),
+                items: json!([]),
+                block_bytes: 0,
+                status: "memory: OK".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    /// `(stop event ID, injection event ID)` of every uptake row, in stop order.
+    fn uptake(h: &Harness) -> Vec<(String, Option<String>)> {
+        let mut stmt = h
+            .conn
+            .prepare("SELECT stop_event_id, injection_event FROM recall_uptake ORDER BY stop_key")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn pair(stop: &str, injection: Option<&str>) -> (String, Option<String>) {
+        (stop.to_owned(), injection.map(str::to_owned))
+    }
+
+    #[test]
+    fn uptake_names_the_injection_below_each_completed_stop() {
+        let h = Harness::new();
+        held_injection(&h, 0, "i0", "s");
+        held_injection(&h, 100, "i1", "s");
+        held_injection(&h, 0, "other", "another-session");
+        h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("q", "s", 150, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("sub", "s", 160, Kind::Stop, stop_as("subagent", "completed"));
+        h.deliver("err", "s", 170, Kind::Stop, stop_as("main", "api_error"));
+        assert!(uptake(&h).is_empty(), "the segment is still open");
+
+        h.deliver("end", "s", 200, Kind::SessionEnd, |_| {});
+
+        assert_eq!(
+            uptake(&h),
+            [pair("p", Some("i0")), pair("q", Some("i1"))],
+            "one row per main-agent completed stop, naming the injection below it"
+        );
+    }
+
+    #[test]
+    fn uptake_names_no_injection_when_none_is_held() {
+        let h = Harness::new();
+        held_injection(&h, 100, "after", "s");
+        h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("end", "s", 60, Kind::SessionEnd, |_| {});
+        assert_eq!(uptake(&h), [pair("p", None)]);
+    }
+
+    #[test]
+    fn a_segment_ended_by_the_next_start_writes_its_uptake() {
+        let h = Harness::new();
+        held_injection(&h, 0, "i0", "s");
+        h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("next", "s", 100, Kind::SessionStart, |c| c.boundary = true);
+        assert_eq!(uptake(&h), [pair("p", Some("i0"))]);
+    }
+
+    #[test]
+    fn an_idle_end_writes_uptake_once() {
+        let h = Harness::new();
+        held_injection(&h, 0, "i0", "s");
+        h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
+        let later = t0() + Duration::days(1);
+        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
+        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 0);
+        assert_eq!(uptake(&h), [pair("p", Some("i0"))]);
+    }
+
+    #[test]
+    fn a_late_completed_stop_gets_its_row_when_applied() {
+        let h = Harness::new();
+        held_injection(&h, 0, "i0", "s");
+        h.deliver("p", "s", 50, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("end", "s", 200, Kind::SessionEnd, |_| {});
+        assert_eq!(uptake(&h), [pair("p", Some("i0"))]);
+
+        // A replayed parked event, keyed inside the ended segment.
+        h.deliver("late", "s", 150, Kind::Stop, stop_as("main", "completed"));
+        assert_eq!(
+            uptake(&h),
+            [pair("p", Some("i0")), pair("late", Some("i0"))],
+            "the late stop is linked at once, and the first row is untouched"
         );
     }
 }
