@@ -696,4 +696,12 @@ mod tests {
             "a 2,000-byte content is cut at the item cap"
         );
     }
+
+    #[test]
+    fn a_timed_out_retrieval_is_its_status_line_alone() {
+        let line = status_line(Some(TIMED_OUT), None, now(), Counts::default());
+        let (block, items) = block(&line, &[], |_| "p".into());
+        assert_eq!(block, format!("{line}\n"), "no frame, no items");
+        assert!(items.is_empty());
+    }
 }

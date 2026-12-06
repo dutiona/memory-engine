@@ -139,3 +139,43 @@ async fn the_served_digest_survives_the_event_scrub() {
         sha.as_str()
     );
 }
+
+/// The query `docs/reference/recall-log.sql` documents runs against the schema, so it cannot drift
+/// from it: two main-agent prompts, one subagent prompt and one linked `recall` call in a session.
+#[tokio::test]
+async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
+    use common::{event, fixture};
+
+    let server = TestServer::start().await;
+    let recall = server
+        .tool("laptop", "recall", json!({ "query": "kestrel" }))
+        .await;
+    let linking = event("post-tool-use-mcp-me-recall", "tool", 3, 1).json(|v| {
+        v["tool_response"] =
+            json!([{ "type": "text", "text": format!("call {}\n{{}}", recall.call) }]);
+    });
+    for posted in [
+        event("user-prompt-submit", "p1", 0, 1),
+        event("user-prompt-submit", "p2", 5, 1),
+        event("subagent-start", "sub", 6, 1),
+        linking,
+    ] {
+        let sent = server.post_event("laptop", &posted).await;
+        assert!(sent.is(204, Some("stored")), "{}: {sent:?}", posted.id());
+    }
+
+    let sql = include_str!("../../../docs/reference/recall-log.sql");
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let rows: Vec<(String, String, i64, i64)> = conn
+        .prepare(sql)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let session = fixture("user-prompt-submit").json_value()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(rows, [("laptop".to_owned(), session, 2, 1)]);
+}
