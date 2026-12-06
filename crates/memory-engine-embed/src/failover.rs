@@ -213,6 +213,11 @@ impl Failover {
         self.entries.first().map_or("", |e| e.url.as_str())
     }
 
+    /// Every URL, in the order given.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.url.as_str())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every update is a plain assignment: a poisoned lock still holds a consistent state.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
