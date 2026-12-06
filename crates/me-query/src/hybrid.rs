@@ -40,7 +40,9 @@ pub fn rrf_merge(fts: &[(i64, f64)], vec: &[(i64, f32)], k: u32) -> Vec<(i64, f6
             1.0 / f64::from(k.saturating_add(rank_u32).saturating_add(1));
     }
     let mut merged: Vec<_> = scores.into_iter().collect();
-    merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Equal scores order by fact id: `HashMap` iteration order is random, and a result list must be
+    // reproducible from its log.
+    merged.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     merged
 }
 
@@ -225,6 +227,21 @@ mod tests {
         let merged = rrf_merge(&fts, &vec_results, 60);
         // ID 2 should be first (appears in both lists)
         assert_eq!(merged[0].0, 2);
+    }
+
+    #[test]
+    fn rrf_ties_break_by_fact_id() {
+        // Ids 2r+1 (vector) and 2r+2 (FTS) share rank r, so thirty pairs tie exactly. An
+        // iteration-order tie-break passes by luck with probability 2^-30.
+        let fts: Vec<(i64, f64)> = (0..30_i64).map(|r| (2 * r + 2, -1.0)).collect();
+        let vec_results: Vec<(i64, f32)> = (0..30_i64).map(|r| (2 * r + 1, 0.5)).collect();
+
+        let ids: Vec<i64> = rrf_merge(&fts, &vec_results, 60)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+
+        assert_eq!(ids, (1..=60).collect::<Vec<i64>>());
     }
 
     #[test]
