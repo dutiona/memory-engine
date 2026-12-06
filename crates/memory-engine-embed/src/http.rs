@@ -408,7 +408,8 @@ impl HttpEmbeddingProvider {
     /// own, and one that reuses a socket that died silently since the last tick waits for it.
     ///
     /// Call this last: it warms the client and the URLs the provider has now, and
-    /// [`with_fallbacks`](Self::with_fallbacks) replaces both.
+    /// [`with_fallbacks`](Self::with_fallbacks) replaces both. A second call stops the warm-up the
+    /// first started and starts its own.
     ///
     /// # Errors
     ///
@@ -422,6 +423,8 @@ impl HttpEmbeddingProvider {
                 "the connection warm-up interval must not be zero".to_owned(),
             ));
         }
+        // A second call replaces the first: its threads hold the client and URLs it replaced.
+        self.warm_stop.clear();
         for url in self.failover.urls() {
             // The connection pool is keyed by scheme, host and port: the path is free, the query
             // and credentials may hold a secret, and none of them is the warm-up's to send.

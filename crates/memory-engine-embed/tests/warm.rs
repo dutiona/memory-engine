@@ -278,3 +278,20 @@ fn a_zero_interval_is_refused() {
     .unwrap();
     assert!(provider.with_warm_connections(Duration::ZERO).is_err());
 }
+
+#[tokio::test]
+async fn warming_again_stops_the_first_warm_up() {
+    let server = embedder(None).await;
+    let url = format!("http://{}/v1/embeddings", server.addr);
+    let provider = tokio::task::spawn_blocking(move || {
+        let p = HttpEmbeddingProvider::new(url, "m".into(), "tei".into(), None, 4, 30).unwrap();
+        let p = p.with_warm_connections(TICK).unwrap();
+        Arc::new(p.with_warm_connections(Duration::from_secs(60)).unwrap())
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(TICK * 6).await;
+    // One HEAD from each call's first tick; the first call's thread would add one per `TICK`.
+    assert!(server.count("head") <= 3, "{}", server.count("head"));
+    finish(provider).await;
+}
