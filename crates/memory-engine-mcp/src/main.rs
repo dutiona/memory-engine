@@ -267,6 +267,10 @@ fn build_embedder(
     if let Some(served) = r.served {
         provider = provider.with_served_artifact(served);
     }
+    // Last: it warms the client and the URL list as they stand.
+    let provider = provider
+        .with_warm_connections(embedding::WARM_INTERVAL)
+        .map_err(|e| format!("failed to warm the embedder connections: {e}"))?;
     Ok(Some(Arc::new(provider)))
 }
 

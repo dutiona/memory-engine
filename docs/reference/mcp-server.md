@@ -92,6 +92,12 @@ Each embed call (and so each `recall` query and each queue item) runs whole on o
 
 A failed URL is ordered after the ones that are up, never skipped, so a call fails only after asking every URL once. It rests for 1 s, doubling to 60 s (the embedding queue's own schedule) and is retried by a real call, one claimed per step: nothing probes on its own, so one embed stays in flight (ADR-0020 §6). It leads again when it answers. When every URL fails, the error that asks the most of a retry is the answer, unchanged: a rejected key, then an answer with no vector, then no answer, then no connection. A client with two or more URLs gives up connecting (DNS, TCP and TLS) after 250 ms, so a black-holed URL fails over; one URL keeps today's client and logs nothing.
 
+#### Warm connections
+
+The server keeps a connection to every embedder URL open (dutiona/memory-engine#1180), so a `recall` never pays for DNS, TCP and TLS inside its 500 ms: with the embedder about 100 ms away a new HTTPS connection costs about 450 ms and an embed on an open one about 170 ms. A thread sends a `HEAD` to each URL when the server starts and then every 5 s, through the client the embeds use. The first connection therefore opens off the recall path, it stays open under any idle limit longer than 5 s, and one the server closed is reopened by the next tick. The `HEAD` carries no key and embeds nothing (ADR-0020 §6 holds), any answer to it, 404 included, proves the connection, and a failure changes no URL's health: only a real call does. A `HEAD` that finds a connection silent is dropped after 5 s.
+
+Two recalls can still pay for a connection, each once: the one that arrives in the round trip a tick is using the connection (a recall opens its own, and later calls reuse it), and the one that arrives before the first connection is up, in the first second or so after the start. When the embedder closes a connection between two ticks, the recall that finds it closed opens a new one and the next tick finds that. The CLI and the batch tools do not warm: they run once.
+
 What a stopped first URL costs a `recall`:
 
 | The first URL | The call that meets it | While it stays down |

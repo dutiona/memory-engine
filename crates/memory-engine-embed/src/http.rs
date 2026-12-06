@@ -185,6 +185,8 @@ pub struct HttpEmbeddingProvider {
     mrl_dim: Option<usize>,
     /// The declared served artifact (ADR 0015 §1), reported in the fingerprint.
     served: Option<ServedArtifact>,
+    /// Dropping it stops the warm-up thread ([`with_warm_connections`](Self::with_warm_connections)).
+    warm_stop: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl HttpEmbeddingProvider {
@@ -240,6 +242,7 @@ impl HttpEmbeddingProvider {
             query_instruction: Self::DEFAULT_QUERY_INSTRUCTION.to_owned(),
             mrl_dim: None,
             served: None,
+            warm_stop: None,
         })
     }
 
@@ -385,6 +388,53 @@ impl HttpEmbeddingProvider {
         self.client = builder
             .build()
             .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
+        Ok(self)
+    }
+
+    /// Keep a connection to every URL open, so a call never pays for DNS, TCP and TLS (#1180).
+    ///
+    /// A thread sends a `HEAD` to each URL when this is called and then every `interval`, through
+    /// the client the calls use, so the pool always holds a live connection: the first one opens
+    /// off the call path, it stays open under any server idle limit longer than `interval`, and
+    /// one the server closed is reopened. Any answer proves the connection, whatever its status:
+    /// the request carries no key and embeds nothing, so ADR-0020 §6's one embed in flight holds.
+    /// A failed request is retried at the next tick and changes no URL's health. A request gets
+    /// `interval` to answer, so a connection that went silent is dropped within a tick. The thread
+    /// stops when the provider is dropped.
+    ///
+    /// Call this last: it warms the client and the URLs the provider has now, and
+    /// [`with_fallbacks`](Self::with_fallbacks) replaces both. A call that finds the connection
+    /// busy with a tick opens one of its own, once.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Internal`] if the thread cannot be started.
+    pub fn with_warm_connections(
+        mut self,
+        interval: std::time::Duration,
+    ) -> Result<Self, MemoryError> {
+        let client = self.client.clone();
+        let urls: Vec<String> = self.failover.urls().map(str::to_owned).collect();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("embedder-warm".into())
+            .spawn(move || {
+                loop {
+                    for url in &urls {
+                        let _ = client.head(url).timeout(interval).send();
+                    }
+                    // A tick of silence is the schedule; a closed channel is the provider's drop.
+                    if stopped.recv_timeout(interval)
+                        != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| {
+                MemoryError::Internal(format!("failed to start the connection warm-up: {e}"))
+            })?;
+        self.warm_stop = Some(stop);
         Ok(self)
     }
 
