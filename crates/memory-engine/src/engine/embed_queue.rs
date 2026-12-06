@@ -97,6 +97,41 @@ impl MemoryEngine {
         self.storage.next_embedding(Utc::now()).await
     }
 
+    /// The embedding queue as `status` reports it, read in-process: the waiting and failed
+    /// counts, the oldest waiting item and the pause, every field from one commit. The
+    /// session-start status line (ADR-0020 section 10) reads it; [`read_embed_queue_status`]
+    /// is the same read for a store no engine has open.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on a read failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{AddFactRequest, FactType, MemoryEngine};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = MemoryEngine::builder(4).build()?;
+    /// engine
+    ///     .add_fact_deferred(&AddFactRequest {
+    ///         content: "embed me later".into(),
+    ///         fact_type: FactType::Semantic,
+    ///         source_event_id: None,
+    ///         scope: None,
+    ///         opts: None,
+    ///     })
+    ///     .await?;
+    /// let status = engine.embed_queue_status().await?;
+    /// assert_eq!((status.waiting, status.failed), (1, 0));
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn embed_queue_status(&self) -> Result<EmbedQueueStatus> {
+        self.ensure_open()?;
+        self.storage.embed_queue_status().await
+    }
+
     /// Settle the embedder's `result` for `item`, a step of the embedding drain (#1021).
     ///
     /// | `result` | queue | returns |

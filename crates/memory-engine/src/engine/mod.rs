@@ -906,6 +906,39 @@ impl MemoryEngine {
         self.storage.get_fact(id).await
     }
 
+    /// The newest active facts filed at exactly the scope `scope_path`, newest first, at most `n`.
+    ///
+    /// The read is of that one node: neither its ancestors nor its descendants. A fact that is
+    /// not valid yet, or no longer, is left out, as the search path leaves it out, so fewer than
+    /// `n` can come back. An unknown path is an empty list, and nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// assert!(engine.newest_facts("user:a/project:p", 3).await?.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn newest_facts(&self, scope_path: &str, n: usize) -> Result<Vec<Fact>> {
+        self.ensure_open()?;
+        let Some(scope_id) = self.resolve_scope_path(scope_path) else {
+            return Ok(Vec::new());
+        };
+        let now = chrono::Utc::now();
+        let mut facts = self
+            .storage
+            .list_facts_by_scopes_recent(&[scope_id], n, &std::collections::HashSet::new())
+            .await?;
+        facts.retain(|f| f.t_valid.is_none_or(|v| v <= now) && f.t_invalid.is_none_or(|i| i > now));
+        Ok(facts)
+    }
+
     /// List active (non-expired) facts, optionally limited.
     ///
     /// When `limit` is `Some(n)`, a SQL `LIMIT` clause avoids materializing
