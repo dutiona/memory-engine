@@ -275,7 +275,7 @@ pub use resume::{ResumeConfig, ResumeContext};
 /// ```
 pub use search::MemoryQuery;
 pub use search::{
-    MatchType, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery, SearchResult,
+    ChannelScore, MatchType, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery, SearchResult,
 };
 pub use store::UpcasterRegistry;
 pub use store::schema::CURRENT_SCHEMA_VERSION;

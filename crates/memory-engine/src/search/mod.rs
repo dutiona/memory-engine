@@ -37,7 +37,8 @@ pub(crate) use me_backend_sqlite::search::strategy;
 // below is an impl-internal helper kept `pub(crate)` so it stays reachable from
 // other engine modules without leaking onto the public API (#365).
 pub use crate::types::search::{
-    MatchType, MemoryQuery, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery, SearchResult,
+    ChannelScore, MatchType, MemoryQuery, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery,
+    SearchResult,
 };
 
 // `SearchConfig` and `cosine_similarity` are not part of the engine's facade

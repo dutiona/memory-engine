@@ -168,12 +168,27 @@ impl SearchQuery {
     }
 }
 
+/// One retrieval channel's view of a result: where the channel ranked it and the channel's own raw
+/// score (the BM25 value for full-text search, the similarity for vector search).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ChannelScore {
+    /// 1 is the channel's best match.
+    pub rank: usize,
+    /// The backend's raw score; the scales of the two channels differ.
+    pub score: f64,
+}
+
 /// A search result with the full fact, combined score, and match source.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SearchResult {
     pub fact: Fact,
     pub score: f64,
     pub match_type: MatchType,
+    /// The full-text channel's rank and score; `None` when that channel did not find the fact
+    /// (and on the store and archive paths, which run no channel).
+    pub fts: Option<ChannelScore>,
+    /// The vector channel's rank and score, `None` under the same rule.
+    pub vector: Option<ChannelScore>,
 }
 
 /// Diagnostic signals from a query execution, enabling consumer-side

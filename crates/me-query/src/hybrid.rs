@@ -10,7 +10,7 @@
 //! deleted for the same reason — `port_hybrid_search` ranks its `(id, score)` pairs
 //! inline and never called it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::Utc;
 
@@ -18,7 +18,7 @@ use me_storage::{FactFilter, StorageBackend, TemporalFilter};
 use me_types::error::Result;
 use me_types::types::Fact;
 use me_types::types::search::{
-    MatchType, QueryDiagnostics, RRF_K, SearchMode, SearchQuery, SearchResult,
+    ChannelScore, MatchType, QueryDiagnostics, RRF_K, SearchMode, SearchQuery, SearchResult,
 };
 
 /// Reciprocal Rank Fusion merge of two ranked result lists.
@@ -46,6 +46,19 @@ pub fn rrf_merge(fts: &[(i64, f64)], vec: &[(i64, f32)], k: u32) -> Vec<(i64, f6
     merged
 }
 
+/// Each id's 1-based rank and raw score in one channel's own list, in list order. An id that
+/// repeats keeps its first, best position.
+fn channel_scores(list: &[(i64, f64)]) -> HashMap<i64, ChannelScore> {
+    let mut scores = HashMap::with_capacity(list.len());
+    for (position, &(id, score)) in list.iter().enumerate() {
+        scores.entry(id).or_insert(ChannelScore {
+            rank: position + 1,
+            score,
+        });
+    }
+    scores
+}
+
 /// Pure fusion stage of [`port_hybrid_search`]: re-order `ranked` to its rank order,
 /// apply the `valid_at`/`t_invalid` temporal post-filter, assign `match_type`,
 /// truncate to the effective limit, and build the diagnostics. The only inputs
@@ -54,8 +67,8 @@ pub fn rrf_merge(fts: &[(i64, f64)], vec: &[(i64, f32)], k: u32) -> Vec<(i64, f6
 fn assemble_results(
     query: &SearchQuery,
     ranked: Vec<(i64, f64)>,
-    fts_ids: &HashSet<i64>,
-    vec_ids: &HashSet<i64>,
+    fts: &HashMap<i64, ChannelScore>,
+    vector: &HashMap<i64, ChannelScore>,
     fts_candidate_count: usize,
     vec_candidate_count: usize,
     mut facts_by_id: HashMap<i64, Fact>,
@@ -89,18 +102,19 @@ fn assemble_results(
             continue;
         }
 
-        let match_type = if fts_ids.contains(&id) && vec_ids.contains(&id) {
-            MatchType::Both
-        } else if fts_ids.contains(&id) {
-            MatchType::Fts
-        } else {
-            MatchType::Vector
+        let (fts, vector) = (fts.get(&id).copied(), vector.get(&id).copied());
+        let match_type = match (fts.is_some(), vector.is_some()) {
+            (true, true) => MatchType::Both,
+            (true, false) => MatchType::Fts,
+            _ => MatchType::Vector,
         };
 
         results.push(SearchResult {
             fact,
             score,
             match_type,
+            fts,
+            vector,
         });
     }
 
@@ -164,8 +178,8 @@ pub async fn port_hybrid_search(
 
     let fts_candidate_count = fts_results.len();
     let vec_candidate_count = vec_results.len();
-    let fts_ids: HashSet<i64> = fts_results.iter().map(|&(id, _)| id).collect();
-    let vec_ids: HashSet<i64> = vec_results.iter().map(|&(id, _)| id).collect();
+    let fts_scores = channel_scores(&fts_results);
+    let vec_scores = channel_scores(&vec_results);
 
     let ranked: Vec<(i64, f64)> = match query.mode {
         SearchMode::Fts => fts_results,
@@ -184,8 +198,8 @@ pub async fn port_hybrid_search(
     Ok(assemble_results(
         query,
         ranked,
-        &fts_ids,
-        &vec_ids,
+        &fts_scores,
+        &vec_scores,
         fts_candidate_count,
         vec_candidate_count,
         facts_by_id,
@@ -414,6 +428,48 @@ mod tests {
         // Results matching both FTS and vector should have MatchType::Both
         let has_both = results.iter().any(|r| r.match_type == MatchType::Both);
         assert!(has_both);
+    }
+
+    #[tokio::test]
+    async fn a_result_carries_each_channels_rank_and_score() {
+        let storage = seeded_storage().await;
+        for (content, embedding) in [
+            ("Rust systems programming", vec![1.0, 0.0, 0.0, 0.0]),
+            ("Rust memory safety", vec![0.9, 0.1, 0.0, 0.0]),
+            ("Python machine learning", vec![0.0, 1.0, 0.0, 0.0]),
+            ("JavaScript web development", vec![0.0, 0.0, 1.0, 0.0]),
+        ] {
+            storage
+                .insert_fact(&new_fact(content, embedding))
+                .await
+                .unwrap();
+        }
+        let query = SearchQuery::new(SearchMode::Hybrid, 10)
+            .text("Rust")
+            .embedding(vec![1.0, 0.0, 0.0, 0.0]);
+
+        let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+
+        // A channel's score is present exactly when that channel found the fact, and its rank is
+        // the fact's 1-based position in that channel's own list.
+        let ranks = |pick: fn(&SearchResult) -> Option<ChannelScore>| {
+            let mut ranks: Vec<usize> = results.iter().filter_map(|r| pick(r).map(|c| c.rank)).collect();
+            ranks.sort_unstable();
+            ranks
+        };
+        for r in &results {
+            let in_fts = matches!(r.match_type, MatchType::Fts | MatchType::Both);
+            let in_vec = matches!(r.match_type, MatchType::Vector | MatchType::Both);
+            assert_eq!(r.fts.is_some(), in_fts, "{:?}", r.fact.content);
+            assert_eq!(r.vector.is_some(), in_vec, "{:?}", r.fact.content);
+        }
+        let fts_ranks = ranks(|r| r.fts);
+        let vec_ranks = ranks(|r| r.vector);
+        assert_eq!(fts_ranks, (1..=2).collect::<Vec<usize>>(), "two facts match the text");
+        assert_eq!(vec_ranks[0], 1);
+        // The best vector match is the fact whose vector equals the query's.
+        let best = results.iter().find(|r| r.vector.is_some_and(|c| c.rank == 1)).unwrap();
+        assert_eq!(best.fact.content, "Rust systems programming");
     }
 
     #[tokio::test]
