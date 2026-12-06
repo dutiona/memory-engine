@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use me_types::error::Result;
-use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Keyed};
+use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
 
 /// Idempotent delivery of harness events.
 ///
@@ -86,4 +86,13 @@ pub trait Lifecycle: Send + Sync {
         idle_before: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<usize>;
+
+    /// Record what a session-start read served (ADR-0020 section 9), once per
+    /// `(machine, event_id)`: `Ok(true)` when it is written, `Ok(false)` when the key is held and
+    /// nothing changed. The first read wins and its row is never replaced.
+    ///
+    /// # Contract
+    ///
+    /// `Ok ⟹ committed whole; Err ⟹ store unchanged`.
+    async fn record_injection(&self, injection: &Injection) -> Result<bool>;
 }

@@ -11,12 +11,13 @@ use std::path::Path;
 use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
 
-use crate::error::{MemoryError, Result, StorageError};
+use crate::error::{ConflictError, MemoryError, Result, StorageError};
 use crate::limits::{LIFECYCLE_BODY_BYTES, MAX_PAYLOAD_BYTES};
 use crate::redact;
 use crate::types::lifecycle::{
-    Actor, Applied, BodyFault, CaptureWrite, Content, Delivery, DeliveryWrite, IDLE, Kind,
-    NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
+    Actor, Applied, BodyFault, CaptureWrite, Content, Delivery, DeliveryWrite, IDLE, Injection,
+    Kind, NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome, TASK_NOTIFICATION,
+    ToolOutcome,
 };
 use crate::types::{EventType, FactType, NewActivity, NewEvent, NewFact, OutcomeClass};
 
@@ -232,6 +233,55 @@ impl MemoryEngine {
         self.ensure_open()?;
         self.ensure_writable()?;
         self.storage.end_idle_segments(now - IDLE, now).await
+    }
+
+    /// Record what a session-start read served (ADR-0020 section 9). The first read of
+    /// `(machine, event_id)` writes the row and a later one writes nothing: `Ok(true)` when it was
+    /// written, `Ok(false)` when the key was held.
+    ///
+    /// The row is redacted like every other write: the free texts take the signature rules and
+    /// the JSON members every leaf of theirs, and the found counts join the engine's totals.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Conflict` when the session ID
+    /// is not 1 to 256 bytes or an identifier holds a machine token, or redaction does not settle
+    /// (nothing is written); `MemoryError::Storage` on a write failure, `Unavailable` when the
+    /// same call can work later.
+    pub async fn record_injection(&self, injection: &Injection) -> Result<bool> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let refused = |what: &str| {
+            MemoryError::Conflict(ConflictError::PolicyParameter(format!(
+                "the injection is refused: {what}"
+            )))
+        };
+        if injection.session_id.is_empty() || injection.session_id.len() > MAX_SESSION_ID_BYTES {
+            return Err(refused("the session ID is not 1 to 256 bytes"));
+        }
+        if holds_a_token(&injection.event_id) || holds_a_token(&injection.session_id) {
+            return Err(refused("an identifier holds a machine token"));
+        }
+        let mut row = injection.clone();
+        let mut found = 0;
+        let mut text = |value: &mut String| -> Result<()> {
+            let (clean, n) = redact::scrub_with(value, &[])?;
+            *value = clean;
+            found += n;
+            Ok(())
+        };
+        text(&mut row.status)?;
+        for value in [&mut row.source, &mut row.project_key].into_iter().flatten() {
+            text(value)?;
+        }
+        for value in [&mut row.settings, &mut row.candidates, &mut row.items] {
+            found += redact::scrub_json(value, &[])?;
+        }
+        let written = self.storage.record_injection(&row).await?;
+        if written {
+            self.tally(found, 0).await;
+        }
+        Ok(written)
     }
 }
 
@@ -880,5 +930,70 @@ mod oversized_skip {
             Plan::Skip(reason) => assert_eq!(reason, TASK_NOTIFICATION),
             _ => panic!("an oversized notification is a skip"),
         }
+    }
+}
+
+#[cfg(test)]
+mod injections {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn injection(event_id: &str, session_id: &str) -> Injection {
+        let time = chrono::Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap();
+        Injection {
+            machine: "laptop".into(),
+            event_id: event_id.into(),
+            session_id: session_id.into(),
+            source: Some("startup".into()),
+            project_key: None,
+            start: OrderKey {
+                time,
+                seq: 1,
+                event_id: event_id.into(),
+            },
+            read_at: time,
+            duration_ms: 3,
+            settings: json!({}),
+            candidates: json!([]),
+            items: json!([]),
+            block_bytes: 0,
+            status: "memory: OK".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn record_injection_refuses_a_token_in_an_identifier() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        let token = format!("me_{}", "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay");
+        for (event_id, session_id) in [
+            (token.as_str(), "s"),
+            ("e", token.as_str()),
+            ("e", ""),
+            ("e", &"s".repeat(257)),
+        ] {
+            let refused = engine
+                .record_injection(&injection(event_id, session_id))
+                .await
+                .expect_err("an off-contract identifier is refused");
+            assert!(
+                matches!(refused, MemoryError::Conflict(_)),
+                "{event_id:?} {session_id:?}: {refused:?}"
+            );
+        }
+        assert!(
+            engine
+                .record_injection(&injection("e", "s"))
+                .await
+                .unwrap(),
+            "nothing was written by the refusals, so the key is still free"
+        );
+        assert!(
+            !engine
+                .record_injection(&injection("e", "s"))
+                .await
+                .unwrap(),
+            "the second read of one key writes nothing"
+        );
     }
 }

@@ -23,8 +23,8 @@ use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::EventType;
 use me_types::types::inspect::{LifecycleReceiptSnapshot, LifecycleSegmentSnapshot};
 use me_types::types::lifecycle::{
-    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Keyed, Kind, MemoryWrite,
-    OrderKey, SegmentState, Step, preview_digest, step,
+    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Injection, Keyed, Kind,
+    MemoryWrite, OrderKey, SegmentState, Step, preview_digest, step,
 };
 
 /// The idempotency key of one delivery, with the digest of its body and the time it arrived.
@@ -418,6 +418,41 @@ fn linked_call(tx: &Transaction<'_>, call: &str, machine: &str) -> Result<Option
         .optional()
         .map_err(classify)?;
     Ok(id)
+}
+
+/// Record `injection` unless its `(machine, event_id)` is held: `true` when it was written. The
+/// first read wins, so a held key changes nothing (ADR-0020 section 3).
+///
+/// # Errors
+///
+/// `Storage(Unavailable)` when the store is busy, `Storage(Backend)` for any other SQL failure.
+pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
+    let json = |value: &Value| value.to_string();
+    let changed = conn
+        .execute(
+            "INSERT INTO recall_injections
+                 (machine, event_id, session_id, source, project_key, start_key, read_at,
+                  duration_ms, settings, candidates, items, block_bytes, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(machine, event_id) DO NOTHING",
+            params![
+                injection.machine,
+                injection.event_id,
+                injection.session_id,
+                injection.source,
+                injection.project_key,
+                injection.start.to_text(),
+                text(injection.read_at),
+                i64::try_from(injection.duration_ms).map_err(StorageError::backend)?,
+                json(&injection.settings),
+                json(&injection.candidates),
+                json(&injection.items),
+                i64::try_from(injection.block_bytes).map_err(StorageError::backend)?,
+                injection.status,
+            ],
+        )
+        .map_err(classify)?;
+    Ok(changed == 1)
 }
 
 /// What the segment step needs of the delivered event.

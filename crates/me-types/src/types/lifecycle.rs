@@ -765,6 +765,40 @@ pub struct Imported {
     pub stubbed: u64,
 }
 
+/// What one session-start read served, for the recall log (ADR-0020 section 9): the first read of
+/// `(machine, event_id)` writes it, and it is never replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Injection {
+    /// The machine the read came from, from its token.
+    pub machine: String,
+    /// The session-start event's ID.
+    pub event_id: String,
+    /// The session's identifier.
+    pub session_id: String,
+    /// The harness's start source (`startup`, `resume`, ...), when it sent one.
+    pub source: Option<String>,
+    /// The project key the read resolved, when it had one.
+    pub project_key: Option<String>,
+    /// The session start's order key: uptake names the injection with the greatest key below a
+    /// stop's.
+    pub start: OrderKey,
+    /// When the server read the context.
+    pub read_at: DateTime<Utc>,
+    /// How long the build took, in milliseconds.
+    pub duration_ms: u64,
+    /// The retrieval settings as run: the mode, the degraded cause, the embedding space, the
+    /// caps and the fusion parameters.
+    pub settings: Value,
+    /// The candidates, each with its fact ID, rank and scores.
+    pub candidates: Value,
+    /// The injected items, each with its fact ID, position and size.
+    pub items: Value,
+    /// The block's size in bytes.
+    pub block_bytes: u64,
+    /// The status line the read answered.
+    pub status: String,
+}
+
 /// The state of a segment that [`step`] needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentState {

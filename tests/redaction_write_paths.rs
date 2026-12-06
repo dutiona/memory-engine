@@ -57,6 +57,7 @@ const GATED: &[(&str, &str)] = &[
         "record_lifecycle_event",
         "a_captured_event_redacts_its_texts",
     ),
+    ("record_injection", "an_injection_redacts_every_free_value"),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
         "preview_backfill_with_event_sample",
@@ -1661,6 +1662,70 @@ async fn a_captured_event_redacts_its_texts() {
     // Four secrets in each of five texts: the prompt, the input, the result, the message and
     // the summary.
     assert_eq!(read_redaction_counts(&db).unwrap().redacted, 20);
+    assert_store_files_clean(dir.path(), &c);
+}
+
+/// A session-start injection (#1029) is redacted in every free value it holds, in its status, its
+/// start source, its project key and every leaf of its settings, candidates and items, and the
+/// found counts join the totals. A token-shaped identifier is refused instead.
+#[tokio::test]
+async fn an_injection_redacts_every_free_value() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(c.text()),
+        project_key: Some(c.text()),
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "mode": c.text(), "caps": { "note": c.text() } }),
+        candidates: json!([{ "fact": 1, "note": c.text() }]),
+        items: json!([{ "fact": 1, "note": c.text() }]),
+        block_bytes: 0,
+        status: c.text(),
+    };
+    assert!(store.engine.record_injection(&injection).await.unwrap());
+    let (dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap();
+    for (field, value) in ["source", "project_key", "status", "settings", "candidates", "items"]
+        .into_iter()
+        .zip(&row)
+    {
+        for secret in c.secrets() {
+            assert!(!value.contains(secret), "{field} holds {secret}: {value}");
+        }
+        assert!(value.contains("[REDACTED:"), "{field} was not redacted: {value}");
+    }
+    drop(conn);
+    // Four secrets in each of the seven values: source, key, status, two settings leaves, one
+    // candidate leaf and one item leaf.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 28);
     assert_store_files_clean(dir.path(), &c);
 }
 

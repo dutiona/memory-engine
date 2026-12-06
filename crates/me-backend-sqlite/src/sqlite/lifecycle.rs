@@ -10,7 +10,7 @@ use super::SqliteBackend;
 use crate::store::lifecycle::{self, ReceiptKey};
 use me_storage::lifecycle::Lifecycle;
 use me_types::error::Result;
-use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Keyed};
+use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
 
 #[async_trait]
 impl Lifecycle for SqliteBackend {
@@ -74,6 +74,13 @@ impl Lifecycle for SqliteBackend {
         now: DateTime<Utc>,
     ) -> Result<usize> {
         self.block_write(move |c| lifecycle::end_idle_segments(c, idle_before, now))
+            .await
+    }
+
+    // WRITE
+    async fn record_injection(&self, injection: &Injection) -> Result<bool> {
+        let injection = injection.clone();
+        self.block_write(move |c| lifecycle::record_injection(c, &injection))
             .await
     }
 }

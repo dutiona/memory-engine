@@ -65,6 +65,15 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
         "Lifecycle::end_idle_segments"
     );
     assert_ro!(
+        be.record_injection(&super::lifecycle::injection(
+            "laptop",
+            "e1",
+            "s",
+            super::lifecycle::key(0, 1, "e1")
+        )),
+        "Lifecycle::record_injection"
+    );
+    assert_ro!(
         be.record_deliveries(
             "laptop",
             chrono::Utc::now(),
