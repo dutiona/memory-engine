@@ -149,6 +149,7 @@ macro_rules! all_behaviors_into {
             a_second_machine_erasure_deletes_nothing => retraction::a_second_machine_erasure_deletes_nothing,
             erase_of_a_missing_fact_deletes_nothing => retraction::erase_of_a_missing_fact_deletes_nothing,
             erase_machine_takes_its_lifecycle_rows => retraction::erase_machine_takes_its_lifecycle_rows,
+            erase_machine_takes_its_recall_log => retraction::erase_machine_takes_its_recall_log,
             a_key_is_held_once => lifecycle::a_key_is_held_once,
             a_skipped_delivery_holds_no_key => lifecycle::a_skipped_delivery_holds_no_key,
             a_delivery_commits_whole_or_not_at_all => lifecycle::a_delivery_commits_whole_or_not_at_all,
