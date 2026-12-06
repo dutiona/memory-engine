@@ -1,4 +1,4 @@
-//! The warmed connection (#1180): a recall's embed never pays for connection setup.
+//! The warmed connection (#1180): a recall's embed rarely pays for connection setup.
 //!
 //! A raw HTTP/1.1 server stands in for the embedder because wiremock cannot delay an accepted
 //! connection. Every new connection waits `SETUP` before its first request is read, as DNS, TCP and
@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use memory_engine::traits::EmbeddingProvider;
@@ -30,23 +30,47 @@ struct Embedder {
     accepted: Arc<AtomicUsize>,
     /// Every open connection closes when notified.
     close_all: Arc<Notify>,
+    /// The head of every request received, lowercased.
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Embedder {
+    fn count(&self, method: &str) -> usize {
+        let line = format!("{method} ");
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|r| r.starts_with(&line)).count()
+    }
 }
 
 /// A server that closes a connection idle for more than `idle`, when given.
 async fn embedder(idle: Option<Duration>) -> Embedder {
+    server(idle, false).await
+}
+
+/// A server that reads every `HEAD` and never answers it.
+async fn silent_on_head() -> Embedder {
+    server(None, true).await
+}
+
+async fn server(idle: Option<Duration>, hang_head: bool) -> Embedder {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let close_all = Arc::new(Notify::new());
-    let (count, closing) = (Arc::clone(&accepted), Arc::clone(&close_all));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (count, closing, log) = (
+        Arc::clone(&accepted),
+        Arc::clone(&close_all),
+        Arc::clone(&requests),
+    );
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             count.fetch_add(1, Ordering::SeqCst);
-            let closing = Arc::clone(&closing);
+            let (closing, log) = (Arc::clone(&closing), Arc::clone(&log));
             tokio::spawn(async move {
                 tokio::select! {
-                    () = serve(stream, idle) => {}
+                    () = serve(stream, idle, hang_head, log) => {}
                     () = closing.notified() => {}
                 }
             });
@@ -56,10 +80,16 @@ async fn embedder(idle: Option<Duration>) -> Embedder {
         addr,
         accepted,
         close_all,
+        requests,
     }
 }
 
-async fn serve(mut stream: TcpStream, idle: Option<Duration>) {
+async fn serve(
+    mut stream: TcpStream,
+    idle: Option<Duration>,
+    hang_head: bool,
+    log: Arc<Mutex<Vec<String>>>,
+) {
     tokio::time::sleep(SETUP).await;
     let mut buf = Vec::new();
     loop {
@@ -96,6 +126,10 @@ async fn serve(mut stream: TcpStream, idle: Option<Duration>) {
             buf.extend_from_slice(&chunk[..n]);
         }
         buf.drain(..head_end + length);
+        log.lock().unwrap().push(head.clone());
+        if hang_head && head.starts_with("head ") {
+            std::future::pending::<()>().await;
+        }
         let reply = if head.starts_with("head ") {
             "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_owned()
         } else {
@@ -118,6 +152,26 @@ async fn provider(server: &Embedder, warm: bool) -> Arc<HttpEmbeddingProvider> {
         } else {
             p
         })
+    })
+    .await
+    .unwrap()
+}
+
+/// A provider over `servers` (the first is the primary), warmed every `TICK`, holding `api_key`; each
+/// URL carries a query credential.
+async fn warmed_list(servers: &[&Embedder], api_key: Option<&str>) -> Arc<HttpEmbeddingProvider> {
+    let mut urls = servers
+        .iter()
+        .map(|s| format!("http://{}/v1/embeddings?token=hunter2", s.addr));
+    let first = urls.next().unwrap();
+    let rest: Vec<String> = urls.collect();
+    let api_key = api_key.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let p = HttpEmbeddingProvider::new(first, "m".into(), "tei".into(), api_key, 4, 30)
+            .unwrap()
+            .with_fallbacks(rest)
+            .unwrap();
+        Arc::new(p.with_warm_connections(TICK).unwrap())
     })
     .await
     .unwrap()
@@ -181,4 +235,46 @@ async fn a_connection_the_server_closes_is_reopened_before_the_next_recall() {
     assert!(recall(&provider).await < SETUP);
     assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
     finish(provider).await;
+}
+
+#[tokio::test]
+async fn every_url_is_warmed_by_a_head_that_carries_no_credential_and_touches_no_health() {
+    let (a, b) = (embedder(None).await, embedder(None).await);
+    let provider = warmed_list(&[&a, &b], Some("secret")).await;
+    tokio::time::sleep(SETUP + TICK * 2).await;
+    for server in [&a, &b] {
+        assert!(server.count("head") >= 2);
+        for request in server.requests.lock().unwrap().iter() {
+            assert!(!request.contains("authorization"), "{request}");
+            assert!(!request.contains("hunter2"), "{request}");
+        }
+    }
+    // A HEAD answered 404 would take the primary out of the lead if it counted as a failure.
+    assert!(recall(&provider).await < SETUP);
+    assert_eq!((a.count("post"), b.count("post")), (1, 0));
+    finish(provider).await;
+}
+
+#[tokio::test]
+async fn a_url_that_never_answers_does_not_hold_up_the_others() {
+    let (silent, answering) = (silent_on_head().await, embedder(None).await);
+    let provider = warmed_list(&[&silent, &answering], None).await;
+    tokio::time::sleep(TICK * 6).await;
+    // Warmed in turn, the second URL would see a HEAD per three ticks, not one per tick.
+    assert!(answering.count("head") >= 4, "{}", answering.count("head"));
+    finish(provider).await;
+}
+
+#[test]
+fn a_zero_interval_is_refused() {
+    let provider = HttpEmbeddingProvider::new(
+        "http://127.0.0.1:9/v1/embeddings".into(),
+        "m".into(),
+        "tei".into(),
+        None,
+        4,
+        30,
+    )
+    .unwrap();
+    assert!(provider.with_warm_connections(Duration::ZERO).is_err());
 }

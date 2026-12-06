@@ -12,7 +12,7 @@ pub use memory_engine_embed::HttpEmbeddingProvider;
 /// search, flagged.
 pub const RECALL_EMBED_LIMIT: Duration = Duration::from_millis(500);
 
-/// How often the server's embedder connections are warmed (#1180), so a recall never pays for
+/// How often the server's embedder connections are warmed (#1180), so a recall rarely pays for
 /// DNS, TCP and TLS: inside a proxy's idle limit (nginx's default is 75 s) for one `HEAD` per URL.
 pub const WARM_INTERVAL: Duration = Duration::from_secs(5);
 
