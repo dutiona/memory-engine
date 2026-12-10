@@ -34,6 +34,27 @@ line feed. It is written once, when the machine is set up, and is never part of 
 helper reads it at send time and hands it to `curl` on standard input, so it reaches no command line and no queued
 file. Until the file exists, events queue and every session start shows `memory: no token file`.
 
+## The session start
+
+The `SessionStart` hook queues its event like every other hook, starts the flush, then makes one read of the server's
+`POST <me_url>/lifecycle/context` with the queued event's headers, the machine's queued and parked counts and the hook
+input as its body. What the hook prints is the status line the interface shows, and, when the server answers, the block of
+recalled memories that goes into the model's context (the block is the server's: see Session-start context in
+[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 2.5 s in
+all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes out:
+
+| Output | When |
+|---|---|
+| The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. |
+| `memory: unreachable` | No answer in time, a refused connection, or `me_url` unset or not an `http://` or `https://` URL. |
+| `memory: token rejected` | A 401 or 403. |
+| `memory: error N` | Any other status N, and a 200 of another media type (`N` is 200 then). |
+| `memory: no token file` | The token file is missing, empty or unreadable. No read is made. |
+
+The last four are fixed lines, made by the hook, with `; outbox Q queued, P parked` appended when either count is not zero.
+The status line is the only text the user sees; a failed read adds nothing to the model's context. The read cannot
+lose the event: it is queued before the read and leaves the outbox only on the server's acknowledgement.
+
 ## MCP servers
 
 The plugin declares two HTTP MCP servers: `me` (memory-engine, at `<me_url>/mcp`) and `kb` (knowledge-base, at

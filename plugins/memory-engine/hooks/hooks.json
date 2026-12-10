@@ -1,5 +1,5 @@
 {
-  "description": "Capture every ADR-0020 lifecycle event into the local memory-engine outbox",
+  "description": "Capture every ADR-0020 lifecycle event into the local memory-engine outbox; the SessionStart hook also reads the session context",
   "hooks": {
     "SessionStart": [
       {
