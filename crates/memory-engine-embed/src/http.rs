@@ -185,6 +185,8 @@ pub struct HttpEmbeddingProvider {
     mrl_dim: Option<usize>,
     /// The declared served artifact (ADR 0015 §1), reported in the fingerprint.
     served: Option<ServedArtifact>,
+    /// Dropping these stops the warm-up threads ([`with_warm_connections`](Self::with_warm_connections)).
+    warm_stop: Vec<std::sync::mpsc::Sender<()>>,
 }
 
 impl HttpEmbeddingProvider {
@@ -240,6 +242,7 @@ impl HttpEmbeddingProvider {
             query_instruction: Self::DEFAULT_QUERY_INSTRUCTION.to_owned(),
             mrl_dim: None,
             served: None,
+            warm_stop: Vec::new(),
         })
     }
 
@@ -385,6 +388,73 @@ impl HttpEmbeddingProvider {
         self.client = builder
             .build()
             .map_err(|e| MemoryError::Internal(format!("failed to build HTTP client: {e}")))?;
+        Ok(self)
+    }
+
+    /// Keep a connection to every URL open, so a call rarely pays for DNS, TCP and TLS (#1180).
+    ///
+    /// One thread per URL sends it a `HEAD` when this is called and then every `interval`, through
+    /// the client the calls use, so the pool holds a live connection: the first one opens off the
+    /// call path, it stays open under any server idle limit longer than `interval`, and one the
+    /// server closed is reopened at the next tick. A silent URL holds up its own thread only.
+    /// Any answer proves the connection, whatever its status. The request carries neither the
+    /// key nor the URL's query, fragment and credentials, and embeds nothing, so ADR-0020 §6's one
+    /// embed in flight holds. A failed request is retried at the next tick and changes no URL's
+    /// health. A request gets `interval` to answer, so a connection that went silent is dropped
+    /// within a tick. Each thread stops when the provider is dropped, after the request it is
+    /// waiting on.
+    ///
+    /// This is not a guarantee: a call that finds the connection busy with a tick opens one of its
+    /// own, and one that reuses a socket that died silently since the last tick waits for it.
+    ///
+    /// Call this last: it warms the client and the URLs the provider has now, and
+    /// [`with_fallbacks`](Self::with_fallbacks) replaces both. A second call stops the warm-up the
+    /// first started and starts its own.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Internal`] if `interval` is zero or a thread cannot be started.
+    pub fn with_warm_connections(
+        mut self,
+        interval: std::time::Duration,
+    ) -> Result<Self, MemoryError> {
+        if interval.is_zero() {
+            return Err(MemoryError::Internal(
+                "the connection warm-up interval must not be zero".to_owned(),
+            ));
+        }
+        // A second call replaces the first: its threads hold the client and URLs it replaced.
+        self.warm_stop.clear();
+        for url in self.failover.urls() {
+            // The connection pool is keyed by scheme, host and port: the path is free, the query
+            // and credentials may hold a secret, and none of them is the warm-up's to send.
+            let Ok(mut url) = reqwest::Url::parse(url) else {
+                continue;
+            };
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            let client = self.client.clone();
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .name("embedder-warm".into())
+                .spawn(move || {
+                    loop {
+                        let _ = client.head(url.clone()).timeout(interval).send();
+                        // A tick of silence is the schedule; a closed channel is the provider's drop.
+                        if stopped.recv_timeout(interval)
+                            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| {
+                    MemoryError::Internal(format!("failed to start the connection warm-up: {e}"))
+                })?;
+            self.warm_stop.push(stop);
+        }
         Ok(self)
     }
 
