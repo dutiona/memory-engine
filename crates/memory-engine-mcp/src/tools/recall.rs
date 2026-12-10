@@ -223,25 +223,49 @@ async fn search(
     Ok((answer.to_string(), detail))
 }
 
-/// The query's words for FTS5: each maximal run of alphanumerics, quoted and OR-ed (bm25
-/// ranks them), repeats dropped. A raw question is FTS5 syntax, and a syntax error reads as no
-/// result. This puts FTS5's phrase syntax above the storage port; the server is SQLite-only.
-pub fn fts_terms(query: &str) -> Option<String> {
+/// The distinct words of a text, lowercased: each maximal run of alphanumerics, repeats dropped.
+/// Full-text search splits on the same unit, so a memory's word count is the number of terms it adds
+/// to a query.
+pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     let mut seen = std::collections::HashSet::new();
-    let terms: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && seen.insert(w.to_lowercase()))
-        .map(|w| format!("\"{}\"", w.to_lowercase()))
-        .collect();
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .filter(move |w| seen.insert(w.clone()))
+}
+
+/// The query's words for FTS5: each word quoted and OR-ed (bm25 ranks them). A raw question is
+/// FTS5 syntax, and a syntax error reads as no result. This puts FTS5's phrase syntax above the
+/// storage port; the server is SQLite-only.
+pub fn fts_terms(query: &str) -> Option<String> {
+    let terms: Vec<String> = words(query).map(|w| format!("\"{w}\"")).collect();
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
-pub fn kind(fact: &Fact) -> &'static str {
-    match fact.metadata.get("capture").and_then(Value::as_str) {
-        Some("final_message") => "final message",
-        Some("compaction_summary") => "compaction summary",
-        _ => "remembered",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    Remembered,
+    FinalMessage,
+    CompactionSummary,
+}
+
+impl MemoryKind {
+    pub fn of(fact: &Fact) -> Self {
+        match fact.metadata.get("capture").and_then(Value::as_str) {
+            Some("final_message") => Self::FinalMessage,
+            Some("compaction_summary") => Self::CompactionSummary,
+            _ => Self::Remembered,
+        }
+    }
+
+    /// The name the model and the recall log read.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Remembered => "remembered",
+            Self::FinalMessage => "final message",
+            Self::CompactionSummary => "compaction summary",
+        }
     }
 }
 
@@ -256,7 +280,7 @@ fn shape(fact: &Fact, homes: &Homes) -> Result<Value, String> {
     let date = fact.t_valid.unwrap_or(fact.t_created);
     Ok(json!({
         "id": fact.id,
-        "kind": kind(fact),
+        "kind": MemoryKind::of(fact).label(),
         "scope": scope,
         "date": date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "machine": fact.metadata.get("machine").and_then(Value::as_str),
@@ -267,6 +291,15 @@ fn shape(fact: &Fact, homes: &Homes) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_are_distinct_case_folded_alphanumeric_runs() {
+        assert_eq!(
+            words("Ok, OK ok! store_lock").collect::<Vec<_>>(),
+            ["ok", "store", "lock"]
+        );
+        assert_eq!(words("  ,;. ").count(), 0);
+    }
 
     #[test]
     fn two_fingerprints_that_differ_in_one_field_log_differently() {

@@ -35,7 +35,7 @@ use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
 use crate::server::MemoryMcpServer;
-use crate::tools::recall::{fts_terms, kind, results_log, settings_log};
+use crate::tools::recall::{MemoryKind, fts_terms, results_log, settings_log};
 
 /// Candidates one read retrieves.
 const CANDIDATES: usize = 20;
@@ -202,7 +202,7 @@ fn item(fact: &Fact, scope: &str, denylist: &[String]) -> Result<String, MemoryE
     let header = format!(
         "- memory {} | {} | {scope} | {machine} | {date}\n",
         fact.id,
-        kind(fact)
+        MemoryKind::of(fact).label()
     );
     let (mut out, _) = redact::scrub_with(&header, denylist)?;
     let (content, _) = redact::scrub_with(&fact.content, denylist)?;
