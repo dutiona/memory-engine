@@ -397,7 +397,7 @@ Per-prompt recall stays off. Whether to switch it on is decided later, on data t
 
 An uptake row is a link, with no score. Final messages and injected items are kept in full, so the follow-up can score uptake with the method it validates.
 
-An injection records what the server served, not what the session saw. Normally the injection exists before any later event of its session, because the context read writes it inside the session-start hook. The exception is a read the client gave up on: the session never received that block, a row may still name it, and the server's records cannot always tell, since a slow link looks like a normal read.
+An injection records what the server served, not what the session saw. Normally the injection exists before any later event of its session, because the context read writes it inside the session-start hook. The exception is a read that was given up on: the session never received that block, a row may still name it, and the server's records cannot always tell, since a slow link looks like a normal read. The exception covers the server declining to wait past its own deadline as well as a client that gave up: a read that claimed its row just before the deadline but had not committed it answers the status line alone, and the block it logs is one the session never saw.
 
 ### 10. SessionStart context and budgets
 
