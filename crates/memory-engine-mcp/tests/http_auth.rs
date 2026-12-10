@@ -298,3 +298,17 @@ async fn a_large_tool_call_body_is_not_refused() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["result"]["isError"], true, "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_body_is_a_client_error() {
+    let server = TestServer::start().await;
+    let response = server
+        .request(Method::POST, "/mcp")
+        .bearer_auth(token("laptop"))
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error(), "{}", response.status());
+    assert_eq!(server.fact_count().await, 0);
+}
