@@ -45,6 +45,19 @@ The embedder may be an ordered list of URLs for one identity (dutiona/infra#219:
 
 The server keeps each URL's connection open with a `HEAD` every 5 s from a thread per URL (dutiona/memory-engine#1180), so that a recall's 500 ms rarely holds the connection's DNS, TCP and TLS as well as the embed: measured from the server, a new connection to the embedder costs about 450 ms and an embed on an open one about 170 ms. §6 holds: a `HEAD` is not an embed, it carries neither the key nor the URL's query, and it changes no URL's health. It is not a guarantee: a recall that meets a tick on the only connection, or a connection that died silently since the last tick, can still pay for one connection and answer `embedder slow` once. The reference's [embedder list](../../reference/mcp-server.md#configuration) section, under Warm connections, has the rest.
 
+### The #1209 amendment
+
+ADR-0021 makes the lane the agent's identity, "one logical agent across harnesses and models", and promised the lane as a
+wire fact (its §9). The lane is not known when a session starts: it emerges once the work is in shape, and before that
+the agent carries a provisional label. So it is declared at runtime and amended at will, never fixed by an environment
+variable at launch. The owner decided (2026-12-10) that the declaration is a **local per-session file** that the
+owner's own tooling writes (dutiona/my-dotfiles#2840), that the client reads it, and that there is **no model tool**.
+
+The lane joins the envelope as one optional header, `ME-Lane` (§3). The client reads the file whenever a hook queues an
+event and stamps the event with what it read; the server records it as provenance and nothing else: it never enters the
+project key, the Home or an Audience. The file's contract, the session ID it is keyed by and what was observed of
+Claude Code are in §12. What a lane means for an Audience, and which values are no lane at all, is ADR-0021 §4.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -75,7 +88,7 @@ A neutral record has:
 - **An actor**: `main`, or `subagent` with its ID and type. Segment boundaries and recallable memories belong to the main agent.
 - **An outcome**, where the kind has one: `success`, `failure` or `interrupted` for a `tool_use`; `completed` or `api_error` for a `stop`.
 - **The kind's own content**: the session's start source; the prompt; the tool name with excerpts of its input and result; the final message; the compaction summary; the reason a session ended.
-- **Provenance**: the machine (from the token), the harness, the client version, the session ID, the agent, the branch, the working directory the harness reported, the project facts as decoded, userinfo removed (§3), the project key resolved from them and the version of the rules that resolved it. Provenance is what lets ADR-0021 re-file history later without capturing it again.
+- **Provenance**: the machine (from the token), the harness, the client version, the session ID, the agent, the branch, the working directory the harness reported, the lane the client declared (§3), the project facts as decoded, userinfo removed (§3), the project key resolved from them and the version of the rules that resolved it. Provenance is what lets ADR-0021 re-file history later without capturing it again.
 
 ### 3. Wire contract
 
@@ -106,6 +119,7 @@ A neutral record has:
 | `ME-Project-Upstream-Url` | no | The `upstream` remote's URL as `git remote get-url` prints it, with the user part removed |
 | `ME-Project-Origin-Url` | no | The `origin` remote's URL, read the same way |
 | `ME-Project-Branch` | no | The checked-out branch of the project directory; absent when detached. Provenance only |
+| `ME-Lane` | no | The session's lane as the client read it when it queued the event (ADR-0021 §4): a slug or a provisional label, percent-encoded as the project facts are, at most 256 bytes once decoded. Provenance only: never part of the key |
 | `ME-Outbox-Queued` | no, context read only | 1 to 6 decimal digits: the events waiting in the client's queue, the read's own event excluded |
 | `ME-Outbox-Parked` | no, context read only | 1 to 6 decimal digits: the events in the client's `outbox/rejected/` |
 | `ME-Event-Outcome` | response, on every 204 | `stored`, `duplicate`, `quarantined` or `skipped` |
@@ -113,7 +127,8 @@ A neutral record has:
 - **The time format** is what `date -u +%Y-%m-%dT%H:%M:%SZ` prints on both GNU and BSD. BSD `date` has no `%N`, so a client timestamp has second resolution and `ME-Event-Seq` breaks ties.
 - **The version is recorded as what it is.** No hook input field and no documented environment variable carries Claude Code's own version, and the client never parses JSON. The client therefore sends its own version, under a header named for it. The server stores `client_version` as sent, and leaves `harness_version` empty until an adapter can read one from a body.
 - **No header names the machine.** Identity comes from the token (§4).
-- **A fact that does not exist has no header**: no such remote, not a git tree, a detached head.
+- **A fact that does not exist has no header**: no such remote, not a git tree, a detached head, no lane declared.
+- **A header the server does not know is ignored, on every route.** A client that adds an optional header therefore ships after the server that stores it: a server that ignores it still answers 204, and the client then deletes its only copy of the event.
 - **`ME-Event-Outcome`** makes "stored once", "quarantined" and "skipped" observable at the HTTP seam the tests drive. A client ignores it.
 - **The two outbox counts are optional.** An absent or malformed count is read as zero; it never fails the read.
 - **`git remote get-url`** is the one way to read a remote: it applies the user's URL rewrites, so every channel sends the same URL for one checkout.
@@ -121,7 +136,7 @@ A neutral record has:
 
 #### Encoding of the project facts
 
-The five `ME-Project-*` values are percent-encoded on both channels, the hooks (through `curl`) and MCP (through Claude Code's `fetch`), so a non-ASCII path gives one key on both.
+The five `ME-Project-*` values are percent-encoded on both channels, the hooks (through `curl`) and MCP (through Claude Code's `fetch`), so a non-ASCII path gives one key on both. `ME-Lane` is encoded, decoded and judged by the same steps, with one more bound: over 256 bytes once decoded, it is dropped as `too_long`. A bad lane is dropped and flagged under `dropped.lane`, never the event, and a lane that holds a machine token is dropped as `machine_token`.
 
 - A client must encode every byte outside printable ASCII (0x21 to 0x7E), and each of `%`, `"` and `\`, as `%HH`. It may encode any other byte.
 - The server decodes every `%HH`, in either hex case. Decoding is canonical, so two clients that encode differently still give one key. Encoded values need no JSON escaping, and a line break cannot inject a header.
@@ -133,7 +148,7 @@ The five `ME-Project-*` values are percent-encoded on both channels, the hooks (
 
 #### The MCP channel
 
-A harness can also give the model its tools over MCP. Requests to memory-engine carry the same project facts, under the same header names and with the same encoding, so that one project has one key on both channels. Requests to knowledge-base carry only the token, until knowledge-base adopts ADR-0021 §13. How the Claude Code plugin does it is in §12.
+A harness can also give the model its tools over MCP. Requests to memory-engine carry the same project facts, under the same header names and with the same encoding, so that one project has one key on both channels. Requests to knowledge-base carry only the token, until knowledge-base adopts ADR-0021 §13. How the Claude Code plugin does it is in §12. The plugin sends no lane there; the server would still record one a client sent, on every route alike.
 
 #### Statuses
 
@@ -371,7 +386,7 @@ Every model-tool response starts with a call ID, so that the link to its session
 
 - A response is a tool result whose first text content starts with the line `call ` followed by 16 lowercase hex digits.
 - That includes failures. The four tools return a failure as a tool result, never as a JSON-RPC error, which has no first line.
-- The server records each call: its ID, the machine, the tool, the time, and the IDs of the facts returned or changed. The record also keeps the five project facts the request carried (the root, the dev root, the two remote URLs with userinfo removed, the branch), the key resolved from them and the version of the rules that resolved it, exactly as an event does. Without them a remembered fact could not be re-filed later from the log.
+- The server records each call: its ID, the machine, the tool, the time, and the IDs of the facts returned or changed. The record also keeps the five project facts the request carried (the root, the dev root, the two remote URLs with userinfo removed, the branch), the key resolved from them and the version of the rules that resolved it, exactly as an event does. Without them a remembered fact could not be re-filed later from the log. The record's lane is the request's own `ME-Lane` when it carried one; otherwise it is the lane observed on the captured tool event linked to the call (the first by order key), and a call no event links has none. That lane is a post-call observation, not a call-time fact: a lane amended while the call ran shows its new value. It is provenance, never an authority for narrowing.
 - The adapter links a captured tool event to a call when the first line of its result or error text is a call line, and the server holds that call for the same machine. A forged line matches nothing.
 - 16 hex digits stay under every redaction rule (the hex rule needs 32, the entropy rule needs 20 characters), and a random ID cannot repeat after a restore.
 
@@ -505,10 +520,13 @@ Only what both sides rely on. The rest belongs to #1019.
 - **Transfer limits.** A flush bounds stalls, not total time (`--connect-timeout`, `--speed-limit`, `--speed-time`), so a 16 MiB event on a slow link still gets through; the speed limit is set so that it does within the lock's hour. The detached flush redirects its input and output; otherwise Claude Code waits up to 10 s for the hook.
 - **The watcher** is a per-machine timer that runs the flush with no session open (dutiona/my-dotfiles#1911), so an offline machine's events arrive later without another session.
 - **The context read.** The session-start hook counts the queue, enqueues its own event, starts the flush, then posts the same body and header file plus the counts, once and with no retry, and prints as §3 and §10 say.
+- **The lane** (plugin 0.4.0). Each hook that queues an event reads the first line of `~/.local/state/agent-lane/claude-code/<session ID>` and stamps it as `ME-Lane`, percent-encoded as the project facts are, with the value it read at that moment: an event delivered later keeps the lane it was captured with, and an amendment applies from the next event. The session ID is the `CLAUDE_CODE_SESSION_ID` environment variable, which the client uses because it never parses the hook input. It must match `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`, or no file is read: the grammar keeps the path inside the directory. No file, an empty first line, a line over 256 bytes or an unreadable file sends no header, and none of these fails the hook. The file belongs to dutiona/my-dotfiles#2840: the client never writes it and reads nothing else. The file's value is a slug (`[A-Za-z0-9_%][A-Za-z0-9_.%-]*`) or a provisional label that starts with `~`; the server alone judges which (ADR-0021 §4). Observed on Claude Code 2.1.337, in a headless session with logging hooks: the variable equals the hook input's `session_id` in every captured hook; `--resume`, `--continue` and `/compact` keep the session ID, and `--fork-session` mints a new one; a subagent's hooks and shell carry the parent's session ID, so a subagent is in its parent's lane (ADR-0021 §2); a fresh conversation or `/clear` has a new ID and so no lane until its tooling declares one.
 
 #### The MCP channel
 
 The plugin's `headersHelper` prints `Authorization`, `ME-Harness`, `ME-Client-Version` and the four encoded facts it derives from the project directory (the root, the two remotes, the branch), under the same names as on the event route. The dev root is the fifth fact and travels in a static header (§3). Both channels derive the project facts from `CLAUDE_PROJECT_DIR`, never from the helper's working directory. The hook input's `cwd` is kept only as provenance. `CLAUDE_PROJECT_DIR` does not move when the model runs `cd` or enters a worktree, so both channels keep one project for the whole session.
+
+The helper sends no lane. On 2.1.337 it gets no session ID: `CLAUDE_CODE_SESSION_ID` is not in its environment, `${CLAUDE_SESSION_ID}` is not substituted into its command, and Claude Code runs it when a connection opens or reconnects, not for each request. A lane it read would be stale after an amendment, or another session's: the project directory is shared by concurrent sessions. A wrong lane narrows the wrong agent, which is worse than none.
 
 The project directory reaches the helper as data, on its standard input. The helper command has the form `exec <helper> <<'DELIMITER'`, and the body of that here-document is the `${CLAUDE_PROJECT_DIR}` substitution. Observed on Claude Code 2.1.325:
 
@@ -547,7 +565,8 @@ The helper accepts exactly one line holding an absolute path that names an exist
 
 - a second harness joins;
 - Claude Code's hook input starts to carry its version, or its helper starts to receive the project directory in its environment;
-- ADR-0021 merges and replaces §7.
+- ADR-0021 merges and replaces §7;
+- a plugin's `headersHelper` receives its session's ID, or Claude Code runs it for each request (the lane could then travel on the MCP channel).
 
 ## Alternatives considered
 
@@ -563,7 +582,9 @@ The helper accepts exactly one line holding an absolute path that names an exist
 - **The dev root read from a file the hooks write.** It would lift the ASCII restriction, but it races the first connection after an install, and, after `dev_root` changes, a file written before the change would override the static header for a whole session.
 - **The dev root resolved with `pwd -P` by the client** (#1028): the static header cannot run it, and resolving it on one channel alone splits a symlinked dev root's projects between two keys.
 - **The project directory as a quoted argument of the helper.** It breaks on a path that holds a quote.
-- **A session-ID header on the MCP channel**, with a server check of each call's project against its session. It would close the residual of §12 on today's Claude Code, provided the server also refuses a call for which it holds no session-start root. The session ID was observed in a plugin helper's environment on 2.1.325; that it equals the hook input's session ID was not checked. It rests on a variable that is not documented for a helper, and it costs a header and a server check.
+- **A session-ID header on the MCP channel**, with a server check of each call's project against its session. It would close the residual of §12 on today's Claude Code, provided the server also refuses a call for which it holds no session-start root. The session ID was observed in a plugin helper's environment on 2.1.325; that it equals the hook input's session ID was not checked. It rests on a variable that is not documented for a helper, and it costs a header and a server check. On 2.1.337 the variable is not in a helper's environment (#1209), which confirms this rejection.
+- **The lane on the MCP channel from a connection-time lookup**, keyed by the project directory or by a process ID the hooks recorded. The helper runs once per connection, so the lane would be stale after any amendment, and concurrent sessions of one project cannot be told apart; a process-ID index rests on Claude Code's undocumented process layout.
+- **A lane field on `Delivery` and the upload**, or a member of its own in the event payload. It would break every construction site and still miss call records; the lane is a member of the provenance block's `facts`, where the other capture facts are.
 
 ## References
 
