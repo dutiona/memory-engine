@@ -586,9 +586,11 @@ fn lock_the_store(server: &TestServer) -> rusqlite::Connection {
     conn
 }
 
-/// Wait for read 1's task to write its row once the lock is gone, and return it.
+/// Wait for read 1's task to write its row once the lock is gone, and return it. The budget is
+/// well past the slow-commit trigger's measured burn, so a runner that sized that burn near its
+/// floor still has room to finish the insert.
 async fn row_after_release(server: &TestServer) -> Row {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while injections(server).is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -631,18 +633,52 @@ async fn a_blocked_store_answers_within_the_budget() {
     assert_eq!(row.block_bytes, expected.len());
 }
 
-/// Make the next `recall_injections` insert burn a few seconds after the read task has claimed
-/// its block, as a slow WAL checkpoint or fsync would. A trigger runs after the `serve` decision
-/// and before the commit, so it lands exactly in the window the deadline must not wait for.
-const SLOW_COMMIT: &str = "CREATE TRIGGER slow_injection AFTER INSERT ON recall_injections BEGIN \
-     SELECT count(*) FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c \
-     WHERE x < 10000000) SELECT x FROM c); END";
+/// A recursive CTE of `rows` iterations: the CPU a slow WAL checkpoint or fsync would spend.
+fn burn(rows: u64) -> String {
+    format!(
+        "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 \
+         FROM c WHERE x < {rows}) SELECT x FROM c)"
+    )
+}
+
+/// The rows whose burn lasts at least `floor` on this machine, measured rather than fixed: one
+/// row count is a fraction of the budget on a fast runner and minutes on a slow one, which fails
+/// this test as a flake instead of a defect.
+fn rows_over(server: &TestServer, floor: Duration) -> u64 {
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let mut rows = 1_000_000;
+    loop {
+        let began = Instant::now();
+        let counted: i64 = conn.query_row(&burn(rows), [], |r| r.get(0)).unwrap();
+        assert_eq!(counted, i64::try_from(rows).unwrap());
+        if began.elapsed() >= floor {
+            return rows;
+        }
+        rows *= 2;
+    }
+}
+
+/// Make the next `recall_injections` insert burn `rows` iterations after the read task has
+/// claimed its block, as a slow WAL checkpoint or fsync would. A trigger runs after the `serve`
+/// decision and before the commit, so it lands exactly in the window the deadline must not wait
+/// for.
+fn slow_commit(rows: u64) -> String {
+    format!(
+        "CREATE TRIGGER slow_injection AFTER INSERT ON recall_injections BEGIN {}; END",
+        burn(rows)
+    )
+}
 
 #[tokio::test]
 async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() {
     let server = TestServer::start().await;
     server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
-    server.sql(SLOW_COMMIT);
+    // The trigger must outlast the 900 ms budget on any runner; three budgets of measured CPU
+    // leave the deadline no chance to see the commit, whatever the machine.
+    server.sql(&slow_commit(rows_over(
+        &server,
+        Duration::from_millis(2_700),
+    )));
 
     let began = Instant::now();
     let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
