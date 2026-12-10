@@ -130,7 +130,7 @@ This section amends ADR-0007 for the memory service.
   **slug**, the same string as `~/.local/state/agent-work/<lane>/`. Anything else is a **provisional label**: kept as
   provenance, and no lane for an Audience (C10, C14). A lane is an identifier, never a place for a secret: like a
   branch name it takes the machine-token redaction rule alone (#1024). A worker that claims a lane it does not own is
-  handled by the owner, not enforced.
+  handled by the owner, not enforced. A subagent acts in its parent's lane where the harness gives it its parent's session ID, which Claude Code does and, as measured, agy does not.
 - **Session and role** *(defaulted, for review)*: both are defined and matchable. No default write sets them and no
   model tool offers them until usage shows a need. Re-filing uses the session dimension to keep legacy `session:` rows
   as narrow as they were (§12).
