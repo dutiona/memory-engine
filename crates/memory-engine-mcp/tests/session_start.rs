@@ -595,6 +595,30 @@ async fn a_cut_inside_a_placeholder_drops_the_partial_marker() {
     }
 }
 
+/// Content shorter than the item cap is shown untouched: nothing was cut, so a trailing `[` (or a
+/// prefix of `[REDACTED:`) is not a partial placeholder to drop, and the item takes no `[cut]`.
+#[tokio::test]
+async fn a_short_fact_ending_in_a_bracket_is_shown_untouched() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "the list to check is [", json!({}))
+        .await;
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert_eq!(answer.status, 200);
+    let block = answer.block().unwrap();
+    assert_eq!(
+        injections(&server)[0].items.as_array().unwrap().len(),
+        1,
+        "the item did not render: {block}"
+    );
+    assert!(
+        block.contains("  > the list to check is [\n"),
+        "the bracket was trimmed from a fact shorter than the cap: {block}"
+    );
+    assert!(!block.contains("[cut]"), "nothing was cut: {block}");
+}
+
 #[tokio::test]
 async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
     let server = TestServer::start().await;

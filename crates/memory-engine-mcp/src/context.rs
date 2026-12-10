@@ -166,10 +166,15 @@ fn cut(text: &str, limit: usize) -> &str {
 /// A placeholder of the shared rules, as `redact` spells one.
 const PLACEHOLDER: &str = "[REDACTED:";
 
-/// The content as the block shows it: [`cut`] at [`ITEM_BYTES`], minus a placeholder the cut left
-/// half-written. A cut inside `[REDACTED:<rule>]` would otherwise end the item with its first
-/// bytes, and `[cut]` would follow them as if they were the content.
+/// The content as the block shows it: `text` untouched when it already fits in [`ITEM_BYTES`], else
+/// [`cut`] at that cap, minus a placeholder the cut left half-written. A cut inside
+/// `[REDACTED:<rule>]` would otherwise end the item with its first bytes, and `[cut]` would follow
+/// them as if they were the content. Nothing is cut in the first case, so a trailing `[` is the
+/// author's text, not a partial marker.
 fn shown_content(text: &str) -> &str {
+    if text.len() <= ITEM_BYTES {
+        return text;
+    }
     let shown = cut(text, ITEM_BYTES);
     let Some(open) = shown.rfind('[') else {
         return shown;
