@@ -400,8 +400,10 @@ def seq_ids():
     ids = []
     for path in glob.glob(os.path.join(STATE, "outbox", "seq", "*")):
         epoch, n = os.path.basename(path).split(".")
-        ids.append("%s-%06d-%s" % (epoch, int(n), open(path).read().strip()))
-    json.dump(sorted(ids), open(os.path.join(OUT, "seq-ids.json"), "w"))
+        with open(path) as f:
+            ids.append(f"{epoch}-{int(n):06d}-{f.read().strip()}")
+    with open(os.path.join(OUT, "seq-ids.json"), "w") as f:
+        json.dump(sorted(ids), f)
 
 
 def main():
@@ -549,14 +551,15 @@ def session_start_outputs(stream_n):
     """The JSON objects the SessionStart hook printed in one stream, as `--include-hook-events` shows them: a `system`
     message of subtype `hook_response` for hook_event SessionStart, whose `stdout` is what the hook printed."""
     found = []
-    for line in open(os.path.join(OUT, "streams", "%d.jsonl" % stream_n)):
-        msg = json.loads(line)
-        if (
-            msg.get("subtype") != "hook_response"
-            or msg.get("hook_event") != "SessionStart"
-        ):
-            continue
-        found.append(json.loads(msg["stdout"]))
+    with open(os.path.join(OUT, "streams", f"{stream_n}.jsonl")) as f:
+        for line in f:
+            msg = json.loads(line)
+            if (
+                msg.get("subtype") != "hook_response"
+                or msg.get("hook_event") != "SessionStart"
+            ):
+                continue
+            found.append(json.loads(msg["stdout"]))
     return found
 
 
@@ -695,13 +698,13 @@ def check(name):
                 line,
                 block[:200],
             )
-            print("stream %d: %s" % (stream, line))
+            print(f"stream {stream}: {line}")
         # The resume's block quotes the fact the first run filed (S1): a degraded or empty block would pass the above.
         block = session_start_outputs(2)[0]["hookSpecificOutput"]["additionalContext"]
         assert "echo-" + n in block, block[:300]
         # (b) the recall log: one injection per stream, for that stream's own SessionStart event, in the one session.
         db = sqlite3.connect(
-            "file:%s?mode=ro" % os.path.join(P, "me", "memory.db"), uri=True
+            f"file:{os.path.join(P, 'me', 'memory.db')}?mode=ro", uri=True
         )
         injections = db.execute(
             "select event_id, session_id, source from recall_injections"
