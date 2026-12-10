@@ -1,8 +1,8 @@
 //! `erase` — the one maintenance command that deletes (#1023, ADR-0020 §8).
 //!
-//! It deletes a fact, or every fact and event a machine wrote, then purges the store's files
-//! of their earlier copies. It writes the store, so it takes the store lock and refuses
-//! while the server runs. Backups keep their copies.
+//! It deletes facts, or every fact and event a machine wrote, then purges the store's files
+//! of their earlier copies, once however many facts it took (#1204). It writes the store, so
+//! it takes the store lock and refuses while the server runs. Backups keep their copies.
 
 use std::path::Path;
 
@@ -12,24 +12,41 @@ use crate::db::open_engine_writable;
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
-#[group(required = true, multiple = false)]
 pub struct EraseArgs {
-    /// The fact to delete, by id
+    #[command(flatten)]
+    target: Target,
+    /// List what would be deleted and write nothing: no row kept, no purge
     #[arg(long)]
-    fact: Option<i64>,
+    dry_run: bool,
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct Target {
+    /// A fact to delete, by id; repeat it to delete several in one run, with one purge
+    #[arg(long)]
+    fact: Vec<i64>,
     /// The machine whose facts and events to delete, by name
     #[arg(long)]
     machine: Option<String>,
 }
 
 pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::Result<()> {
-    let target = match (&args.fact, &args.machine) {
-        (Some(id), _) => EraseTarget::Fact(*id),
-        (None, Some(machine)) => EraseTarget::Machine(machine.clone()),
-        (None, None) => unreachable!("clap requires exactly one target"),
+    let mut wanted = args.target.fact.clone();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let target = match (wanted.as_slice(), &args.target.machine) {
+        ([id], _) => EraseTarget::Fact(*id),
+        ([], Some(machine)) => EraseTarget::Machine(machine.clone()),
+        ([], None) => unreachable!("clap requires exactly one target"),
+        _ => EraseTarget::Facts(wanted.clone()),
     };
     let mut engine = open_engine_writable(db)?;
-    let report = engine.erase(&target).await?;
+    let report = if args.dry_run {
+        engine.erase_dry_run(&target).await?
+    } else {
+        engine.erase(&target).await?
+    };
     // The rows are gone whatever close does: its error must not hide the report or the retry.
     let closed = engine.close().await;
     match format {
@@ -40,7 +57,15 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
                 .iter()
                 .map(|(kind, n)| format!("{kind}={n}"))
                 .collect();
-            println!("erased: {}", counts.join(" "));
+            let (verb, facts) = if args.dry_run {
+                ("would erase", "would erase facts")
+            } else {
+                ("erased", "erased facts")
+            };
+            println!("{verb}: {}", counts.join(" "));
+            if !wanted.is_empty() {
+                println!("{facts}: {:?}", report.erased_facts);
+            }
             if !report.copies.is_empty() {
                 println!("copies left: {:?}", report.copies);
             }
@@ -59,6 +84,23 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         .err()
         .map(|e| format!("; closing the store then failed: {e}"))
         .unwrap_or_default();
+    let missing: Vec<String> = wanted
+        .iter()
+        .filter(|id| !report.erased_facts.contains(id))
+        .map(ToString::to_string)
+        .collect();
+    let not_found = match missing.as_slice() {
+        [] => None,
+        [id] => Some(format!("fact {id} not found")),
+        ids => Some(format!("facts {} not found", ids.join(", "))),
+    };
+    if args.dry_run {
+        closed?;
+        return match not_found {
+            Some(missing) => anyhow::bail!("{missing}; dry run, nothing written"),
+            None => Ok(()),
+        };
+    }
     if let Some(cause) = &report.purge_error {
         let command = shell_command(
             std::env::args_os()
@@ -70,8 +112,8 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
              command again: memory-engine-cli {command}{then}"
         );
     }
-    if let (EraseTarget::Fact(id), true) = (&target, report.erased_facts.is_empty()) {
-        anyhow::bail!("fact {id} not found; purged{then}");
+    if let Some(missing) = not_found {
+        anyhow::bail!("{missing}; purged{then}");
     }
     closed?;
     Ok(())

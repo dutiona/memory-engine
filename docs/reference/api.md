@@ -148,7 +148,8 @@ The model's `forget` tool and the maintenance commands `unforget` and `erase` (#
 | ------ | --------- | ----------- |
 | `forget_fact` | `async (&self, id: i64, homes: &[String], reason: &str, record_at: &str, record: &NewEvent) -> Result<(ForgetOutcome, i64)>` | Retract a fact filed at one of `homes` (exact scope paths), and its active identical copies there, behind tombstones, with the call record in the same transaction. Answers `Forgotten`, `AlreadyForgotten` or `NotFound` and the record's id. |
 | `unforget_fact` | `async (&self, id: i64) -> Result<UnforgetOutcome>` | Reverse the forget that retracted `id`, restoring every fact it took to its prior state. |
-| `erase` | `async (&self, target: &EraseTarget) -> Result<EraseReport>` | Hard-delete a fact, or what a machine wrote, with what was derived from it; purge the files after the commit. |
+| `erase` | `async (&self, target: &EraseTarget) -> Result<EraseReport>` | Hard-delete facts (`Fact`, or `Facts` for several in one transaction and one purge, #1204), or what a machine wrote, with what was derived from it; purge the files after the commit. |
+| `erase_dry_run` | `async (&self, target: &EraseTarget) -> Result<EraseReport>` | What `erase` would delete, rolled back: nothing kept, no purge (#1204). |
 
 A tombstone blocks its content from every gated insert: `insert_or_reinforce` (`BootstrapReport::facts_blocked`),
 `add_facts_batch` (refused whole, `Conflict(Forgotten)`), `add_facts_batch_partial` (that entry only), conflict

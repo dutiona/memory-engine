@@ -49,6 +49,10 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
         be.erase(&me_types::types::EraseTarget::Fact(1), chrono::Utc::now()),
         "Retraction::erase"
     );
+    assert_ro!(
+        be.erase_dry_run(&me_types::types::EraseTarget::Fact(1), chrono::Utc::now()),
+        "Retraction::erase_dry_run"
+    );
 
     assert_ro!(
         be.record_delivery(

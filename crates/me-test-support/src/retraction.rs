@@ -470,6 +470,76 @@ pub async fn erase_fact_clears_every_reference<F: ConformanceBackend>(f: &F) {
     );
 }
 
+/// Several facts go in one call and one record; an id that names no fact is skipped, and the
+/// copies left are those of every erased fact.
+pub async fn erase_several_facts_in_one_call<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let s = homes(&be).await;
+    let ids = seed_facts(
+        &be,
+        &[
+            at("alpha", s.h),
+            at("beta", s.h),
+            at("gamma", s.h),
+            at("alpha", s.u),
+        ],
+    )
+    .await;
+    let report = erase(&be, EraseTarget::Facts(vec![ids[1], ids[0], 4242, ids[1]])).await;
+    let mut erased = vec![ids[0], ids[1]];
+    erased.sort_unstable();
+    assert_eq!(report.erased_facts, erased, "[{}]", f.name());
+    assert_eq!(report.deleted["facts"], 2, "[{}]", f.name());
+    assert_eq!(report.copies, [ids[3]], "[{}]", f.name());
+    for gone in [ids[0], ids[1]] {
+        assert!(be.get_fact(gone).await.is_err(), "[{}] {gone}", f.name());
+    }
+    assert!(be.get_fact(ids[2]).await.is_ok(), "[{}]", f.name());
+    assert_eq!(
+        erase_records(&be).await.len(),
+        1,
+        "[{}] one record",
+        f.name()
+    );
+}
+
+/// A dry run reports what the erasure would delete, and keeps it: the facts, and no record.
+pub async fn erase_dry_run_reports_and_keeps_everything<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let s = homes(&be).await;
+    let ids = seed_facts(&be, &[at("alpha", s.h), at("beta", s.h)]).await;
+    be.insert_edge(&edge(ids[0], ids[1], RelationType::Supplements))
+        .await
+        .unwrap();
+    let target = EraseTarget::Facts(ids.clone());
+    let dry = be
+        .erase_dry_run(&target, Utc::now())
+        .await
+        .expect("dry run");
+    assert_eq!(dry.erased_facts, ids, "[{}]", f.name());
+    assert_eq!(dry.deleted["facts"], 2, "[{}]", f.name());
+    assert_eq!(dry.deleted["edges"], 1, "[{}]", f.name());
+    assert!(!dry.purged && dry.purge_error.is_none(), "[{}]", f.name());
+    for id in &ids {
+        assert!(be.get_fact(*id).await.is_ok(), "[{}] {id} kept", f.name());
+    }
+    assert_eq!(
+        be.list_active_edges_by_source(ids[0]).await.unwrap().len(),
+        1
+    );
+    assert!(
+        erase_records(&be).await.is_empty(),
+        "[{}] no record",
+        f.name()
+    );
+    assert_eq!(
+        erase(&be, target).await.deleted,
+        dry.deleted,
+        "[{}]",
+        f.name()
+    );
+}
+
 /// An erasure by fact keeps the fact's source event and names the link in its record.
 pub async fn erase_fact_keeps_its_source_event_and_links_it<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;

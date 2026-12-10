@@ -52,12 +52,14 @@ pub struct Tombstone {
     pub prior_t_invalid: Option<DateTime<Utc>>,
 }
 
-/// What an erasure deletes: one fact, or everything a machine wrote.
+/// What an erasure deletes: facts by id, or everything a machine wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EraseTarget {
     /// One fact, by id.
     Fact(i64),
+    /// Several facts, by id, taken in one erasure: one transaction, one purge. An id may repeat.
+    Facts(Vec<i64>),
     /// A machine, by name: the facts and events it wrote and what sits in its bucket.
     Machine(String),
 }
