@@ -1500,6 +1500,7 @@ t_context_token_once() {
 	printf '%s' "$CTX_BODY" >"$C/want"
 	cmp "$C/want" "$C/out" || fail "not the answer alone: $(cat "$C/out")"
 	[ ! -e "$TOKF" ] || fail "the token file was not removed between the reads"
+	eq "$(count "$FAKE_CURL_DIR/ctx")" 1 "context calls"
 	eq "$(cat "$FAKE_CURL_DIR/ctx/1/stdin")" "Authorization: Bearer $TOKV" "the token of the one read"
 }
 
