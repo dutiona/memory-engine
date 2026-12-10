@@ -32,12 +32,12 @@
       "headers": {
         "ME-Project-Dev-Root": "${user_config.dev_root}"
       },
-      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/bin/me-hook\" headers me <<'ME_PROJECT_DIR'\n${CLAUDE_PROJECT_DIR}\nME_PROJECT_DIR"
+      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/libexec/me-hook\" headers me <<'ME_PROJECT_DIR'\n${CLAUDE_PROJECT_DIR}\nME_PROJECT_DIR"
     },
     "kb": {
       "type": "http",
       "url": "${user_config.kb_url}/mcp",
-      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/bin/me-hook\" headers kb"
+      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/libexec/me-hook\" headers kb"
     }
   }
 }

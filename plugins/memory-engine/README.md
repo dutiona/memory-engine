@@ -71,7 +71,7 @@ The model gets seven tools:
 - `mcp__plugin_memory-engine_kb__ingest_text`
 - `mcp__plugin_memory-engine_kb__ingest_url`
 
-Each MCP connection runs `bin/me-hook headers me` or `bin/me-hook headers kb` (Claude Code's `headersHelper`). The
+Each MCP connection runs `libexec/me-hook headers me` or `libexec/me-hook headers kb` (Claude Code's `headersHelper`). The
 helper reads the token file at every connection, and Claude Code re-runs it when a tool call gets a 401, so a rotated
 token is picked up without restarting the session. `me` receives the token, `ME-Harness`, `ME-Client-Version` and the
 project facts of the session's project directory (`CLAUDE_PROJECT_DIR`, which a `cd` does not move), plus the dev root
@@ -160,5 +160,5 @@ M and L run the plugin's MCP servers against that memory-engine and a local know
 
 ## Releasing
 
-Bump `version` in `.claude-plugin/plugin.json` and `ME_VERSION` in `bin/me-hook` together; the `version` test checks
+Bump `version` in `.claude-plugin/plugin.json` and `ME_VERSION` in `libexec/me-hook` together; the `version` test checks
 that they agree.
