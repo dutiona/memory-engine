@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use memory_engine::Backoff;
@@ -171,6 +172,12 @@ impl ServerHandler for MemoryMcpServer {
             )
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
             .with_instructions(instructions())
+    }
+
+    /// The one version `get_info` names: rmcp would otherwise echo a newer version a client
+    /// offers, where this server has always answered its own.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2025_06_18])
     }
 
     fn list_tools(

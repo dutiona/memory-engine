@@ -140,7 +140,9 @@ fn router(server: MemoryMcpServer, tokens: TokenTable, allowed_hosts: Vec<String
     let state = server.clone();
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
-        .with_json_response(true);
+        .with_json_response(true)
+        // rmcp 3 caps a body at 4 MiB by default; 1.8 had no cap, and a cap is a contract change.
+        .with_max_request_body_bytes(usize::MAX);
     config.allowed_hosts.extend(allowed_hosts);
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),
