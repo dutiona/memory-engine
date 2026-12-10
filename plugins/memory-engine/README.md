@@ -21,7 +21,7 @@ to whichever URL a session recorded last.
 
 | Option | Meaning |
 |---|---|
-| `me_url` | The memory-engine server's base URL, `http://` or `https://`, printable ASCII. Until it is first set, events queue locally. Unsetting it later does not withdraw the URL already recorded: to hold delivery, delete `~/.local/state/memory-engine/outbox/endpoint`. No trailing `/`: a URL ending in `/` gives `//mcp` and breaks its MCP server, while the hooks tolerate it. |
+| `me_url` | The memory-engine server's base URL, `http://` or `https://`, printable ASCII. Until it is first set, events queue locally. Unsetting it later does not withdraw the URL already recorded: to hold delivery, delete `~/.local/state/memory-engine/outbox/endpoint`. No trailing `/`: a URL ending in `/` gives `//mcp` and breaks its MCP server, while the hooks tolerate it. An unset `me_url` shows `memory: unreachable` at every session start, even while the outbox drains to the endpoint recorded earlier. |
 | `kb_url` | Optional. The knowledge-base server's base URL, without a trailing `/`. Its server stays unavailable until it is set; an unset URL fails that server alone. |
 | `dev_root` | Optional. The machine's dev root: an absolute path in printable ASCII without space, `"`, `%` or `\`. Any other value is ignored. It must be its physical path, as `pwd -P` prints it: a dev root reached through a symlink gives remote-less projects no key, on both channels. |
 
@@ -48,7 +48,7 @@ all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes 
 | The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. |
 | `memory: unreachable` | No answer in time, a refused connection, or `me_url` unset or not an `http://` or `https://` URL. |
 | `memory: token rejected` | A 401 or 403. |
-| `memory: error N` | Any other status N, and a 200 of another media type (`N` is 200 then). |
+| `memory: error N` | Any other status N, and a 200 with no body or of another media type, a type with a leading space included (`N` is 200 then). |
 | `memory: no token file` | The token file is missing, empty or unreadable. No read is made. |
 
 The last four are fixed lines, made by the hook, with `; outbox Q queued, P parked` appended when either count is not zero.

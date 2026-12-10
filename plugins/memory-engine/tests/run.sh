@@ -1361,6 +1361,12 @@ t_context_media_type() {
 	ctx_set 200 '' "$CTX_BODY"
 	session_start_out
 	ctx_line_is '{"systemMessage":"memory: error 200"}' "an absent type"
+	ctx_set 200 ' application/json' "$CTX_BODY"
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: error 200"}' "a type with a leading space"
+	ctx_set 200 application/json
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: error 200"}' "an empty body"
 }
 
 t_context_fallbacks() {
