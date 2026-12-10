@@ -25,7 +25,8 @@ to whichever URL a session recorded last.
 | `kb_url` | Optional. The knowledge-base server's base URL, without a trailing `/`. Its server stays unavailable until it is set; an unset URL fails that server alone. |
 | `dev_root` | Optional. The machine's dev root: an absolute path in printable ASCII without space, `"`, `%` or `\`. Any other value is ignored. It must be its physical path, as `pwd -P` prints it: a dev root reached through a symlink gives remote-less projects no key, on both channels. |
 
-The plugin ships a `bin/` directory, so it installs in Claude Code only, not through claude.ai or Cowork.
+Its capture and session-start context run as Claude Code hooks. It ships no `bin/` directory: claude.ai refuses a plugin
+that has one, and `claude plugin validate --strict` fails on it.
 
 ## The token file
 
