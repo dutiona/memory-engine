@@ -13,12 +13,14 @@ The Claude token reaches claude through its environment only, as in real-claude.
 drawn here, written to their files and never printed.
 """
 
+import glob
 import hashlib
 import json
 import os
 import queue
 import secrets
 import signal
+import sqlite3
 import string
 import subprocess
 import sys
@@ -373,19 +375,35 @@ def kb_search(query):
     return json.load(urllib.request.urlopen(req, timeout=60))
 
 
+STATE = os.path.join(H, ".local", "state", "memory-engine")
+
+
 def flush():
-    subprocess.run(
-        [
-            "/bin/sh",
-            os.path.join(H, ".local", "state", "memory-engine", "bin", "me-hook"),
-            "flush",
-        ],
-        env={},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=300,
-    )
+    """Flush until the queue is empty: the last hook's own detached flush may hold the lock, which makes ours return."""
+    for _ in range(60):
+        subprocess.run(
+            ["/bin/sh", os.path.join(STATE, "bin", "me-hook"), "flush"],
+            env={},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=300,
+        )
+        if not glob.glob(os.path.join(STATE, "outbox", "[0-9]*")):
+            return
+        time.sleep(0.5)
+
+
+def seq_ids():
+    """out/seq-ids.json: the id of every event a hook reserved, rebuilt from its reservations in outbox/seq/ (the file
+    <epoch>.<n> holds the hook's pid), so that delivery can be judged without the server's own account of it."""
+    ids = []
+    for path in glob.glob(os.path.join(STATE, "outbox", "seq", "*")):
+        epoch, n = os.path.basename(path).split(".")
+        with open(path) as f:
+            ids.append(f"{epoch}-{int(n):06d}-{f.read().strip()}")
+    with open(os.path.join(OUT, "seq-ids.json"), "w") as f:
+        json.dump(sorted(ids), f)
 
 
 def main():
@@ -422,6 +440,8 @@ def main():
             "--allowedTools",
             ",".join(CFG["allowed_tools"]),
         ] + sum((["--add-dir", d] for d in CFG.get("add_dirs", [])), [])
+        if CFG.get("hook_events"):
+            base.append("--include-hook-events")
         turns = list(enumerate(CFG["turns"], 1))
         ok = session(base + ["--input-format", "stream-json"], turns, 1)
         if ok and CFG.get("resume"):
@@ -442,6 +462,7 @@ def main():
                 open(os.path.join(OUT, "kb-search.json"), "w"),
             )
         flush()
+        seq_ids()
     finally:
         for s in list(PROCS):
             stop(s)
@@ -524,6 +545,22 @@ def expected_key():
 
 def events():
     return load("export.json")["events"]
+
+
+def session_start_outputs(stream_n):
+    """The JSON objects the SessionStart hook printed in one stream, as `--include-hook-events` shows them: a `system`
+    message of subtype `hook_response` for hook_event SessionStart, whose `stdout` is what the hook printed."""
+    found = []
+    with open(os.path.join(OUT, "streams", f"{stream_n}.jsonl")) as f:
+        for line in f:
+            msg = json.loads(line)
+            if (
+                msg.get("subtype") != "hook_response"
+                or msg.get("hook_event") != "SessionStart"
+            ):
+                continue
+            found.append(json.loads(msg["stdout"]))
+    return found
 
 
 def check(name):
@@ -649,6 +686,64 @@ def check(name):
         ]
         got = calls()[("R1", ME + "recall")]["text"]
         assert ("charlie-" + n) in got and expected_key() in got, got[:300]
+    elif name == "context":
+        # (a) the user-facing line and the model-facing block, in both streams (the second is the --resume).
+        for stream in (1, 2):
+            out = session_start_outputs(stream)
+            assert len(out) == 1, (stream, out)
+            line = out[0]["systemMessage"]
+            block = out[0]["hookSpecificOutput"]["additionalContext"]
+            assert line.startswith("memory: ") and block.split("\n", 1)[0] == line, (
+                stream,
+                line,
+                block[:200],
+            )
+            print(f"stream {stream}: {line}")
+        # The resume's block quotes the fact the first run filed (S1): a degraded or empty block would pass the above.
+        block = session_start_outputs(2)[0]["hookSpecificOutput"]["additionalContext"]
+        assert "echo-" + n in block, block[:300]
+        # (b) the recall log: one injection per stream, for that stream's own SessionStart event, in the one session.
+        db = sqlite3.connect(
+            f"file:{os.path.join(P, 'me', 'memory.db')}?mode=ro", uri=True
+        )
+        injections = db.execute(
+            "select event_id, session_id, source from recall_injections"
+        ).fetchall()
+        export = load("export.json")
+        ev = {e["id"]: e for e in events()}
+        starts = {
+            r["event_id"]: ev[r["event_row"]]
+            for r in export["lifecycle_receipts"]
+            if r["event_row"]
+            and ev[r["event_row"]]["payload"].get("kind") == "session_start"
+        }
+        assert len(injections) == 2 and {i[0] for i in injections} == set(starts), (
+            injections,
+            sorted(starts),
+        )
+        assert {i[1] for i in injections} == {inits()[0]["session_id"]}, injections
+        assert sorted(i[2] for i in injections) == ["resume", "startup"], injections
+        # (c) every event a hook reserved reached ME and has its receipt, which is keyed by (machine, event id): a resend
+        # would leave the same row, so this proves arrival, not a single send (the real ME keeps no request log). None is
+        # left queued (real-claude.sh checks that), and each of the two runs ended its session with a delivered session_end.
+        ids = load("seq-ids.json")
+        assert ids, "no reservation in outbox/seq"
+        for i in ids:
+            rows = db.execute(
+                "select count(*) from lifecycle_receipts where machine = ? and event_id = ?",
+                (CFG["machine"], i),
+            ).fetchone()[0]
+            assert rows == 1, (i, rows)
+        ends = [e for e in events() if e["payload"].get("kind") == "session_end"]
+        assert len(ends) == 2, [e["payload"] for e in ends]
+        # (d) the second start is a resume, and the session goes on capturing after it.
+        resumed = [e for e in starts.values() if e["payload"].get("source") == "resume"]
+        assert len(resumed) == 1, [e["payload"] for e in starts.values()]
+        assert any(
+            e["payload"].get("kind") == "prompt" and e["id"] > resumed[0]["id"]
+            for e in events()
+        ), "no prompt captured after the resume"
+        print("receipts for all", len(ids), "reserved events; session_end:", len(ends))
     elif name == "leaks":
         assert not load("leaks.json")["files"], load("leaks.json")
     elif name == "unscoped":

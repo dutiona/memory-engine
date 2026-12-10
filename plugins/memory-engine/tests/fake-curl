@@ -8,6 +8,56 @@
 # starts while another one runs.
 PATH=/usr/bin:/bin
 D=${FAKE_CURL_DIR:?}
+# A call whose URL ends /lifecycle/context is a session start's context read (#1030). It is recorded under
+# $D/ctx/<k>/ (argv, stdin, headers, body) and never under calls/, so no case's numbering, plan or overlap marker moves. It
+# answers from $D/ctx.plan (the NNN, 000 and NNN/E lines above, the last repeating; none answers 000/7), writes
+# $D/ctx.out.<k> (else $D/ctx.out) to the -o file, and prints "<code> <type>" when -w names %{content_type} (the type from
+# $D/ctx.type.<k>, else $D/ctx.type, else empty). $D/ctx.oncall.<k>, when present, runs with sh before the answer.
+for last; do :; done
+case $last in
+*/lifecycle/context)
+	mkdir -p "$D/ctx"
+	k=1
+	while ! (set -C && : >"$D/ctx/$k.n") 2>/dev/null; do
+		k=$((k + 1))
+	done
+	C=$D/ctx/$k
+	mkdir "$C"
+	for a; do printf '%s\n' "$a"; done >"$C/argv"
+	prev= out= fmt=
+	for a; do
+		case $prev in
+		-H) case $a in @-) cat >"$C/stdin" ;; @*) cat "${a#@}" >"$C/headers" ;; esac ;;
+		--data-binary) cat "${a#@}" >"$C/body" ;;
+		-o) out=$a ;;
+		-w) fmt=$a ;;
+		esac
+		prev=$a
+	done
+	[ -f "$D/ctx.oncall.$k" ] && sh "$D/ctx.oncall.$k"
+	line=$(sed -n "${k}p" "$D/ctx.plan" 2>/dev/null)
+	[ -n "$line" ] || line=$(tail -n 1 "$D/ctx.plan" 2>/dev/null)
+	[ -n "$line" ] || line=000/7
+	rc=0
+	case $line in
+	*/*)
+		code=${line%/*}
+		rc=${line#*/}
+		;;
+	*) code=$line ;;
+	esac
+	if [ -n "$out" ]; then
+		if [ -f "$D/ctx.out.$k" ]; then cat "$D/ctx.out.$k" >"$out"; elif [ -f "$D/ctx.out" ]; then cat "$D/ctx.out" >"$out"; else : >"$out"; fi
+	fi
+	printf '%s' "$code"
+	case $fmt in
+	*content_type*)
+		if [ -f "$D/ctx.type.$k" ]; then printf ' %s' "$(cat "$D/ctx.type.$k")"; elif [ -f "$D/ctx.type" ]; then printf ' %s' "$(cat "$D/ctx.type")"; else printf ' '; fi
+		;;
+	esac
+	exit "$rc"
+	;;
+esac
 # Numbering and the overlap marker use exclusive creates (noclobber): uutils mkdir is not exclusive under concurrency.
 mkdir -p "$D/calls"
 k=1

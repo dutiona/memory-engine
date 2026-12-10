@@ -21,7 +21,7 @@ to whichever URL a session recorded last.
 
 | Option | Meaning |
 |---|---|
-| `me_url` | The memory-engine server's base URL, `http://` or `https://`, printable ASCII. Until it is first set, events queue locally. Unsetting it later does not withdraw the URL already recorded: to hold delivery, delete `~/.local/state/memory-engine/outbox/endpoint`. No trailing `/`: a URL ending in `/` gives `//mcp` and breaks its MCP server, while the hooks tolerate it. |
+| `me_url` | The memory-engine server's base URL, `http://` or `https://`, printable ASCII. Until it is first set, events queue locally. Unsetting it later does not withdraw the URL already recorded: to hold delivery, delete `~/.local/state/memory-engine/outbox/endpoint`. No trailing `/`: a URL ending in `/` gives `//mcp` and breaks its MCP server, while the hooks tolerate it. An unset `me_url` shows `memory: unreachable` at every session start, even while the outbox drains to the endpoint recorded earlier. |
 | `kb_url` | Optional. The knowledge-base server's base URL, without a trailing `/`. Its server stays unavailable until it is set; an unset URL fails that server alone. |
 | `dev_root` | Optional. The machine's dev root: an absolute path in printable ASCII without space, `"`, `%` or `\`. Any other value is ignored. It must be its physical path, as `pwd -P` prints it: a dev root reached through a symlink gives remote-less projects no key, on both channels. |
 
@@ -33,6 +33,27 @@ Each machine has its own token, in `~/.config/memory-engine/secrets/token`: mode
 line feed. It is written once, when the machine is set up, and is never part of the plugin's configuration. The
 helper reads it at send time and hands it to `curl` on standard input, so it reaches no command line and no queued
 file. Until the file exists, events queue and every session start shows `memory: no token file`.
+
+## The session start
+
+The `SessionStart` hook queues its event like every other hook, starts the flush, then makes one read of the server's
+`POST <me_url>/lifecycle/context` with the queued event's headers, the machine's queued and parked counts and the hook
+input as its body. What the hook prints is the status line the interface shows, and, when the server answers, the block of
+recalled memories that goes into the model's context (the block is the server's: see Session-start context in
+[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 2.5 s in
+all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes out:
+
+| Output | When |
+|---|---|
+| The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. |
+| `memory: unreachable` | No answer in time, a refused connection, `me_url` unset or not an `http://` or `https://` URL, or the hook could not copy the event for the read (no read is made). |
+| `memory: token rejected` | A 401 or 403. |
+| `memory: error N` | Any other status N, and a 200 with no body or of another media type, a type with a leading space included (`N` is 200 then). |
+| `memory: no token file` | The token file is missing, empty or unreadable. No read is made. |
+
+The last four are fixed lines, made by the hook, with `; outbox Q queued, P parked` appended when either count is not zero.
+The status line is the only text the user sees; a failed read adds nothing to the model's context. The read cannot
+lose the event: it is queued before the read and leaves the outbox only on the server's acknowledgement.
 
 ## MCP servers
 
@@ -125,15 +146,17 @@ Claude Code 2.1.332 or later for the MCP servers. POSIX `sh`, git 2.31 or later 
 ```sh
 sh plugins/memory-engine/tests/run.sh                     # the shell suite; also under macOS /bin/sh
 python3 -I plugins/memory-engine/tests/latency.py         # a capture's p95, against the 50 ms budget
-ME_TEST_CLAUDE_TOKEN_FILE=<file> ME_TEST_KB_DIR=<knowledge-base checkout> sh plugins/memory-engine/tests/real-claude.sh
+ME_TEST_CLAUDE_TOKEN_FILE=<file> [ME_TEST_KB_DIR=<knowledge-base checkout>] sh plugins/memory-engine/tests/real-claude.sh
 ```
 
 `real-claude.sh` runs real `claude -p` sessions under a scratch HOME against a local stub server. Its token file holds
-a token from `claude setup-token`; the script never reads your own Claude Code credentials. It also needs
-`ME_TEST_KB_DIR`, a knowledge-base checkout whose `.venv` was synced with `uv sync --locked`, and the
-`memory-engine-mcp` and `memory-engine-cli` binaries (`cargo build --workspace --locked`; `ME_TEST_ME_BIN` overrides
-the path). Its phases M and L run the plugin's MCP servers against a local memory-engine and knowledge-base on
-loopback ports.
+a token from `claude setup-token`; the script never reads your own Claude Code credentials. It needs the
+`memory-engine-mcp` and `memory-engine-cli` binaries (`cargo build --workspace --locked`; `ME_TEST_ME_BIN` overrides the
+path). Its phase S runs a session start and its `--resume` against a local memory-engine on a loopback port: the status
+line and block of the session start appear in the `--output-format stream-json --include-hook-events` stream, every
+event the hooks reserved reaches the server, and the resumed session gets its own context and keeps capturing. Its phases
+M and L run the plugin's MCP servers against that memory-engine and a local knowledge-base; they need
+`ME_TEST_KB_DIR`, a knowledge-base checkout whose `.venv` was synced with `uv sync --locked`, and are skipped without it.
 
 ## Releasing
 
