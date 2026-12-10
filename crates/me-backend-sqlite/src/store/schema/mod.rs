@@ -33,6 +33,9 @@ pub(crate) use migrations::decode_v12_identity;
 /// the archive one; if a migration also changes the shape of the `Fact`/`Edge` DTOs a
 /// `.pak` serializes, `ARCHIVE_SCHEMA_VERSION` must be bumped too (the `ArchivePak`
 /// serde-shape test in `archive/types.rs` reddens to remind you). (Wave 2 #816 / S4.)
+/// The JSON snapshot is the same kind of artifact and likewise has its own version,
+/// `me_types::types::inspect::SNAPSHOT_SCHEMA_VERSION` (#977), pinned by
+/// `engine_snapshot_serde_shape_is_pinned`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 /// Storage epoch — coarse-grained compatibility gate.

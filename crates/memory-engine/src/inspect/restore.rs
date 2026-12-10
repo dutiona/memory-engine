@@ -12,8 +12,10 @@ use rusqlite::{Connection, Transaction};
 use crate::error::{ConflictError, MemoryError, MigrationError, Result, StorageError};
 use crate::store::events::event_type_to_str;
 use crate::store::lineage::LineageStore;
-use crate::store::schema::{CURRENT_SCHEMA_VERSION, STORAGE_EPOCH, set_config};
+use crate::store::schema::{STORAGE_EPOCH, set_config};
 use crate::store::serialize_embedding;
+
+use me_types::types::inspect::SNAPSHOT_SCHEMA_VERSION;
 
 use super::types::EngineSnapshot;
 
@@ -207,10 +209,10 @@ fn read_zstd(_reader: impl Read, _cap: u64) -> Result<EngineSnapshot> {
 ///   waiting for its vector, #1021) nor the snapshot's `embed_dim` wide, or a summary or
 ///   `fact_vectors` embedding length does not equal its expected dimension (#413).
 pub fn validate_snapshot(snapshot: &EngineSnapshot) -> Result<()> {
-    if snapshot.schema_version > CURRENT_SCHEMA_VERSION {
+    if snapshot.schema_version > SNAPSHOT_SCHEMA_VERSION {
         return Err(MigrationError::Incompatible(format!(
             "snapshot schema_version {} is newer than supported {}",
-            snapshot.schema_version, CURRENT_SCHEMA_VERSION
+            snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION
         ))
         .into());
     }
@@ -900,6 +902,7 @@ mod tests {
     use super::*;
     use crate::engine::MemoryEngine;
     use crate::inspect::types::DumpFormat;
+    use crate::store::schema::CURRENT_SCHEMA_VERSION;
     use crate::store::schema::{get_config, init_schema, migrate, open_memory};
     use crate::traits::EmbeddingProvider;
     use crate::types::{AddFactRequest, FactType};
@@ -941,11 +944,14 @@ mod tests {
 
     // --- Validation tests ---
 
+    /// The gate is [`SNAPSHOT_SCHEMA_VERSION`] (#977): the snapshot is a blob of backend-independent
+    /// DTOs, so it is neither refused nor excused by any backend's migration counter. The stamp a
+    /// dump writes is exactly the newest one restore accepts, and one more is refused.
     #[test]
-    fn validate_rejects_future_schema() {
-        let snapshot = EngineSnapshot {
+    fn validate_gate_is_the_snapshot_version() {
+        let at = |schema_version| EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: 99,
+            schema_version,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![],
@@ -961,15 +967,16 @@ mod tests {
             lifecycle_segments: vec![],
             config: BTreeMap::new(),
         };
-        let err = validate_snapshot(&snapshot).unwrap_err();
-        assert!(err.to_string().contains("newer than supported"));
+        validate_snapshot(&at(SNAPSHOT_SCHEMA_VERSION)).expect("the stamp a dump writes restores");
+        let err = validate_snapshot(&at(SNAPSHOT_SCHEMA_VERSION + 1)).unwrap_err();
+        assert!(err.to_string().contains("newer than supported"), "{err}");
     }
 
     #[test]
     fn validate_rejects_future_epoch() {
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: 99,
             embed_dim: 4,
             facts: vec![],
@@ -993,7 +1000,7 @@ mod tests {
     fn validate_rejects_zero_embed_dim() {
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 0,
             facts: vec![],
@@ -1018,7 +1025,7 @@ mod tests {
         use crate::types::ScopeNode;
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![],
@@ -1047,7 +1054,7 @@ mod tests {
     fn validate_accepts_empty_snapshot() {
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![],
@@ -1229,7 +1236,7 @@ mod tests {
         );
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![],
@@ -1385,7 +1392,7 @@ mod tests {
     fn padded_snapshot_json(pad: usize) -> String {
         let filler = "x".repeat(pad);
         format!(
-            r#"{{"schema_version":{CURRENT_SCHEMA_VERSION},"storage_epoch":{STORAGE_EPOCH},
+            r#"{{"schema_version":{SNAPSHOT_SCHEMA_VERSION},"storage_epoch":{STORAGE_EPOCH},
             "embed_dim":4,"facts":[],"edges":[],"summaries":[],"scopes":[],"events":[],
             "lineage":[],"embedding_spaces":[],"fact_vectors":[],"config":{{"pad":"{filler}"}}}}"#
         )
@@ -1582,7 +1589,7 @@ mod tests {
     ) -> EngineSnapshot {
         EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts,
@@ -2093,7 +2100,7 @@ mod tests {
         };
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: DIM,
             facts: vec![
@@ -2331,7 +2338,7 @@ mod tests {
 
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![],
@@ -2456,7 +2463,7 @@ mod tests {
 
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             storage_epoch: STORAGE_EPOCH,
             embed_dim: 4,
             facts: vec![wisdom, src_a, src_b],
@@ -2900,7 +2907,7 @@ mod tests {
                     config.insert("custom".to_string(), "value".to_string());
                     EngineSnapshot {
                         sequences: BTreeMap::new(),
-                        schema_version: CURRENT_SCHEMA_VERSION,
+                        schema_version: SNAPSHOT_SCHEMA_VERSION,
                         storage_epoch: STORAGE_EPOCH,
                         embed_dim: PDIM,
                         facts,
