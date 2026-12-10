@@ -1754,7 +1754,7 @@ async fn an_injection_redacts_every_free_value() {
 }
 
 /// The author denylist reaches an injection as it reaches a capture: a literal no signature rule
-/// matches is redacted in the free values of the row.
+/// matches is redacted in every free value of the row, the three texts and every JSON leaf.
 #[tokio::test]
 async fn an_injection_redacts_the_author_denylist() {
     use memory_engine::types::lifecycle::{Injection, OrderKey};
@@ -1767,7 +1767,7 @@ async fn an_injection_redacts_the_author_denylist() {
         event_id: "e1".into(),
         session_id: "s".into(),
         source: Some(format!("startup {literal}")),
-        project_key: None,
+        project_key: Some(format!("/work/{literal}")),
         start: OrderKey {
             time: now,
             seq: 1,
@@ -1776,10 +1776,10 @@ async fn an_injection_redacts_the_author_denylist() {
         read_at: now,
         duration_ms: 1,
         settings: json!({ "note": literal }),
-        candidates: json!([]),
-        items: json!([]),
+        candidates: json!([{ "fact": 1, "note": literal }]),
+        items: json!([{ "fact": 1, "note": literal }]),
         block_bytes: 0,
-        status: "memory: OK".into(),
+        status: format!("memory: OK {literal}"),
     };
     let denylist = [literal.to_owned()];
     assert!(
@@ -1791,15 +1791,42 @@ async fn an_injection_redacts_the_author_denylist() {
     );
     let (_dir, db) = store.close().await;
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let (source, settings): (String, String) = conn
-        .query_row("SELECT source, settings FROM recall_injections", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
         .unwrap();
-    assert!(
-        !source.contains(literal) && !settings.contains(literal),
-        "{source} {settings}"
-    );
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
+    {
+        assert!(
+            !value.contains(literal),
+            "{field} holds the literal: {value}"
+        );
+        assert!(
+            value.contains("[REDACTED:denylist]"),
+            "{field} was not redacted: {value}"
+        );
+    }
 }
 
 /// `record_injection_or` redacts whichever row its decision writes. Here `serve` answers false,
