@@ -328,56 +328,81 @@ mod tests {
         assert_eq!(snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION);
     }
 
-    /// The golden above holds one variant of each enum; a renamed variant that it does not hold
-    /// would still make an older reader fail on a snapshot that carries it. Pin every wire name.
+    /// The golden above holds one variant of each enum; a renamed variant it does not hold would
+    /// still make an older reader fail on a snapshot that carries it. Each `match` below is
+    /// exhaustive on purpose: a new variant does not compile until its wire name, and with it the
+    /// compatibility decision (bump [`SNAPSHOT_SCHEMA_VERSION`] or not), is written down here.
     #[test]
     fn snapshot_enum_wire_names_are_pinned() {
         use crate::types::{ConsolidationLevel, EventType, FactType, RelationType};
-        let names = |v: &[serde_json::Value]| -> Vec<String> {
-            v.iter()
-                .map(|x| x.as_str().expect("unit variant is a string").to_owned())
-                .collect()
-        };
-        assert_eq!(
-            names(&[
-                serde_json::to_value(EventType::Interaction).unwrap(),
-                serde_json::to_value(EventType::ToolCall).unwrap(),
-                serde_json::to_value(EventType::MemoryOp).unwrap(),
-                serde_json::to_value(EventType::SystemEvent).unwrap(),
-                serde_json::to_value(EventType::OutcomeSignal).unwrap(),
-            ]),
-            [
-                "Interaction",
-                "ToolCall",
-                "MemoryOp",
-                "SystemEvent",
-                "OutcomeSignal"
-            ]
-        );
-        assert_eq!(
-            names(&[
-                serde_json::to_value(FactType::Episodic).unwrap(),
-                serde_json::to_value(FactType::Semantic).unwrap(),
-                serde_json::to_value(FactType::Procedural).unwrap(),
-            ]),
-            ["Episodic", "Semantic", "Procedural"]
-        );
-        assert_eq!(
-            names(&[
-                serde_json::to_value(ConsolidationLevel::Local).unwrap(),
-                serde_json::to_value(ConsolidationLevel::Cluster).unwrap(),
-                serde_json::to_value(ConsolidationLevel::Global).unwrap(),
-            ]),
-            ["Local", "Cluster", "Global"]
-        );
-        assert_eq!(
-            names(&[
-                serde_json::to_value(RelationType::CoSession).unwrap(),
-                serde_json::to_value(RelationType::Supplements).unwrap(),
-                serde_json::to_value(RelationType::Contradicts).unwrap(),
-                serde_json::to_value(RelationType::Supersedes).unwrap(),
-            ]),
-            ["co_session", "supplements", "contradicts", "supersedes"]
-        );
+
+        fn event(v: &EventType) -> &'static str {
+            match v {
+                EventType::Interaction => "Interaction",
+                EventType::ToolCall => "ToolCall",
+                EventType::MemoryOp => "MemoryOp",
+                EventType::SystemEvent => "SystemEvent",
+                EventType::OutcomeSignal => "OutcomeSignal",
+            }
+        }
+        fn fact(v: &FactType) -> &'static str {
+            match v {
+                FactType::Episodic => "Episodic",
+                FactType::Semantic => "Semantic",
+                FactType::Procedural => "Procedural",
+            }
+        }
+        fn level(v: &ConsolidationLevel) -> &'static str {
+            match v {
+                ConsolidationLevel::Local => "Local",
+                ConsolidationLevel::Cluster => "Cluster",
+                ConsolidationLevel::Global => "Global",
+            }
+        }
+        // `Custom` is an open string: only the named variants have a fixed wire name.
+        fn relation(v: &RelationType) -> &str {
+            match v {
+                RelationType::CoSession => "co_session",
+                RelationType::Supplements => "supplements",
+                RelationType::Contradicts => "contradicts",
+                RelationType::Supersedes => "supersedes",
+                RelationType::Custom(s) => s,
+            }
+        }
+        fn wire<T: Serialize>(v: &T) -> String {
+            serde_json::to_value(v)
+                .unwrap()
+                .as_str()
+                .expect("a string")
+                .to_owned()
+        }
+
+        for v in [
+            EventType::Interaction,
+            EventType::ToolCall,
+            EventType::MemoryOp,
+            EventType::SystemEvent,
+            EventType::OutcomeSignal,
+        ] {
+            assert_eq!(wire(&v), event(&v));
+        }
+        for v in [FactType::Episodic, FactType::Semantic, FactType::Procedural] {
+            assert_eq!(wire(&v), fact(&v));
+        }
+        for v in [
+            ConsolidationLevel::Local,
+            ConsolidationLevel::Cluster,
+            ConsolidationLevel::Global,
+        ] {
+            assert_eq!(wire(&v), level(&v));
+        }
+        for v in [
+            RelationType::CoSession,
+            RelationType::Supplements,
+            RelationType::Contradicts,
+            RelationType::Supersedes,
+        ] {
+            assert_eq!(wire(&v), relation(&v));
+        }
     }
 }
