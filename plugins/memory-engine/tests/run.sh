@@ -1448,11 +1448,14 @@ t_context_real_timeout() {
 	port=$(stub_start stub)
 	URL=http://127.0.0.1:$port
 	token
-	printf '4' >"$C/stub/context.delay"
+	# date +%s has whole seconds (no %N on macOS): the difference of two readings is the elapsed time rounded either way.
+	# A read that honours --max-time 2.5 takes under 3.5 s, so at most 4 by the readings; one that waited out the stub's
+	# 9 s would read 9 or more. The bound sits between them.
+	printf '9' >"$C/stub/context.delay"
 	t0=$(date +%s)
 	session_start_out
 	t1=$(date +%s)
-	[ $((t1 - t0)) -le 3 ] || fail "the hook took $((t1 - t0)) s with a context route that waits 4 s"
+	[ $((t1 - t0)) -le 5 ] || fail "the hook took $((t1 - t0)) s with a context route that waits 9 s"
 	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a timed-out read"
 	settle
 	# The same stub, answering at once: the real request carries the headers and the answer is printed as it is.
