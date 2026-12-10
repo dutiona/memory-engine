@@ -250,8 +250,8 @@ impl MemoryEngine {
     /// The row is redacted like every other write: `status`, `source` and `project_key` take the
     /// signature rules, and so does every leaf of the `settings`, `candidates` and `items` JSON,
     /// with `denylist` — the author's, as lifecycle captures take it — applied on top of both: a
-    /// non-empty list replaces each of its literals with `[REDACTED:denylist]` in the row it is
-    /// given, not only in what the signature rules catch. The found counts join the engine's
+    /// non-empty list replaces each of its literals with `[REDACTED:denylist]` in the row it
+    /// stores, not only in what the signature rules catch. The found counts join the engine's
     /// totals.
     ///
     /// # Errors
