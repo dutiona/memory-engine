@@ -6782,6 +6782,39 @@ async fn newest_facts_read_one_home_exactly() {
 }
 
 #[tokio::test]
+async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
+    use crate::types::{AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    for content in ["keep one", "keep two", "skip a", "skip b", "skip c"] {
+        engine
+            .add_fact_deferred(&AddFactRequest {
+                content: content.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some("user:a/project:p".into()),
+                opts: None,
+            })
+            .await
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let kept: Vec<String> = engine
+        .newest_facts_where("user:a/project:p", 2, |f| f.content.starts_with("keep"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(
+        kept,
+        ["keep two", "keep one"],
+        "the limit widens past the refused"
+    );
+}
+
+#[tokio::test]
 async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
     use crate::types::{AddFactOptions, AddFactRequest, FactType};
 
