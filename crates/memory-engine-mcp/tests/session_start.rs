@@ -583,15 +583,21 @@ async fn a_second_read_after_the_first_is_the_status_line_alone_even_when_the_st
     server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
     let first = server.read_context("laptop", &start(), None).await;
     assert!(first.block().is_some());
+    let embeds = server.embedder.received_requests().await.unwrap().len();
     let lock = lock_the_store(&server);
 
     let began = Instant::now();
     let second = server.read_context("laptop", &start(), None).await;
-    assert!(began.elapsed() < Duration::from_millis(1_000));
+    assert!(began.elapsed() < Duration::from_millis(500));
     assert_eq!(second.status, 200);
     assert!(
         second.block().is_none(),
         "a held key is answered before any retrieval or write: {second:?}"
+    );
+    assert_eq!(
+        server.embedder.received_requests().await.unwrap().len(),
+        embeds,
+        "a held key is answered before any retrieval or embed"
     );
     lock.execute_batch("ROLLBACK").unwrap();
     assert_eq!(injections(&server).len(), 1);
