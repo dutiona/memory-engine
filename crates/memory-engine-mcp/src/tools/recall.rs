@@ -1,10 +1,12 @@
 //! `recall(query, project?)` (ADR-0020 §8): search the memories this session can read.
 
 use memory_engine::MemoryQuery;
+use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Fact;
+use memory_engine::types::search::{ChannelScore, RRF_K, SearchResult};
 use rmcp::model::Tool;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::CallContext;
 use crate::embedding;
@@ -54,9 +56,9 @@ struct Homes {
 
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
     match search(ctx, args).await {
-        Ok((body, fact_ids)) => {
-            let mut detail = serde_json::Map::new();
-            detail.insert("fact_ids".to_owned(), json!(fact_ids));
+        Ok((body, mut detail)) => {
+            let fact_ids = detail.remove("results_ids").unwrap_or_default();
+            detail.insert("fact_ids".to_owned(), fact_ids);
             super::record(ctx, call, "recall", detail, &ctx.bucket()).await?;
             Ok(body)
         }
@@ -64,7 +66,53 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
     }
 }
 
-async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Vec<i64>), String> {
+/// One channel's rank and score, or `null` when it did not find the fact.
+fn channel(score: Option<ChannelScore>) -> Value {
+    score.map_or(Value::Null, |c| json!({ "rank": c.rank, "score": c.score }))
+}
+
+/// The results as the recall log keeps them (ADR-0020 section 9): each fact's ID, its 1-based
+/// position, its fused score and each channel's rank and score. The context build logs its
+/// candidates the same way.
+pub fn results_log(results: &[SearchResult]) -> Value {
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            json!({
+                "id": r.fact.id,
+                "rank": i + 1,
+                "fused": r.score,
+                "fts": channel(r.fts),
+                "vector": channel(r.vector),
+            })
+        })
+        .collect()
+}
+
+/// The retrieval settings as run (ADR-0020 section 9): the mode, the cause of a degraded read,
+/// the embedding space (the whole ADR-0015 identity of the provider), the caps and, for a hybrid
+/// read, the fusion parameters.
+pub fn settings_log(
+    mode: &str,
+    degraded: Option<&str>,
+    space: Option<&memory_engine::EmbeddingFingerprint>,
+    caps: Value,
+) -> Value {
+    let mut settings = json!({
+        "mode": mode,
+        "degraded": degraded,
+        "embedding_space": space.and_then(|f| serde_json::to_value(f).ok()),
+        "fusion": (mode == "hybrid").then(|| json!({ "rrf_k": RRF_K })),
+    });
+    settings["caps"] = caps;
+    settings
+}
+
+async fn search(
+    ctx: &CallContext<'_>,
+    args: Value,
+) -> Result<(String, Map<String, Value>), String> {
     let Args { query, project } = serde_json::from_value(args).map_err(|e| e.to_string())?;
     if query.trim().is_empty() {
         return Err("query must be a non-empty string".to_owned());
@@ -80,6 +128,8 @@ async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Vec<i64>)
     let query = memory_engine::redact::scrub(&query).map_err(|e| e.to_string())?;
 
     let user_home = Home::User.path(ctx.user);
+    let project_arg = project.clone();
+    let logged_query = query.clone();
     // The context Home is resolved, never created: an unminted own project is skipped by
     // the exact-set read, which is then `user` alone (ADR-0021 §5).
     let context = match project {
@@ -107,6 +157,7 @@ async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Vec<i64>)
         search_query = search_query.text(terms.clone());
     }
     let mut vector = false;
+    let mut degraded = None;
     let mut answer = json!({ "results": [] });
     if let Some(provider) = ctx.embedder {
         match embedding::embed_query_bounded(provider, query).await {
@@ -114,18 +165,40 @@ async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Vec<i64>)
                 search_query = search_query.embedding(embedding);
                 vector = true;
             }
-            Err(cause) => answer["degraded"] = cause.as_str().into(),
+            Err(cause) => {
+                degraded = Some(cause.as_str());
+                answer["degraded"] = cause.as_str().into();
+            }
         }
     }
-    answer["search"] = match (vector, terms.is_some()) {
+    let mode = match (vector, terms.is_some()) {
         (true, true) => "hybrid",
         (true, false) => "vector only",
         (false, _) => "full-text only",
-    }
-    .into();
+    };
+    answer["search"] = mode.into();
+    // What the call record keeps beyond the fact IDs (ADR-0020 section 9): the query as it was
+    // searched (already scrubbed), the project argument, the two Homes read, the settings as run
+    // and the results with their scores.
+    let mut detail = Map::new();
+    detail.insert("query".to_owned(), logged_query.into());
+    // Not `project`: the record's own provenance (the request's project facts) holds that key.
+    detail.insert("project_arg".to_owned(), project_arg.into());
+    detail.insert("scope".to_owned(), json!([context, user_home]));
+    detail.insert(
+        "settings".to_owned(),
+        settings_log(
+            mode,
+            degraded,
+            ctx.embedder.map(|p| p.fingerprint()).as_ref(),
+            json!({ "results": RESULTS, "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis() }),
+        ),
+    );
     if !vector && terms.is_none() {
         // Neither text nor a vector: the engine would read that as a non-search listing.
-        return Ok((answer.to_string(), Vec::new()));
+        detail.insert("results".to_owned(), json!([]));
+        detail.insert("results_ids".to_owned(), json!([]));
+        return Ok((answer.to_string(), detail));
     }
 
     let response = ctx
@@ -143,15 +216,17 @@ async fn search(ctx: &CallContext<'_>, args: Value) -> Result<(String, Vec<i64>)
         .iter()
         .map(|r| shape(&r.fact, &homes))
         .collect::<Result<Vec<_>, _>>()?;
-    let fact_ids = response.results.iter().map(|r| r.fact.id).collect();
+    let fact_ids: Vec<i64> = response.results.iter().map(|r| r.fact.id).collect();
+    detail.insert("results".to_owned(), results_log(&response.results));
+    detail.insert("results_ids".to_owned(), json!(fact_ids));
     answer["results"] = results.into();
-    Ok((answer.to_string(), fact_ids))
+    Ok((answer.to_string(), detail))
 }
 
 /// The query's words for FTS5: each maximal run of alphanumerics, quoted and OR-ed (bm25
 /// ranks them), repeats dropped. A raw question is FTS5 syntax, and a syntax error reads as no
 /// result. This puts FTS5's phrase syntax above the storage port; the server is SQLite-only.
-fn fts_terms(query: &str) -> Option<String> {
+pub fn fts_terms(query: &str) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
     let terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
@@ -162,7 +237,7 @@ fn fts_terms(query: &str) -> Option<String> {
 }
 
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
-fn kind(fact: &Fact) -> &'static str {
+pub fn kind(fact: &Fact) -> &'static str {
     match fact.metadata.get("capture").and_then(Value::as_str) {
         Some("final_message") => "final message",
         Some("compaction_summary") => "compaction summary",
@@ -192,6 +267,74 @@ fn shape(fact: &Fact, homes: &Homes) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_fingerprints_that_differ_in_one_field_log_differently() {
+        use memory_engine::EmbeddingFingerprint;
+        use memory_engine::ServedArtifact;
+
+        let served = |sha: &str, pooling: &str, normalization: &str, max| {
+            ServedArtifact::from_parts(
+                Some(sha.to_owned()),
+                Some(pooling.to_owned()),
+                Some(normalization.to_owned()),
+                Some(max),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let sha = "a3f1b2c4d5e6f7a8".repeat(4);
+        let base = EmbeddingFingerprint::new("m", "tei", 1024)
+            .with_served(served(&sha, "last", "l2", 512));
+        let mut variants = vec![
+            EmbeddingFingerprint::new("m2", "tei", 1024)
+                .with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei2", 1024)
+                .with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei", 512).with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::with_matryoshka("m", "tei", 1024, 2048)
+                .with_served(served(&sha, "last", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024).with_served(served(
+                &"b3f1b2c4d5e6f7a8".repeat(4),
+                "last",
+                "l2",
+                512,
+            )),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "mean", "l2", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "last", "none", 512)),
+            EmbeddingFingerprint::new("m", "tei", 1024)
+                .with_served(served(&sha, "last", "l2", 256)),
+        ];
+        let mut element = base.clone();
+        element.element_type = "int8".to_owned();
+        variants.push(element);
+        let log = |f: &EmbeddingFingerprint| {
+            settings_log("hybrid", None, Some(f), json!({}))["embedding_space"].clone()
+        };
+        let base_log = log(&base);
+        assert_eq!(
+            base_log["served"]["artifact_sha256"],
+            sha.as_str(),
+            "the whole digest is logged"
+        );
+        for variant in &variants {
+            assert_ne!(log(variant), base_log, "{variant:?}");
+        }
+    }
+
+    #[test]
+    fn fusion_is_logged_for_a_hybrid_read_only() {
+        assert_eq!(
+            settings_log("hybrid", None, None, json!({}))["fusion"]["rrf_k"],
+            60
+        );
+        assert!(
+            settings_log("full-text only", Some("embedder down"), None, json!({}))["fusion"]
+                .is_null()
+        );
+    }
 
     #[test]
     fn a_question_becomes_or_ed_quoted_words() {

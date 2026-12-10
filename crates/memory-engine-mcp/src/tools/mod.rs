@@ -19,7 +19,7 @@ use crate::project::{ProjectFacts, ProjectKey};
 
 mod forget;
 mod placement;
-mod recall;
+pub(crate) mod recall;
 mod remember;
 mod set_level;
 

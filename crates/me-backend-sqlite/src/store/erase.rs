@@ -1,8 +1,8 @@
 //! Erasure (#1023): the store's one hard delete, as one transaction's statements.
 //!
-//! [`erase`] is the function #1029 extends with the tables it adds (#1025 added the lifecycle
-//! receipts and segments; the backfill upload, #1026, adds no table, and every row it writes
-//! names its machine where this already looks):
+//! [`erase`] takes the tables the lifecycle route added (#1025 the receipts and segments, #1029
+//! the recall log; the backfill upload, #1026, adds no table, and every row it writes names its
+//! machine where this already looks):
 //! select what the target owns, then delete children before parents, each adding its count
 //! to `deleted`. Every id set is bound as one JSON array, so no erasure meets SQLite's
 //! bound-variable cap.
@@ -162,7 +162,7 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
         None => 0,
     };
     // A machine's receipts name its events, which go below; a segment names a fact.
-    let (receipts, quarantined, segments) = match &sel.machine {
+    let (receipts, quarantined, segments, injections, uptake) = match &sel.machine {
         Some(machine) => (
             exec(
                 conn,
@@ -179,8 +179,19 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
                 "DELETE FROM lifecycle_segments WHERE machine = ?1",
                 params![machine],
             )?,
+            // The recall log names its machine and holds only event and fact IDs (#1029).
+            exec(
+                conn,
+                "DELETE FROM recall_injections WHERE machine = ?1",
+                params![machine],
+            )?,
+            exec(
+                conn,
+                "DELETE FROM recall_uptake WHERE machine = ?1",
+                params![machine],
+            )?,
         ),
-        None => (0, 0, 0),
+        None => (0, 0, 0, 0, 0),
     };
     super::embed_queue::forget_errors_of(conn, &sel.taken)?;
     let facts = FactStore::new(conn, dim).hard_delete_ids(&sel.taken)?;
@@ -201,10 +212,12 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
         ("edges", edges),
         ("events", events),
         ("facts", facts),
+        ("injections", injections),
         ("quarantined", quarantined),
         ("receipts", receipts),
         ("segments", segments),
         ("summaries", summaries),
+        ("uptake", uptake),
     ]
     .into_iter()
     .map(|(kind, n)| (kind.to_owned(), n))

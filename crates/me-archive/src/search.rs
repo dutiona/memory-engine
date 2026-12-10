@@ -286,6 +286,8 @@ fn make_result(fact: &me_types::types::Fact, score: f64) -> SearchResult {
         fact: fact.clone(),
         score,
         match_type: MatchType::Archive,
+        fts: None,
+        vector: None,
     }
 }
 

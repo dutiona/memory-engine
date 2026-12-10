@@ -57,6 +57,8 @@ const GATED: &[(&str, &str)] = &[
         "record_lifecycle_event",
         "a_captured_event_redacts_its_texts",
     ),
+    ("record_injection", "an_injection_redacts_every_free_value"),
+    ("record_injection_or", "an_otherwise_injection_is_redacted"),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
         "preview_backfill_with_event_sample",
@@ -119,6 +121,9 @@ const EXEMPT: &[(&str, &str)] = &[
     ("set_config", "operator configuration"),
     ("ensure_scope_path", "a scope path is an identifier"),
     ("record_outcome", "an outcome is an enum"),
+    ("injection_held", "a read: no write"),
+    ("embed_queue_status", "a read: no write"),
+    ("newest_facts", "a read: no write"),
     ("link_session_facts", "edges between existing facts"),
     ("expire_edge", "no text"),
     ("pin_fact", "no text"),
@@ -208,6 +213,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("read_redaction_counts", "read"),
     ("read_quarantined", "read"),
     ("read_capture_skips", "read"),
+    (
+        "check_injection_identifiers",
+        "identifier rules; stores nothing",
+    ),
     ("read_recorded_embedding", "read"),
     (
         "declared_identity",
@@ -1662,6 +1671,298 @@ async fn a_captured_event_redacts_its_texts() {
     // the summary.
     assert_eq!(read_redaction_counts(&db).unwrap().redacted, 20);
     assert_store_files_clean(dir.path(), &c);
+}
+
+/// A session-start injection (#1029) is redacted in every free value it holds, in its status, its
+/// start source, its project key and every leaf of its settings, candidates and items, and the
+/// found counts join the totals. A token-shaped identifier is refused instead.
+#[tokio::test]
+async fn an_injection_redacts_every_free_value() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(c.text()),
+        project_key: Some(c.text()),
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "mode": c.text(), "caps": { "note": c.text() } }),
+        candidates: json!([{ "fact": 1, "note": c.text() }]),
+        items: json!([{ "fact": 1, "note": c.text() }]),
+        block_bytes: 0,
+        status: c.text(),
+    };
+    assert!(
+        store
+            .engine
+            .record_injection(&injection, &[])
+            .await
+            .unwrap()
+    );
+    let (dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap();
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
+    {
+        for secret in c.secrets() {
+            assert!(!value.contains(secret), "{field} holds {secret}: {value}");
+        }
+        assert!(
+            value.contains("[REDACTED:"),
+            "{field} was not redacted: {value}"
+        );
+    }
+    drop(conn);
+    // Four secrets in each of the seven values: source, key, status, two settings leaves, one
+    // candidate leaf and one item leaf.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 28);
+    assert_store_files_clean(dir.path(), &c);
+}
+
+/// The author denylist reaches an injection as it reaches a capture: a literal no signature rule
+/// matches is redacted in every free value of the row, the three texts and every JSON leaf.
+#[tokio::test]
+async fn an_injection_redacts_the_author_denylist() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let literal = "orion-internal-codename";
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(format!("startup {literal}")),
+        project_key: Some(format!("/work/{literal}")),
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "note": literal }),
+        candidates: json!([{ "fact": 1, "note": literal }]),
+        items: json!([{ "fact": 1, "note": literal }]),
+        block_bytes: 0,
+        status: format!("memory: OK {literal}"),
+    };
+    let denylist = [literal.to_owned()];
+    assert!(
+        store
+            .engine
+            .record_injection(&injection, &denylist)
+            .await
+            .unwrap()
+    );
+    let (_dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap();
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
+    {
+        assert!(
+            !value.contains(literal),
+            "{field} holds the literal: {value}"
+        );
+        assert!(
+            value.contains("[REDACTED:denylist]"),
+            "{field} was not redacted: {value}"
+        );
+    }
+}
+
+/// `record_injection_or` redacts whichever row its decision writes. Here `serve` answers false,
+/// so the `otherwise` row is the one stored, and it is scrubbed exactly as `record_injection`
+/// scrubs its row.
+#[tokio::test]
+async fn an_otherwise_injection_is_redacted() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = |text: String| Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(text.clone()),
+        project_key: Some(text.clone()),
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "note": text }),
+        candidates: json!([{ "fact": 1, "note": text }]),
+        items: json!([{ "fact": 1, "note": text }]),
+        block_bytes: 0,
+        status: text,
+    };
+    let served = injection("memory: OK".to_owned());
+    let otherwise = injection(c.text());
+    assert!(
+        store
+            .engine
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .await
+            .unwrap(),
+        "the otherwise row is written"
+    );
+    let (dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap();
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
+    {
+        for secret in c.secrets() {
+            assert!(!value.contains(secret), "{field} holds {secret}: {value}");
+        }
+        assert!(
+            value.contains("[REDACTED:"),
+            "{field} was not redacted: {value}"
+        );
+    }
+    drop(conn);
+    // Four secrets in each of the six free values of the written row.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 24);
+    assert_store_files_clean(dir.path(), &c);
+}
+
+/// The redaction total counts the row that was actually written, not the one the decision
+/// declined: a timed-out read's served row may carry secrets the late row does not.
+#[tokio::test]
+async fn an_injection_counts_only_the_row_it_writes() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = |text: String| Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(text.clone()),
+        project_key: None,
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({}),
+        candidates: json!([]),
+        items: json!([]),
+        block_bytes: 0,
+        status: text,
+    };
+    let served = injection(c.text());
+    let otherwise = injection("memory: degraded (context timed out)".to_owned());
+    assert!(
+        store
+            .engine
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .await
+            .unwrap()
+    );
+    let (_dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let status: String = conn
+        .query_row("SELECT status FROM recall_injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        status, "memory: degraded (context timed out)",
+        "the otherwise row was written"
+    );
+    drop(conn);
+    assert_eq!(
+        read_redaction_counts(&db).unwrap().redacted,
+        0,
+        "the served row's secrets were never written"
+    );
 }
 
 /// A backfill import (#1026): every text it stores, the prompt, the tool input and result, the

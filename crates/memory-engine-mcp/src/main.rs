@@ -160,8 +160,9 @@ async fn run() -> Result<(), BoxError> {
     let engine = Arc::new(engine);
 
     // 6. Construct and serve. The author denylist is read once: the backfill route requires
-    //    it and live capture redacts with it when loaded, so the server starts without it, the
-    //    route refuses every upload and live capture applies signatures only.
+    //    it, and live capture and the session-start block redact with it when loaded. Without
+    //    it the server still starts, the route refuses every upload, and live capture and the
+    //    session-start block apply signatures only.
     let mut mcp_server = server::MemoryMcpServer::new(engine, embedder, cli.user.clone());
     if let Some(literals) = load_denylist() {
         mcp_server = mcp_server.with_denylist(literals);
@@ -197,7 +198,7 @@ fn load_denylist() -> Option<Vec<String>> {
     use memory_engine::bootstrap::{DENYLIST_ENV_VAR, load_secret_denylist};
     if std::env::var_os(DENYLIST_ENV_VAR).is_none() {
         tracing::warn!(
-            "{DENYLIST_ENV_VAR} is unset: backfill uploads answer 503, live capture applies signatures only"
+            "{DENYLIST_ENV_VAR} is unset: backfill uploads answer 503, live capture and the session-start block apply signatures only"
         );
         return None;
     }
@@ -205,14 +206,14 @@ fn load_denylist() -> Option<Vec<String>> {
         Ok(literals) => {
             tracing::info!(
                 literals = literals.len(),
-                "author denylist loaded for backfill uploads and live capture"
+                "author denylist loaded for backfill uploads, live capture and session-start reads"
             );
             Some(literals)
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "the author denylist is unreadable: backfill uploads answer 503, live capture applies signatures only"
+                "the author denylist is unreadable: backfill uploads answer 503, live capture and the session-start block apply signatures only"
             );
             None
         }

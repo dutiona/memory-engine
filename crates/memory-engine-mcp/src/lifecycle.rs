@@ -117,7 +117,7 @@ impl Envelope {
 
 /// An event ID as a log names it. The grammar admits `me_` and 32 base62 characters, a machine
 /// token, so the ID goes through the machine-token rule first, on every path.
-fn logged(event_id: &str) -> String {
+pub(crate) fn logged(event_id: &str) -> String {
     memory_engine::redact::scrub_provenance(event_id)
 }
 
@@ -306,16 +306,24 @@ pub(crate) const fn error_class(error: &MemoryError) -> &'static str {
     }
 }
 
-/// The route: the envelope, the body, the fence, then [`MemoryMcpServer::record_lifecycle`].
-///
-/// The body is read before the fence is taken, so a slow upload never holds a shutdown. The
-/// engine call runs in a spawned task that holds the fence, so a client that hangs up never
-/// cancels the steps after the commit.
-pub(crate) async fn events(
-    State(server): State<MemoryMcpServer>,
-    Extension(machine): Extension<Machine>,
+/// One request past ADR-0020 section 3's admission checks: the envelope, the body read whole and
+/// the shutdown fence.
+pub(crate) struct Admitted {
+    pub(crate) envelope: Envelope,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
+    /// Held for reading until the work after the answer's commit is done, so a stop waits for it.
+    pub(crate) fence: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+/// The admission both lifecycle routes share, in ADR-0020 section 3's order: the envelope (400),
+/// the size (413), the body (413, 408, 400), then the fence (503). The body is read before the
+/// fence is taken, so a slow upload never holds a shutdown.
+pub(crate) async fn admit(
+    server: &MemoryMcpServer,
+    machine: &Machine,
     request: Request,
-) -> Response {
+) -> Result<Admitted, Box<Response>> {
     let (parts, body) = request.into_parts();
     let envelope = match Envelope::from_headers(&parts.headers) {
         Ok(envelope) => envelope,
@@ -325,7 +333,9 @@ pub(crate) async fn events(
                 header,
                 "lifecycle envelope refused"
             );
-            return Answer::status(StatusCode::BAD_REQUEST).into_response();
+            return Err(Box::new(
+                Answer::status(StatusCode::BAD_REQUEST).into_response(),
+            ));
         }
     };
     let declared = parts
@@ -342,7 +352,7 @@ pub(crate) async fn events(
             why,
             "lifecycle body refused"
         );
-        Answer::status(status).into_response()
+        Err(Box::new(Answer::status(status).into_response()))
     };
     if declared.is_some_and(|n| n > BODY_LIMIT as u64) {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "declared over the limit");
@@ -359,9 +369,36 @@ pub(crate) async fn events(
             event_id,
             "lifecycle event refused: the server is stopping"
         );
-        return Answer::status(StatusCode::SERVICE_UNAVAILABLE).into_response();
+        return Err(Box::new(
+            Answer::status(StatusCode::SERVICE_UNAVAILABLE).into_response(),
+        ));
     };
-    let headers = parts.headers;
+    Ok(Admitted {
+        envelope,
+        headers: parts.headers,
+        body,
+        fence,
+    })
+}
+
+/// The route: [`admit`], then [`MemoryMcpServer::record_lifecycle`].
+///
+/// The engine call runs in a spawned task that holds the fence, so a client that hangs up never
+/// cancels the steps after the commit.
+pub(crate) async fn events(
+    State(server): State<MemoryMcpServer>,
+    Extension(machine): Extension<Machine>,
+    request: Request,
+) -> Response {
+    let Admitted {
+        envelope,
+        headers,
+        body,
+        fence,
+    } = match admit(&server, &machine, request).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => return *refusal,
+    };
     let applied = tokio::spawn(async move {
         let _fence = fence;
         server

@@ -189,6 +189,22 @@ fixtures. The oracles are `migrate_v17_to_v18_adds_the_lifecycle_tables`,
 **41**. Postgres does not mirror the tables (#634). A v17 binary refuses a v18 store; rolling an
 image back means restoring the `memory.db.v17.bak` the first open writes.
 
+**v18→v19** (#1029, the recall log) adds two tables and one index, no data move.
+`recall_injections` holds one row per session-start event the context route read, keyed
+`(machine, event_id)` so the first read wins, with the retrieval settings, the candidates and the
+injected items as JSON columns. `recall_uptake` holds one row per main-agent completed stop of an
+ended segment, naming the injection its session held below that stop. Both are keyed by event IDs
+and reference no `events` row, so an erasure by machine can take them whatever it deletes. Every
+statement is `IF NOT EXISTS`, so the step re-runs on the rolled-back fixture. The oracles are
+`migrate_v18_to_v19_adds_the_recall_log`, `migrate_v18_to_v19_is_idempotent_on_a_current_schema`,
+`fresh_vs_migrated_recall_log_converge`, the goldens and `all_nine_indexes_created` = **42**.
+Postgres does not mirror the tables (#634). A v18 binary refuses a v19 store; rolling an image back
+means restoring the `memory.db.v18.bak` the first open writes. Because the step only adds objects,
+dropping both tables and setting `schema_version` to 18 also yields a valid v18 store that keeps
+every event delivered since; the restore drill does not rehearse that path. That recipe holds only
+while no migration step touches data: once a later step rewrites rows, dropping the added tables no
+longer reconstructs the prior version.
+
 ## Event Envelope Versioning
 
 Events in the append-only log carry a per-event-type revision via the `event_revision` column.

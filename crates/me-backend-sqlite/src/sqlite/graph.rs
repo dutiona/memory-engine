@@ -25,6 +25,7 @@ use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
 use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
 use me_types::error::Result;
+use me_types::types::EmbedQueueStatus;
 use me_types::types::{
     Edge, EmbeddingFailure, EmbeddingFingerprint, EventFilter, Fact, FactScoringRow, FactType,
     NewEdge, NewEvent, NewFact, NextEmbedding, RelationType, ScopeNode, SessionFact,
@@ -1186,6 +1187,15 @@ impl FactGraph for SqliteBackend {
     async fn next_embedding(&self, now: DateTime<Utc>) -> Result<NextEmbedding> {
         self.block_read(move |c| crate::store::embed_queue::next(c, now))
             .await
+    }
+
+    // READ
+    async fn embed_queue_status(&self) -> Result<EmbedQueueStatus> {
+        self.block_read(|c| {
+            let tx = c.unchecked_transaction().map_err(StorageError::backend)?;
+            crate::store::embed_queue::read_status(&tx)
+        })
+        .await
     }
 
     // ATOMIC WRITE — fill the vector, drop the queue row, then index it post-commit.

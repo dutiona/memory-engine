@@ -10,7 +10,7 @@ use memory_engine::bootstrap::INTERRUPTED;
 use memory_engine::types::lifecycle::{
     Actor, BodyFault, Content, NeutralRecord, ParseClass, ParseFailure, StopOutcome, ToolOutcome,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub mod claude_mem;
 pub mod claude_memory;
@@ -53,6 +53,33 @@ const PATH_MAX: usize = 4096;
 pub fn read(body: &[u8]) -> Result<NeutralRecord, BodyFault> {
     let object = parse(body).map_err(BodyFault::Parse)?;
     map(&object)
+}
+
+/// The hook output a session start is answered with (ADR-0020 sections 10 and 11).
+///
+/// `systemMessage` is the status line, the only field Claude Code shows the user, and
+/// `additionalContext` is the block the model alone sees. A repeated read has no block: its answer
+/// is `systemMessage` alone.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine_mcp::adapters::claude_code::session_start_output;
+///
+/// let out = session_start_output("memory: OK", Some("memory: OK\nblock"));
+/// assert_eq!(out["systemMessage"], "memory: OK");
+/// assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+/// assert_eq!(out["hookSpecificOutput"]["additionalContext"], "memory: OK\nblock");
+/// assert!(session_start_output("memory: OK", None).get("hookSpecificOutput").is_none());
+/// ```
+#[must_use]
+pub fn session_start_output(status: &str, block: Option<&str>) -> Value {
+    let mut output = json!({ "systemMessage": status });
+    if let Some(block) = block {
+        output["hookSpecificOutput"] =
+            json!({ "hookEventName": "SessionStart", "additionalContext": block });
+    }
+    output
 }
 
 fn parse(body: &[u8]) -> Result<Map<String, Value>, ParseFailure> {

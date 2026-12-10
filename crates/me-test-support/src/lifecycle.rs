@@ -8,7 +8,8 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use me_storage::StorageBackend;
 use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::lifecycle::{
-    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, Keyed, Kind, MemoryWrite, OrderKey,
+    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, Injection, Keyed, Kind, MemoryWrite,
+    OrderKey,
 };
 use me_types::types::{EventFilter, FactType, NewFact, NextEmbedding};
 
@@ -1159,4 +1160,114 @@ pub async fn a_copy_keeps_its_own_rows_and_a_harness_import_never_yields_to_one<
         Some(&sources(&["claude-mem"])),
         "[{name}]"
     );
+}
+
+/// A session start's injection as the engine hands it over.
+pub fn injection(machine: &str, id: &str, session: &str, at: OrderKey) -> Injection {
+    Injection {
+        machine: machine.to_owned(),
+        event_id: id.to_owned(),
+        session_id: session.to_owned(),
+        source: Some("startup".to_owned()),
+        project_key: None,
+        start: at,
+        read_at: t0(),
+        duration_ms: 12,
+        settings: serde_json::json!({ "mode": "hybrid" }),
+        candidates: serde_json::json!([]),
+        items: serde_json::json!([]),
+        block_bytes: 0,
+        status: "memory: OK".to_owned(),
+    }
+}
+
+/// An injection is held once per `(machine, event_id)`: the first read writes it and answers
+/// `true`, a second with other contents answers `false`, and another machine's read of the same
+/// ID is its own.
+pub async fn an_injection_is_held_once<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let name = f.name();
+    let first = injection("laptop", "s1", "sess", key(0, 1, "s1"));
+    assert!(
+        be.record_injection(&first).await.unwrap(),
+        "[{name}] written"
+    );
+    let mut other = first.clone();
+    "memory: degraded (embedder down)".clone_into(&mut other.status);
+    other.candidates = serde_json::json!([{ "fact": 1 }]);
+    assert!(
+        !be.record_injection(&other).await.unwrap(),
+        "[{name}] the first read wins"
+    );
+    let desktop = injection("desktop", "s1", "sess", key(0, 1, "s1"));
+    assert!(
+        be.record_injection(&desktop).await.unwrap(),
+        "[{name}] the key is per machine"
+    );
+}
+
+/// The row of `record_injection_or` follows the decision taken under the lock: the decision runs
+/// once, either answer writes one row, and `injection_held` sees it; a held key is not written
+/// again whatever the decision says.
+pub async fn an_injection_follows_its_decision<F: ConformanceBackend>(f: &F) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use me_storage::lifecycle::Otherwise;
+
+    let be = f.make().await;
+    let name = f.name();
+    assert!(
+        !be.injection_held("laptop", "s1").await.unwrap(),
+        "[{name}] free"
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let decide = |answer: bool| {
+        let calls = Arc::clone(&calls);
+        Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            answer
+        }) as Box<dyn FnOnce() -> bool + Send>
+    };
+    let served = injection("laptop", "s1", "sess", key(0, 1, "s1"));
+    let mut late = served.clone();
+    "memory: degraded (context timed out)".clone_into(&mut late.status);
+    let written = be
+        .record_injection_or(
+            &served,
+            Otherwise {
+                row: late.clone(),
+                serve: decide(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(written, "[{name}] the other row is written");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "[{name}] decided once");
+    assert!(
+        be.injection_held("laptop", "s1").await.unwrap(),
+        "[{name}] held"
+    );
+    let again = be
+        .record_injection_or(
+            &served,
+            Otherwise {
+                row: late,
+                serve: decide(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!again, "[{name}] a held key is not written again");
+    let desktop = be
+        .record_injection_or(
+            &injection("desktop", "s1", "sess", key(0, 1, "s1")),
+            Otherwise {
+                row: served,
+                serve: decide(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(desktop, "[{name}] the key is per machine");
 }

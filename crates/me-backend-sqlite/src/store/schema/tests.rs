@@ -743,8 +743,8 @@ fn all_nine_indexes_created() {
             |r| r.get(0),
         )
         .unwrap();
-    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call)
-    assert_eq!(count, 41);
+    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19)
+    assert_eq!(count, 42);
 }
 
 // --- Migration framework tests ---
@@ -1660,6 +1660,9 @@ CREATE INDEX idx_lifecycle_segments_open ON lifecycle_segments(received_at) WHER
 -- index: idx_lineage_wisdom_fact_id
 CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 
+-- index: idx_recall_injections_session
+CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
+
 -- index: idx_scopes_parent
 CREATE INDEX idx_scopes_parent ON scopes(parent_id);
 
@@ -1722,6 +1725,12 @@ CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL,
 
 -- table: lineage
 CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, source_fact_ids TEXT NOT NULL CHECK(json_valid(source_fact_ids)), provenance TEXT NOT NULL CHECK(json_valid(provenance)) );
+
+-- table: recall_injections
+CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
+
+-- table: recall_uptake
+CREATE TABLE recall_uptake ( machine TEXT NOT NULL, stop_event_id TEXT NOT NULL, session_id TEXT NOT NULL, stop_key TEXT NOT NULL, injection_event TEXT, written_at TEXT NOT NULL, PRIMARY KEY (machine, stop_event_id) ) WITHOUT ROWID;
 
 -- table: scopes
 CREATE TABLE scopes ( id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES scopes(id), label TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0 );
@@ -3157,4 +3166,71 @@ fn a_failed_first_init_leaves_no_table() {
         .collect::<std::result::Result<_, _>>()
         .unwrap();
     assert_eq!(tables, ["x"]);
+}
+
+// --- v18 → v19 (the recall log, #1029) ---
+
+const RECALL_LOG_OBJECTS: [&str; 3] = [
+    "recall_injections",
+    "recall_uptake",
+    "idx_recall_injections_session",
+];
+
+/// Roll a fresh DB back to a simulated v18 state: drop the v19 tables (their index goes with
+/// `recall_injections`) and reset `schema_version` to 18.
+fn simulate_v18(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch("DROP TABLE recall_injections; DROP TABLE recall_uptake;")
+        .unwrap();
+    set_config(conn, "schema_version", "18").unwrap();
+}
+
+#[test]
+fn migrate_v18_to_v19_adds_the_recall_log() {
+    let conn = open_memory().unwrap();
+    simulate_v18(&conn);
+    assert!(!table_exists(&conn, "recall_injections"));
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    assert!(table_exists(&conn, "recall_injections"));
+    assert!(table_exists(&conn, "recall_uptake"));
+    assert!(index_exists(&conn, "idx_recall_injections_session"));
+}
+
+#[test]
+fn migrate_v18_to_v19_is_idempotent_on_a_current_schema() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    for _ in 0..2 {
+        set_config(&conn, "schema_version", "18").unwrap();
+        migrate(&conn, None).unwrap();
+        assert_eq!(
+            get_config(&conn, "schema_version").unwrap().as_deref(),
+            Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+        );
+    }
+    assert!(table_exists(&conn, "recall_uptake"));
+}
+
+#[test]
+fn fresh_vs_migrated_recall_log_converge() {
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+
+    let migrated = open_memory().unwrap();
+    simulate_v18(&migrated);
+    migrate(&migrated, None).unwrap();
+
+    for obj in RECALL_LOG_OBJECTS {
+        assert_eq!(
+            normalized_object_sql(&fresh, obj),
+            normalized_object_sql(&migrated, obj),
+            "fresh-init and migrated {obj} DDL must converge"
+        );
+    }
 }

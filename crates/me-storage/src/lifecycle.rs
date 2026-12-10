@@ -5,7 +5,17 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use me_types::error::Result;
-use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Keyed};
+use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
+
+/// The row [`Lifecycle::record_injection_or`] writes instead of its first when `serve` answers
+/// false.
+pub struct Otherwise {
+    /// The row written when `serve` answers false.
+    pub row: Injection,
+    /// Called once, after the write lock is held and before anything is written: `true` writes
+    /// the first row, `false` this one.
+    pub serve: Box<dyn FnOnce() -> bool + Send>,
+}
 
 /// Idempotent delivery of harness events.
 ///
@@ -86,4 +96,26 @@ pub trait Lifecycle: Send + Sync {
         idle_before: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<usize>;
+
+    /// Record what a session-start read served (ADR-0020 section 9), once per
+    /// `(machine, event_id)`: `Ok(true)` when it is written, `Ok(false)` when the key is held and
+    /// nothing changed. The first read wins and its row is never replaced.
+    ///
+    /// # Contract
+    ///
+    /// `Ok ⟹ committed whole; Err ⟹ store unchanged`.
+    async fn record_injection(&self, injection: &Injection) -> Result<bool>;
+
+    /// [`record_injection`](Self::record_injection) with a decision taken under the write lock:
+    /// the lock is taken first, then `otherwise.serve` is called, and its answer picks the row
+    /// written. A caller whose answer was settled while it waited for the lock writes the row
+    /// that matches it.
+    async fn record_injection_or(
+        &self,
+        injection: &Injection,
+        otherwise: Otherwise,
+    ) -> Result<bool>;
+
+    /// Whether `(machine, event_id)` already has an injection row.
+    async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool>;
 }

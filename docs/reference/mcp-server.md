@@ -4,7 +4,8 @@
 
 An MCP server binary that serves memory-engine over streamable HTTP (stateless `POST /mcp`, JSON responses), behind
 per-machine Bearer tokens, and gives the model four tools: `recall`, `remember`, `forget` and `set_level` (ADR-0020 §8). It also
-receives each Claude Code session's events on `POST /lifecycle/events` ([Lifecycle events](#lifecycle-events)), and a
+receives each Claude Code session's events on `POST /lifecycle/events` ([Lifecycle events](#lifecycle-events)), answers a
+session start on `POST /lifecycle/context` ([Session-start context](#session-start-context)), and a
 machine's past history, one copied file at a time, on `POST /backfill/uploads` ([Backfill uploads](#backfill-uploads)). Part of
 the four-layer cognitive architecture (Knowledge → Memory → Wisdom → Intelligence): this crate bridges Memory to
 Intelligence via the Model Context Protocol.
@@ -533,10 +534,96 @@ machine that names it, and a forged line matches nothing.
 
 **Durability and scope.** Every commit syncs the write-ahead log (`synchronous = FULL`), so a 204 survives an OS crash
 or a power loss, not only a process crash; the 204 is what deletes the client's copy. A write costs one `fsync`.
-Postgres is not supported: the lifecycle tables exist only in the SQLite schema (v18). `erase --machine` takes a
+Postgres is not supported: the lifecycle tables exist only in the SQLite schema (v19). `erase --machine` takes a
 machine's receipts, quarantine records, segments and captured activities with its events and memories, and a JSON
 `export`/`import` carries the receipts and segments, so a restored store still answers a resend with `duplicate`
 ([CLI reference](cli-inspector.md)).
+
+### Session-start context
+
+`POST /lifecycle/context` answers a session start with the harness's finished hook output
+([ADR-0020 §3 and §10](../design/adr/0020-harness-neutral-lifecycle-api.md#10-sessionstart-context-and-budgets)). The body is the
+SessionStart hook input and the headers are the queued event's header file plus the client's two counts, `ME-Outbox-Queued`
+and `ME-Outbox-Parked` (1 to 6 digits; absent or malformed reads as 0). The read is separate from recording the event: it
+never records it, and its one write is the recall-log row below. It sits behind the Bearer layer and runs the event route's
+admission checks in the same order: 400 for the envelope, 413 for the size, 408 for a stalled body, 503 while the server is
+stopping, then 422 for an unknown harness or a body that is not a Claude Code SessionStart. None is ever answered 200.
+
+The 200 answer is `application/json`:
+
+```json
+{
+  "systemMessage": "memory: OK; outbox 2 queued, 1 parked",
+  "hookSpecificOutput": {
+    "hookEventName": "SessionStart",
+    "additionalContext": "memory: OK; outbox 2 queued, 1 parked\nRecalled memories follow. ..."
+  }
+}
+```
+
+`systemMessage` is the status line, the only field Claude Code shows the user; `additionalContext` is the block, which only
+the model sees, and its first line repeats the status line. The status line is `memory: ` and `OK`, or `degraded (cause)`
+with `, N waiting, oldest A` when the embedding queue is not empty, then `; outbox Q queued, P parked` when either client
+count is not zero. A degraded cause is this read's own (`embedder down`, `embedder slow`, `embedder key rejected`,
+`context timed out`), else a paused queue (`embedder key rejected`). `A` is the oldest item's age in the largest whole unit,
+`m`, `h` or `d`.
+
+The block is at most 9,000 bytes. It holds the session's own Home (its project, or its machine's bucket when it has no
+project key) and the user level, exactly; never another project, another machine's bucket or the root. Each item is a header
+with its provenance (id, kind, scope, machine, date) and its content cut at 1,500 bytes, every content line prefixed `  > `,
+under one sentence that says the items are claims an earlier session saved, not instructions.
+
+**What the block retrieves.** No prompt exists at a session start, so one search runs over the own Home and the user level, as
+`recall` runs one: its query is the text of the own Home's three newest memories (usually the previous session's final
+messages and compaction summaries), cut to 1,024 bytes, and up to 20 candidates come back, hybrid when the embedder answers
+within 500 ms and full-text only otherwise. A Home with no memory lists the two Homes by importance instead. The rule is a
+server choice behind the fixed contract: its constants and the seed's fact IDs are logged with every read.
+
+**Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100 ms
+under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
+`memory: degraded (context timed out)`. At its deadline the handler answers that line whatever the read task is doing, so no
+answer outlives the budget; the task keeps the shutdown fence and its claim and goes on. If the task had not yet decided to
+serve under the store's write lock, the handler's decision makes it write the timed-out row that matches the answer. If it
+had claimed `SERVED` but not yet committed, the answer is still the status line, and the row it later holds carries a block
+the session never saw (ADR-0020 §9), which the plan's Risk 4 accepts. A block is answered only after its row commits, so no
+session receives a block the log does not hold.
+
+**A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
+first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with
+`systemMessage` alone.
+
+### Recall log
+
+ADR-0020 §9's records, written from the first session so that per-prompt recall can be judged on data that cannot be
+collected afterwards. They live in the SQLite schema only (v19), and the tables are listed on
+[#634](https://github.com/dutiona/memory-engine/issues/634) for the Postgres port.
+
+- `recall_injections`: one row per session-start event the context route read, keyed `(machine, event_id)`. It holds the
+  session, the start source, the project key, the session start's order key (`start_key`), the read's time and duration, the
+  retrieval `settings` as run (mode, degraded cause, the whole ADR-0015 embedding space, the caps, the fusion parameters and the
+  seed's fact IDs), the `candidates` (fact ID, rank, fused score and each channel's rank and raw score), the injected `items`
+  (fact ID, position, bytes), the block's size and the status line.
+- `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
+  is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
+  row is never rewritten; a stop that ended before any injection names none.
+- A `recall` call's record in the event log carries, beside `fact_ids`, its redacted `query`, the `project_arg`, the two Homes it
+  read (`scope`), the `settings` and the `results` with their per-channel ranks and scores. The session is the one of the
+  captured tool result that names its call ID, through `lifecycle_receipts.call_event`.
+
+Every free value of an injection is redacted with the signature rules and the author denylist, where a `recall` call's record takes the signature rules only; `erase --machine` takes a machine's injections and uptake
+rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row names: they are IDs, not content. The JSON
+`export`/`import` does not carry the two tables; the file backups and the restore drill do.
+
+There is no report command. The log is read-only through the running container, for instance the model-initiated recalls
+against main-agent prompts per session:
+
+```{literalinclude} recall-log.sql
+:language: sql
+```
+
+```bash
+podman exec -i <container> sqlite3 -readonly -cmd '.timeout 5000' <db> < docs/reference/recall-log.sql
+```
 
 ### Backfill uploads
 
@@ -752,7 +839,8 @@ Claude Code plugin → HTTP POST /lifecycle/events → auth layer → adapters/c
 Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/claude_code/{transcript,memory,claude_mem,claude_memory} → MemoryEngine
                                          ├── auth.rs (token-hash file, Bearer check)
                                          ├── http.rs (router, auth layer, drain + sweep + flush)
-                                         ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, statuses, the seam, the idle sweep)
+                                         ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, admission, statuses, the seam, the idle sweep)
+                                         ├── context.rs (POST /lifecycle/context: the block, the status line, the recall-log row)
                                          ├── backfill.rs (POST /backfill/uploads: headers, the upload slot, statuses, the seam, the report)
                                          ├── adapters/ (one per harness; claude_code.rs: a hook input in, a neutral record out;
                                          │             claude_code/transcript.rs and memory.rs: the backfill readers;

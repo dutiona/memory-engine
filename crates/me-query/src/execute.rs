@@ -137,6 +137,8 @@ const fn fact_to_search_result(fact: Fact) -> SearchResult {
     SearchResult {
         score: fact.importance_score,
         match_type: MatchType::ImportanceRank,
+        fts: None,
+        vector: None,
         fact,
     }
 }

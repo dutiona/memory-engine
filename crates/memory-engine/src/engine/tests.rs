@@ -6722,3 +6722,106 @@ async fn declared_identity_accepts_a_blank_store() {
         "{err:?}"
     );
 }
+
+// --- newest_facts: one Home, exactly (#1027) ---
+
+#[tokio::test]
+async fn newest_facts_read_one_home_exactly() {
+    use crate::types::{AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let file = |scope: &'static str, content: &'static str| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Semantic,
+                    source_event_id: None,
+                    scope: Some(scope.into()),
+                    opts: None,
+                })
+                .await
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    file("user:a", "user level").await;
+    file("user:a/project:p", "project one").await;
+    file("user:a/project:p", "project two").await;
+    file("user:a/project:p/sub", "below the project").await;
+    file("user:a/project:p", "project three").await;
+
+    let contents = |facts: Vec<crate::types::Fact>| -> Vec<String> {
+        facts.into_iter().map(|f| f.content).collect()
+    };
+    assert_eq!(
+        contents(engine.newest_facts("user:a/project:p", 2).await.unwrap()),
+        ["project three", "project two"],
+        "newest first, at most n, and neither the user level nor a descendant"
+    );
+    assert_eq!(
+        contents(engine.newest_facts("user:a", 5).await.unwrap()),
+        ["user level"],
+        "an ancestor does not read its descendants"
+    );
+    assert!(
+        engine
+            .newest_facts("user:a/project:unknown", 3)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an unknown path is empty"
+    );
+    assert!(
+        engine
+            .resolve_scope_path("user:a/project:unknown")
+            .is_none(),
+        "and nothing is created"
+    );
+}
+
+#[tokio::test]
+async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
+    use crate::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let file = |content: &'static str, t_valid: Option<chrono::DateTime<chrono::Utc>>| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Semantic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        t_valid,
+                        ..AddFactOptions::default()
+                    }),
+                })
+                .await
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let later = Some(chrono::Utc::now() + chrono::Duration::days(1));
+    file("valid one", None).await;
+    file("valid two", None).await;
+    file("future one", later).await;
+    file("future two", later).await;
+    file("future three", later).await;
+
+    let contents: Vec<String> = engine
+        .newest_facts("user:a/project:p", 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(
+        contents,
+        ["valid two", "valid one"],
+        "the three newest are not valid yet, so the limit widens past them"
+    );
+}

@@ -9,7 +9,7 @@ use me_types::types::{EventFilter, ForgetOutcome, NewFact, UnforgetOutcome};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{DIM, new_event, new_fact, seed_facts};
-use super::lifecycle::{deliver, key, prompt, vectorless};
+use super::lifecycle::{deliver, injection, key, prompt, vectorless};
 
 /// Two Homes (`h`, `u`), another scope `o`, and the forget's record path.
 struct Homes {
@@ -694,6 +694,52 @@ async fn seed_lifecycle(be: &Arc<dyn StorageBackend>) {
         ("desktop", "dq", quarantine()),
     ] {
         deliver(be, machine, id, 1, write).await.unwrap();
+    }
+}
+
+/// An erasure by machine takes the machine's recall log with it, its injections and the uptake
+/// rows of its completed stops; another machine's stay until it is erased itself.
+pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
+    use me_types::types::lifecycle::{CaptureWrite, DeliveryWrite, Kind};
+
+    let be = f.make().await;
+    let name = f.name();
+    for machine in ["laptop", "desktop"] {
+        be.record_injection(&injection(machine, "i1", "r", key(-10, 1, "i1")))
+            .await
+            .unwrap();
+        let mut event = new_event("r");
+        event.timestamp = key(0, 1, "p1").time;
+        event.payload = serde_json::json!({
+            "machine": machine, "event_id": "p1", "seq": 1,
+            "kind": "stop", "actor": "main", "outcome": "completed",
+        });
+        let stop = CaptureWrite {
+            kind: Kind::Stop,
+            event,
+            ..prompt("r", key(0, 1, "p1"))
+        };
+        deliver(
+            &be,
+            machine,
+            "p1",
+            1,
+            DeliveryWrite::Capture(Box::new(stop)),
+        )
+        .await
+        .unwrap();
+    }
+    let later = Utc::now() + Duration::days(1);
+    assert_eq!(
+        be.end_idle_segments(later, later).await.unwrap(),
+        2,
+        "[{name}] each machine's segment ends and writes its uptake"
+    );
+
+    for machine in ["laptop", "desktop"] {
+        let report = erase(&be, EraseTarget::Machine(machine.into())).await;
+        assert_eq!(report.deleted["injections"], 1, "[{name}] {machine}");
+        assert_eq!(report.deleted["uptake"], 1, "[{name}] {machine}");
     }
 }
 

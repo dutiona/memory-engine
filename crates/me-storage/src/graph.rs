@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use me_types::error::Result;
+use me_types::types::EmbedQueueStatus;
 use me_types::types::EmbeddingFingerprint;
 use me_types::types::{
     Edge, EmbeddingFailure, EventFilter, Fact, FactScoringRow, FactType, NewEdge, NewEvent,
@@ -609,6 +610,10 @@ pub trait FactGraph: Send + Sync {
     /// `(next_attempt_at, fact_id)`, with its content. `Due` once its time is `now` or
     /// earlier, else `NotBefore` that time; `Idle` when none waits.
     async fn next_embedding(&self, now: DateTime<Utc>) -> Result<NextEmbedding>;
+
+    /// The embedding queue as `status` reports it: the waiting and failed counts, the oldest
+    /// waiting item, and the queue-wide state, every field from one commit.
+    async fn embed_queue_status(&self) -> Result<EmbedQueueStatus>;
 
     /// Fill fact `fact_id`'s vector and drop its queue row, in one transaction.
     ///

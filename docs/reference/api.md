@@ -119,6 +119,8 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `fact: Fact` -- the matched fact.
 - `score: f64` -- relevance score (search path) or `importance_score` (store path).
 - `match_type: MatchType` -- `Fts`, `Vector`, `Both`, or `ImportanceRank` (non-exhaustive).
+- `fts: Option<ChannelScore>` -- the full-text channel's `rank` (1 is its best) and raw `score`; `None` when it did not find the fact, and on the store and archive paths.
+- `vector: Option<ChannelScore>` -- the vector channel's `rank` and raw `score`, `None` under the same rule.
 
 ### Consolidation
 

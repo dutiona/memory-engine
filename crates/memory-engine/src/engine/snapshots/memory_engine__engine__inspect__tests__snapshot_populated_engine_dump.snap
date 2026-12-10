@@ -2,7 +2,7 @@
 source: src/engine/inspect.rs
 expression: snapshot
 ---
-schema_version: 18
+schema_version: 19
 storage_epoch: 1
 embed_dim: 4
 facts:

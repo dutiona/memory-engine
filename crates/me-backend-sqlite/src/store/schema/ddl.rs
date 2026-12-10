@@ -213,6 +213,33 @@ CREATE TABLE IF NOT EXISTS lifecycle_segments (
     ended_at    TEXT,
     UNIQUE (machine, session_id, number)
 );
+
+CREATE TABLE IF NOT EXISTS recall_injections (
+    machine     TEXT    NOT NULL,
+    event_id    TEXT    NOT NULL,
+    session_id  TEXT    NOT NULL,
+    source      TEXT,
+    project_key TEXT,
+    start_key   TEXT    NOT NULL,
+    read_at     TEXT    NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    settings    TEXT    NOT NULL CHECK(json_valid(settings)),
+    candidates  TEXT    NOT NULL CHECK(json_valid(candidates)),
+    items       TEXT    NOT NULL CHECK(json_valid(items)),
+    block_bytes INTEGER NOT NULL,
+    status      TEXT    NOT NULL,
+    PRIMARY KEY (machine, event_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS recall_uptake (
+    machine         TEXT NOT NULL,
+    stop_event_id   TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    stop_key        TEXT NOT NULL,
+    injection_event TEXT,
+    written_at      TEXT NOT NULL,
+    PRIMARY KEY (machine, stop_event_id)
+) WITHOUT ROWID;
 ";
 
 pub(super) const SCOPES_DDL: &str = "
@@ -284,4 +311,5 @@ CREATE INDEX IF NOT EXISTS idx_lifecycle_receipts_quarantine ON lifecycle_receip
 CREATE INDEX IF NOT EXISTS idx_lifecycle_segments_open ON lifecycle_segments(received_at) WHERE ended_by IS NULL;
 CREATE INDEX IF NOT EXISTS idx_lifecycle_segments_final_fact ON lifecycle_segments(final_fact);
 CREATE INDEX IF NOT EXISTS idx_events_mcp_call ON events((CASE WHEN json_valid(payload) THEN json_extract(payload, '$.call') END)) WHERE source = 'mcp';
+CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 ";

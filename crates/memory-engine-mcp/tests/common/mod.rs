@@ -344,6 +344,48 @@ impl Fixture {
     }
 }
 
+/// What `/lifecycle/context` answered: the status, the media type and the JSON body, if any.
+#[derive(Debug)]
+pub struct Context {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Option<Value>,
+}
+
+impl Context {
+    /// `systemMessage`, the status line.
+    #[must_use]
+    pub fn status_line(&self) -> &str {
+        self.body.as_ref().unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+    }
+
+    /// `additionalContext`, the block, when the answer has one.
+    #[must_use]
+    pub fn block(&self) -> Option<&str> {
+        self.body.as_ref()?["hookSpecificOutput"]["additionalContext"].as_str()
+    }
+}
+
+/// The client's clock, `secs` after a fixed second.
+#[must_use]
+pub fn at(secs: i64) -> String {
+    use chrono::TimeZone;
+    (chrono::Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap() + chrono::Duration::seconds(secs))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+/// Fixture `name` as event `id`, `secs` into the client's clock with tie-break `seq`.
+#[must_use]
+pub fn event(name: &str, id: &str, secs: i64, seq: u32) -> Fixture {
+    fixture(name)
+        .header("ME-Event-Id", id)
+        .header("ME-Event-Time", &at(secs))
+        .header("ME-Event-Seq", &seq.to_string())
+}
+
 /// What the route answered one event with.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Posted {
@@ -879,17 +921,65 @@ impl TestServer {
         }
     }
 
+    /// Post `fixture` to `/lifecycle/context` as `machine`, with the client's two outbox counts
+    /// when given.
+    pub async fn read_context(
+        &self,
+        machine: &str,
+        fixture: &Fixture,
+        counts: Option<(u32, u32)>,
+    ) -> Context {
+        let mut fixture = fixture.clone();
+        if let Some((queued, parked)) = counts {
+            fixture = fixture
+                .header("ME-Outbox-Queued", &queued.to_string())
+                .header("ME-Outbox-Parked", &parked.to_string());
+        }
+        let mut request = self
+            .client
+            .post(format!("{}/lifecycle/context", self.url))
+            .bearer_auth(token(machine))
+            .body(fixture.body.clone());
+        for (name, value) in &fixture.headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = response.bytes().await.unwrap();
+        Context {
+            status,
+            content_type,
+            body: (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap()),
+        }
+    }
+
     /// The status of a `/lifecycle/events` request whose headers are `fixture`'s and whose body
     /// is claimed to be `claimed` bytes long and never sent: what the server decides from the
     /// headers alone.
     pub async fn status_from_headers(&self, machine: &str, fixture: &Fixture, claimed: u64) -> u16 {
+        self.status_from_headers_at("/lifecycle/events", machine, fixture, claimed)
+            .await
+    }
+
+    /// [`status_from_headers`](Self::status_from_headers) for the route at `path`.
+    pub async fn status_from_headers_at(
+        &self,
+        path: &str,
+        machine: &str,
+        fixture: &Fixture,
+        claimed: u64,
+    ) -> u16 {
         use std::fmt::Write as _;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(self.url.trim_start_matches("http://"))
             .await
             .unwrap();
         let mut head = format!(
-            "POST /lifecycle/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {claimed}\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {claimed}\r\n",
             self.url.trim_start_matches("http://"),
             token(machine)
         );

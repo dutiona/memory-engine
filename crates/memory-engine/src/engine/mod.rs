@@ -906,6 +906,55 @@ impl MemoryEngine {
         self.storage.get_fact(id).await
     }
 
+    /// The newest active facts filed at exactly the scope `scope_path`, newest first, at most `n`.
+    ///
+    /// The read is of that one node: neither its ancestors nor its descendants. A fact that is
+    /// not valid yet, or no longer, is left out, as the search path leaves it out, and the read
+    /// widens until `n` eligible ones are found, so fewer than `n` come back only when the Home
+    /// (or the 1,024 newest of it) holds fewer. An unknown path is an empty list, and nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// assert!(engine.newest_facts("user:a/project:p", 3).await?.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn newest_facts(&self, scope_path: &str, n: usize) -> Result<Vec<Fact>> {
+        self.ensure_open()?;
+        let Some(scope_id) = self.resolve_scope_path(scope_path) else {
+            return Ok(Vec::new());
+        };
+        let now = chrono::Utc::now();
+        // The store limits before the validity filter can run, so a limit full of facts that are
+        // not valid now is widened until `n` eligible ones are found or the Home is read out.
+        let mut limit = n;
+        loop {
+            let rows = self
+                .storage
+                .list_facts_by_scopes_recent(&[scope_id], limit, &std::collections::HashSet::new())
+                .await?;
+            let read_out = rows.len() < limit;
+            let facts: Vec<Fact> = rows
+                .into_iter()
+                .filter(|f| {
+                    f.t_valid.is_none_or(|v| v <= now) && f.t_invalid.is_none_or(|i| i > now)
+                })
+                .take(n)
+                .collect();
+            if facts.len() >= n || read_out || limit >= 1_024 {
+                return Ok(facts);
+            }
+            limit = limit.saturating_mul(4).min(1_024);
+        }
+    }
+
     /// List active (non-expired) facts, optionally limited.
     ///
     /// When `limit` is `Some(n)`, a SQL `LIMIT` clause avoids materializing

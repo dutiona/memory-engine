@@ -389,7 +389,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 ### 9. Recall log
 
-Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write.
+Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
 - **Injection**, one per session-start event that was read: the first read writes it, and a repeated read writes nothing (§3). The session start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. The retrieval settings as run: the mode, the cause of a degraded read, the ADR-0015 embedding space, the caps and the fusion parameters. The candidates, each with its fact ID, its rank, its score per retrieval signal and its fused score. The injected items, each with its fact ID, position and size. The block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
@@ -397,7 +397,7 @@ Per-prompt recall stays off. Whether to switch it on is decided later, on data t
 
 An uptake row is a link, with no score. Final messages and injected items are kept in full, so the follow-up can score uptake with the method it validates.
 
-An injection records what the server served, not what the session saw. Normally the injection exists before any later event of its session, because the context read writes it inside the session-start hook. The exception is a read the client gave up on: the session never received that block, a row may still name it, and the server's records cannot always tell, since a slow link looks like a normal read.
+An injection records what the server served, not what the session saw. Normally the injection exists before any later event of its session, because the context read writes it inside the session-start hook. The exception is a read that was given up on: the session never received that block, a row may still name it, and the server's records cannot always tell, since a slow link looks like a normal read. The exception covers the server declining to wait past its own deadline as well as a client that gave up: a read that claimed its row just before the deadline but had not committed it answers the status line alone, and the block it logs is one the session never saw.
 
 ### 10. SessionStart context and budgets
 

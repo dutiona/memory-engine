@@ -7,16 +7,19 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
 
-use crate::error::{MemoryError, Result, StorageError};
+use crate::error::{ConflictError, MemoryError, Result, StorageError};
 use crate::limits::{LIFECYCLE_BODY_BYTES, MAX_PAYLOAD_BYTES};
 use crate::redact;
 use crate::types::lifecycle::{
-    Actor, Applied, BodyFault, CaptureWrite, Content, Delivery, DeliveryWrite, IDLE, Kind,
-    NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
+    Actor, Applied, BodyFault, CaptureWrite, Content, Delivery, DeliveryWrite, IDLE, Injection,
+    Kind, NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome, TASK_NOTIFICATION,
+    ToolOutcome,
 };
 use crate::types::{EventType, FactType, NewActivity, NewEvent, NewFact, OutcomeClass};
 
@@ -26,6 +29,12 @@ use super::{MemoryEngine, spawn_join_err};
 
 /// The longest session ID, in bytes.
 const MAX_SESSION_ID_BYTES: usize = 256;
+
+/// Which row [`MemoryEngine::record_injection_or`] chose under the store's write lock: unknown
+/// before `serve` runs, then the first row or the otherwise row.
+const CHOSE_UNKNOWN: u8 = 0;
+const CHOSE_FIRST: u8 = 1;
+const CHOSE_OTHERWISE: u8 = 2;
 
 /// What Claude Code writes a prompt for when one of its own background tasks finishes (#1171). Its
 /// spelling is undocumented (ADR-0020 §11, pinned by `a_task_notification_is_not_a_capture`), and it
@@ -233,6 +242,260 @@ impl MemoryEngine {
         self.ensure_writable()?;
         self.storage.end_idle_segments(now - IDLE, now).await
     }
+
+    /// Record what a session-start read served (ADR-0020 section 9). The first read of
+    /// `(machine, event_id)` writes the row and a later one writes nothing: `Ok(true)` when it was
+    /// written, `Ok(false)` when the key was held.
+    ///
+    /// The row is redacted like every other write: `status`, `source` and `project_key` take the
+    /// signature rules, and so does every leaf of the `settings`, `candidates` and `items` JSON,
+    /// with `denylist` — the author's, as lifecycle captures take it — applied on top of both: a
+    /// non-empty list replaces each of its literals with `[REDACTED:denylist]` in the row it
+    /// stores, not only in what the signature rules catch. The found counts join the engine's
+    /// totals.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Conflict` when the session ID
+    /// is not 1 to 256 bytes or the machine, the event ID or the session ID holds a machine token, or redaction does not settle
+    /// (nothing is written); `MemoryError::Storage` on a write failure, `Unavailable` when the
+    /// same call can work later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::lifecycle::{Injection, OrderKey};
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// let now = chrono::Utc::now();
+    /// let injection = Injection {
+    ///     machine: "laptop".into(),
+    ///     event_id: "e1".into(),
+    ///     session_id: "s1".into(),
+    ///     source: Some("startup".into()),
+    ///     project_key: None,
+    ///     start: OrderKey {
+    ///         time: now,
+    ///         seq: 1,
+    ///         event_id: "e1".into(),
+    ///     },
+    ///     read_at: now,
+    ///     duration_ms: 3,
+    ///     settings: serde_json::json!({}),
+    ///     candidates: serde_json::json!([]),
+    ///     items: serde_json::json!([]),
+    ///     block_bytes: 0,
+    ///     status: "memory: OK".into(),
+    /// };
+    ///
+    /// assert!(engine.record_injection(&injection, &[]).await?);
+    /// assert!(!engine.record_injection(&injection, &[]).await?);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn record_injection(
+        &self,
+        injection: &Injection,
+        denylist: &[String],
+    ) -> Result<bool> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let (row, found) = prepare_injection(injection, denylist)?;
+        let written = self.storage.record_injection(&row).await?;
+        if written {
+            self.tally(found, 0).await;
+        }
+        Ok(written)
+    }
+
+    /// [`record_injection`](Self::record_injection) with the row decided under the store's write
+    /// lock: once it is held, `serve` is called, and `true` writes `injection`, `false`
+    /// `otherwise`. Both rows are checked and redacted first. The session-start route uses it so
+    /// that the row matches what it answered when its deadline passed while it waited for the
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`record_injection`](Self::record_injection), for either row.
+    ///
+    /// # Examples
+    ///
+    /// `serve` answers under the store's write lock: `true` writes `injection`, `false` writes
+    /// `otherwise`, and only the written row's findings are counted.
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::lifecycle::{Injection, OrderKey};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = dir.path().join("memory.db");
+    /// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
+    /// let now = chrono::Utc::now();
+    /// let row = |event_id: &str, status: &str, items: serde_json::Value| Injection {
+    ///     machine: "laptop".into(),
+    ///     event_id: event_id.into(),
+    ///     session_id: "s1".into(),
+    ///     source: None,
+    ///     project_key: None,
+    ///     start: OrderKey {
+    ///         time: now,
+    ///         seq: 1,
+    ///         event_id: event_id.into(),
+    ///     },
+    ///     read_at: now,
+    ///     duration_ms: 3,
+    ///     settings: serde_json::json!({}),
+    ///     candidates: serde_json::json!([]),
+    ///     items,
+    ///     block_bytes: 0,
+    ///     status: status.into(),
+    /// };
+    /// let served = row("e1", "memory: OK", serde_json::json!([]));
+    /// // What a read that gave up on its deadline logs: its item holds the denylisted literal.
+    /// let late = row(
+    ///     "e1",
+    ///     "memory: degraded (context timed out)",
+    ///     serde_json::json!(["acme-host"]),
+    /// );
+    /// let denylist = ["acme-host".to_owned()];
+    ///
+    /// // The read was served: `served` is written, and the declined row's finding is not counted.
+    /// assert!(engine
+    ///     .record_injection_or(&served, &late, Box::new(|| true), &denylist)
+    ///     .await?);
+    /// // A second read gave up at its deadline: `late2` is written, its finding counted.
+    /// let served2 = row("e2", "memory: OK", serde_json::json!([]));
+    /// let late2 = row(
+    ///     "e2",
+    ///     "memory: degraded (context timed out)",
+    ///     serde_json::json!(["acme-host"]),
+    /// );
+    /// assert!(engine
+    ///     .record_injection_or(&served2, &late2, Box::new(|| false), &denylist)
+    ///     .await?);
+    /// // A held key writes nothing, whichever row `serve` picks.
+    /// assert!(!engine
+    ///     .record_injection_or(&served, &late, Box::new(|| false), &denylist)
+    ///     .await?);
+    /// engine.close().await?;
+    /// assert_eq!(memory_engine::read_redaction_counts(&db)?.redacted, 1);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn record_injection_or(
+        &self,
+        injection: &Injection,
+        otherwise: &Injection,
+        serve: Box<dyn FnOnce() -> bool + Send>,
+        denylist: &[String],
+    ) -> Result<bool> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let (row, found) = prepare_injection(injection, denylist)?;
+        let (other, other_found) = prepare_injection(otherwise, denylist)?;
+        // `serve` runs under the store's write lock and decides which row is written; record its
+        // answer so the redaction total is the written row's, never the declined row's.
+        let chosen = Arc::new(AtomicU8::new(CHOSE_UNKNOWN));
+        let decided = Arc::clone(&chosen);
+        let serve = Box::new(move || {
+            let answer = serve();
+            decided.store(
+                if answer { CHOSE_FIRST } else { CHOSE_OTHERWISE },
+                Ordering::SeqCst,
+            );
+            answer
+        });
+        let written = self
+            .storage
+            .record_injection_or(&row, me_storage::lifecycle::Otherwise { row: other, serve })
+            .await?;
+        if written {
+            let found = match chosen.load(Ordering::SeqCst) {
+                CHOSE_OTHERWISE => other_found,
+                _ => found,
+            };
+            self.tally(found, 0).await;
+        }
+        Ok(written)
+    }
+
+    /// Whether the session start `(machine, event_id)` already has an injection row.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a read failure.
+    pub async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool> {
+        self.ensure_open()?;
+        self.storage.injection_held(machine, event_id).await
+    }
+}
+
+/// The identifier rules of one injection (ADR-0020 §6): the session ID is 1 to 256 bytes and no
+/// machine token appears in the machine, the event ID or the session ID.
+///
+/// `prepare_injection` applies them to every row it writes; the session-start route also runs
+/// them before it starts a read, so a malformed identifier is refused whatever the store is
+/// doing and however slow retrieval would be.
+///
+/// # Errors
+///
+/// `MemoryError::Conflict(ConflictError::PolicyParameter)` naming the rule that failed.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine::check_injection_identifiers;
+///
+/// assert!(check_injection_identifiers("laptop", "e1", "session").is_ok());
+/// assert!(check_injection_identifiers("laptop", "e1", &"s".repeat(257)).is_err());
+/// ```
+pub fn check_injection_identifiers(machine: &str, event_id: &str, session_id: &str) -> Result<()> {
+    let refused = |what: &str| {
+        MemoryError::Conflict(ConflictError::PolicyParameter(format!(
+            "the injection is refused: {what}"
+        )))
+    };
+    if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
+        return Err(refused("the session ID is not 1 to 256 bytes"));
+    }
+    if [event_id, session_id, machine]
+        .into_iter()
+        .any(holds_a_token)
+    {
+        return Err(refused("an identifier holds a machine token"));
+    }
+    Ok(())
+}
+
+/// The identifier rules and the redaction of one injection row (ADR-0020 sections 6 and 9): the
+/// row to store and how many secrets redaction removed. `denylist` is the author's, as lifecycle
+/// captures take it.
+fn prepare_injection(injection: &Injection, denylist: &[String]) -> Result<(Injection, u64)> {
+    check_injection_identifiers(
+        &injection.machine,
+        &injection.event_id,
+        &injection.session_id,
+    )?;
+    let mut row = injection.clone();
+    let mut found = 0;
+    let mut text = |value: &mut String| -> Result<()> {
+        let (clean, n) = redact::scrub_with(value, denylist)?;
+        *value = clean;
+        found += n;
+        Ok(())
+    };
+    text(&mut row.status)?;
+    for value in [&mut row.source, &mut row.project_key]
+        .into_iter()
+        .flatten()
+    {
+        text(value)?;
+    }
+    for value in [&mut row.settings, &mut row.candidates, &mut row.items] {
+        found += redact::scrub_json(value, denylist)?;
+    }
+    Ok((row, found))
 }
 
 /// The number of quarantine records the store holds (ADR-0020 §3).
@@ -880,5 +1143,70 @@ mod oversized_skip {
             Plan::Skip(reason) => assert_eq!(reason, TASK_NOTIFICATION),
             _ => panic!("an oversized notification is a skip"),
         }
+    }
+}
+
+#[cfg(test)]
+mod injections {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn injection(event_id: &str, session_id: &str) -> Injection {
+        let time = chrono::Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap();
+        Injection {
+            machine: "laptop".into(),
+            event_id: event_id.into(),
+            session_id: session_id.into(),
+            source: Some("startup".into()),
+            project_key: None,
+            start: OrderKey {
+                time,
+                seq: 1,
+                event_id: event_id.into(),
+            },
+            read_at: time,
+            duration_ms: 3,
+            settings: json!({}),
+            candidates: json!([]),
+            items: json!([]),
+            block_bytes: 0,
+            status: "memory: OK".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn record_injection_refuses_a_token_in_an_identifier() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        let token = format!("me_{}", "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay");
+        for (event_id, session_id) in [
+            (token.as_str(), "s"),
+            ("e", token.as_str()),
+            ("e", ""),
+            ("e", &"s".repeat(257)),
+        ] {
+            let refused = engine
+                .record_injection(&injection(event_id, session_id), &[])
+                .await
+                .expect_err("an off-contract identifier is refused");
+            assert!(
+                matches!(refused, MemoryError::Conflict(_)),
+                "{event_id:?} {session_id:?}: {refused:?}"
+            );
+        }
+        assert!(
+            engine
+                .record_injection(&injection("e", "s"), &[])
+                .await
+                .unwrap(),
+            "nothing was written by the refusals, so the key is still free"
+        );
+        assert!(
+            !engine
+                .record_injection(&injection("e", "s"), &[])
+                .await
+                .unwrap(),
+            "the second read of one key writes nothing"
+        );
     }
 }

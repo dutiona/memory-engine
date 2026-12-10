@@ -1,0 +1,181 @@
+//! The model recall record (ADR-0020 section 9, #1029): beside the fact IDs, a `recall` call's
+//! record keeps its query, the project argument, the two Homes it read, the retrieval settings
+//! as run and the results with their per-channel ranks and scores.
+
+mod common;
+
+use common::TestServer;
+use serde_json::json;
+
+#[tokio::test]
+async fn a_recall_record_holds_its_query_scope_settings_and_channels() {
+    let server = TestServer::start().await;
+    let first = server
+        .seed(
+            Some("unscoped:laptop"),
+            "kestrel nests on the north cliff",
+            json!({}),
+        )
+        .await;
+    server
+        .seed(
+            Some("user:alice"),
+            "kestrel prefers the cold wind",
+            json!({}),
+        )
+        .await;
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "unrelated words about a lock file",
+            json!({}),
+        )
+        .await;
+
+    let reply = server
+        .tool("laptop", "recall", json!({ "query": "kestrel" }))
+        .await;
+    assert!(!reply.is_error, "{reply:?}");
+
+    let records = server.records();
+    let record = &records[0].1;
+    assert_eq!(record["call"], reply.call);
+    assert_eq!(record["query"], "kestrel");
+    assert!(record["project_arg"].is_null(), "{record}");
+    assert_eq!(record["scope"], json!(["unscoped:laptop", "user:alice"]));
+    let settings = &record["settings"];
+    assert_eq!(settings["mode"], "hybrid");
+    assert!(settings["degraded"].is_null(), "{settings}");
+    assert_eq!(settings["caps"]["results"], 10);
+    assert_eq!(settings["fusion"]["rrf_k"], 60);
+    assert_eq!(
+        settings["embedding_space"]["model"],
+        server
+            .provider
+            .as_ref()
+            .map(|p| {
+                use memory_engine::traits::EmbeddingProvider as _;
+                p.fingerprint().model
+            })
+            .unwrap(),
+        "the space is the provider's identity"
+    );
+
+    let results = record["results"].as_array().unwrap();
+    let ids: Vec<i64> = results.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(record["fact_ids"], json!(ids), "the IDs stay");
+    assert!(ids.contains(&first));
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result["rank"], i + 1);
+        assert!(result["fused"].as_f64().unwrap() > 0.0, "{result}");
+    }
+    let both = results
+        .iter()
+        .find(|r| r["id"] == first)
+        .expect("the fact was found");
+    assert!(both["fts"]["rank"].as_u64().unwrap() >= 1, "{both}");
+    assert!(both["vector"]["rank"].as_u64().unwrap() >= 1, "{both}");
+}
+
+#[tokio::test]
+async fn a_degraded_recall_record_names_its_cause() {
+    let server = TestServer::start().await;
+    let id = server
+        .seed(Some("unscoped:laptop"), "kestrel", json!({}))
+        .await;
+    server.embedder.reset().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&server.embedder)
+        .await;
+
+    let reply = server
+        .tool("laptop", "recall", json!({ "query": "kestrel" }))
+        .await;
+    assert!(!reply.is_error, "{reply:?}");
+
+    let record = &server.records()[0].1;
+    assert_eq!(record["settings"]["mode"], "full-text only");
+    assert_eq!(record["settings"]["degraded"], "embedder down");
+    assert!(record["settings"]["fusion"].is_null(), "{record}");
+    let result = &record["results"][0];
+    assert_eq!(result["id"], id);
+    assert!(
+        result["vector"].is_null(),
+        "no vector channel ran: {result}"
+    );
+    assert!(result["fts"]["rank"].as_u64().unwrap() >= 1, "{result}");
+}
+
+/// The embedding space's served digest is 64 hex digits; the payload scrub must leave it whole,
+/// or two incompatible spaces would log alike.
+#[tokio::test]
+async fn the_served_digest_survives_the_event_scrub() {
+    use memory_engine::types::{EventType, NewEvent};
+
+    let server = TestServer::start().await;
+    let sha = "a3f1b2c4d5e6f7a8".repeat(4);
+    server
+        .engine
+        .ingest_at(
+            "unscoped:laptop",
+            &NewEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: EventType::MemoryOp,
+                payload: json!({ "settings": { "embedding_space": { "served": { "artifact_sha256": sha } } } }),
+                source: "mcp".to_owned(),
+                session_id: None,
+                scope_id: 1,
+                origin_node_id: "mcp".to_owned(),
+                sequence_id: 0,
+                created_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let record = &server.records()[0].1;
+    assert_eq!(
+        record["settings"]["embedding_space"]["served"]["artifact_sha256"],
+        sha.as_str()
+    );
+}
+
+/// The query `docs/reference/recall-log.sql` documents runs against the schema, so it cannot drift
+/// from it: two main-agent prompts, one subagent prompt and one linked `recall` call in a session.
+#[tokio::test]
+async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
+    use common::{event, fixture};
+
+    let server = TestServer::start().await;
+    let recall = server
+        .tool("laptop", "recall", json!({ "query": "kestrel" }))
+        .await;
+    let linking = event("post-tool-use-mcp-me-recall", "tool", 3, 1).json(|v| {
+        v["tool_response"] =
+            json!([{ "type": "text", "text": format!("call {}\n{{}}", recall.call) }]);
+    });
+    for posted in [
+        event("user-prompt-submit", "p1", 0, 1),
+        event("user-prompt-submit", "p2", 5, 1),
+        event("subagent-start", "sub", 6, 1),
+        linking,
+    ] {
+        let sent = server.post_event("laptop", &posted).await;
+        assert!(sent.is(204, Some("stored")), "{}: {sent:?}", posted.id());
+    }
+
+    let sql = include_str!("../../../docs/reference/recall-log.sql");
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let rows: Vec<(String, String, i64, i64)> = conn
+        .prepare(sql)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let session = fixture("user-prompt-submit").json_value()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(rows, [("laptop".to_owned(), session, 2, 1)]);
+}
