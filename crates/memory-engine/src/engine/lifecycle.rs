@@ -331,7 +331,7 @@ impl MemoryEngine {
 /// The identifier rules of one injection (ADR-0020 §6): the session ID is 1 to 256 bytes and no
 /// machine token appears in the machine, the event ID or the session ID.
 ///
-/// [`prepare_injection`] applies them to every row it writes; the session-start route also runs
+/// `prepare_injection` applies them to every row it writes; the session-start route also runs
 /// them before it starts a read, so a malformed identifier is refused whatever the store is
 /// doing and however slow retrieval would be.
 ///
