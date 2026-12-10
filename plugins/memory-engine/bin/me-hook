@@ -203,7 +203,8 @@ ctx_clean() {
 
 # ctx_prepare: CTX := 1 when the read can be made. The read uses copies, never the queued event, which the detached flush
 # may deliver and delete while the read runs. The copies are the event's header file plus the two outbox counts (the queue
-# before this hook's own event is published) and its body. An unusable token file makes no read: no_token_line speaks.
+# before this hook's own event is published) and its body. An unusable token file makes no read: no_token_line speaks. A
+# failed copy makes none either, and says so: the session must still get a status line.
 ctx_prepare() {
 	CTX=
 	read_line "$TOKEN" || return 0
@@ -211,7 +212,10 @@ ctx_prepare() {
 		cat "$_t/headers" &&
 			printf 'ME-Outbox-Queued: %d\n' "$Q" &&
 			printf 'ME-Outbox-Parked: %d\n' "$P"
-	} >"$O/tmp/$$.ctx.headers" && cat "$_t/body" >"$O/tmp/$$.ctx.body" && CTX=1 || ctx_clean
+	} >"$O/tmp/$$.ctx.headers" && cat "$_t/body" >"$O/tmp/$$.ctx.body" && CTX=1 || {
+		ctx_clean
+		ctx_line unreachable
+	}
 	return 0
 }
 

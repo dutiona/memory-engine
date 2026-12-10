@@ -1481,12 +1481,13 @@ t_context_cleanup() {
 		set -- "$O"/tmp/*.ctx.*
 		[ ! -e "$1" ] || fail "files left after $plan: $*"
 	done
-	# A failed copy of the body: the read is dropped, the event is kept, and nothing is left.
+	# A failed copy of the body: no read is made, the session still gets its line, the event is kept, nothing is left.
 	ctx_set 200 application/json "$CTX_BODY"
 	printf '000\n' >"$FAKE_CURL_DIR/plan"
 	wrap cat 'case $1 in */body) exit 1 ;; esac'
 	session_start_out
 	settle
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a failed copy"
 	set -- "$O"/tmp/*.ctx.*
 	[ ! -e "$1" ] || fail "files left after a failed copy: $*"
 	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call after a failed copy"
