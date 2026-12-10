@@ -33,6 +33,9 @@ pub(crate) use migrations::decode_v12_identity;
 /// the archive one; if a migration also changes the shape of the `Fact`/`Edge` DTOs a
 /// `.pak` serializes, `ARCHIVE_SCHEMA_VERSION` must be bumped too (the `ArchivePak`
 /// serde-shape test in `archive/types.rs` reddens to remind you). (Wave 2 #816 / S4.)
+/// The JSON snapshot is the same kind of artifact and likewise has its own version,
+/// `me_types::types::inspect::SNAPSHOT_SCHEMA_VERSION` (#977), pinned by
+/// `engine_snapshot_serde_shape_is_pinned`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 /// Storage epoch — coarse-grained compatibility gate.
@@ -93,7 +96,7 @@ pub fn open_memory() -> Result<Connection> {
 /// **Fresh database (no config table):** Creates the full latest schema and sets
 /// `schema_version` to `CURRENT_SCHEMA_VERSION`, in one transaction: a first open that fails
 /// or dies midway leaves no partial schema, which a writable open would refuse as foreign
-/// ([`refuse_foreign_file`]). The freshness test runs inside that write transaction, so two
+/// (`refuse_foreign_file`). The freshness test runs inside that write transaction, so two
 /// openers cannot both create the schema.
 ///
 /// **Existing database:** Returns immediately — all DDL evolution happens through

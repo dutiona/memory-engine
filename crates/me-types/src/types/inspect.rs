@@ -190,6 +190,33 @@ pub struct LifecycleSegmentSnapshot {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
+/// Logical content-schema version of an [`EngineSnapshot`] — **backend-independent**.
+///
+/// A snapshot is a portable `serde_json` blob of `me-types` DTOs, so its compatibility gate
+/// answers *"can this build deserialize and restore these DTOs?"*, a question about the
+/// **DTO shape** and not about any backend's migration history. It is stamped on write
+/// (`EngineSnapshot::schema_version`) and checked on read; both sides MUST use **this**
+/// constant, so they cannot drift apart. It is the twin of `ARCHIVE_SCHEMA_VERSION` (the
+/// `archive`-gated `types::archive` module) for the `.pak` format (#976, #977).
+///
+/// # Why this is not a backend's schema version
+///
+/// The write side used to stamp the live store's `schema_version` and the read side compared it
+/// to `SQLite`'s `CURRENT_SCHEMA_VERSION`. Those are *physical migration counters*, and they are
+/// not comparable across backends: Postgres numbers its own chain (`CURRENT_PG_SCHEMA_VERSION`
+/// = 1, and its docs forbid "syncing" the two). A Postgres dump would stamp 1 and pass a gate
+/// numbered on `SQLite`'s scale, so the check was a no-op for that backend.
+///
+/// # Why the value is 19 and not 1
+///
+/// The numbering is **inherited, deliberately**. Every snapshot written to date stamps the then-
+/// current `SQLite` schema version (19 at the time of this constant), and the read gate rejects a
+/// stamp *greater* than what this build supports. Restarting at 1 would make every snapshot
+/// already on disk read as "from the future" and be refused. The sequence advances only when
+/// the snapshot **content schema** changes in a way an older reader cannot consume; the
+/// `engine_snapshot_serde_shape_is_pinned` test reddens on any change to that shape.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 19;
+
 /// Complete snapshot of engine state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
@@ -235,4 +262,147 @@ pub struct EngineSnapshot {
     /// snapshot, which restores its marks from its surviving rows.
     #[serde(default)]
     pub sequences: BTreeMap<String, i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot with every collection populated, as the dump writes it.
+    const GOLDEN: &str = r#"{
+        "schema_version": 19,
+        "storage_epoch": 1,
+        "embed_dim": 2,
+        "facts": [{"id":1,"content":"c","content_hash":"h","embedding":[0.5,0.25],"fact_type":"Semantic",
+            "t_created":"2026-01-01T00:00:00Z","t_expired":null,"t_valid":null,"t_invalid":null,
+            "source_event_id":null,"base_importance":0.5,"access_count":0,
+            "last_accessed":"2026-01-01T00:00:00Z","metadata":{},"scope_id":1,"is_pinned":false,
+            "importance_score":0.0,"surfaced_at":null}],
+        "edges": [{"id":1,"source_fact_id":1,"target_fact_id":1,"relation_type":"supplements","weight":1.0,
+            "t_created":"2026-01-01T00:00:00Z","t_expired":null,"scope_id":1}],
+        "summaries": [{"id":1,"content":"s","embedding":[0.5,0.25],"level":"Local","source_fact_ids":[1],
+            "created_at":"2026-01-01T00:00:00Z","scope_id":1}],
+        "scopes": [{"id":1,"parent_id":null,"label":"root","depth":0}],
+        "events": [{"id":1,"timestamp":"2026-01-01T00:00:00Z","event_type":"Interaction","payload":{},
+            "source":"s","session_id":null,"scope_id":1,"origin_node_id":"n","sequence_id":0,
+            "created_at":null,"event_revision":1}],
+        "lineage": [{"lineage_id":1,"wisdom_fact_id":1,"source_fact_ids":[1],"provenance":{"source_count":1,
+            "session_count":1,"date_range_start":"2026-01-01T00:00:00Z","date_range_end":"2026-01-01T00:00:00Z",
+            "confidence":0.5,"method_version":"v","representative_ids":[1]}}],
+        "embedding_spaces": [{"name":"default","status":"active","model":"m","provider":"p","dim":2,
+            "matryoshka_base_dim":null,"element_type":"float32","served":{"artifact_sha256":"a","pooling":"mean",
+            "normalization":"l2","max_input_tokens":512}}],
+        "fact_vectors": [{"fact_id":1,"space_id":"default","embedding":[0.5,0.25]}],
+        "tombstones": [{"fact_id":1,"content_hash":"h","reason":null,"forgotten_at":"2026-01-01T00:00:00Z",
+            "record_event_id":null,"prior_t_expired":null,"prior_t_invalid":null}],
+        "lifecycle_receipts": [{"machine":"m","event_id":"e","body_sha256":"0","received_at":"2026-01-01T00:00:00Z",
+            "event_row":null,"call_event":null,"quarantine":null}],
+        "lifecycle_segments": [{"id":1,"machine":"m","session_id":"s","number":1,"start_key":"a","last_key":"b",
+            "received_at":"2026-01-01T00:00:00Z","counts":{},"main_turns":0,"final_key":null,"final_fact":null,
+            "ended_by":null,"ended_at":null}],
+        "config": {"k":"v"},
+        "sequences": {"facts":1}
+    }"#;
+
+    /// Pins the serialized shape of [`EngineSnapshot`] and every DTO it embeds (#977), the
+    /// snapshot twin of `archive_pak_serde_shape_is_pinned`.
+    ///
+    /// [`SNAPSHOT_SCHEMA_VERSION`] used to move with `SQLite`'s migration counter, so a DTO change
+    /// bumped it by accident. As a backend-independent constant it moves only when someone bumps
+    /// it, so this test puts the decision into the structure: a field renamed, removed or added
+    /// anywhere in the snapshot changes the re-serialized JSON and reddens it.
+    ///
+    /// If it fails, the question is: **can an older reader still consume this shape?** If not,
+    /// bump [`SNAPSHOT_SCHEMA_VERSION`]. If it can (e.g. a new `#[serde(default)]` field an older
+    /// reader ignores), update the golden above and say why in the commit message.
+    #[test]
+    fn engine_snapshot_serde_shape_is_pinned() {
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).expect("golden is JSON");
+        let snapshot: EngineSnapshot = serde_json::from_str(GOLDEN).expect("golden deserializes");
+        assert_eq!(
+            serde_json::to_value(&snapshot).expect("snapshot serializes"),
+            golden,
+            "EngineSnapshot's serialized shape changed — bump SNAPSHOT_SCHEMA_VERSION if older \
+             readers cannot consume it, or update GOLDEN and justify the compat"
+        );
+        assert_eq!(snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION);
+    }
+
+    /// The golden above holds one variant of each enum; a renamed variant it does not hold would
+    /// still make an older reader fail on a snapshot that carries it. Each `match` below is
+    /// exhaustive on purpose: a new variant does not compile until its wire name, and with it the
+    /// compatibility decision (bump [`SNAPSHOT_SCHEMA_VERSION`] or not), is written down here.
+    #[test]
+    fn snapshot_enum_wire_names_are_pinned() {
+        use crate::types::{ConsolidationLevel, EventType, FactType, RelationType};
+
+        fn event(v: &EventType) -> &'static str {
+            match v {
+                EventType::Interaction => "Interaction",
+                EventType::ToolCall => "ToolCall",
+                EventType::MemoryOp => "MemoryOp",
+                EventType::SystemEvent => "SystemEvent",
+                EventType::OutcomeSignal => "OutcomeSignal",
+            }
+        }
+        fn fact(v: FactType) -> &'static str {
+            match v {
+                FactType::Episodic => "Episodic",
+                FactType::Semantic => "Semantic",
+                FactType::Procedural => "Procedural",
+            }
+        }
+        fn level(v: &ConsolidationLevel) -> &'static str {
+            match v {
+                ConsolidationLevel::Local => "Local",
+                ConsolidationLevel::Cluster => "Cluster",
+                ConsolidationLevel::Global => "Global",
+            }
+        }
+        // `Custom` is an open string: only the named variants have a fixed wire name.
+        fn relation(v: &RelationType) -> &str {
+            match v {
+                RelationType::CoSession => "co_session",
+                RelationType::Supplements => "supplements",
+                RelationType::Contradicts => "contradicts",
+                RelationType::Supersedes => "supersedes",
+                RelationType::Custom(s) => s,
+            }
+        }
+        fn wire<T: Serialize>(v: &T) -> String {
+            serde_json::to_value(v)
+                .unwrap()
+                .as_str()
+                .expect("a string")
+                .to_owned()
+        }
+
+        for v in [
+            EventType::Interaction,
+            EventType::ToolCall,
+            EventType::MemoryOp,
+            EventType::SystemEvent,
+            EventType::OutcomeSignal,
+        ] {
+            assert_eq!(wire(&v), event(&v));
+        }
+        for v in [FactType::Episodic, FactType::Semantic, FactType::Procedural] {
+            assert_eq!(wire(&v), fact(v));
+        }
+        for v in [
+            ConsolidationLevel::Local,
+            ConsolidationLevel::Cluster,
+            ConsolidationLevel::Global,
+        ] {
+            assert_eq!(wire(&v), level(&v));
+        }
+        for v in [
+            RelationType::CoSession,
+            RelationType::Supplements,
+            RelationType::Contradicts,
+            RelationType::Supersedes,
+        ] {
+            assert_eq!(wire(&v), relation(&v));
+        }
+    }
 }

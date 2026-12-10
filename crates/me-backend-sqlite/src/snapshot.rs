@@ -44,7 +44,7 @@ use me_types::types::{RelationType, ScopeNode};
 /// exists purely so a pre-#274 sidecar is discarded (→ `None` → full rebuild
 /// from the DB) on the version mismatch, keeping the cache invariant trivially
 /// sound across the type-shape change. The *real* Fact-bearing serialized
-/// projections — `.pak` cold archives ([`crate::archive`]) and the JSON
+/// projections — `.pak` cold archives (`me-archive`) and the JSON
 /// dump/restore path ([`crate::inspect`]) — guard the break independently
 /// (see `CURRENT_PAK_VERSION` and the no-default `base_importance` invariant).
 pub const FORMAT_VERSION: u32 = 2;

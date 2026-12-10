@@ -9,7 +9,9 @@ use serde::Serializer as _;
 use serde::ser::SerializeMap as _;
 
 use me_types::error::{ConflictError, MemoryError, Result};
-use me_types::types::inspect::{EmbeddingSpaceSnapshot, FactVectorSnapshot};
+use me_types::types::inspect::{
+    EmbeddingSpaceSnapshot, FactVectorSnapshot, SNAPSHOT_SCHEMA_VERSION,
+};
 
 use crate::store::UpcasterRegistry;
 use crate::store::edges::EdgeStore;
@@ -147,9 +149,9 @@ fn stream_snapshot<W: Write>(conn: &Connection, embed_dim: usize, writer: &mut W
         .map_err(|e| MemoryError::from(me_types::error::StorageError::backend(e)))?;
     let registry = UpcasterRegistry::new(); // raw events, no upcasting
 
-    let schema_version: u32 = get_config(conn, "schema_version")?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    // The backend-independent DTO version, not the live store's migration counter (#977): the
+    // restore gate checks this same constant.
+    let schema_version = SNAPSHOT_SCHEMA_VERSION;
     let storage_epoch: u16 = get_config(conn, "storage_epoch")?
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
@@ -420,7 +422,7 @@ where
 
 /// Dump engine state to a JSON file.
 ///
-/// Streams entities one-by-one via [`stream_snapshot`], keeping peak memory
+/// Streams entities one-by-one via `stream_snapshot`, keeping peak memory
 /// constant regardless of database size.
 ///
 /// # Errors
@@ -505,7 +507,7 @@ pub fn dump_json_zstd(conn: &Connection, embed_dim: usize, path: &Path) -> Resul
 /// `VACUUM INTO` would otherwise open is closed: rather than VACUUM-ing straight
 /// at `path` (which follows a symlink at the leaf), we VACUUM into an
 /// unpredictably-named sibling temp file created with `O_NOFOLLOW | O_EXCL`
-/// (see [`mint_sqlite_vacuum_tmp`]) and then atomically `rename` it onto `path`.
+/// (see `mint_sqlite_vacuum_tmp`) and then atomically `rename` it onto `path`.
 /// `rename` *replaces* a destination symlink rather than following it, so an
 /// attacker who swaps `path` to a symlink between the guards and the move cannot
 /// redirect the write outside the directory (CWE-59 / CWE-367; #296 / #354 /
@@ -592,7 +594,7 @@ pub fn dump_sqlite(conn: &Connection, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use me_types::types::inspect::EngineSnapshot;
+    use me_types::types::inspect::{EngineSnapshot, SNAPSHOT_SCHEMA_VERSION};
 
     const DIM: usize = 4;
 
@@ -648,6 +650,26 @@ mod tests {
         assert!(snapshot.schema_version > 0);
         // `sequences` is `#[serde(default)]`: a drifted key would read as empty, so pin it.
         assert_eq!(snapshot.sequences.get("facts"), Some(&2));
+    }
+
+    /// The snapshot's `schema_version` is the backend-independent DTO version, not the live
+    /// store's migration counter (#977). A non-`SQLite` backend's counter is numbered on its own
+    /// scale (Postgres stamps 1), so stamping it would make the restore gate a no-op for that
+    /// backend; the stamp must be [`SNAPSHOT_SCHEMA_VERSION`] whatever the live counter says.
+    #[test]
+    fn snapshot_stamp_is_the_dto_version_not_the_live_counter() {
+        use crate::store::schema::{init_schema, migrate, open_memory, set_config};
+
+        let conn = open_memory().unwrap();
+        init_schema(&conn).unwrap();
+        migrate(&conn, None).unwrap();
+        set_config(&conn, "schema_version", "1").unwrap();
+
+        let mut buf = Vec::new();
+        stream_snapshot(&conn, DIM, &mut buf).unwrap();
+        let snapshot: EngineSnapshot = serde_json::from_slice(&buf).unwrap();
+
+        assert_eq!(snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION);
     }
 
     /// Verify empty database produces a valid (empty) snapshot.
