@@ -333,28 +333,20 @@ pub async fn context(
         let _claim = claim;
         read.run().await
     });
-    let done = match tokio::time::timeout(BUDGET.saturating_sub(start.elapsed()), &mut task).await {
-        Ok(done) => done,
-        // The deadline passed. If the read task has not yet decided to serve its block, the
-        // status line alone is the answer and the row it then writes says so; if it has, the
-        // row holds its block and the answer waits for that write, so the log and the answer
-        // never differ.
-        Err(_) => match decision.compare_exchange(
-            PENDING,
-            ANSWERED_LATE,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => {
-                let status = timed_out_status(counts);
-                return Reply::Hook {
-                    block: Some(status.clone()),
-                    status,
-                }
-                .into_response();
-            }
-            Err(_) => task.await,
-        },
+    let Ok(done) = tokio::time::timeout(BUDGET.saturating_sub(start.elapsed()), &mut task).await
+    else {
+        // The deadline passed: the status line alone is the answer, whatever the read task is
+        // doing, so no answer outlives the budget. If it had not yet claimed its block, the
+        // claim makes the task write the matching timed-out row; if it had, that block is
+        // committed and never seen (ADR-0020 section 9), never an answer past the deadline.
+        let _ =
+            decision.compare_exchange(PENDING, ANSWERED_LATE, Ordering::SeqCst, Ordering::SeqCst);
+        let status = timed_out_status(counts);
+        return Reply::Hook {
+            block: Some(status.clone()),
+            status,
+        }
+        .into_response();
     };
     done.map_or_else(
         |_| {

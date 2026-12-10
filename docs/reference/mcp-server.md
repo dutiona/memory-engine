@@ -580,12 +580,12 @@ within 500 ms and full-text only otherwise. A Home with no memory lists the two 
 server choice behind the fixed contract: its constants and the seed's fact IDs are logged with every read.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100 ms
-under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
-`memory: degraded (context timed out)`. The task that does the read keeps the shutdown fence and goes on, and the row it
-writes is the one that matches the answer: whichever of the task (under the store's write lock) and the handler (at its
-deadline) decides first settles it, so a read answered "timed out" logs "timed out" with no candidate or item. If the task
-decided first, the answer waits for its commit. A block is answered only after its row commits, so no session receives a
-block the log does not hold.
+under ADR-0020's 1,000 ms for the answer's own transport. Past either, the answer is `memory: degraded (context timed out)`
+with no block. At its deadline the handler answers that line whatever the read task is doing, so no answer outlives the
+budget; the task keeps the shutdown fence and its claim and goes on. If the task had not yet decided to serve under the
+store's write lock, the handler's decision makes it write the timed-out row that matches the answer. If it had, its block is
+logged and never seen (ADR-0020 §9), which the plan's Risk 4 accepts. A block is answered only after its row commits, so no
+session receives a block the log does not hold.
 
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
 first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with

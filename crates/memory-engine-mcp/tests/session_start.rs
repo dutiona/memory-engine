@@ -488,6 +488,43 @@ async fn a_blocked_store_answers_within_the_budget() {
     assert_eq!(row.block_bytes, expected.len());
 }
 
+/// Make the next `recall_injections` insert burn a few seconds after the read task has claimed
+/// its block, as a slow WAL checkpoint or fsync would. A trigger runs after the `serve` decision
+/// and before the commit, so it lands exactly in the window the deadline must not wait for.
+const SLOW_COMMIT: &str = "CREATE TRIGGER slow_injection AFTER INSERT ON recall_injections BEGIN \
+     SELECT count(*) FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c \
+     WHERE x < 10000000) SELECT x FROM c); END";
+
+#[tokio::test]
+async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() {
+    let server = TestServer::start().await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    server.sql(SLOW_COMMIT);
+
+    let began = Instant::now();
+    let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
+    let took = began.elapsed();
+    let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.status_line(), expected);
+    assert_eq!(
+        answer.block(),
+        Some(expected),
+        "the block is the status line alone"
+    );
+
+    // The task had claimed its block before the deadline, so the row it commits is that block:
+    // logged and never seen (ADR-0020 section 9), never an answer past the budget.
+    let row = row_after_release(&server).await;
+    assert_eq!(row.status, "memory: OK; outbox 0 queued, 1 parked");
+    assert!(
+        !row.items.as_array().unwrap().is_empty(),
+        "the row records the block nobody saw"
+    );
+    assert!(row.block_bytes > expected.len());
+}
+
 #[tokio::test]
 async fn an_overlapping_retry_gets_the_status_line_alone() {
     let server = TestServer::start().await;
