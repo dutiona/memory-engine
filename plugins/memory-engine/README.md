@@ -25,7 +25,8 @@ to whichever URL a session recorded last.
 | `kb_url` | Optional. The knowledge-base server's base URL, without a trailing `/`. Its server stays unavailable until it is set; an unset URL fails that server alone. |
 | `dev_root` | Optional. The machine's dev root: an absolute path in printable ASCII without space, `"`, `%` or `\`. Any other value is ignored. It must be its physical path, as `pwd -P` prints it: a dev root reached through a symlink gives remote-less projects no key, on both channels. |
 
-The plugin ships a `bin/` directory, so it installs in Claude Code only, not through claude.ai or Cowork.
+The helper lives in `libexec/`, not `bin/`: the hooks run it by path, and Claude Code 2.1.337's `claude plugin validate
+--strict` refuses a plugin with files in `bin/` (claude.ai does not accept one).
 
 ## The token file
 
@@ -71,7 +72,7 @@ The model gets seven tools:
 - `mcp__plugin_memory-engine_kb__ingest_text`
 - `mcp__plugin_memory-engine_kb__ingest_url`
 
-Each MCP connection runs `bin/me-hook headers me` or `bin/me-hook headers kb` (Claude Code's `headersHelper`). The
+Each MCP connection runs `libexec/me-hook headers me` or `libexec/me-hook headers kb` (Claude Code's `headersHelper`). The
 helper reads the token file at every connection, and Claude Code re-runs it when a tool call gets a 401, so a rotated
 token is picked up without restarting the session. `me` receives the token, `ME-Harness`, `ME-Client-Version` and the
 project facts of the session's project directory (`CLAUDE_PROJECT_DIR`, which a `cd` does not move), plus the dev root
@@ -114,6 +115,11 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
+
+## Upgrading from 0.2.0
+
+`claude plugin update memory-engine@memory-engine` with no session open. 0.3.0 adds the session-start context read and
+moves the helper from `bin/` to `libexec/`; the options, the token file and the watcher's stable copy are unchanged.
 
 ## Upgrading from 0.1.0
 
@@ -160,5 +166,5 @@ M and L run the plugin's MCP servers against that memory-engine and a local know
 
 ## Releasing
 
-Bump `version` in `.claude-plugin/plugin.json` and `ME_VERSION` in `bin/me-hook` together; the `version` test checks
+Bump `version` in `.claude-plugin/plugin.json` and `ME_VERSION` in `libexec/me-hook` together; the `version` test checks
 that they agree.

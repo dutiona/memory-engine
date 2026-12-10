@@ -1,6 +1,6 @@
 {
   "name": "memory-engine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Queue every Claude Code lifecycle event in a local outbox and deliver it to a memory-engine server, and give the model memory-engine and knowledge-base tools over MCP",
   "author": { "name": "dutiona" },
   "repository": "https://github.com/dutiona/memory-engine",
@@ -32,12 +32,12 @@
       "headers": {
         "ME-Project-Dev-Root": "${user_config.dev_root}"
       },
-      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/bin/me-hook\" headers me <<'ME_PROJECT_DIR'\n${CLAUDE_PROJECT_DIR}\nME_PROJECT_DIR"
+      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/libexec/me-hook\" headers me <<'ME_PROJECT_DIR'\n${CLAUDE_PROJECT_DIR}\nME_PROJECT_DIR"
     },
     "kb": {
       "type": "http",
       "url": "${user_config.kb_url}/mcp",
-      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/bin/me-hook\" headers kb"
+      "headersHelper": "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/libexec/me-hook\" headers kb"
     }
   }
 }

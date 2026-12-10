@@ -17,7 +17,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HELPER = os.path.join(os.path.dirname(HERE), "bin", "me-hook")
+HELPER = os.path.join(os.path.dirname(HERE), "libexec", "me-hook")
 BUDGET_MS = 50.0
 
 

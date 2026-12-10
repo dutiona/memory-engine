@@ -247,7 +247,7 @@ _before=$(wc -l <"$R/A/stub/log")
 env -i /bin/sh "$H/.local/state/memory-engine/bin/me-hook" flush
 check "real: a second flush sends nothing" test "$(wc -l <"$R/A/stub/log")" -eq "$_before"
 if [ "$MARKET" != "$REPO" ]; then
-	set -- "$H"/.claude/plugins/cache/memory-engine/memory-engine/*/bin/me-hook
+	set -- "$H"/.claude/plugins/cache/memory-engine/memory-engine/*/libexec/me-hook
 	check "real: the stable copy is the installed plugin's helper" test $# -eq 1 -a -f "$1"
 	check "real: the stable copy equals the cached helper" cmp "$1" "$H/.local/state/memory-engine/bin/me-hook"
 fi

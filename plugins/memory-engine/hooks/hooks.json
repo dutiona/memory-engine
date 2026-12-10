@@ -8,7 +8,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "session-start"
             ],
             "timeout": 5
@@ -23,7 +23,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -38,7 +38,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -53,7 +53,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -68,7 +68,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -83,7 +83,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -98,7 +98,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -113,7 +113,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -128,7 +128,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5
@@ -143,7 +143,7 @@
             "type": "command",
             "command": "/bin/sh",
             "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/me-hook",
+              "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "capture"
             ],
             "timeout": 5

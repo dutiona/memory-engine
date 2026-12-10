@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shell tests for bin/me-hook, the ADR-0020 client. POSIX sh: `sh tests/run.sh [case ...]`, under dash and under
+# Shell tests for libexec/me-hook, the ADR-0020 client. POSIX sh: `sh tests/run.sh [case ...]`, under dash and under
 # macOS /bin/sh (bash 3.2). Every case runs under a scratch HOME; the helper's process tree runs on a PATH holding
 # only the utilities it may use, so any other command fails the case.
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -76,8 +76,8 @@ setup_case() {
 	O=$S/outbox
 	TOKF=$HOME/.config/memory-engine/secrets/token
 	mkdir -p "$C/plugin" "$C/curl.d"
-	cp -R "$PLUGIN/bin" "$C/plugin/"
-	HB=$C/plugin/bin/me-hook
+	cp -R "$PLUGIN/libexec" "$C/plugin/"
+	HB=$C/plugin/libexec/me-hook
 	RB=$C/rbin
 	mkrbin "$RB" fake
 	FAKE_CURL_DIR=$C/curl.d
@@ -107,7 +107,7 @@ flush_fg() {
 
 settle() {
 	_i=0
-	while pgrep -f "$C/plugin/bin/me-hook" >/dev/null 2>&1; do
+	while pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1; do
 		_i=$((_i + 1))
 		[ "$_i" -lt 100 ] || fail "flushers still running after 10 s"
 		sleep 0.1
@@ -154,6 +154,7 @@ header() {
 # ---------------------------------------------------------------- item 1: manifest and registration
 
 t_registration() {
+	[ ! -e "$PLUGIN/bin" ] && [ ! -L "$PLUGIN/bin" ] || fail "a bin/ entry makes claude.ai refuse the plugin"
 	py '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -166,7 +167,7 @@ for e in events:
     assert len(groups) == 1 and set(groups[0]) == {"hooks"}, (e, groups)
     sub = "session-start" if e == "SessionStart" else "capture"
     want = {"type": "command", "command": "/bin/sh",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/bin/me-hook", sub],
+            "args": ["${CLAUDE_PLUGIN_ROOT}/libexec/me-hook", sub],
             "timeout": 5}
     assert groups[0]["hooks"] == [want], (e, groups[0]["hooks"])
 ' "$PLUGIN/hooks/hooks.json" || fail "hooks.json is not the ten ADR-0020 handlers"
@@ -176,7 +177,7 @@ for e in events:
 }
 
 t_version() {
-	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/bin/me-hook")
+	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/libexec/me-hook")
 	py '
 import json, sys
 p = json.load(open(sys.argv[1]))
@@ -193,7 +194,7 @@ t_mcp_servers() {
 	py '
 import json, sys
 p = json.load(open(sys.argv[1]))
-helper = "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/bin/me-hook\" headers "
+helper = "exec /bin/sh \"$CLAUDE_PLUGIN_ROOT/libexec/me-hook\" headers "
 want = {
     "me": {"type": "http", "url": "${user_config.me_url}/mcp",
            "headers": {"ME-Project-Dev-Root": "${user_config.dev_root}"},
@@ -306,7 +307,7 @@ assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", id)
 assert h["ME-Event-Time"] == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(m.group(1)))), h
 assert h["ME-Event-Seq"] == m.group(2)
 assert h["ME-Harness"] == "claude-code" and h["ME-Client-Version"] == sys.argv[3], h
-' "$id" "$O/$id/headers" "$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/bin/me-hook")" || fail "envelope off ADR-0020's grammar"
+' "$id" "$O/$id/headers" "$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/libexec/me-hook")" || fail "envelope off ADR-0020's grammar"
 }
 
 t_order() {
@@ -1581,7 +1582,7 @@ t_headers_json() {
 	mkrepo "$C/r"
 	git -C "$C/r" remote add upstream git@example.org:up/proj.git
 	git -C "$C/r" remote add origin https://example.com/org/proj.git
-	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/bin/me-hook")
+	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/libexec/me-hook")
 	printf '%s\n' "$C/r" | CLAUDE_PLUGIN_OPTION_DEV_ROOT=/x/dev CLAUDE_PLUGIN_OPTION_ME_URL=$URL helper me ||
 		fail "headers me exited $?"
 	eq "$(helper_json)" "Authorization: Bearer $TOKV
@@ -1598,7 +1599,7 @@ t_headers_stdin() {
 	token
 	mkrepo "$C/a"
 	mkrepo "$C/b"
-	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/bin/me-hook")
+	v=$(sed -n 's/^ME_VERSION=//p' "$PLUGIN/libexec/me-hook")
 	bare="Authorization: Bearer $TOKV
 ME-Harness: claude-code
 ME-Client-Version: $v"
@@ -1726,7 +1727,7 @@ for name in $CASES; do
 		sed 's/^/#   /' "$C/log" | tail -n 20
 	fi
 	for f in "$C"/stub*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
-	pkill -f "$C/plugin/bin/me-hook" 2>/dev/null
+	pkill -f "$C/plugin/libexec/me-hook" 2>/dev/null
 	[ -f "$C/live.pids" ] && kill $(cat "$C/live.pids") 2>/dev/null
 done
 printf '# %d ok, %d not ok\n' "$OK" "$BAD"
