@@ -116,6 +116,11 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
 
+## Upgrading from 0.2.0
+
+`claude plugin update memory-engine@memory-engine` with no session open. 0.3.0 adds the session-start context read and
+moves the helper from `bin/` to `libexec/`; the options, the token file and the watcher's stable copy are unchanged.
+
 ## Upgrading from 0.1.0
 
 With no session open:
