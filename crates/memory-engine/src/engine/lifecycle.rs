@@ -247,8 +247,12 @@ impl MemoryEngine {
     /// `(machine, event_id)` writes the row and a later one writes nothing: `Ok(true)` when it was
     /// written, `Ok(false)` when the key was held.
     ///
-    /// The row is redacted like every other write: the free texts take the signature rules and
-    /// the JSON members every leaf of theirs, and the found counts join the engine's totals.
+    /// The row is redacted like every other write: `status`, `source` and `project_key` take the
+    /// signature rules, and so does every leaf of the `settings`, `candidates` and `items` JSON,
+    /// with `denylist` — the author's, as lifecycle captures take it — applied on top of both: a
+    /// non-empty list replaces each of its literals with `[REDACTED:denylist]` in the row it is
+    /// given, not only in what the signature rules catch. The found counts join the engine's
+    /// totals.
     ///
     /// # Errors
     ///

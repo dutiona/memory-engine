@@ -610,7 +610,7 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   read (`scope`), the `settings` and the `results` with their per-channel ranks and scores. The session is the one of the
   captured tool result that names its call ID, through `lifecycle_receipts.call_event`.
 
-Every free value of an injection is redacted like any other write, and `erase --machine` takes a machine's injections and uptake
+Every free value of an injection is redacted with the signature rules and the author denylist, where a `recall` call's record takes the signature rules only; `erase --machine` takes a machine's injections and uptake
 rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row names: they are IDs, not content. The JSON
 `export`/`import` does not carry the two tables; the file backups and the restore drill do.
 
