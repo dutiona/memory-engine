@@ -302,13 +302,16 @@ async fn a_large_tool_call_body_is_not_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_body_is_a_client_error() {
     let server = TestServer::start().await;
-    let response = server
-        .request(Method::POST, "/mcp")
-        .bearer_auth(token("laptop"))
-        .body("{not json")
-        .send()
-        .await
-        .unwrap();
+    let post = |body: String| {
+        server
+            .request(Method::POST, "/mcp")
+            .bearer_auth(token("laptop"))
+            .body(body)
+    };
+    // The same headers carry a valid request, so the refusal below is the body's.
+    let control = post(jsonrpc("tools/list", &json!({})).to_string());
+    assert_eq!(control.send().await.unwrap().status(), 200);
+    let response = post("{not json".to_owned()).send().await.unwrap();
     assert!(response.status().is_client_error(), "{}", response.status());
     assert_eq!(server.fact_count().await, 0);
 }
