@@ -163,6 +163,23 @@ fn cut(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// A placeholder of the shared rules, as `redact` spells one.
+const PLACEHOLDER: &str = "[REDACTED:";
+
+/// The content as the block shows it: [`cut`] at [`ITEM_BYTES`], minus a placeholder the cut left
+/// half-written. A cut inside `[REDACTED:<rule>]` would otherwise end the item with its first
+/// bytes, and `[cut]` would follow them as if they were the content.
+fn shown_content(text: &str) -> &str {
+    let shown = cut(text, ITEM_BYTES);
+    let Some(open) = shown.rfind('[') else {
+        return shown;
+    };
+    let tail = &shown[open..];
+    let partial =
+        PLACEHOLDER.starts_with(tail) || (tail.starts_with(PLACEHOLDER) && !tail.contains(']'));
+    if partial { &shown[..open] } else { shown }
+}
+
 /// One item as the block shows it: a header with its provenance (id, kind, scope, machine,
 /// date), then its content with every line quoted, so a stored text can never read as the
 /// block's own line.
@@ -184,7 +201,7 @@ fn item(fact: &Fact, scope: &str, denylist: &[String]) -> Result<String, MemoryE
     );
     let (mut out, _) = redact::scrub_with(&header, denylist)?;
     let (content, _) = redact::scrub_with(&fact.content, denylist)?;
-    let shown = cut(&content, ITEM_BYTES);
+    let shown = shown_content(&content);
     let normalised = shown.replace("\r\n", "\n").replace('\r', "\n");
     for line in normalised.split('\n') {
         out.push_str("  > ");

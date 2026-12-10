@@ -544,6 +544,52 @@ async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
     }
 }
 
+/// The content cut at 1,500 bytes can land inside a marker the scrub just wrote: the item must
+/// drop that half-written `[REDACTED:` rather than show it before `[cut]`.
+#[tokio::test]
+async fn a_cut_inside_a_placeholder_drops_the_partial_marker() {
+    let literal = "kyra";
+    let server = TestServer::start_with_denylist(&[literal]).await;
+    // 1,488 bytes of filler and two spaces put the first marker at 1,490, so the 1,500-byte cut
+    // falls ten bytes into it, exactly at the colon of `[REDACTED:`.
+    let filler = format!("{}{}", "kestrel ".repeat(186), "  ");
+    let markers = format!("{literal} ").repeat(300);
+    server
+        .seed(Some(PROJECT_HOME), &format!("{filler}{markers}"), json!({}))
+        .await;
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert_eq!(answer.status, 200);
+    let block = answer.block().unwrap();
+    assert!(
+        !block.contains(literal),
+        "the answer leaks the denylisted literal"
+    );
+    assert!(
+        !block.contains("[REDACTED"),
+        "an item ends with a half-written placeholder: {block}"
+    );
+
+    assert!(
+        block.len() <= 9_000,
+        "the answer is {} bytes, past the 9,000 cap",
+        block.len()
+    );
+    let spans = item_spans(block);
+    let row = &injections(&server)[0];
+    assert_eq!(row.block_bytes, block.len());
+    let items = row.items.as_array().unwrap();
+    assert_eq!(items.len(), spans.len(), "one span per logged item");
+    for (item, &(start, end)) in items.iter().zip(&spans) {
+        assert_eq!(
+            item["bytes"].as_u64().unwrap(),
+            (end - start) as u64,
+            "item {} starts at {start} and ends at {end}",
+            item["fact"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
     let server = TestServer::start().await;
