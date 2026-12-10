@@ -247,7 +247,7 @@ context_read() {
 	_type=
 	case $_r in *' '*) _type=${_r#* } ;; esac
 	_type=${_type%%\;*}
-	_type=${_type%"${_type##*[! ]}"}
+	_type=${_type%"${_type##*[! 	]}"}
 	case $_code in
 	200)
 		case $_type in

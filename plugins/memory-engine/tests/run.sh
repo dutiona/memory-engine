@@ -1355,6 +1355,9 @@ t_context_media_type() {
 	ctx_set 200 'application/json   ; charset=utf-8' "$CTX_BODY"
 	session_start_out
 	cmp "$C/want" "$C/out" || fail "spaces before the parameter: $(cat "$C/out")"
+	ctx_set 200 "$(printf 'application/json\t; charset=utf-8')" "$CTX_BODY"
+	session_start_out
+	cmp "$C/want" "$C/out" || fail "a tab before the parameter: $(cat "$C/out")"
 	ctx_set 200 text/plain "$CTX_BODY"
 	session_start_out
 	ctx_line_is '{"systemMessage":"memory: error 200"}' "text/plain"
