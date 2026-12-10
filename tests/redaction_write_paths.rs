@@ -216,6 +216,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("read_redaction_counts", "read"),
     ("read_quarantined", "read"),
     ("read_capture_skips", "read"),
+    (
+        "check_injection_identifiers",
+        "identifier rules; stores nothing",
+    ),
     ("read_recorded_embedding", "read"),
     (
         "declared_identity",

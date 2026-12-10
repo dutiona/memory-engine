@@ -297,6 +297,16 @@ pub async fn context(
     let Content::SessionStart { source } = record.content else {
         return unprocessable();
     };
+    // The identifier rules run before the read task is spawned: a malformed identifier is the
+    // request's own answer whatever the store is doing or however slow retrieval would be, never
+    // a degraded 200 at the deadline (ADR-0020 §6).
+    if let Err(error) = memory_engine::check_injection_identifiers(
+        machine.as_str(),
+        &envelope.event_id,
+        &record.session_id,
+    ) {
+        return Reply::Status(status_of(&error)).into_response();
+    }
     let counts = Counts::from_headers(&headers);
     let key = (machine.as_str().to_owned(), envelope.event_id.clone());
     let Some(claim) = Claim::take(&server.context_reads, key) else {

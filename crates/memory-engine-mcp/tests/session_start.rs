@@ -346,6 +346,35 @@ async fn an_admission_failure_is_never_answered_200() {
         .read_context("laptop", &start().body(b"[1]".to_vec()), None)
         .await;
     assert_eq!(broken.status, 422);
+    // A malformed identifier is the request's own whatever the store is doing and however slow
+    // retrieval would be: the identifier rules run before the read task is spawned, so the
+    // refusal never waits for an embed or the store's write lock (where the deadline would
+    // otherwise turn it into a 200 degraded answer).
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    server.embedder.reset().await;
+    Mock::given(any())
+        .respond_with(common::an_embedding().set_delay(Duration::from_secs(3)))
+        .mount(&server.embedder)
+        .await;
+    let lock = lock_the_store(&server);
+    let began = Instant::now();
+    let over_long = server
+        .read_context(
+            "laptop",
+            &start().json(|body| body["session_id"] = json!("s".repeat(300))),
+            None,
+        )
+        .await;
+    let took = began.elapsed();
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        over_long.status, 422,
+        "a 300-byte session ID is refused, not answered 200"
+    );
+    assert!(
+        took < Duration::from_millis(300),
+        "the refusal must not wait for retrieval: {took:?}"
+    );
     assert!(injections(&server).is_empty(), "nothing was logged");
 }
 

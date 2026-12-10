@@ -304,28 +304,52 @@ impl MemoryEngine {
     }
 }
 
-/// The identifier rules and the redaction of one injection row (ADR-0020 sections 6 and 9): the
-/// row to store and how many secrets redaction removed. `denylist` is the author's, as lifecycle
-/// captures take it.
-fn prepare_injection(injection: &Injection, denylist: &[String]) -> Result<(Injection, u64)> {
+/// The identifier rules of one injection (ADR-0020 §6): the session ID is 1 to 256 bytes and no
+/// machine token appears in the machine, the event ID or the session ID.
+///
+/// [`prepare_injection`] applies them to every row it writes; the session-start route also runs
+/// them before it starts a read, so a malformed identifier is refused whatever the store is
+/// doing and however slow retrieval would be.
+///
+/// # Errors
+///
+/// `MemoryError::Conflict(ConflictError::PolicyParameter)` naming the rule that failed.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine::check_injection_identifiers;
+///
+/// assert!(check_injection_identifiers("laptop", "e1", "session").is_ok());
+/// assert!(check_injection_identifiers("laptop", "e1", &"s".repeat(257)).is_err());
+/// ```
+pub fn check_injection_identifiers(machine: &str, event_id: &str, session_id: &str) -> Result<()> {
     let refused = |what: &str| {
         MemoryError::Conflict(ConflictError::PolicyParameter(format!(
             "the injection is refused: {what}"
         )))
     };
-    if injection.session_id.is_empty() || injection.session_id.len() > MAX_SESSION_ID_BYTES {
+    if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
         return Err(refused("the session ID is not 1 to 256 bytes"));
     }
-    if [
-        &injection.event_id,
-        &injection.session_id,
-        &injection.machine,
-    ]
-    .into_iter()
-    .any(|identifier| holds_a_token(identifier))
+    if [event_id, session_id, machine]
+        .into_iter()
+        .any(holds_a_token)
     {
         return Err(refused("an identifier holds a machine token"));
     }
+    Ok(())
+}
+
+/// The identifier rules and the redaction of one injection row (ADR-0020 sections 6 and 9): the
+/// row to store and how many secrets redaction removed. `denylist` is the author's, as lifecycle
+/// captures take it.
+fn prepare_injection(injection: &Injection, denylist: &[String]) -> Result<(Injection, u64)> {
+    check_injection_identifiers(
+        &injection.machine,
+        &injection.event_id,
+        &injection.session_id,
+    )?;
     let mut row = injection.clone();
     let mut found = 0;
     let mut text = |value: &mut String| -> Result<()> {
