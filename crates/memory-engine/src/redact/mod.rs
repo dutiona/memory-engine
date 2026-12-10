@@ -733,9 +733,27 @@ fn scrub_passes(text: &str, denylist: &[String], max_passes: usize) -> Result<(S
     Err(MemoryError::Conflict(ConflictError::Redaction(UNSETTLED)))
 }
 
-/// Redact `text` until a pass changes nothing, with the author's `denylist`: the scrubbed text
-/// and the number of secrets removed.
-pub(crate) fn scrub_with(text: &str, denylist: &[String]) -> Result<(String, u64)> {
+/// Redact `text` until a pass changes nothing, with the author's `denylist`.
+///
+/// Returns the scrubbed text and the number of secrets removed. Every write path stores this,
+/// and the session-start route scrubs its rendered block with it before injecting it.
+///
+/// # Errors
+///
+/// Returns `Conflict(Redaction)` when the text does not settle within the pass limit; nothing
+/// may then be stored or shown.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine::redact::scrub_with;
+///
+/// let (clean, found) = scrub_with("host acme-internal-db", &["acme-internal-db".to_owned()])?;
+/// assert_eq!(clean, "host [REDACTED:denylist]");
+/// assert_eq!(found, 1);
+/// # Ok::<(), memory_engine::MemoryError>(())
+/// ```
+pub fn scrub_with(text: &str, denylist: &[String]) -> Result<(String, u64)> {
     scrub_passes(text, denylist, MAX_SCRUB_PASSES)
 }
 

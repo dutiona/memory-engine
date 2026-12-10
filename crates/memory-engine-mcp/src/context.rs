@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use memory_engine::MemoryQuery;
 use memory_engine::error::MemoryError;
+use memory_engine::redact;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::SearchResult;
 use memory_engine::types::{EmbedQueueStatus, Fact};
@@ -433,6 +434,7 @@ impl Read {
         };
 
         let status = status_line(cause, Some(&queue), Utc::now(), self.counts);
+        let denylist = self.server.denylist.as_deref().unwrap_or_default();
         let (block, candidates, items, settings) = found.as_ref().map_or_else(
             || {
                 (
@@ -461,6 +463,13 @@ impl Read {
                 (block, results_log(&found.results), items, settings)
             },
         );
+        // A memory can hold an author-denylisted literal that its write kept (a `remember`
+        // applies signature rules only); scrub the rendered block as the row is scrubbed, so the
+        // answer and the log never disagree about what was shown.
+        let block = match redact::scrub_with(&block, denylist) {
+            Ok((block, _)) => block,
+            Err(error) => return Reply::Status(status_of(&error)),
+        };
 
         let (time, seq, event_id) = self.envelope_time.clone();
         let row = |settings, candidates, items, block: &str, status: &str| Injection {
@@ -498,7 +507,6 @@ impl Read {
                 .compare_exchange(PENDING, SERVED, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         });
-        let denylist = self.server.denylist.as_deref().unwrap_or_default();
         match engine
             .record_injection_or(&served, &late, serve, denylist)
             .await

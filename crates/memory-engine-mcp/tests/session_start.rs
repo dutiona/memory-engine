@@ -450,6 +450,29 @@ async fn the_route_redacts_the_session_start_with_the_server_denylist() {
     assert!(source.contains("[REDACTED:denylist]"), "{source}");
 }
 
+/// The block is scrubbed with the denylist before it is injected, so a memory stored without
+/// one (a `remember`, which applies signature rules only) cannot show the literal the row hides.
+#[tokio::test]
+async fn an_injected_fact_is_scrubbed_with_the_server_denylist() {
+    let literal = "orion-internal-codename";
+    let server = TestServer::start_with_denylist(&[literal]).await;
+    server
+        .seed(
+            Some(PROJECT_HOME),
+            &format!("the host {literal} is prod"),
+            json!({}),
+        )
+        .await;
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    let block = answer.block().unwrap();
+    assert!(
+        !block.contains(literal),
+        "the answer leaks the denylisted literal: {block}"
+    );
+    assert!(block.contains("[REDACTED:denylist]"), "{block}");
+}
+
 #[tokio::test]
 async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
     let server = TestServer::start().await;
