@@ -926,7 +926,17 @@ fn scrub_members(
     Ok(found)
 }
 
-const FACT_NAMES: &[&str] = &["root", "dev_root", "upstream_url", "origin_url", "branch"];
+/// The members a provenance block's `facts` may hold: the project facts and the lane. The block
+/// keeps the machine-token rule alone (decision 5 of #1024), so a long slug or a path is not read
+/// as high-entropy text; `ProjectFacts::provenance` writes exactly these.
+pub const FACT_NAMES: &[&str] = &[
+    "root",
+    "dev_root",
+    "upstream_url",
+    "origin_url",
+    "branch",
+    "lane",
+];
 const MAX_KEY_BYTES: usize = 256;
 
 /// Exactly the shape MCP's `ProjectFacts::provenance` writes.
