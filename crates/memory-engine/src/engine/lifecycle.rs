@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
@@ -27,6 +29,12 @@ use super::{MemoryEngine, spawn_join_err};
 
 /// The longest session ID, in bytes.
 const MAX_SESSION_ID_BYTES: usize = 256;
+
+/// Which row [`MemoryEngine::record_injection_or`] chose under the store's write lock: unknown
+/// before `serve` runs, then the first row or the otherwise row.
+const CHOSE_UNKNOWN: u8 = 0;
+const CHOSE_FIRST: u8 = 1;
+const CHOSE_OTHERWISE: u8 = 2;
 
 /// What Claude Code writes a prompt for when one of its own background tasks finishes (#1171). Its
 /// spelling is undocumented (ADR-0020 §11, pinned by `a_task_notification_is_not_a_capture`), and it
@@ -283,12 +291,28 @@ impl MemoryEngine {
         self.ensure_writable()?;
         let (row, found) = prepare_injection(injection, denylist)?;
         let (other, other_found) = prepare_injection(otherwise, denylist)?;
+        // `serve` runs under the store's write lock and decides which row is written; record its
+        // answer so the redaction total is the written row's, never the declined row's.
+        let chosen = Arc::new(AtomicU8::new(CHOSE_UNKNOWN));
+        let decided = Arc::clone(&chosen);
+        let serve = Box::new(move || {
+            let answer = serve();
+            decided.store(
+                if answer { CHOSE_FIRST } else { CHOSE_OTHERWISE },
+                Ordering::SeqCst,
+            );
+            answer
+        });
         let written = self
             .storage
             .record_injection_or(&row, me_storage::lifecycle::Otherwise { row: other, serve })
             .await?;
         if written {
-            self.tally(found.max(other_found), 0).await;
+            let found = match chosen.load(Ordering::SeqCst) {
+                CHOSE_OTHERWISE => other_found,
+                _ => found,
+            };
+            self.tally(found, 0).await;
         }
         Ok(written)
     }

@@ -201,7 +201,9 @@ statement is `IF NOT EXISTS`, so the step re-runs on the rolled-back fixture. Th
 Postgres does not mirror the tables (#634). A v18 binary refuses a v19 store; rolling an image back
 means restoring the `memory.db.v18.bak` the first open writes. Because the step only adds objects,
 dropping both tables and setting `schema_version` to 18 also yields a valid v18 store that keeps
-every event delivered since; the restore drill does not rehearse that path.
+every event delivered since; the restore drill does not rehearse that path. That recipe holds only
+while no migration step touches data: once a later step rewrites rows, dropping the added tables no
+longer reconstructs the prior version.
 
 ## Event Envelope Versioning
 

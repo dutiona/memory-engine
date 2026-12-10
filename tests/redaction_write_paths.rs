@@ -1884,6 +1884,60 @@ async fn an_otherwise_injection_is_redacted() {
     assert_store_files_clean(dir.path(), &c);
 }
 
+/// The redaction total counts the row that was actually written, not the one the decision
+/// declined: a timed-out read's served row may carry secrets the late row does not.
+#[tokio::test]
+async fn an_injection_counts_only_the_row_it_writes() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = |text: String| Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(text.clone()),
+        project_key: None,
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({}),
+        candidates: json!([]),
+        items: json!([]),
+        block_bytes: 0,
+        status: text,
+    };
+    let served = injection(c.text());
+    let otherwise = injection("memory: degraded (context timed out)".to_owned());
+    assert!(
+        store
+            .engine
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .await
+            .unwrap()
+    );
+    let (_dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let status: String = conn
+        .query_row("SELECT status FROM recall_injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        status, "memory: degraded (context timed out)",
+        "the otherwise row was written"
+    );
+    drop(conn);
+    assert_eq!(
+        read_redaction_counts(&db).unwrap().redacted,
+        0,
+        "the served row's secrets were never written"
+    );
+}
+
 /// A backfill import (#1026): every text it stores, the prompt, the tool input and result, the
 /// final message, the summary, the working directory, the upload's source, and a memory's body
 /// and frontmatter, is redacted with every rule and the author denylist, and counted.
