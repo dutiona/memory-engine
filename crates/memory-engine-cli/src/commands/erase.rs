@@ -8,7 +8,7 @@ use std::path::Path;
 
 use memory_engine::types::{EraseReport, EraseTarget};
 
-use crate::db::{open_engine_writable, peek_schema_version_from_db};
+use crate::db::{open_engine_writable, open_engine_writable_unmigrated};
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
@@ -41,16 +41,12 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         ([], None) => unreachable!("clap requires exactly one target"),
         _ => EraseTarget::Facts(wanted.clone()),
     };
-    if args.dry_run {
-        // Opening writable migrates a store from an older schema, and a dry run writes nothing.
-        let live = peek_schema_version_from_db(db)?;
-        let current = memory_engine::CURRENT_SCHEMA_VERSION;
-        anyhow::ensure!(
-            live == current,
-            "schema_version {live}, this binary needs {current}: run migrate first (a dry run writes nothing)"
-        );
-    }
-    let mut engine = open_engine_writable(db)?;
+    // Opening writable migrates a store from an older schema, and a dry run writes nothing.
+    let mut engine = if args.dry_run {
+        open_engine_writable_unmigrated(db)?
+    } else {
+        open_engine_writable(db)?
+    };
     let report = if args.dry_run {
         engine.erase_dry_run(&target).await?
     } else {
@@ -134,6 +130,9 @@ fn print_report(
             }
         }
         OutputFormat::Plain => {
+            if dry_run {
+                println!("dry_run=true");
+            }
             for (kind, n) in &report.deleted {
                 println!("{kind}={n}");
             }

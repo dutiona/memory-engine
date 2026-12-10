@@ -413,8 +413,13 @@ async fn erase_plain_lists_the_facts_it_took() {
     };
     let out = plain(&["--fact", "1", "--fact", "2"]);
     assert!(out.ends_with("erased_facts=1,2\ncopies=\n"), "{out}");
+    let out = plain(&["--dry-run", "--machine", "laptop"]);
+    assert!(out.starts_with("dry_run=true\n"), "{out}");
     let out = plain(&["--machine", "laptop"]);
-    assert!(!out.contains("erased_facts"), "{out}");
+    assert!(
+        !out.contains("erased_facts") && !out.contains("dry_run"),
+        "{out}"
+    );
 }
 
 /// `--machine`'s report keeps its shape: no facts line, the same counts line.
