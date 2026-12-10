@@ -1472,6 +1472,19 @@ t_context_no_token() {
 	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call with an empty token file"
 }
 
+# The token is read once: a token file that goes away while the hook publishes its event changes nothing, and the hook
+# never prints two objects.
+t_context_token_once() {
+	ctx_set 200 application/json "$CTX_BODY"
+	# The event's own publication is the one mv of a directory named by a pid, after the hook's first look at the token.
+	wrap mv 'case $1 in */tmp/[0-9]*.*) ;; */tmp/[0-9]*) rm -f "$HOME/.config/memory-engine/secrets/token" ;; esac'
+	session_start_out
+	printf '%s' "$CTX_BODY" >"$C/want"
+	cmp "$C/want" "$C/out" || fail "not the answer alone: $(cat "$C/out")"
+	[ ! -e "$TOKF" ] || fail "the token file was not removed between the reads"
+	eq "$(cat "$FAKE_CURL_DIR/ctx/1/stdin")" "Authorization: Bearer $TOKV" "the token of the one read"
+}
+
 # No file of the read survives it: the copies hold the event and the answer holds recalled context.
 t_context_cleanup() {
 	for plan in 200 401 000/28; do
@@ -1672,7 +1685,7 @@ release_race second_look no_second_look simultaneous prune
 stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_root
 session_start_no_token session_start_empty_token session_start_token
 context_success context_media_type context_fallbacks context_counts context_once_and_queued context_real_timeout
-context_no_token context_cleanup
+context_no_token context_cleanup context_token_once
 headers_match_capture headers_json headers_stdin headers_bytes headers_token headers_kb headers_writes_nothing
 hostile_git_config
 "}

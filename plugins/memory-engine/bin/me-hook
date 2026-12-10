@@ -178,8 +178,6 @@ count_outbox() {
 
 # no_token_line: ADR-0020 §10's client-made state, as the hook output's systemMessage, from a fixed template.
 no_token_line() {
-	# The same test as the flush's: a token file that cannot be read, or is empty, delivers nothing either.
-	read_line "$TOKEN" && return 0
 	if [ "$Q" -eq 0 ] && [ "$P" -eq 0 ]; then
 		printf '{"systemMessage":"memory: no token file"}\n'
 	else
@@ -201,13 +199,17 @@ ctx_clean() {
 	rm -f "$O/tmp/$$.ctx.headers" "$O/tmp/$$.ctx.body" "$O/tmp/$$.ctx.out"
 }
 
-# ctx_prepare: CTX := 1 when the read can be made. The read uses copies, never the queued event, which the detached flush
-# may deliver and delete while the read runs. The copies are the event's header file plus the two outbox counts (the queue
-# before this hook's own event is published) and its body. An unusable token file makes no read: no_token_line speaks. A
-# failed copy makes none either, and says so: the session must still get a status line.
+# ctx_prepare: TOK := the token file's first line, once for the whole hook, so that a token that changes meanwhile cannot
+# make the hook print two objects; CTX := 1 when the read can be made. The read uses copies, never the queued event, which
+# the detached flush may deliver and delete while the read runs. The copies are the event's header file plus the two outbox
+# counts (the queue before this hook's own event is published) and its body. A token file that is unreadable or empty (the
+# flush's own test) makes no read: no_token_line speaks. A failed copy makes none either, and says so: the session must
+# still get a status line.
 ctx_prepare() {
 	CTX=
+	TOK=
 	read_line "$TOKEN" || return 0
+	TOK=$RL
 	{
 		cat "$_t/headers" &&
 			printf 'ME-Outbox-Queued: %d\n' "$Q" &&
@@ -230,12 +232,6 @@ ctx_line() {
 # 2.5 s in all. The body of a 200 whose media type is application/json is printed as it is; anything else is one fixed
 # line. A session-start hook's plain output goes into the model's context, so nothing else is ever printed.
 context_read() {
-	if ! read_line "$TOKEN"; then
-		ctx_clean
-		no_token_line
-		return 0
-	fi
-	TOK=$RL
 	URL=${ME_URL%/}
 	case $URL in http://?* | https://?*) printable "$URL" || URL= ;; *) URL= ;; esac
 	if [ -z "$URL" ]; then
@@ -318,7 +314,7 @@ capture() {
 		ctx_prepare
 	fi
 	mv "$_t" "$O/$_id" || abandon
-	[ "$SUB" = session-start ] && no_token_line
+	[ "$SUB" = session-start ] && [ -z "$TOK" ] && no_token_line
 	# The stable copy the watcher runs; best effort, after publication, so that it never costs the event.
 	{ cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
 		{ heal && cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
