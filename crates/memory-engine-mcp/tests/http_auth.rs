@@ -267,8 +267,9 @@ async fn a_client_of_any_protocol_version_gets_an_initialize_answer() {
             body["result"]["serverInfo"]["name"], "memory-engine-mcp",
             "{version}: {body}"
         );
-        assert!(
-            body["result"]["protocolVersion"].is_string(),
+        // The server pins one version and answers it to every client, newer or older.
+        assert_eq!(
+            body["result"]["protocolVersion"], "2025-06-18",
             "{version}: {body}"
         );
         assert_eq!(
@@ -276,4 +277,24 @@ async fn a_client_of_any_protocol_version_gets_an_initialize_answer() {
             false
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_tool_call_body_is_not_refused() {
+    let server = TestServer::start().await;
+    // An oversized query is the tool's own refusal, answered 200 as a tool result; the HTTP layer
+    // adds no body limit of its own.
+    let query = "q".repeat(5 * 1024 * 1024);
+    let response = server
+        .rpc(
+            Some("laptop"),
+            "tools/call",
+            &json!({ "name": "recall", "arguments": { "query": query } }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
 }
