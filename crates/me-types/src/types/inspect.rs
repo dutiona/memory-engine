@@ -290,7 +290,8 @@ mod tests {
             "session_count":1,"date_range_start":"2026-01-01T00:00:00Z","date_range_end":"2026-01-01T00:00:00Z",
             "confidence":0.5,"method_version":"v","representative_ids":[1]}}],
         "embedding_spaces": [{"name":"default","status":"active","model":"m","provider":"p","dim":2,
-            "matryoshka_base_dim":null,"element_type":"float32"}],
+            "matryoshka_base_dim":null,"element_type":"float32","served":{"artifact_sha256":"a","pooling":"mean",
+            "normalization":"l2","max_input_tokens":512}}],
         "fact_vectors": [{"fact_id":1,"space_id":"default","embedding":[0.5,0.25]}],
         "tombstones": [{"fact_id":1,"content_hash":"h","reason":null,"forgotten_at":"2026-01-01T00:00:00Z",
             "record_event_id":null,"prior_t_expired":null,"prior_t_invalid":null}],
@@ -325,5 +326,58 @@ mod tests {
              readers cannot consume it, or update GOLDEN and justify the compat"
         );
         assert_eq!(snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION);
+    }
+
+    /// The golden above holds one variant of each enum; a renamed variant that it does not hold
+    /// would still make an older reader fail on a snapshot that carries it. Pin every wire name.
+    #[test]
+    fn snapshot_enum_wire_names_are_pinned() {
+        use crate::types::{ConsolidationLevel, EventType, FactType, RelationType};
+        let names = |v: &[serde_json::Value]| -> Vec<String> {
+            v.iter()
+                .map(|x| x.as_str().expect("unit variant is a string").to_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(&[
+                serde_json::to_value(EventType::Interaction).unwrap(),
+                serde_json::to_value(EventType::ToolCall).unwrap(),
+                serde_json::to_value(EventType::MemoryOp).unwrap(),
+                serde_json::to_value(EventType::SystemEvent).unwrap(),
+                serde_json::to_value(EventType::OutcomeSignal).unwrap(),
+            ]),
+            [
+                "Interaction",
+                "ToolCall",
+                "MemoryOp",
+                "SystemEvent",
+                "OutcomeSignal"
+            ]
+        );
+        assert_eq!(
+            names(&[
+                serde_json::to_value(FactType::Episodic).unwrap(),
+                serde_json::to_value(FactType::Semantic).unwrap(),
+                serde_json::to_value(FactType::Procedural).unwrap(),
+            ]),
+            ["Episodic", "Semantic", "Procedural"]
+        );
+        assert_eq!(
+            names(&[
+                serde_json::to_value(ConsolidationLevel::Local).unwrap(),
+                serde_json::to_value(ConsolidationLevel::Cluster).unwrap(),
+                serde_json::to_value(ConsolidationLevel::Global).unwrap(),
+            ]),
+            ["Local", "Cluster", "Global"]
+        );
+        assert_eq!(
+            names(&[
+                serde_json::to_value(RelationType::CoSession).unwrap(),
+                serde_json::to_value(RelationType::Supplements).unwrap(),
+                serde_json::to_value(RelationType::Contradicts).unwrap(),
+                serde_json::to_value(RelationType::Supersedes).unwrap(),
+            ]),
+            ["co_session", "supplements", "contradicts", "supersedes"]
+        );
     }
 }
