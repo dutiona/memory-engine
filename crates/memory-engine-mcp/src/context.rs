@@ -564,6 +564,7 @@ impl Read {
             .map(|f| f.content.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
+        // An embedding input is exempt from the denylist: the denylist governs what the block shows, not the seed.
         let seed = cut(&joined, SEED_BYTES).to_owned();
         let seed_ids = seed_facts.iter().map(|f| f.id).collect();
 

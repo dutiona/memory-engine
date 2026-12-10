@@ -11,7 +11,7 @@ overlap.
 
 | Priority | Rule | Matches |
 |---|---|---|
-| 0 | `denylist` | A literal of 4 bytes or more from the author's denylist file (`ME_REDACT_DENYLIST_FILE`). Bootstrap, the server's backfill uploads and its live capture (#1121); every other server path applies signatures only. |
+| 0 | `denylist` | A literal of 4 bytes or more from the author's denylist file (`ME_REDACT_DENYLIST_FILE`). Bootstrap, the server's backfill uploads, its live capture (#1121) and its session-start reads (the recall-log row and each injected item); every other server write applies signatures only. |
 | 1 | `machine-token` | `me_` and exactly 32 base62 characters, with no `[0-9A-Za-z_]` on either side (ADR-0020 §4). `me_types::Fact` is untouched. |
 | 2 | provider prefixes | A prefix below at a token boundary, 20 bytes or more in all. |
 | 3 | `connection-string-password` | The password of a `user:pass@` URL authority. |
@@ -77,6 +77,14 @@ rewritten, only its value: an event payload's own member names (they take every 
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
 `memory_type`, `route`); any other metadata key, nested ones included, is the caller's and is redacted. A tool input's
 own keys are scrubbed when the call is captured.
+
+## The denylist's reach
+
+The author denylist governs what is stored, answered and injected: bootstrap, live capture and backfill uploads store
+content without its literals, and a session-start read scrubs its recall-log row and each injected item's header and
+content before the block is measured and rendered. Embedding inputs are exempt (owner decision, 2026-12-10): the
+session-start retrieval seed and `recall`'s query reach the configured embedder without a denylist pass, while a
+`recall` query still takes the signature rules, since it searches for the placeholders the store holds.
 
 ## Write paths
 

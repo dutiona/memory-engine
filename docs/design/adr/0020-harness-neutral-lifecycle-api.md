@@ -389,7 +389,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 ### 9. Recall log
 
-Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write.
+Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
 - **Injection**, one per session-start event that was read: the first read writes it, and a repeated read writes nothing (§3). The session start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. The retrieval settings as run: the mode, the cause of a degraded read, the ADR-0015 embedding space, the caps and the fusion parameters. The candidates, each with its fact ID, its rank, its score per retrieval signal and its fused score. The injected items, each with its fact ID, position and size. The block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
