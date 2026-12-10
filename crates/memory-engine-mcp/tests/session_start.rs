@@ -579,6 +579,11 @@ async fn a_cut_inside_a_placeholder_drops_the_partial_marker() {
     let row = &injections(&server)[0];
     assert_eq!(row.block_bytes, block.len());
     let items = row.items.as_array().unwrap();
+    assert_eq!(items.len(), 1, "the item did not render: {block}");
+    assert!(
+        block.contains("  > [cut]"),
+        "the item is not marked as cut: {block}"
+    );
     assert_eq!(items.len(), spans.len(), "one span per logged item");
     for (item, &(start, end)) in items.iter().zip(&spans) {
         assert_eq!(
