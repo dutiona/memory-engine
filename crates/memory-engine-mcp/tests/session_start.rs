@@ -430,6 +430,26 @@ async fn the_injection_holds_the_recall_log() {
     assert_eq!(row.status, answer.status_line());
 }
 
+/// The route hands the server's denylist to the row it writes: a denylisted literal in the
+/// session-start source is scrubbed before it is stored (changing the route back to an empty
+/// denylist turns this red).
+#[tokio::test]
+async fn the_route_redacts_the_session_start_with_the_server_denylist() {
+    let literal = "orion-internal-codename";
+    let server = TestServer::start_with_denylist(&[literal]).await;
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let fixture = start().json(|body| body["source"] = json!(format!("resume {literal}")));
+
+    let answer = server.read_context("laptop", &fixture, None).await;
+    assert_eq!(answer.status, 200);
+    let source = injections(&server)[0].source.clone().unwrap();
+    assert!(
+        !source.contains(literal),
+        "the row leaks the denylisted literal: {source}"
+    );
+    assert!(source.contains("[REDACTED:denylist]"), "{source}");
+}
+
 #[tokio::test]
 async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
     let server = TestServer::start().await;

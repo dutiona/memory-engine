@@ -58,10 +58,7 @@ const GATED: &[(&str, &str)] = &[
         "a_captured_event_redacts_its_texts",
     ),
     ("record_injection", "an_injection_redacts_every_free_value"),
-    (
-        "record_injection_or",
-        "an_injection_redacts_every_free_value",
-    ),
+    ("record_injection_or", "an_otherwise_injection_is_redacted"),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
         "preview_backfill_with_event_sample",
@@ -1803,6 +1800,88 @@ async fn an_injection_redacts_the_author_denylist() {
         !source.contains(literal) && !settings.contains(literal),
         "{source} {settings}"
     );
+}
+
+/// `record_injection_or` redacts whichever row its decision writes. Here `serve` answers false,
+/// so the `otherwise` row is the one stored, and it is scrubbed exactly as `record_injection`
+/// scrubs its row.
+#[tokio::test]
+async fn an_otherwise_injection_is_redacted() {
+    use memory_engine::types::lifecycle::{Injection, OrderKey};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = chrono::Utc::now();
+    let injection = |text: String| Injection {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        session_id: "s".into(),
+        source: Some(text.clone()),
+        project_key: Some(text.clone()),
+        start: OrderKey {
+            time: now,
+            seq: 1,
+            event_id: "e1".into(),
+        },
+        read_at: now,
+        duration_ms: 1,
+        settings: json!({ "note": text }),
+        candidates: json!([{ "fact": 1, "note": text }]),
+        items: json!([{ "fact": 1, "note": text }]),
+        block_bytes: 0,
+        status: text,
+    };
+    let served = injection("memory: OK".to_owned());
+    let otherwise = injection(c.text());
+    assert!(
+        store
+            .engine
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .await
+            .unwrap(),
+        "the otherwise row is written"
+    );
+    let (dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: [String; 6] = conn
+        .query_row(
+            "SELECT source, project_key, status, settings, candidates, items FROM recall_injections",
+            [],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap();
+    for (field, value) in [
+        "source",
+        "project_key",
+        "status",
+        "settings",
+        "candidates",
+        "items",
+    ]
+    .into_iter()
+    .zip(&row)
+    {
+        for secret in c.secrets() {
+            assert!(!value.contains(secret), "{field} holds {secret}: {value}");
+        }
+        assert!(
+            value.contains("[REDACTED:"),
+            "{field} was not redacted: {value}"
+        );
+    }
+    drop(conn);
+    // Four secrets in each of the six free values of the written row.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 24);
+    assert_store_files_clean(dir.path(), &c);
 }
 
 /// A backfill import (#1026): every text it stores, the prompt, the tool input and result, the
