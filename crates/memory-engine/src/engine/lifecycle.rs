@@ -256,6 +256,40 @@ impl MemoryEngine {
     /// is not 1 to 256 bytes or the machine, the event ID or the session ID holds a machine token, or redaction does not settle
     /// (nothing is written); `MemoryError::Storage` on a write failure, `Unavailable` when the
     /// same call can work later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::lifecycle::{Injection, OrderKey};
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// let now = chrono::Utc::now();
+    /// let injection = Injection {
+    ///     machine: "laptop".into(),
+    ///     event_id: "e1".into(),
+    ///     session_id: "s1".into(),
+    ///     source: Some("startup".into()),
+    ///     project_key: None,
+    ///     start: OrderKey {
+    ///         time: now,
+    ///         seq: 1,
+    ///         event_id: "e1".into(),
+    ///     },
+    ///     read_at: now,
+    ///     duration_ms: 3,
+    ///     settings: serde_json::json!({}),
+    ///     candidates: serde_json::json!([]),
+    ///     items: serde_json::json!([]),
+    ///     block_bytes: 0,
+    ///     status: "memory: OK".into(),
+    /// };
+    ///
+    /// assert!(engine.record_injection(&injection, &[]).await?);
+    /// assert!(!engine.record_injection(&injection, &[]).await?);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
     pub async fn record_injection(
         &self,
         injection: &Injection,
@@ -280,6 +314,71 @@ impl MemoryEngine {
     /// # Errors
     ///
     /// As [`record_injection`](Self::record_injection), for either row.
+    ///
+    /// # Examples
+    ///
+    /// `serve` answers under the store's write lock: `true` writes `injection`, `false` writes
+    /// `otherwise`, and only the written row's findings are counted.
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::lifecycle::{Injection, OrderKey};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = dir.path().join("memory.db");
+    /// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
+    /// let now = chrono::Utc::now();
+    /// let row = |event_id: &str, status: &str, items: serde_json::Value| Injection {
+    ///     machine: "laptop".into(),
+    ///     event_id: event_id.into(),
+    ///     session_id: "s1".into(),
+    ///     source: None,
+    ///     project_key: None,
+    ///     start: OrderKey {
+    ///         time: now,
+    ///         seq: 1,
+    ///         event_id: event_id.into(),
+    ///     },
+    ///     read_at: now,
+    ///     duration_ms: 3,
+    ///     settings: serde_json::json!({}),
+    ///     candidates: serde_json::json!([]),
+    ///     items,
+    ///     block_bytes: 0,
+    ///     status: status.into(),
+    /// };
+    /// let served = row("e1", "memory: OK", serde_json::json!([]));
+    /// // What a read that gave up on its deadline logs: its item holds the denylisted literal.
+    /// let late = row(
+    ///     "e1",
+    ///     "memory: degraded (context timed out)",
+    ///     serde_json::json!(["acme-host"]),
+    /// );
+    /// let denylist = ["acme-host".to_owned()];
+    ///
+    /// // The read was served: `served` is written, and the declined row's finding is not counted.
+    /// assert!(engine
+    ///     .record_injection_or(&served, &late, Box::new(|| true), &denylist)
+    ///     .await?);
+    /// // A second read gave up at its deadline: `late2` is written, its finding counted.
+    /// let served2 = row("e2", "memory: OK", serde_json::json!([]));
+    /// let late2 = row(
+    ///     "e2",
+    ///     "memory: degraded (context timed out)",
+    ///     serde_json::json!(["acme-host"]),
+    /// );
+    /// assert!(engine
+    ///     .record_injection_or(&served2, &late2, Box::new(|| false), &denylist)
+    ///     .await?);
+    /// // A held key writes nothing, whichever row `serve` picks.
+    /// assert!(!engine
+    ///     .record_injection_or(&served, &late, Box::new(|| false), &denylist)
+    ///     .await?);
+    /// engine.close().await?;
+    /// assert_eq!(memory_engine::read_redaction_counts(&db)?.redacted, 1);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
     pub async fn record_injection_or(
         &self,
         injection: &Injection,
