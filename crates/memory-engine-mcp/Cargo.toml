@@ -27,7 +27,7 @@ path = "src/bin/plugin_export.rs"
 
 [dependencies]
 memory-engine = { path = "../memory-engine" }
-rmcp = { version = "1", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "3.9", features = ["server", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }

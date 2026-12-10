@@ -139,7 +139,7 @@ pub fn parse_allowed_host(value: &str) -> Result<String, String> {
 fn router(server: MemoryMcpServer, tokens: TokenTable, allowed_hosts: Vec<String>) -> Router {
     let state = server.clone();
     let mut config = StreamableHttpServerConfig::default()
-        .with_stateful_mode(false)
+        .with_legacy_session_mode(false)
         .with_json_response(true);
     config.allowed_hosts.extend(allowed_hosts);
     let mcp = StreamableHttpService::new(
