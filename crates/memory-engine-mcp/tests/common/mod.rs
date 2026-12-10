@@ -1,6 +1,6 @@
 //! The shared HTTP harness: the real `http::serve` in-process, with a wiremock embedder,
 //! and a runner for the built binary. Tests drive both with plain `reqwest`, never with
-//! rmcp's client, which `deny.toml` bans.
+//! rmcp's client, so they check the wire contract rather than rmcp against itself.
 #![allow(dead_code, reason = "each test binary uses part of the harness")]
 
 use std::path::{Path, PathBuf};
