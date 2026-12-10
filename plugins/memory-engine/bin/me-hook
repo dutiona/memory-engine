@@ -247,10 +247,11 @@ context_read() {
 	_type=
 	case $_r in *' '*) _type=${_r#* } ;; esac
 	_type=${_type%%\;*}
+	_type=${_type%"${_type##*[! ]}"}
 	case $_code in
 	200)
 		case $_type in
-		[Aa]pplication/[Jj][Ss][Oo][Nn] | [Aa]pplication/[Jj][Ss][Oo][Nn]' ')
+		[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Jj][Ss][Oo][Nn])
 			if [ -s "$O/tmp/$$.ctx.out" ]; then cat "$O/tmp/$$.ctx.out"; else ctx_line "error 200"; fi
 			;;
 		*) ctx_line "error 200" ;;
