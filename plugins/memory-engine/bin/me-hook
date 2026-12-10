@@ -189,7 +189,79 @@ no_token_line() {
 
 abandon() {
 	rm -rf "$O/tmp/$$"
+	ctx_clean
 	exit 0
+}
+
+# ---------------------------------------------------------------- the context read (ADR-0020 §3, §10, §12)
+
+# ctx_clean: remove the read's private files: the copies of the event's headers and body, and the answer, which holds
+# recalled context.
+ctx_clean() {
+	rm -f "$O/tmp/$$.ctx.headers" "$O/tmp/$$.ctx.body" "$O/tmp/$$.ctx.out"
+}
+
+# ctx_prepare: CTX := 1 when the read can be made. The read uses copies, never the queued event, which the detached flush
+# may deliver and delete while the read runs. The copies are the event's header file plus the two outbox counts (the queue
+# before this hook's own event is published) and its body. An unusable token file makes no read: no_token_line speaks.
+ctx_prepare() {
+	CTX=
+	read_line "$TOKEN" || return 0
+	{
+		cat "$_t/headers" &&
+			printf 'ME-Outbox-Queued: %d\n' "$Q" &&
+			printf 'ME-Outbox-Parked: %d\n' "$P"
+	} >"$O/tmp/$$.ctx.headers" && cat "$_t/body" >"$O/tmp/$$.ctx.body" && CTX=1 || ctx_clean
+	return 0
+}
+
+# ctx_line STATE: the client-made line of ADR-0020 §10, from a fixed state and the two counts, so nothing is escaped.
+ctx_line() {
+	printf '{"systemMessage":"memory: %s' "$1"
+	if [ "$Q" -ne 0 ] || [ "$P" -ne 0 ]; then printf '; outbox %d queued, %d parked' "$Q" "$P"; fi
+	printf '"}\n'
+}
+
+# context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 1 s to connect and
+# 2.5 s in all. The body of a 200 whose media type is application/json is printed as it is; anything else is one fixed
+# line. A session-start hook's plain output goes into the model's context, so nothing else is ever printed.
+context_read() {
+	if ! read_line "$TOKEN"; then
+		ctx_clean
+		no_token_line
+		return 0
+	fi
+	TOK=$RL
+	URL=${ME_URL%/}
+	case $URL in http://?* | https://?*) printable "$URL" || URL= ;; *) URL= ;; esac
+	if [ -z "$URL" ]; then
+		ctx_clean
+		ctx_line unreachable
+		return 0
+	fi
+	_r=$(printf 'Authorization: Bearer %s\n' "$TOK" |
+		curl -q -g -s --noproxy '*' --connect-timeout 1 --max-time 2.5 -o "$O/tmp/$$.ctx.out" \
+			-w '%{http_code} %{content_type}' -H @- -H "@$O/tmp/$$.ctx.headers" \
+			--data-binary "@$O/tmp/$$.ctx.body" "$URL/lifecycle/context") || _r=000
+	_code=${_r%% *}
+	_type=
+	case $_r in *' '*) _type=${_r#* } ;; esac
+	_type=${_type%%\;*}
+	case $_code in
+	200)
+		case $_type in
+		[Aa]pplication/[Jj][Ss][Oo][Nn] | [Aa]pplication/[Jj][Ss][Oo][Nn]' ')
+			if [ -s "$O/tmp/$$.ctx.out" ]; then cat "$O/tmp/$$.ctx.out"; else ctx_line "error 200"; fi
+			;;
+		*) ctx_line "error 200" ;;
+		esac
+		;;
+	401 | 403) ctx_line 'token rejected' ;;
+	[0-9][0-9][0-9]) if [ "$_code" = 000 ]; then ctx_line unreachable; else ctx_line "error $_code"; fi ;;
+	*) ctx_line unreachable ;;
+	esac
+	ctx_clean
+	return 0
 }
 
 capture() {
@@ -237,7 +309,10 @@ capture() {
 			printf 'ME-Client-Version: %s\n' "$ME_VERSION" &&
 			fact_lines '%s: %s\n'
 	} >"$_t/headers" || abandon
-	[ "$SUB" = session-start ] && count_outbox
+	if [ "$SUB" = session-start ]; then
+		count_outbox
+		ctx_prepare
+	fi
 	mv "$_t" "$O/$_id" || abandon
 	[ "$SUB" = session-start ] && no_token_line
 	# The stable copy the watcher runs; best effort, after publication, so that it never costs the event.
@@ -246,6 +321,7 @@ capture() {
 		rm -f "$O/tmp/$$.me-hook"
 	# A new process, not a subshell, so that the flusher's $$ is its own pid.
 	/bin/sh "$0" flush </dev/null >/dev/null 2>&1 &
+	[ -n "${CTX-}" ] && context_read
 	exit 0
 }
 

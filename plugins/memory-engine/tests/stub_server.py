@@ -6,6 +6,10 @@ files in DIR at request time, so a test changes the stub's behaviour by writing 
 - DIR/status: the status for POST /lifecycle/events (default 204);
 - DIR/token: when present, any other Authorization than "Bearer <token>" gets 401.
 
+POST /lifecycle/context (#1030) is the session-start read. It is recorded as DIR/ctx/<n>.headers and DIR/ctx/<n>.body, never in
+DIR/log, and answered from DIR/context.status (default 200), DIR/context.body and DIR/context.type (default
+application/json), after DIR/context.delay seconds when that file is present. The token check applies as above.
+
 Any other request (another path, or GET) is answered 404 and recorded as DIR/other/<k>.headers and a
 "<ms since epoch> <method> <path>" line in DIR/other.log, never in DIR/log.
 
@@ -59,6 +63,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         token = read("token", None)
+        if self.path == "/lifecycle/context":
+            self.context(body, token)
+            return
         if self.path != "/lifecycle/events":
             self.record_other()
             self.answer(404)
@@ -82,6 +89,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 300 <= status < 400:
             extra.append(("Location", "/moved"))
         self.answer(status, extra)
+
+    def context(self, body, token):
+        with LOCK:
+            STATE["ctx"] = STATE.get("ctx", 0) + 1
+            n = STATE["ctx"]
+            os.makedirs(os.path.join(DIR, "ctx"), exist_ok=True)
+            with open(os.path.join(DIR, "ctx", "%d.headers" % n), "w") as f:
+                f.write(str(self.headers))
+            with open(os.path.join(DIR, "ctx", "%d.body" % n), "wb") as f:
+                f.write(body)
+        delay = float(read("context.delay", "0"))
+        if delay:
+            time.sleep(delay)
+        if token is not None and self.headers.get("Authorization") != "Bearer " + token:
+            self.answer(401)
+            return
+        status = int(read("context.status", "200"))
+        payload = read("context.body", "").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", read("context.type", "application/json"))
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_GET(self):
         self.record_other()

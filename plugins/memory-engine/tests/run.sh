@@ -1280,9 +1280,217 @@ t_session_start_empty_token() {
 
 t_session_start_token() {
 	token
+	printf '000\n' >"$FAKE_CURL_DIR/plan"
 	session_start_out
-	[ ! -s "$C/out" ] || fail "printed with a token file: $(cat "$C/out")"
+	eq "$(wc -l <"$C/out" | tr -d ' ')" 1 "stdout lines"
+	py 'import json, sys; d = json.load(open(sys.argv[1])); assert d["systemMessage"].startswith("memory: "), d' "$C/out" ||
+		fail "not a JSON object with a systemMessage: $(cat "$C/out")"
 	eq "$(count)" 1 "events"
+}
+
+# ---------------------------------------------------------------- the context read (#1030)
+
+# ctx_set PLAN [TYPE [BODY]]: a clean outbox and token, and the fake curl's answer to the context read: PLAN is one
+# ctx.plan line (NNN, 000 or NNN/E), TYPE the content type it reports, BODY what it writes to the -o file.
+ctx_set() {
+	reset_outbox
+	token
+	printf '%s\n' "$1" >"$FAKE_CURL_DIR/ctx.plan"
+	[ -z "${2-}" ] || printf '%s' "$2" >"$FAKE_CURL_DIR/ctx.type"
+	[ -z "${3-}" ] || printf '%s' "$3" >"$FAKE_CURL_DIR/ctx.out"
+}
+
+# ctx_line_is WANT: the hook's one stdout line is WANT, a JSON object with systemMessage alone.
+ctx_line_is() {
+	eq "$(cat "$C/out")" "$1" "${2-the line}"
+	py 'import json, sys; d = json.load(open(sys.argv[1])); assert list(d) == ["systemMessage"], d' "$C/out" ||
+		fail "not a JSON object with systemMessage alone: $(cat "$C/out")"
+}
+
+CTX_BODY='{"systemMessage":"memory: OK; outbox 0 queued, 0 parked","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"memory: OK; outbox 0 queued, 0 parked\nRecalled memories follow. \u00e9"}}'
+
+t_context_success() {
+	ctx_set 200 application/json "$CTX_BODY"
+	session_start_out
+	settle
+	printf '%s' "$CTX_BODY" >"$C/want"
+	cmp "$C/want" "$C/out" || fail "stdout is not the answer byte for byte: $(cat "$C/out")"
+	py 'import json, sys; d = json.load(open(sys.argv[1])); assert d["hookSpecificOutput"]["hookEventName"] == "SessionStart"' "$C/out" ||
+		fail "stdout is not valid hook output"
+	R=$FAKE_CURL_DIR/ctx/1
+	eq "$(count "$FAKE_CURL_DIR/ctx")" 1 "context calls"
+	# The delivered event's own files are the reference: the flush recorded them as it sent them.
+	[ -f "$FAKE_CURL_DIR/calls/1/headers" ] || fail "the event was not delivered"
+	{
+		cat "$FAKE_CURL_DIR/calls/1/headers"
+		printf 'ME-Outbox-Queued: 0\nME-Outbox-Parked: 0\n'
+	} >"$C/want"
+	cmp "$C/want" "$R/headers" || fail "the headers are not the event's plus the two counts: $(cat "$R/headers")"
+	cmp "$C/in" "$R/body" || fail "the body is not the hook input"
+	cmp "$C/in" "$FAKE_CURL_DIR/calls/1/body" || fail "the delivered body is not the hook input"
+	eq "$(cat "$R/stdin")" "Authorization: Bearer $TOKV" "stdin"
+	! grep -q "$TOKV" "$R/argv" || fail "the token is on the command line"
+	for want in --connect-timeout 1 --max-time 2.5 "http://127.0.0.1:9/lifecycle/context"; do
+		grep -qxF -e "$want" "$R/argv" || fail "argv lacks $want"
+	done
+	for no in -L --location --retry --retry-all-errors; do
+		! grep -qxF -e "$no" "$R/argv" || fail "argv holds $no"
+	done
+	while IFS= read -r l; do
+		case $l in *"$O"/[0-9]*) fail "the read names the queued event's files: $l" ;; esac
+	done <"$R/argv"
+}
+
+t_context_media_type() {
+	ctx_set 200 'application/json; charset=utf-8' "$CTX_BODY"
+	session_start_out
+	printf '%s' "$CTX_BODY" >"$C/want"
+	cmp "$C/want" "$C/out" || fail "application/json with a parameter: $(cat "$C/out")"
+	ctx_set 200 'Application/JSON' "$CTX_BODY"
+	session_start_out
+	cmp "$C/want" "$C/out" || fail "Application/JSON: $(cat "$C/out")"
+	ctx_set 200 text/plain "$CTX_BODY"
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: error 200"}' "text/plain"
+	ctx_set 200 '' "$CTX_BODY"
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: error 200"}' "an absent type"
+}
+
+t_context_fallbacks() {
+	for row in 401:token\ rejected 403:token\ rejected 000/28:unreachable 000/7:unreachable 404:error\ 404 503:error\ 503 \
+		302:error\ 302 000:unreachable; do
+		ctx_set "${row%%:*}" application/json "$CTX_BODY"
+		session_start_out
+		ctx_line_is "{\"systemMessage\":\"memory: ${row#*:}\"}" "${row%%:*}"
+	done
+	# No usable endpoint: the unreachable line, and no call.
+	for u in '' ftp://example.com http:// 'http://a b'; do
+		ctx_set 200 application/json "$CTX_BODY"
+		CLAUDE_PLUGIN_OPTION_ME_URL=$u PATH=$RB /bin/sh "$HB" session-start <"$C/in" >"$C/out" 2>"$C/err" || fail "exited $?"
+		ctx_line_is '{"systemMessage":"memory: unreachable"}' "me_url [$u]"
+		eq "$(count "$FAKE_CURL_DIR/ctx")" 0 "context calls with me_url [$u]"
+	done
+	ctx_set 200 application/json "$CTX_BODY"
+	env -u CLAUDE_PLUGIN_OPTION_ME_URL PATH="$RB" /bin/sh "$HB" session-start <"$C/in" >"$C/out" 2>"$C/err" || fail "exited $?"
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "an unset me_url"
+	eq "$(count "$FAKE_CURL_DIR/ctx")" 0 "context calls with no me_url"
+}
+
+# ctx_outbox PLAN Q P: ctx_set PLAN, then Q events queued (the flushes fail, so they stay) and P parked.
+ctx_outbox() {
+	ctx_set "$1" application/json "$CTX_BODY"
+	printf '000\n' >"$FAKE_CURL_DIR/plan"
+	_n=0
+	while [ "$_n" -lt "$2" ]; do
+		queue "e$_n"
+		_n=$((_n + 1))
+	done
+	_n=0
+	while [ "$_n" -lt "$3" ]; do
+		mkdir -p "$O/rejected/1-00000$_n-1"
+		_n=$((_n + 1))
+	done
+}
+
+t_context_counts() {
+	ctx_outbox 401 2 1
+	session_start_out
+	R=$FAKE_CURL_DIR/ctx/1
+	grep -qxF 'ME-Outbox-Queued: 2' "$R/headers" || fail "queued count: $(cat "$R/headers")"
+	grep -qxF 'ME-Outbox-Parked: 1' "$R/headers" || fail "parked count: $(cat "$R/headers")"
+	eq "$(grep -c '^ME-Outbox-' "$R/headers")" 2 "count headers"
+	ctx_line_is '{"systemMessage":"memory: token rejected; outbox 2 queued, 1 parked"}' "401 with counts"
+	for row in 000/28:unreachable 503:error\ 503 404:error\ 404; do
+		ctx_outbox "${row%%:*}" 2 1
+		session_start_out
+		ctx_line_is "{\"systemMessage\":\"memory: ${row#*:}; outbox 2 queued, 1 parked\"}" "${row%%:*} with counts"
+	done
+	# Both zero: no outbox part, and the headers carry plain zeros.
+	ctx_outbox 401 0 0
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: token rejected"}' "401 with an empty outbox"
+	grep -qxF 'ME-Outbox-Queued: 0' "$FAKE_CURL_DIR/ctx/1/headers" || fail "queued is not 0"
+	grep -qxF 'ME-Outbox-Parked: 0' "$FAKE_CURL_DIR/ctx/1/headers" || fail "parked is not 0"
+	# The outbox part appears when either count is not zero.
+	ctx_outbox 401 0 1
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: token rejected; outbox 0 queued, 1 parked"}' "parked alone"
+	ctx_outbox 401 1 0
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: token rejected; outbox 1 queued, 0 parked"}' "queued alone"
+}
+
+t_context_once_and_queued() {
+	for plan in 401 000/28 200; do
+		ctx_set "$plan" application/json "$CTX_BODY"
+		printf '000\n' >"$FAKE_CURL_DIR/plan"
+		session_start_out
+		settle
+		eq "$(count "$FAKE_CURL_DIR/ctx")" 1 "context calls after $plan"
+		eq "$(count)" 1 "queued events after $plan"
+		cmp "$C/in" "$O/$(events)/body" || fail "the queued event is not the session start"
+		printf '204\n' >"$FAKE_CURL_DIR/plan"
+		flush_fg
+		eq "$(count)" 0 "queue after a flush that delivers, after $plan"
+	done
+}
+
+t_context_real_timeout() {
+	rm "$RB/curl"
+	ln -s "$(command -v curl)" "$RB/curl"
+	port=$(stub_start stub)
+	URL=http://127.0.0.1:$port
+	token
+	printf '4' >"$C/stub/context.delay"
+	t0=$(date +%s)
+	session_start_out
+	t1=$(date +%s)
+	[ $((t1 - t0)) -le 3 ] || fail "the hook took $((t1 - t0)) s with a context route that waits 4 s"
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a timed-out read"
+	settle
+	# The same stub, answering at once: the real request carries the headers and the answer is printed as it is.
+	rm "$C/stub/context.delay"
+	printf '%s' "$CTX_BODY" >"$C/stub/context.body"
+	session_start_out
+	printf '%s' "$CTX_BODY" >"$C/want"
+	cmp "$C/want" "$C/out" || fail "a real answer is not printed as it is: $(cat "$C/out")"
+	grep -q '^ME-Outbox-Queued: ' "$C/stub/ctx/2.headers" || fail "the real request lacks the count headers"
+	grep -q "^Authorization: Bearer $TOKV" "$C/stub/ctx/2.headers" || fail "the real request lacks the token"
+	cmp "$C/in" "$C/stub/ctx/2.body" || fail "the real request's body is not the hook input"
+	settle
+}
+
+t_context_no_token() {
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: no token file"}'
+	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call without a token file"
+	mkdir -p "${TOKF%/*}"
+	: >"$TOKF"
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: no token file; outbox 1 queued, 0 parked"}' "an empty token file"
+	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call with an empty token file"
+}
+
+# No file of the read survives it: the copies hold the event and the answer holds recalled context.
+t_context_cleanup() {
+	for plan in 200 401 000/28; do
+		ctx_set "$plan" application/json "$CTX_BODY"
+		session_start_out
+		settle
+		set -- "$O"/tmp/*.ctx.*
+		[ ! -e "$1" ] || fail "files left after $plan: $*"
+	done
+	# A failed copy of the body: the read is dropped, the event is kept, and nothing is left.
+	ctx_set 200 application/json "$CTX_BODY"
+	printf '000\n' >"$FAKE_CURL_DIR/plan"
+	wrap cat 'case $1 in */body) exit 1 ;; esac'
+	session_start_out
+	settle
+	set -- "$O"/tmp/*.ctx.*
+	[ ! -e "$1" ] || fail "files left after a failed copy: $*"
+	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call after a failed copy"
+	eq "$(count)" 1 "events after a failed copy"
 }
 
 # ---------------------------------------------------------------- the MCP channel's helper (#1028)
@@ -1462,6 +1670,8 @@ lock_live lock_dead lock_age lock_unreadable lock_stamp lock_killed lock_broken_
 release_race second_look no_second_look simultaneous prune
 stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_root
 session_start_no_token session_start_empty_token session_start_token
+context_success context_media_type context_fallbacks context_counts context_once_and_queued context_real_timeout
+context_no_token context_cleanup
 headers_match_capture headers_json headers_stdin headers_bytes headers_token headers_kb headers_writes_nothing
 hostile_git_config
 "}
