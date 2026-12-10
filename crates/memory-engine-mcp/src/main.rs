@@ -160,9 +160,9 @@ async fn run() -> Result<(), BoxError> {
     let engine = Arc::new(engine);
 
     // 6. Construct and serve. The author denylist is read once: the backfill route requires
-    //    it and live capture redacts with it when loaded, so the server starts without it, the
-    //    route refuses every upload, and live capture and the session-start block apply
-    //    signatures only.
+    //    it, and live capture and the session-start block redact with it when loaded. Without
+    //    it the server still starts, the route refuses every upload, and live capture and the
+    //    session-start block apply signatures only.
     let mut mcp_server = server::MemoryMcpServer::new(engine, embedder, cli.user.clone());
     if let Some(literals) = load_denylist() {
         mcp_server = mcp_server.with_denylist(literals);
