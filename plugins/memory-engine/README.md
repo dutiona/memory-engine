@@ -46,7 +46,7 @@ all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes 
 | Output | When |
 |---|---|
 | The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. |
-| `memory: unreachable` | No answer in time, a refused connection, or `me_url` unset or not an `http://` or `https://` URL. |
+| `memory: unreachable` | No answer in time, a refused connection, `me_url` unset or not an `http://` or `https://` URL, or the hook could not copy the event for the read (no read is made). |
 | `memory: token rejected` | A 401 or 403. |
 | `memory: error N` | Any other status N, and a 200 with no body or of another media type, a type with a leading space included (`N` is 200 then). |
 | `memory: no token file` | The token file is missing, empty or unreadable. No read is made. |
