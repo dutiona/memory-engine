@@ -345,7 +345,7 @@ mod tests {
                 EventType::OutcomeSignal => "OutcomeSignal",
             }
         }
-        fn fact(v: &FactType) -> &'static str {
+        fn fact(v: FactType) -> &'static str {
             match v {
                 FactType::Episodic => "Episodic",
                 FactType::Semantic => "Semantic",
@@ -387,7 +387,7 @@ mod tests {
             assert_eq!(wire(&v), event(&v));
         }
         for v in [FactType::Episodic, FactType::Semantic, FactType::Procedural] {
-            assert_eq!(wire(&v), fact(&v));
+            assert_eq!(wire(&v), fact(v));
         }
         for v in [
             ConsolidationLevel::Local,
