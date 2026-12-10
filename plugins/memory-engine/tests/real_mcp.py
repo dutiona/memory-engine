@@ -696,6 +696,9 @@ def check(name):
                 block[:200],
             )
             print("stream %d: %s" % (stream, line))
+        # The resume's block quotes the fact the first run filed (S1): a degraded or empty block would pass the above.
+        block = session_start_outputs(2)[0]["hookSpecificOutput"]["additionalContext"]
+        assert "echo-" + n in block, block[:300]
         # (b) the recall log: one injection per stream, for that stream's own SessionStart event, in the one session.
         db = sqlite3.connect(
             "file:%s?mode=ro" % os.path.join(P, "me", "memory.db"), uri=True
