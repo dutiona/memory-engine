@@ -330,11 +330,12 @@ one, every incident edge, and the embedding queue's last error and pause error w
 tombstone keeps its hash and loses its reason, so the content stays blocked from re-import; an erased fact that was
 never forgotten can come back from a source that still holds it. Expired facts a taken fact had replaced are listed as `orphaned` and stay expired; facts left with the
 same content are listed as `copies`. `--dry-run` reports what the same arguments would delete (for either target, `would erase: …`) and keeps it: the
-transaction rolls back, no purge runs and the store file is left byte for byte as it was. It still takes the store lock and writes
+transaction rolls back, no purge runs and the store file is left byte for byte as it was (a store that needs `migrate` is refused, not migrated, and the
+snapshot sidecar is not rewritten). It still takes the store lock and writes
 through the store's write connection, so the server must be stopped; what it saves is the purge. An id that names
 no fact makes it exit 1 (`fact 99 not found; dry run, nothing written`), so run it before the real one. Output: `erased: activities=0 checkpoints=0 edges=2 events=0 facts=1 injections=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0`
 (every kind, so a new table needs no CLI change) and the copies and orphans when there are any; the JSON report; or one
-`kind=N` per line.
+`kind=N` per line, followed for `--fact` by `erased_facts=1,2` and `copies=4`.
 
 After the commit, `VACUUM` and a truncating WAL checkpoint remove the deleted rows' earlier copies from the store's
 files (a forget or any later update leaves them in free pages), and the store's snapshot sidecar (`<db>.snapshot`: the

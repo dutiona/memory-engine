@@ -6,9 +6,9 @@
 
 use std::path::Path;
 
-use memory_engine::types::EraseTarget;
+use memory_engine::types::{EraseReport, EraseTarget};
 
-use crate::db::open_engine_writable;
+use crate::db::{open_engine_writable, peek_schema_version_from_db};
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
@@ -41,6 +41,15 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         ([], None) => unreachable!("clap requires exactly one target"),
         _ => EraseTarget::Facts(wanted.clone()),
     };
+    if args.dry_run {
+        // Opening writable migrates a store from an older schema, and a dry run writes nothing.
+        let live = peek_schema_version_from_db(db)?;
+        let current = memory_engine::CURRENT_SCHEMA_VERSION;
+        anyhow::ensure!(
+            live == current,
+            "schema_version {live}, this binary needs {current}: run migrate first (a dry run writes nothing)"
+        );
+    }
     let mut engine = open_engine_writable(db)?;
     let report = if args.dry_run {
         engine.erase_dry_run(&target).await?
@@ -48,54 +57,29 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         engine.erase(&target).await?
     };
     // The rows are gone whatever close does: its error must not hide the report or the retry.
-    let closed = engine.close().await;
-    match format {
-        OutputFormat::Json => crate::output::print_json(&report)?,
-        OutputFormat::Table => {
-            let counts: Vec<String> = report
-                .deleted
-                .iter()
-                .map(|(kind, n)| format!("{kind}={n}"))
-                .collect();
-            let (verb, facts) = if args.dry_run {
-                ("would erase", "would erase facts")
-            } else {
-                ("erased", "erased facts")
-            };
-            println!("{verb}: {}", counts.join(" "));
-            if !wanted.is_empty() {
-                println!("{facts}: {:?}", report.erased_facts);
-            }
-            if !report.copies.is_empty() {
-                println!("copies left: {:?}", report.copies);
-            }
-            if !report.orphaned.is_empty() {
-                println!("orphaned (still expired): {:?}", report.orphaned);
-            }
-        }
-        OutputFormat::Plain => {
-            for (kind, n) in &report.deleted {
-                println!("{kind}={n}");
-            }
-        }
-    }
+    // Not a dry run's: closing rewrites the snapshot sidecar, and nothing changed to persist.
+    let closed = if args.dry_run {
+        Ok(false)
+    } else {
+        engine.close().await
+    };
+    print_report(&report, format, args.dry_run, !wanted.is_empty())?;
     let then = closed
         .as_ref()
         .err()
         .map(|e| format!("; closing the store then failed: {e}"))
         .unwrap_or_default();
-    let missing: Vec<String> = wanted
+    let missing: Vec<i64> = wanted
         .iter()
+        .copied()
         .filter(|id| !report.erased_facts.contains(id))
-        .map(ToString::to_string)
         .collect();
     let not_found = match missing.as_slice() {
         [] => None,
         [id] => Some(format!("fact {id} not found")),
-        ids => Some(format!("facts {} not found", ids.join(", "))),
+        ids => Some(format!("facts {} not found", join(ids).replace(',', ", "))),
     };
     if args.dry_run {
-        closed?;
         return match not_found {
             Some(missing) => anyhow::bail!("{missing}; dry run, nothing written"),
             None => Ok(()),
@@ -117,6 +101,56 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
     }
     closed?;
     Ok(())
+}
+
+fn print_report(
+    report: &EraseReport,
+    format: OutputFormat,
+    dry_run: bool,
+    by_fact: bool,
+) -> anyhow::Result<()> {
+    match format {
+        OutputFormat::Json => crate::output::print_json(&report)?,
+        OutputFormat::Table => {
+            let counts: Vec<String> = report
+                .deleted
+                .iter()
+                .map(|(kind, n)| format!("{kind}={n}"))
+                .collect();
+            let (verb, facts) = if dry_run {
+                ("would erase", "would erase facts")
+            } else {
+                ("erased", "erased facts")
+            };
+            println!("{verb}: {}", counts.join(" "));
+            if by_fact {
+                println!("{facts}: {:?}", report.erased_facts);
+            }
+            if !report.copies.is_empty() {
+                println!("copies left: {:?}", report.copies);
+            }
+            if !report.orphaned.is_empty() {
+                println!("orphaned (still expired): {:?}", report.orphaned);
+            }
+        }
+        OutputFormat::Plain => {
+            for (kind, n) in &report.deleted {
+                println!("{kind}={n}");
+            }
+            if by_fact {
+                println!("erased_facts={}", join(&report.erased_facts));
+                println!("copies={}", join(&report.copies));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join(ids: &[i64]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The arguments as a POSIX shell command line that pastes back as the same arguments.

@@ -307,11 +307,13 @@ async fn erase_of_known_and_unknown_facts_takes_the_known_and_names_the_unknown(
 }
 
 /// A dry run lists what would go and keeps everything: the store file is byte for byte as it
-/// was (the snapshot sidecar is a cache every writable close rewrites).
+/// was and so is its snapshot sidecar.
 #[tokio::test]
 async fn erase_dry_run_writes_nothing() {
     let (dir, db) = store().await;
     let before = std::fs::read(&db).unwrap();
+    let sidecar = db.with_extension("db.snapshot");
+    let sidecar_before = std::fs::read(&sidecar).unwrap();
     let report = json_report(&db, &["--dry-run", "--fact", "3", "--fact", "1"]);
     assert_eq!(
         report["erased_facts"],
@@ -332,7 +334,35 @@ async fn erase_dry_run_writes_nothing() {
         std::fs::read(&db).unwrap() == before,
         "the store file changed"
     );
+    assert!(
+        std::fs::read(&sidecar).unwrap() == sidecar_before,
+        "the sidecar changed"
+    );
     assert!(!holds_sentinel(dir.path()).is_empty(), "nothing was purged");
+}
+
+/// A dry run on a store from an older schema is refused rather than migrating it first.
+#[tokio::test]
+async fn erase_dry_run_refuses_a_store_that_needs_migrating() {
+    let (_dir, db) = store().await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE config SET value = '1' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    cli(&db)
+        .args(["erase", "--dry-run", "--fact", "1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("run migrate first"));
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "the store file changed"
+    );
 }
 
 #[tokio::test]
@@ -361,6 +391,30 @@ async fn erase_dry_run_prints_what_would_go_and_names_the_unknown() {
         .success()
         .stdout(predicate::str::starts_with("would erase: "));
     assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 3);
+}
+
+/// The plain report names the facts and the copies left for `--fact`, and stays as it was for
+/// `--machine`.
+#[tokio::test]
+async fn erase_plain_lists_the_facts_it_took() {
+    let (_dir, db) = store().await;
+    let plain = |args: &[&str]| {
+        String::from_utf8(
+            cli(&db)
+                .args(["--format", "plain", "erase"])
+                .args(args)
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap()
+    };
+    let out = plain(&["--fact", "1", "--fact", "2"]);
+    assert!(out.ends_with("erased_facts=1,2\ncopies=\n"), "{out}");
+    let out = plain(&["--machine", "laptop"]);
+    assert!(!out.contains("erased_facts"), "{out}");
 }
 
 /// `--machine`'s report keeps its shape: no facts line, the same counts line.
