@@ -736,7 +736,8 @@ fn scrub_passes(text: &str, denylist: &[String], max_passes: usize) -> Result<(S
 /// Redact `text` until a pass changes nothing, with the author's `denylist`.
 ///
 /// Returns the scrubbed text and the number of secrets removed. Every write path stores this,
-/// and the session-start route scrubs its rendered block with it before injecting it.
+/// and the session-start route scrubs each item's header and content with it before measuring
+/// and rendering the block.
 ///
 /// # Errors
 ///
