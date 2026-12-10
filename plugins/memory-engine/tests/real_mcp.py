@@ -717,8 +717,9 @@ def check(name):
         )
         assert {i[1] for i in injections} == {inits()[0]["session_id"]}, injections
         assert sorted(i[2] for i in injections) == ["resume", "startup"], injections
-        # (c) every event a hook reserved has exactly one receipt; none is left queued (real-claude.sh checks that),
-        # and each of the two runs ended its session with a delivered session_end.
+        # (c) every event a hook reserved reached ME and has its receipt, which is keyed by (machine, event id): a resend
+        # would leave the same row, so this proves arrival, not a single send (the real ME keeps no request log). None is
+        # left queued (real-claude.sh checks that), and each of the two runs ended its session with a delivered session_end.
         ids = load("seq-ids.json")
         assert ids, "no reservation in outbox/seq"
         for i in ids:

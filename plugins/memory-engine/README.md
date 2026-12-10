@@ -154,7 +154,7 @@ a token from `claude setup-token`; the script never reads your own Claude Code c
 `memory-engine-mcp` and `memory-engine-cli` binaries (`cargo build --workspace --locked`; `ME_TEST_ME_BIN` overrides the
 path). Its phase S runs a session start and its `--resume` against a local memory-engine on a loopback port: the status
 line and block of the session start appear in the `--output-format stream-json --include-hook-events` stream, every
-event the hooks reserved is delivered once, and the resumed session gets its own context and keeps capturing. Its phases
+event the hooks reserved reaches the server, and the resumed session gets its own context and keeps capturing. Its phases
 M and L run the plugin's MCP servers against that memory-engine and a local knowledge-base; they need
 `ME_TEST_KB_DIR`, a knowledge-base checkout whose `.venv` was synced with `uv sync --locked`, and are skipped without it.
 

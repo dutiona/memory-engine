@@ -353,7 +353,7 @@ mcheck() {
 }
 
 # Phase S (#1030): ME only. A session start gets ME's status line and block, shown in the stream of `claude -p`; the
-# events its hooks reserved are all delivered once, SessionEnd included; a --resume gets its own context and goes on
+# events its hooks reserved all reached ME, SessionEnd included; a --resume gets its own context and goes on
 # capturing. Its first run files one fact; the resume only answers, so that the block is the hook's, not a tool's.
 mcp_phase S physical no || {
 	printf 'not ok - phase S setup failed\n'
@@ -370,7 +370,7 @@ print(json.dumps({"label": "S1", "prompt": "Call mcp__plugin_memory-engine_me__r
 	printf 'not ok - phase S did not complete: %s\n' "$(cat "$P/out/precondition" 2>/dev/null || tail -n 3 "$P/driver.log")"
 	exit 1
 }
-mcheck "real: the session start and its --resume show ME's status line and block; every event delivered once" context
+mcheck "real: the session start and its --resume show ME's status line and block; every reserved event has its receipt" context
 check "real: the outbox and rejected/ are empty after the flush" empty_outbox
 [ -n "$KB_BIN" ] || {
 	printf '# phases M and L skipped: ME_TEST_KB_DIR is not set\n# %d checks, %d not ok\n' "$N" "$BAD"
