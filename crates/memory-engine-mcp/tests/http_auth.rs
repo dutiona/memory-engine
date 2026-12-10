@@ -242,3 +242,38 @@ async fn a_remembered_fact_records_the_calling_machine() {
     );
     assert_eq!(server.fact_count().await, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_any_protocol_version_gets_an_initialize_answer() {
+    let server = TestServer::start().await;
+    // Real clients offer the newest version they know, ahead of or behind the server's.
+    for version in [
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2099-01-01",
+    ] {
+        let mut params = initialize_params();
+        params["protocolVersion"] = json!(version);
+        let response = server
+            .rpc(Some("laptop"), "initialize", &params)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{version}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["result"]["serverInfo"]["name"], "memory-engine-mcp",
+            "{version}: {body}"
+        );
+        assert!(
+            body["result"]["protocolVersion"].is_string(),
+            "{version}: {body}"
+        );
+        assert_eq!(
+            body["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+    }
+}
