@@ -197,7 +197,7 @@ fn load_denylist() -> Option<Vec<String>> {
     use memory_engine::bootstrap::{DENYLIST_ENV_VAR, load_secret_denylist};
     if std::env::var_os(DENYLIST_ENV_VAR).is_none() {
         tracing::warn!(
-            "{DENYLIST_ENV_VAR} is unset: backfill uploads answer 503, live capture applies signatures only"
+            "{DENYLIST_ENV_VAR} is unset: backfill uploads answer 503, live capture and the session-start block apply signatures only"
         );
         return None;
     }
@@ -205,14 +205,14 @@ fn load_denylist() -> Option<Vec<String>> {
         Ok(literals) => {
             tracing::info!(
                 literals = literals.len(),
-                "author denylist loaded for backfill uploads and live capture"
+                "author denylist loaded for backfill uploads, live capture and session-start reads"
             );
             Some(literals)
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "the author denylist is unreadable: backfill uploads answer 503, live capture applies signatures only"
+                "the author denylist is unreadable: backfill uploads answer 503, live capture and the session-start block apply signatures only"
             );
             None
         }
