@@ -473,6 +473,77 @@ async fn an_injected_fact_is_scrubbed_with_the_server_denylist() {
     assert!(block.contains("[REDACTED:denylist]"), "{block}");
 }
 
+/// The byte span of each item in `block`: a line opening `- memory ` starts one, and it runs to
+/// the next item or to the end. Content lines are quoted, so they cannot open one.
+fn item_spans(block: &str) -> Vec<(usize, usize)> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        if line.starts_with("- memory ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| (start, starts.get(i + 1).copied().unwrap_or(block.len())))
+        .collect()
+}
+
+/// The 9,000-byte cap and the item sizes describe what is sent, so a block at the cap is
+/// scrubbed before it is measured, not after: a 4-byte denylisted literal grows by 15 bytes per
+/// occurrence into a 19-byte marker, and scrubbing the assembled block would push it past the cap
+/// and leave every `items[].bytes` pre-scrub.
+#[tokio::test]
+async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
+    // Four bytes: the shortest literal the denylist honours, so the marker is the largest
+    // relative growth a literal can cause.
+    let literal = "kyra";
+    let server = TestServer::start_with_denylist(&[literal]).await;
+    for i in 0..8 {
+        server
+            .seed(
+                Some(PROJECT_HOME),
+                &format!("kestrel {i} {}", format!("{literal} ").repeat(300)),
+                json!({}),
+            )
+            .await;
+    }
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert_eq!(answer.status, 200);
+    let block = answer.block().unwrap();
+    assert!(
+        !block.contains(literal),
+        "the answer leaks the denylisted literal"
+    );
+    assert!(
+        block.contains("[REDACTED:denylist]"),
+        "nothing was scrubbed"
+    );
+    assert!(
+        block.len() <= 9_000,
+        "the answer is {} bytes, past the 9,000 cap",
+        block.len()
+    );
+
+    let spans = item_spans(block);
+    let row = &injections(&server)[0];
+    assert_eq!(row.block_bytes, block.len());
+    let items = row.items.as_array().unwrap();
+    assert_eq!(items[0]["position"], 1, "no item fit the block");
+    assert_eq!(items.len(), spans.len(), "one span per logged item");
+    for (item, &(start, end)) in items.iter().zip(&spans) {
+        assert_eq!(
+            item["bytes"].as_u64().unwrap(),
+            (end - start) as u64,
+            "item {} starts at {start} and ends at {end}",
+            item["fact"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
     let server = TestServer::start().await;
