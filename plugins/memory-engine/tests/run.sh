@@ -154,7 +154,7 @@ header() {
 # ---------------------------------------------------------------- item 1: manifest and registration
 
 t_registration() {
-	[ ! -e "$PLUGIN/bin" ] || fail "a bin/ directory makes claude.ai refuse the plugin"
+	[ ! -e "$PLUGIN/bin" ] && [ ! -L "$PLUGIN/bin" ] || fail "a bin/ entry makes claude.ai refuse the plugin"
 	py '
 import json, sys
 d = json.load(open(sys.argv[1]))
