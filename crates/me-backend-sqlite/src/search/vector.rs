@@ -92,7 +92,7 @@ pub(crate) fn vector_search(
 
 /// Brute-force vector similarity search applying a pre-rendered [`FilterSql`].
 ///
-/// The single source of the brute-force scan: the verbatim [`vector_search`]
+/// The single source of the brute-force scan: the verbatim `vector_search`
 /// supplies an active-only fragment, while the backend supplies the full
 /// `temporal`/`ids`/`pinned`/`metadata` translation (#684). The fragment's bare
 /// (un-aliased) column references match this query's single-table `FROM facts`.

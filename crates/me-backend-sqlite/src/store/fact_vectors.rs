@@ -52,8 +52,8 @@ use me_types::types::PromoteOutcome;
 ///
 /// # Errors
 ///
-/// Returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on query
-/// failure, or [`MemoryError::Internal`](me_types::error::MemoryError::Internal) if
+/// Returns [`MemoryError::Storage`] on query
+/// failure, or [`MemoryError::Internal`] if
 /// `limit` overflows `i64`.
 pub fn next_backfill_window(
     conn: &Connection,
@@ -98,7 +98,7 @@ pub fn next_backfill_window(
 ///
 /// # Errors
 ///
-/// Returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a
+/// Returns [`MemoryError::Storage`] on a
 /// write failure — including a foreign-key violation if `space_id` is not a
 /// registered space or a `fact_id` does not exist (FK enforcement is ON).
 pub fn write_backfill_batch(
@@ -138,8 +138,8 @@ pub fn write_backfill_batch(
 ///
 /// # Errors
 ///
-/// Returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on query
-/// failure, or [`MemoryError::Internal`](me_types::error::MemoryError::Internal) if
+/// Returns [`MemoryError::Storage`] on query
+/// failure, or [`MemoryError::Internal`] if
 /// the stored count is negative (impossible).
 pub fn count_unbackfilled(conn: &Connection, space_id: &str) -> Result<usize> {
     let n: i64 = conn
@@ -317,8 +317,8 @@ pub fn promote_space(conn: &Connection, populating: &str) -> Result<PromoteOutco
 ///
 /// # Errors
 ///
-/// Returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on query
-/// failure, [`MemoryError::EmbeddingDimension`](me_types::error::MemoryError::EmbeddingDimension)
+/// Returns [`MemoryError::Storage`] on query
+/// failure, [`MemoryError::EmbeddingDimension`]
 /// if a stored blob is not its space's dim, or any error the callback returns.
 pub fn for_each<F>(conn: &Connection, embed_dim: usize, mut cb: F) -> Result<()>
 where

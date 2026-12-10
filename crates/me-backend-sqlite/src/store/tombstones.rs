@@ -1,7 +1,7 @@
 //! The forget retraction's blocks (#1023): the `fact_tombstones` table.
 //!
 //! One row per forgotten fact, keyed for the gate by the content hash
-//! ([`content_hash`](super::facts::content_hash)) and holding no text, so it outlives an
+//! (`content_hash`) and holding no text, so it outlives an
 //! erasure of its fact. Every function takes the caller's connection: the writes run inside
 //! the caller's transaction.
 

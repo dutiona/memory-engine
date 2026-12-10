@@ -16,7 +16,7 @@ use crate::store::facts::FactStore;
 /// Apply a computed dedup plan inside the caller's write context (#409).
 ///
 /// The base- and score-importance inheritances first (while every fact is still active),
-/// then the expirations and their edge cascades. Returns a [`DedupApplied`] — the ids
+/// then the expirations and their edge cascades. Returns a `DedupApplied` — the ids
 /// actually expired by **this** call (so the engine drives `notify_expire`/stats off what
 /// truly changed, not the stale plan) plus whether a survivor was lost in the gap (so the
 /// caller can skip the now-stale summary writes).

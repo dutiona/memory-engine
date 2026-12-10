@@ -1262,7 +1262,7 @@ impl<'a> FactStore<'a> {
     /// would then yield as NULL and the UPDATE would try to write into the
     /// `NOT NULL` column — aborting the entire enclosing transaction. The guard is
     /// validate-all-then-execute: a single non-finite entry rejects the whole
-    /// batch with [`ConflictError::PolicyParameter`](me_types::error::ConflictError::PolicyParameter)
+    /// batch with [`ConflictError::PolicyParameter`]
     /// and leaves **all** rows untouched. (Defense in depth: today's callers feed
     /// provably-finite `compute_importance` output, so this is unreachable — but it
     /// converts a latent opaque DB-constraint abort into a clean, typed error.)
@@ -1272,8 +1272,8 @@ impl<'a> FactStore<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::Conflict`](me_types::error::MemoryError::Conflict) wrapping
-    /// [`ConflictError::PolicyParameter`](me_types::error::ConflictError::PolicyParameter)
+    /// Returns [`MemoryError::Conflict`] wrapping
+    /// [`ConflictError::PolicyParameter`]
     /// if any score is non-finite (the statement does not run). Returns
     /// `MemoryError::Storage` on SQL failure (or `MemoryError` from JSON
     /// serialization, which cannot fail for the finite `id -> f64` map built here).

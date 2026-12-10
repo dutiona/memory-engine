@@ -3,7 +3,7 @@
 //! Every command that builds an [`HttpEmbeddingProvider`] (query, batch-ingest,
 //! bootstrap, consolidate) flattens [`EmbeddingArgs`] so the identity/asymmetry config
 //! keys match the MCP server's `[embedding]` section: `provider` (feeds the
-//! [`EmbeddingFingerprint`] that #614 enforces — replaces the old hardcoded provider),
+//! [`EmbeddingFingerprint`](memory_engine::EmbeddingFingerprint) that #614 enforces — replaces the old hardcoded provider),
 //! `query_instruction` (asymmetric query prefix), `mrl_dim` (Matryoshka truncation), and
 //! the four served-artifact keys (`artifact_sha256`, `pooling`, `normalization`,
 //! `max_input_tokens`; ADR 0015 §1). Centralizing construction here keeps the

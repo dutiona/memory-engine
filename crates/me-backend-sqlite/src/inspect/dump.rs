@@ -422,7 +422,7 @@ where
 
 /// Dump engine state to a JSON file.
 ///
-/// Streams entities one-by-one via [`stream_snapshot`], keeping peak memory
+/// Streams entities one-by-one via `stream_snapshot`, keeping peak memory
 /// constant regardless of database size.
 ///
 /// # Errors
@@ -507,7 +507,7 @@ pub fn dump_json_zstd(conn: &Connection, embed_dim: usize, path: &Path) -> Resul
 /// `VACUUM INTO` would otherwise open is closed: rather than VACUUM-ing straight
 /// at `path` (which follows a symlink at the leaf), we VACUUM into an
 /// unpredictably-named sibling temp file created with `O_NOFOLLOW | O_EXCL`
-/// (see [`mint_sqlite_vacuum_tmp`]) and then atomically `rename` it onto `path`.
+/// (see `mint_sqlite_vacuum_tmp`) and then atomically `rename` it onto `path`.
 /// `rename` *replaces* a destination symlink rather than following it, so an
 /// attacker who swaps `path` to a symlink between the guards and the move cannot
 /// redirect the write outside the directory (CWE-59 / CWE-367; #296 / #354 /

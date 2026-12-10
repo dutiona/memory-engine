@@ -96,7 +96,7 @@ pub fn open_memory() -> Result<Connection> {
 /// **Fresh database (no config table):** Creates the full latest schema and sets
 /// `schema_version` to `CURRENT_SCHEMA_VERSION`, in one transaction: a first open that fails
 /// or dies midway leaves no partial schema, which a writable open would refuse as foreign
-/// ([`refuse_foreign_file`]). The freshness test runs inside that write transaction, so two
+/// (`refuse_foreign_file`). The freshness test runs inside that write transaction, so two
 /// openers cannot both create the schema.
 ///
 /// **Existing database:** Returns immediately — all DDL evolution happens through
