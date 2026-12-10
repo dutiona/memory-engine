@@ -5,9 +5,12 @@
 //! before the answer, so no session is served a block the log does not hold. The first read of
 //! `(machine, event ID)` wins; a repeated one is answered with the status line alone.
 //!
-//! The retrieval seed is the text of the session's own Home's newest memories, searched over that
-//! Home and the user level with `recall`'s pipeline. No contract fixes the rule (there is no
-//! prompt at a session start); its constants and the seed's fact IDs are logged with every read.
+//! The retrieval seed is the text of the session's own Home's newest memories the block may show
+//! ([`select`]), searched over that Home and the user level with `recall`'s pipeline. No contract
+//! fixes the rule (there is no prompt at a session start); its constants and the seed's fact IDs
+//! are logged with every read.
+
+mod select;
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -35,11 +38,11 @@ use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
 use crate::server::MemoryMcpServer;
-use crate::tools::recall::{MemoryKind, fts_terms, results_log, settings_log};
+use crate::tools::recall::{MemoryKind, fts_terms, settings_log};
 
 /// Candidates one read retrieves.
 const CANDIDATES: usize = 20;
-/// Memories of the own Home whose text seeds the retrieval.
+/// Memories of the own Home that the block may show ([`select`]) and whose text seeds the retrieval.
 const SEED_FACTS: usize = 3;
 /// The seed's size, `recall`'s own query cap.
 const SEED_BYTES: usize = 1_024;
@@ -219,12 +222,12 @@ fn item(fact: &Fact, scope: &str, denylist: &[String]) -> Result<String, MemoryE
     Ok(out)
 }
 
-/// The block: the status line, then the frame and as many items, in rank order, as fit under
-/// [`BLOCK_BYTES`]. Returns it with the `{fact, position, bytes}` of each item shown, measured on
-/// the scrubbed text that is sent.
-fn block(
+/// The block: the status line, then the frame and as many `results`, in the order given, as fit
+/// under [`BLOCK_BYTES`]. Returns it with the `{fact, position, bytes}` of each item shown,
+/// measured on the scrubbed text that is sent.
+fn block<'a>(
     status: &str,
-    results: &[SearchResult],
+    results: impl IntoIterator<Item = &'a SearchResult>,
     scope_of: impl Fn(&Fact) -> String,
     denylist: &[String],
 ) -> Result<(String, Vec<Value>), MemoryError> {
@@ -485,13 +488,14 @@ impl Read {
                         label.clone()
                     }
                 };
-                let (block, items) = match block(&status, &found.results, scope_of, denylist) {
+                let selection = select::select(&found.results);
+                let (block, items) = match block(&status, selection.offer, scope_of, denylist) {
                     Ok(block) => block,
                     Err(error) => return Reply::Status(status_of(&error)),
                 };
                 let mut settings = self.settings(found.mode, found.degraded);
                 settings["seed"] = json!({ "facts": found.seed });
-                (block, results_log(&found.results), items, settings)
+                (block, selection.candidates, items, settings)
             }
         };
 
@@ -569,6 +573,7 @@ impl Read {
                 "seed_facts": SEED_FACTS,
                 "seed_bytes": SEED_BYTES,
                 "item_bytes": ITEM_BYTES,
+                "min_words": select::MIN_WORDS,
                 "block_bytes": BLOCK_BYTES,
                 "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis(),
                 "build_ms": BUILD_DEADLINE.as_millis(),
@@ -577,10 +582,12 @@ impl Read {
         )
     }
 
-    /// Search the own Home and the user level with the text of the own Home's newest memories.
+    /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
     async fn find(&self, own_path: &str, user_path: &str) -> Result<Found, MemoryError> {
         let engine = &self.server.engine;
-        let seed_facts = engine.newest_facts(own_path, SEED_FACTS).await?;
+        let seed_facts = engine
+            .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
+            .await?;
         let joined = seed_facts
             .iter()
             .map(|f| f.content.as_str())
