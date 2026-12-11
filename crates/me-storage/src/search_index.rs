@@ -2,7 +2,7 @@
 //! the impls).
 //!
 //! `lexical_search`/`vector_search` return **ranked scored pairs `(id, score)`**,
-//! best-first. RRF (`src/search/hybrid.rs`, engine-side, untouched) fuses by **rank
+//! best-first. RRF (`me-query`'s `hybrid` module, above the seam) fuses by **rank
 //! position only** — it ignores the score — so the cross-backend bm25-vs-`ts_rank`
 //! incommensurability stays invisible to fusion (the property that lets all tiers
 //! satisfy one trait). Single-channel FTS-only / vector-only query modes keep the
