@@ -177,6 +177,35 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
+    /// List active facts by descending importance, applying type and pin filters
+    /// before the limit. Empty `scope_ids` selects all scopes. Backends can
+    /// override the fallback to apply both filters in the database.
+    ///
+    /// # Errors
+    /// Returns a storage error if the listing fails.
+    async fn list_filtered_facts_by_importance(
+        &self,
+        scope_ids: &[i64],
+        min_score: f64,
+        limit: usize,
+        fact_type: Option<FactType>,
+        pinned_only: bool,
+    ) -> Result<Vec<Fact>> {
+        let exclude = HashSet::new();
+        let fetch_limit = if fact_type.is_some() || pinned_only {
+            usize::MAX
+        } else {
+            limit
+        };
+        let mut facts = self
+            .list_facts_by_importance_score(scope_ids, min_score, fetch_limit, &exclude)
+            .await?;
+        facts.retain(|f| {
+            (!pinned_only || f.is_pinned) && fact_type.is_none_or(|ft| f.fact_type == ft)
+        });
+        facts.truncate(limit);
+        Ok(facts)
+    }
     /// List active pinned facts, ordered by `importance_score` DESC, capped at
     /// `limit` (pushed to the backend so embedding BLOBs past the cap are never
     /// materialized — #395). `None` retrieves all pinned facts — consistent with

@@ -354,9 +354,8 @@ fn infer_search_mode(query: &MemoryQuery) -> SearchMode {
 
 /// Search path: delegate to [`port_hybrid_search`], then post-filter.
 ///
-/// When post-filters are active (period, importance, pinned), we pass the
-/// raw `limit` (not inflated) because `port_hybrid_search` already does its own
-/// internal 3x overfetch before its temporal filter.
+/// When a post-filter is active, widen the returned candidate pool. Hybrid
+/// search's internal overfetch serves its own temporal filter.
 ///
 /// Ends where the facade's original archive-fallback block began — see the module
 /// docs.
@@ -381,9 +380,10 @@ async fn execute_search_path(
         effective_cutoff
     };
 
-    // port_hybrid_search already does its own 3x overfetch internally, so we
-    // pass the raw limit here — no double inflation.
     let mut search_query = SearchQuery::new(mode, limit);
+    if query.has_period() || query.min_importance_score.is_some() || query.pinned_only {
+        search_query.rerank_depth = Some(limit.saturating_mul(3));
+    }
     search_query.text = query.text.clone();
     search_query.embedding = query.embedding.clone();
     search_query.valid_at = search_cutoff;
@@ -442,34 +442,24 @@ async fn execute_store_path(
 ) -> Result<QueryResponse> {
     let scope_slice = scope_ids.unwrap_or(&[]);
 
-    // Fetch a broad candidate set. Use the most selective SQL query available,
-    // but do NOT rely on it for AND semantics — post-filters handle that.
-    // Overfetch to compensate for post-filter attrition.
-    let fetch_limit = limit.saturating_mul(3).max(limit);
-
     let mut facts: Vec<Fact> =
         if let (Some(start), Some(end)) = (query.period_start, query.period_end) {
-            // Period is the most selective: overlap + scope + optional fact_type in SQL.
             ctx.storage
                 .list_active_facts_in_period(start, end, scope_slice, query.fact_type.as_ref())
                 .await?
         } else {
-            // Default: fetch by importance_score DESC (most useful ordering).
-            // Use min_importance_score if set, otherwise 0.0 (all active facts).
-            let min_score = query.min_importance_score.unwrap_or(0.0);
+            // Overfetch for the temporal filter, which compares parsed timestamps.
             ctx.storage
-                .list_facts_by_importance_score(
+                .list_filtered_facts_by_importance(
                     scope_slice,
-                    min_score,
-                    fetch_limit,
-                    &std::collections::HashSet::new(),
+                    query.min_importance_score.unwrap_or(0.0),
+                    limit.saturating_mul(3),
+                    query.fact_type,
+                    query.pinned_only,
                 )
                 .await?
         };
 
-    // --- Post-filters: apply ALL filters for AND semantics ---
-
-    // Capture candidate count before post-filters for diagnostics.
     let candidates_before_filter = facts.len();
 
     // Temporal safety: exclude future-dated facts
@@ -477,24 +467,13 @@ async fn execute_store_path(
         facts.retain(|f| passes_temporal_cutoff(f, cutoff));
     }
 
-    // Fact type (period branch already handles this in SQL; skip to avoid double-filter)
-    if !query.has_period()
-        && let Some(ref ft) = query.fact_type
-    {
-        facts.retain(|f| &f.fact_type == ft);
-    }
-
-    // Importance score (the default branch already handles this in SQL via min_score;
-    // but the period branch does NOT, so we must apply it here for AND semantics)
-    if query.has_period()
-        && let Some(min_score) = query.min_importance_score
-    {
-        facts.retain(|f| f.importance_score >= min_score);
-    }
-
-    // Pinned filter — always applied as post-filter regardless of primary query
-    if query.pinned_only {
-        facts.retain(|f| f.is_pinned);
+    if query.has_period() {
+        if let Some(min_score) = query.min_importance_score {
+            facts.retain(|f| f.importance_score >= min_score);
+        }
+        if query.pinned_only {
+            facts.retain(|f| f.is_pinned);
+        }
     }
 
     // Sort by importance_score DESC and truncate
