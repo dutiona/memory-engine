@@ -138,37 +138,37 @@ pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     build_writable(path, embed_dim, None, lock)
 }
 
-/// Take the store lock, then refuse a store from an older schema (run `migrate`) instead of
-/// migrating it: for a command that promises to write nothing but its own record. The schema is
-/// read under the store lock, so no other process migrates it between the check and the open.
-fn lock_current_store(path: &Path) -> anyhow::Result<StoreLock> {
-    ensure_store_exists(path)?;
-    let lock = lock_store(path)?;
+/// Refuse a store from an older schema (run `migrate`) instead of migrating it. Call it under the
+/// store lock, so no other process migrates the store between the check and the open.
+fn ensure_current_schema(path: &Path) -> anyhow::Result<()> {
     let live = peek_schema_version_from_db(path)?;
     let current = memory_engine::CURRENT_SCHEMA_VERSION;
     anyhow::ensure!(
         live == current,
         "schema_version {live}, this binary needs {current}: run migrate first"
     );
-    Ok(lock)
+    Ok(())
 }
 
-/// [`open_engine_writable`], but a store from an older schema is refused (run `migrate`)
-/// instead of migrated: for a command that promises to write nothing.
-pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> {
-    let lock = lock_current_store(path)?;
-    let embed_dim = peek_embed_dim_from_db(path)?;
-    build_writable(path, embed_dim, None, lock)
-}
-
-/// [`open_engine_writable_unmigrated`] for a command that only appends to the event log, so
-/// it needs no embedding dimension: the store's own when it records one, else a runtime
-/// dimension of 1 that nothing is written at. The flag is true for that fallback, and the
-/// caller must not flush a snapshot sidecar then, since the index it would write is not the
-/// store's.
-pub fn open_engine_writable_event_log(path: &Path) -> anyhow::Result<(Writable, bool)> {
-    let lock = lock_current_store(path)?;
+/// [`open_engine_writable`] for a command that embeds nothing, so it also opens a store that
+/// records no embedding dimension (events and no fact, #1229): at a runtime dimension of 1 that
+/// nothing is written at. The flag is true for that fallback, and the caller must not flush a
+/// snapshot sidecar then, since the index it would write is not the store's.
+///
+/// With `migrate` a store from an older schema is migrated as [`open_engine_writable`] does,
+/// unless it records no dimension; without it, or for such a store, an older schema is refused
+/// (run `migrate`) and nothing is written but the command's own change. The lock is taken before
+/// the store is read at all.
+pub fn open_engine_writable_or_event_log(
+    path: &Path,
+    migrate: bool,
+) -> anyhow::Result<(Writable, bool)> {
+    ensure_store_exists(path)?;
+    let lock = lock_store(path)?;
     let recorded = memory_engine::read_recorded_embedding(path)?.dim();
+    if !migrate || recorded.is_none() {
+        ensure_current_schema(path)?;
+    }
     let engine = build_writable(path, recorded.unwrap_or(1), None, lock)?;
     Ok((engine, recorded.is_none()))
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use memory_engine::types::{EraseReport, EraseTarget};
 
-use crate::db::{open_engine_writable, open_engine_writable_unmigrated};
+use crate::db::open_engine_writable_or_event_log;
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
@@ -41,20 +41,18 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         ([], None) => unreachable!("clap requires exactly one target"),
         _ => EraseTarget::Facts(wanted.clone()),
     };
-    // Opening writable migrates a store from an older schema, and a dry run writes nothing.
-    let mut engine = if args.dry_run {
-        open_engine_writable_unmigrated(db)?
-    } else {
-        open_engine_writable(db)?
-    };
+    // Opening writable migrates a store from an older schema, and a dry run writes nothing. A store
+    // that records no dimension (events and no fact) opens at a runtime one that is never recorded.
+    let (mut engine, event_only) = open_engine_writable_or_event_log(db, !args.dry_run)?;
     let report = if args.dry_run {
         engine.erase_dry_run(&target).await?
     } else {
         engine.erase(&target).await?
     };
     // The rows are gone whatever close does: its error must not hide the report or the retry.
-    // Not a dry run's: closing rewrites the snapshot sidecar, and nothing changed to persist.
-    let closed = if args.dry_run {
+    // Not a dry run's: closing rewrites the snapshot sidecar, and nothing changed to persist. Not an
+    // events-only store's either: the vector index it would write is the runtime dimension's.
+    let closed = if args.dry_run || event_only {
         Ok(false)
     } else {
         engine.close().await
