@@ -97,4 +97,11 @@ impl Lifecycle for SqliteBackend {
         self.block_read(move |c| lifecycle::injection_held(c, &machine, &event_id))
             .await
     }
+
+    // READ
+    async fn legacy_call_links(&self, machine: &str, rows: &[i64]) -> Result<Vec<(i64, i64)>> {
+        let (machine, rows) = (machine.to_owned(), rows.to_vec());
+        self.block_read(move |c| lifecycle::legacy_call_links(c, &machine, &rows))
+            .await
+    }
 }

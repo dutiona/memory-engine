@@ -21,6 +21,10 @@ pub const IDLE: TimeDelta = TimeDelta::minutes(30);
 /// name in the live `status` totals and in the backfill report.
 pub const TASK_NOTIFICATION: &str = "task-notification";
 
+/// The member of a tool event's captured payload that names the call record it was verified to
+/// follow: the positive row ID of a same-machine MCP call record (ADR-0020 section 8).
+pub const LINKED_CALL_EVENT: &str = "linked_call_event";
+
 /// The order key of ADR-0020 §5: `(ME-Event-Time, ME-Event-Seq as a number, ME-Event-Id)`.
 ///
 /// The derived [`Ord`] compares the fields in that order. The time has the second resolution of

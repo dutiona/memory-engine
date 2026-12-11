@@ -112,6 +112,16 @@ pub trait Lifecycle: Send + Sync {
         otherwise: Otherwise,
     ) -> Result<bool>;
 
+    /// The earliest tool capture, by order key, that a receipt links to each call touched by
+    /// `rows`, as `(call row, tool row)` pairs in call-row order: only a capture whose payload
+    /// carries no verified link of its own (a *legacy* link, written before the capture kept it).
+    ///
+    /// A row touches a call when it is `machine`'s MCP call record, or when it is a capture of
+    /// `machine` whose receipt names one. A link counts when the capture is a tool call of
+    /// `machine` stored after the call record. Every legacy link of the call counts, whether
+    /// or not its capture is in `rows`.
+    async fn legacy_call_links(&self, machine: &str, rows: &[i64]) -> Result<Vec<(i64, i64)>>;
+
     /// Whether `(machine, event_id)` already has an injection row.
     async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool>;
 }
