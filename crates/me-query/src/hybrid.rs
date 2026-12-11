@@ -134,6 +134,8 @@ fn assemble_results(
 pub(crate) struct Channels {
     pub(crate) fts: Vec<(i64, f64)>,
     pub(crate) vector: Vec<(i64, f64)>,
+    /// The vector channel had an embedding to search with.
+    pub(crate) embedded: bool,
 }
 
 /// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
@@ -175,12 +177,16 @@ where
     };
     let vector = async {
         match embedding.await {
-            Some(embedding) => index.vector_search(&embedding, filter, k).await,
-            None => Ok(vec![]),
+            Some(embedding) => Ok((index.vector_search(&embedding, filter, k).await?, true)),
+            None => Ok((vec![], false)),
         }
     };
-    let (fts, vector) = tokio::try_join!(lexical, vector)?;
-    Ok(Channels { fts, vector })
+    let (fts, (vector, embedded)) = tokio::try_join!(lexical, vector)?;
+    Ok(Channels {
+        fts,
+        vector,
+        embedded,
+    })
 }
 
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts and
@@ -190,7 +196,7 @@ pub(crate) async fn fuse_and_fetch(
     query: &SearchQuery,
     channels: Channels,
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
-    let Channels { fts, vector } = channels;
+    let Channels { fts, vector, .. } = channels;
     let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
     let fts_scores = channel_scores(&fts);
     let vec_scores = channel_scores(&vector);

@@ -86,6 +86,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | --------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `query`         | `async (&self, query: &SearchQuery) -> Result<Vec<SearchResult>>` | Hybrid search combining FTS5, vector similarity, and RRF merge. Respects scope filtering. Returns empty results for nonexistent scopes. |
 | `execute_query` | `async (&self, query: &MemoryQuery) -> Result<QueryResponse>` | Fluent query builder API composing scope, temporal, search, and filter dimensions; answers a `QueryResponse` (`results: Vec<SearchResult>`, `diagnostics: QueryDiagnostics`). See `MemoryQuery` below.                             |
+| `execute_query_with_pending_embedding` | `async <F: Future<Output = Option<Vec<f32>>> + Send>(&self, query: &MemoryQuery, embedding: F) -> Result<QueryResponse>` | `execute_query` whose embedding is still being computed: the full-text search runs while `embedding` is pending and the vector search starts when it yields. The answer is `execute_query`'s for `query` with that embedding, or for `query` as given when it yields `None`; an explicit `SearchMode::Fts` ignores it. |
 
 `SearchQuery` fields:
 

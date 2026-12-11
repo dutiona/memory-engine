@@ -39,7 +39,7 @@ See [ANN Search](#ann-approximate-nearest-neighbor) below for HNSW details.
 
 ### Hybrid Mode
 
-Runs both FTS and vector searches, then merges results using Reciprocal Rank Fusion.
+Runs the FTS and vector searches at once, then merges the two lists with Reciprocal Rank Fusion. A query whose embedding is still being computed (`MemoryEngine::execute_query_with_pending_embedding`) starts its FTS search at once and its vector search when the embedding arrives; when none arrives it is answered from FTS alone, ranked by BM25.
 
 ## Reciprocal Rank Fusion (RRF)
 

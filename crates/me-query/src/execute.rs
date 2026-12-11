@@ -27,6 +27,7 @@
 //! exclusively by the query bodies above (verified: no other call site in the
 //! workspace) — they move here too, along with their `proptest_temporal` coverage.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use me_types::types::Timestamp;
@@ -42,7 +43,7 @@ use me_types::types::search::{
     MatchType, MemoryQuery, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery, SearchResult,
 };
 
-use crate::hybrid::port_hybrid_search;
+use crate::hybrid::{channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels};
 
 /// Resolve a query's optional scope into concrete scope IDs.
 ///
@@ -253,11 +254,24 @@ pub enum QueryExecution {
 /// - `search_mode` conflicts with available text/embedding inputs
 ///
 /// Returns `MemoryError::Storage` on query failure.
-pub async fn execute_query(
+///
+/// # A pending embedding
+///
+/// `embedding` is the query embedding still being computed: the lexical channel runs while it
+/// is pending, and the vector channel starts once it yields. `Some(e)` answers as `query` with
+/// its embedding set to `e`; `None` answers as `query` as given. A query with neither text nor
+/// an embedding of its own waits for it first (`None`: the store path). Validation reads the
+/// query as given, so an explicit [`SearchMode`] needs its inputs on the query; an explicit
+/// [`SearchMode::Fts`] never polls `embedding`.
+pub async fn execute_query<F>(
     ctx: MemoryCtx<'_>,
     scope_tree: &RwLock<ScopeTree>,
     query: &MemoryQuery,
-) -> Result<QueryExecution> {
+    embedding: F,
+) -> Result<QueryExecution>
+where
+    F: Future<Output = Option<Vec<f32>>> + Send,
+{
     ctx.ensure_open()?;
     // --- Validation ---
     validate_memory_query(query)?;
@@ -283,10 +297,15 @@ pub async fn execute_query(
 
     let limit = query.effective_limit();
 
+    let scope_ids = scope_ids.as_deref();
     let response = if query.has_search() {
-        execute_search_path(ctx, query, scope_ids.as_deref(), effective_cutoff, limit).await?
+        execute_search_path(ctx, query, scope_ids, effective_cutoff, limit, embedding).await?
+    } else if let Some(embedding) = embedding.await {
+        let query = query.clone().embedding(embedding);
+        let none = std::future::ready(None);
+        execute_search_path(ctx, &query, scope_ids, effective_cutoff, limit, none).await?
     } else {
-        execute_store_path(ctx, query, scope_ids.as_deref(), effective_cutoff, limit).await?
+        execute_store_path(ctx, query, scope_ids, effective_cutoff, limit).await?
     };
     Ok(QueryExecution::Executed(response))
 }
@@ -332,12 +351,12 @@ fn validate_memory_query(query: &MemoryQuery) -> Result<()> {
     Ok(())
 }
 
-/// Infer search mode from available inputs (D7).
-fn infer_search_mode(query: &MemoryQuery) -> SearchMode {
-    if let Some(ref mode) = query.search_mode {
-        return *mode;
+/// The search mode: the explicit one, else inferred from the inputs present (D7).
+fn infer_search_mode(explicit: Option<SearchMode>, text: bool, embedding: bool) -> SearchMode {
+    if let Some(mode) = explicit {
+        return mode;
     }
-    match (query.text.is_some(), query.embedding.is_some()) {
+    match (text, embedding) {
         (true, true) => SearchMode::Hybrid,
         (true, false) => SearchMode::Fts,
         (false, true) => SearchMode::Vector,
@@ -352,21 +371,26 @@ fn infer_search_mode(query: &MemoryQuery) -> SearchMode {
     }
 }
 
-/// Search path: delegate to [`port_hybrid_search`], then post-filter.
+/// Search path: the hybrid search's channels and fusion, then post-filter.
 ///
 /// When a post-filter is active, widen the returned candidate pool. Hybrid
-/// search's internal overfetch serves its own temporal filter.
+/// search's internal overfetch serves its own temporal filter. The vector channel takes
+/// the embedding `embedding` yields, else the query's own (see [`execute_query`]).
 ///
 /// Ends where the facade's original archive-fallback block began — see the module
 /// docs.
-async fn execute_search_path(
+async fn execute_search_path<F>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
     effective_cutoff: Option<Timestamp>,
     limit: usize,
-) -> Result<QueryResponse> {
-    let mode = infer_search_mode(query);
+    embedding: F,
+) -> Result<QueryResponse>
+where
+    F: Future<Output = Option<Vec<f32>>> + Send,
+{
+    let explicit = query.search_mode;
 
     // When period is set, effective_cutoff is None — but port_hybrid_search defaults
     // valid_at=None to Timestamp::now(), which would hide facts outside the current
@@ -380,18 +404,34 @@ async fn execute_search_path(
         effective_cutoff
     };
 
-    let mut search_query = SearchQuery::new(mode, limit);
+    // The mode is known once the embedding is: provisional until then.
+    let mut search_query = SearchQuery::new(SearchMode::Fts, limit);
     if query.has_period() || query.min_importance_score.is_some() || query.pinned_only {
         search_query.rerank_depth = Some(limit.saturating_mul(3));
     }
     search_query.text = query.text.clone();
-    search_query.embedding = query.embedding.clone();
     search_query.valid_at = search_cutoff;
     search_query.fact_type = query.fact_type;
     search_query.scope = query.scope.clone();
 
-    let (mut results, mut diagnostics) =
-        port_hybrid_search(&**ctx.storage, &search_query, scope_ids).await?;
+    // Each channel runs unless an explicit mode leaves it out; an explicit full-text mode
+    // never polls the pending embedding.
+    let text = (explicit != Some(SearchMode::Vector))
+        .then_some(query.text.as_deref())
+        .flatten();
+    let own = query.embedding.clone();
+    let embedding = async move {
+        if explicit == Some(SearchMode::Fts) {
+            None
+        } else {
+            embedding.await.or(own)
+        }
+    };
+    let (filter, overfetch) = channel_bounds(&search_query, scope_ids);
+    let storage = &**ctx.storage;
+    let channels = search_channels(storage, text, embedding, &filter, overfetch).await?;
+    search_query.mode = infer_search_mode(explicit, query.text.is_some(), channels.embedded);
+    let (mut results, mut diagnostics) = fuse_and_fetch(storage, &search_query, channels).await?;
 
     // Post-filter by period overlap
     if let (Some(start), Some(end)) = (query.period_start, query.period_end) {

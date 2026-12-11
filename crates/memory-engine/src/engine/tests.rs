@@ -6990,3 +6990,153 @@ async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
         "the three newest are not valid yet, so the limit widens past them"
     );
 }
+
+// --- A query whose embedding is still pending (#1228) ---
+
+mod pending_embedding {
+    use super::*;
+    use crate::types::search::{MatchType, QueryResponse};
+
+    type Row = (
+        i64,
+        u64,
+        MatchType,
+        Option<(usize, u64)>,
+        Option<(usize, u64)>,
+    );
+
+    /// What a response answers, scores to the bit; `SearchResult` has no `PartialEq`.
+    fn answer(response: &QueryResponse) -> (Vec<Row>, crate::types::search::QueryDiagnostics) {
+        let rows = response
+            .results
+            .iter()
+            .map(|r| {
+                (
+                    r.fact.id,
+                    r.score.to_bits(),
+                    r.match_type,
+                    r.fts.map(|c| (c.rank, c.score.to_bits())),
+                    r.vector.map(|c| (c.rank, c.score.to_bits())),
+                )
+            })
+            .collect();
+        (rows, response.diagnostics.clone())
+    }
+
+    async fn engine() -> MemoryEngine {
+        let engine = MemoryEngine::builder(DIM).build().unwrap();
+        let facts = [
+            ("cats are independent", FactType::Semantic),
+            ("dogs are loyal and cats tolerate them", FactType::Episodic),
+            ("birds can fly over cats", FactType::Semantic),
+            ("fish swim while dogs bark", FactType::Episodic),
+        ];
+        for (content, fact_type) in facts {
+            engine
+                .add_fact(
+                    &AddFactRequest {
+                        content: content.into(),
+                        fact_type,
+                        source_event_id: None,
+                        scope: None,
+                        opts: None,
+                    },
+                    std::sync::Arc::new(DeterministicEmbedder { dim: DIM })
+                        as std::sync::Arc<dyn EmbeddingProvider>,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        engine
+    }
+
+    /// An embedding that is not there at the first poll.
+    async fn later(embedding: Option<Vec<f32>>) -> Option<Vec<f32>> {
+        tokio::task::yield_now().await;
+        embedding
+    }
+
+    async fn pending(
+        engine: &MemoryEngine,
+        query: &MemoryQuery,
+        e: Option<Vec<f32>>,
+    ) -> QueryResponse {
+        engine
+            .execute_query_with_pending_embedding(query, later(e))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pending_embedding_answers_as_the_embedded_query() {
+        let engine = engine().await;
+        let dogs = DeterministicEmbedder { dim: DIM }.axis("dogs");
+        let query = MemoryQuery::new().text("cats");
+        let got = pending(&engine, &query, Some(dogs.clone())).await;
+        let want = engine
+            .execute_query(&query.clone().embedding(dogs))
+            .await
+            .unwrap();
+        assert_eq!(answer(&got), answer(&want));
+        assert!(
+            got.results.iter().any(|r| r.vector.is_some()),
+            "the vector channel ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_embedding_that_never_comes_answers_full_text() {
+        let engine = engine().await;
+        let query = MemoryQuery::new().text("cats");
+        let got = pending(&engine, &query, None).await;
+        let want = engine.execute_query(&query).await.unwrap();
+        assert_eq!(answer(&got), answer(&want));
+        assert!(!got.results.is_empty());
+        assert!(
+            got.results.iter().all(|r| r.match_type == MatchType::Fts),
+            "full text alone, in bm25 order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_embedding_serves_a_query_without_text() {
+        let engine = engine().await;
+        let fish = DeterministicEmbedder { dim: DIM }.axis("fish");
+        let query = MemoryQuery::new();
+        let got = pending(&engine, &query, Some(fish.clone())).await;
+        let want = engine
+            .execute_query(&query.clone().embedding(fish))
+            .await
+            .unwrap();
+        assert_eq!(answer(&got), answer(&want));
+        let got = pending(&engine, &query, None).await;
+        let want = engine.execute_query(&query).await.unwrap();
+        assert_eq!(answer(&got), answer(&want), "the importance listing");
+    }
+
+    #[tokio::test]
+    async fn a_pending_embedding_keeps_every_filter() {
+        let engine = engine().await;
+        let axis = |k| DeterministicEmbedder { dim: DIM }.axis(k);
+        let queries = [
+            MemoryQuery::new()
+                .text("cats")
+                .fact_type(FactType::Semantic),
+            MemoryQuery::new().text("dogs").min_importance_score(0.0),
+            MemoryQuery::new().text("cats").scope_exact("user:nobody"),
+            MemoryQuery::new()
+                .text("cats")
+                .embedding(axis("cats"))
+                .search_mode(SearchMode::Vector),
+        ];
+        for query in queries {
+            for e in [Some(axis("birds")), None] {
+                let got = pending(&engine, &query, e.clone()).await;
+                let reference = e.map_or_else(|| query.clone(), |e| query.clone().embedding(e));
+                let want = engine.execute_query(&reference).await.unwrap();
+                assert_eq!(answer(&got), answer(&want), "{query:?}");
+            }
+        }
+    }
+}
