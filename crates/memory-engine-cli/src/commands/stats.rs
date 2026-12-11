@@ -2,7 +2,7 @@ use std::path::Path;
 
 use tabled::{Table, Tabled};
 
-use crate::db::open_engine;
+use crate::db::open_engine_event_log;
 use crate::output::{self, OutputFormat};
 
 #[derive(Tabled)]
@@ -16,7 +16,7 @@ struct StatRow {
 }
 
 pub async fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
-    let engine = open_engine(db)?;
+    let engine = open_engine_event_log(db)?;
     let stats = engine.statistics().await?;
 
     match format {

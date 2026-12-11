@@ -77,6 +77,20 @@ pub fn open_engine(path: &Path) -> anyhow::Result<MemoryEngine> {
     Ok(engine)
 }
 
+/// [`open_engine`] for a command that reads no vector (`stats`, `dump`): a store that records no
+/// embedding dimension (events and no fact, #1229) opens at a runtime dimension of 1 that nothing
+/// is written at, as the engine is read-only.
+pub fn open_engine_event_log(path: &Path) -> anyhow::Result<MemoryEngine> {
+    ensure_store_exists(path)?;
+    let embed_dim = memory_engine::read_recorded_embedding(path)?
+        .dim()
+        .unwrap_or(1);
+    Ok(MemoryEngine::builder(embed_dim)
+        .path(path.to_path_buf())
+        .read_only(true)
+        .build()?)
+}
+
 /// A writable engine together with the store lock it holds (ADR-0020 §8).
 ///
 /// Every command that opens the store writable goes through this module, so none can open

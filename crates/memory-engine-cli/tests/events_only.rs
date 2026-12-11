@@ -10,7 +10,7 @@ use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord, T
 use memory_engine::types::{Duration, Lane, Timestamp};
 use memory_engine::{RecordedEmbedding, read_recorded_embedding};
 use predicates::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const DIM: usize = 4;
@@ -121,6 +121,44 @@ fn rows(db: &Path, machine: &str) -> Vec<String> {
     .unwrap()
     .map(Result::unwrap)
     .collect()
+}
+
+fn json_out(db: &Path, args: &[&str]) -> Value {
+    let out = cli(db)
+        .arg("--format")
+        .arg("json")
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[tokio::test]
+async fn stats_and_dump_read_a_store_with_no_fact() {
+    let (_dir, db) = events_only().await;
+
+    let stats = json_out(&db, &["stats"]);
+    assert_eq!(stats["facts"]["total"], 0);
+    assert_eq!(stats["events"]["total"], 6, "four captures, two records");
+
+    assert_eq!(
+        json_out(&db, &["dump", "events"]).as_array().unwrap().len(),
+        6
+    );
+    assert_eq!(
+        json_out(&db, &["dump", "facts"]).as_array().unwrap().len(),
+        0
+    );
+    let all = json_out(&db, &["dump", "all"]);
+    assert_eq!(all["facts"].as_array().unwrap().len(), 0);
+    assert_eq!(all["events"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        read_recorded_embedding(&db).unwrap(),
+        RecordedEmbedding::Nothing
+    );
 }
 
 #[tokio::test]
