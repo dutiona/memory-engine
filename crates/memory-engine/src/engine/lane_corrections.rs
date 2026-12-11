@@ -14,14 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::error::{ConflictError, MemoryError, Result};
 use crate::limits::check_json_size;
 use crate::redact;
 use crate::types::lifecycle::{LINKED_CALL_EVENT, OrderKey};
-use crate::types::{Event, EventFilter, EventType, Lane, NewEvent, is_dns_label};
+use crate::types::{Event, EventFilter, EventType, Lane, NewEvent, Timestamp, is_dns_label};
 
 use super::MemoryEngine;
 use super::lifecycle::{Origin, holds_a_token};
@@ -223,7 +222,7 @@ impl MemoryEngine {
     ///
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
     /// let event = NewEvent {
-    ///     timestamp: chrono::Utc::now(),
+    ///     timestamp: memory_engine::types::Timestamp::now(),
     ///     event_type: EventType::MemoryOp,
     ///     payload: serde_json::json!({}),
     ///     source: "doc".into(),
@@ -418,7 +417,7 @@ impl MemoryEngine {
         let record = me_ingest::ingest(
             self.mem_ctx(),
             &NewEvent {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 event_type: EventType::SystemEvent,
                 payload,
                 source: "maintenance".to_owned(),
@@ -544,13 +543,12 @@ fn checked(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Duration, TimeZone};
-
     use super::*;
+    use crate::types::Duration;
     use crate::types::lifecycle::{Actor, Content, Delivery, NeutralRecord, Recorded, ToolOutcome};
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 12, 1, 9, 0, 0).unwrap()
     }
 
     fn engine() -> MemoryEngine {

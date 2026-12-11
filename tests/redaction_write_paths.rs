@@ -812,7 +812,7 @@ async fn relane_redacts_its_reason_and_refuses_a_secret_actor() {
 
     let c = Canaries::new();
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let delivery = Delivery {
         machine: "laptop".into(),
         event_id: "e1".into(),

@@ -6,10 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use memory_engine::inspect::ReplayFilter;
 use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord, ToolOutcome};
-use memory_engine::types::{EventType, Lane, NewEvent};
+use memory_engine::types::{Duration, EventType, Lane, NewEvent, Timestamp};
 use memory_engine::{MemoryEngine, StoreLock};
 use predicates::prelude::*;
 use serde_json::{Value, json};
@@ -20,8 +19,8 @@ const CALL1: &str = "aaaaaaaaaaaaaaaa";
 const CALL2: &str = "bbbbbbbbbbbbbbbb";
 const CALL3: &str = "cccccccccccccccc";
 
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 12, 1, 9, 0, 0).unwrap()
 }
 
 fn token() -> String {
@@ -155,7 +154,7 @@ fn new_event(
     source: &str,
     origin: &str,
     payload: Value,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> NewEvent {
     NewEvent {
         timestamp: time,
