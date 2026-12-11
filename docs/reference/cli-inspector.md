@@ -151,7 +151,8 @@ A store the engine created that has captured events but never had a fact, not ev
 dimension at all (a store restored by `import` always records its snapshot's). Four commands need no vector and open it
 anyway, at a runtime dimension of 1 that is never recorded: `stats`, `dump`, `erase` (both targets, `--dry-run`
 included) and `relane`. None of them writes a snapshot sidecar there, and `erase` and `relane` refuse a store at an older schema with `run
-migrate first`; `migrate` itself needs a dimension, so such a store cannot be migrated by the CLI. Every other command that opens the engine (`query`, `inspect`,
+migrate first`; the `migrate` command needs a dimension too, so it cannot migrate such a store, while a command that
+supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) migrates it as it opens it. Every other command that opens the engine (`query`, `inspect`,
 `explain`, `outcome-counts`, `export`, …) refuses such a store and says why (`database records no embedding dimension:
 it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
 snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.
