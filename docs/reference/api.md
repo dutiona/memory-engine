@@ -165,6 +165,15 @@ never blocked.
 - `min_importance: f64` -- expiration threshold (default: 0.1).
 - `recency_weight`, `frequency_weight`, `graph_degree_weight`, `base_importance_weight` -- signal weights (default: 0.3, 0.2, 0.3, 0.2).
 
+### Lane correction
+
+A captured event keeps the lane its client declared; the maintenance command `relane` corrects it with an appended `relane` record, and a reader folds the records (ADR-0021 §12, #1215). `Lane` (`types::Lane`) is `Slug(String)` or `Provisional(String)`; `Relaned` is `Appended { record: i64, events: usize }` or `Unchanged { events: usize }`.
+
+| Method | Signature | Description |
+| ------ | --------- | ----------- |
+| `relane` | `async (&self, machine: &str, event_ids: &[String], lane: Option<&str>, reason: &str, actor: &str) -> Result<Relaned>` | Correct the lane of the captures `event_ids` of `machine` (`None` clears it) by appending one `relane` maintenance record (ADR-0021 §12, #1215); `Unchanged` and nothing written when every capture already has that lane. All or none: each ID must be the delivery ID of one surviving capture, or `NotFound` and nothing is written. The caller holds the store lock. The reason is redacted and counted, an actor redaction would change is refused, errors never echo a value (`Conflict(PolicyParameter)`). |
+| `effective_lane` | `async (&self, event_row_id: i64) -> Result<Option<Lane>>` | The lane of an event now: its captured lane folded, in log order, with the `relane` records of its machine; for an MCP call record, the request's own lane, else that of the first linked tool capture. `NotFound` for a missing row; `Internal` for a malformed or unsupported `relane` record of the machine. |
+
 ### Lifecycle events
 
 The server's `POST /lifecycle/events` route applies one neutral record per harness event (#1025, ADR-0020 §3, §5, §6;

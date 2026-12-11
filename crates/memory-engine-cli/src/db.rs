@@ -138,10 +138,10 @@ pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     build_writable(path, embed_dim, None, lock)
 }
 
-/// [`open_engine_writable`], but a store from an older schema is refused (run `migrate`)
-/// instead of migrated: for a command that promises to write nothing. The schema is read under
-/// the store lock, so no other process migrates it between the check and the open.
-pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> {
+/// Take the store lock, then refuse a store from an older schema (run `migrate`) instead of
+/// migrating it: for a command that promises to write nothing but its own record. The schema is
+/// read under the store lock, so no other process migrates it between the check and the open.
+fn lock_current_store(path: &Path) -> anyhow::Result<StoreLock> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
     let live = peek_schema_version_from_db(path)?;
@@ -150,8 +150,27 @@ pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> 
         live == current,
         "schema_version {live}, this binary needs {current}: run migrate first"
     );
+    Ok(lock)
+}
+
+/// [`open_engine_writable`], but a store from an older schema is refused (run `migrate`)
+/// instead of migrated: for a command that promises to write nothing.
+pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> {
+    let lock = lock_current_store(path)?;
     let embed_dim = peek_embed_dim_from_db(path)?;
     build_writable(path, embed_dim, None, lock)
+}
+
+/// [`open_engine_writable_unmigrated`] for a command that only appends to the event log, so
+/// it needs no embedding dimension: the store's own when it records one, else a runtime
+/// dimension of 1 that nothing is written at. The flag is true for that fallback, and the
+/// caller must not flush a snapshot sidecar then, since the index it would write is not the
+/// store's.
+pub fn open_engine_writable_event_log(path: &Path) -> anyhow::Result<(Writable, bool)> {
+    let lock = lock_current_store(path)?;
+    let recorded = memory_engine::read_recorded_embedding(path)?.dim();
+    let engine = build_writable(path, recorded.unwrap_or(1), None, lock)?;
+    Ok((engine, recorded.is_none()))
 }
 
 /// Open a `MemoryEngine` with **write** capability using an explicitly known

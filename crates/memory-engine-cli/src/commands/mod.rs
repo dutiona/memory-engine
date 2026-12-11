@@ -14,6 +14,7 @@ pub mod outcome_counts;
 pub mod prune;
 pub mod query;
 pub mod record_outcome;
+pub mod relane;
 pub mod schema;
 pub mod stats;
 pub mod status;

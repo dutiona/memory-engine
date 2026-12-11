@@ -41,7 +41,7 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
 ```
 
 - **Take the lock** (writable): `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `erase`, `import` (its new
-  target), `migrate` (when it applies migrations), `prune`, `record-outcome`, `unforget`. Stop the server first.
+  target), `migrate` (when it applies migrations), `prune`, `record-outcome`, `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`.
 
@@ -145,7 +145,10 @@ naming the migration it needs (a store newer than the binary is refused too), an
 
 A store whose facts all wait has no embedding identity yet; its first fact, or the `import` that restored it,
 recorded the store's dimension, so the commands that open the engine (`stats`, `query`, `dump`, `erase`, …) open it at
-that dimension.
+that dimension. A store the engine created that has captured events but never had a fact, not even one waiting for its vector, records no
+dimension at all, and those commands refuse it (`database has no embedding identity yet`); `relane` opens it at a runtime
+dimension of 1, since it appends to the event log and embeds nothing, and records none. A store restored by `import`
+always records its snapshot's dimension.
 
 #### `export -o <path>` — Export State
 
@@ -350,6 +353,56 @@ An erasure whose record would exceed the event limit is refused whole; erase few
 It does not reach backups (restic keeps older copies until its retention rotates them out), the `<db>.vN.bak`
 migration backups, `.pak` archives, or a `-wal` file left by a crash between the commit and the checkpoint. It writes
 the store, so it takes the store lock: stop the server first.
+
+#### `relane --machine <name> --event-id <id>… (--lane <value> | --no-lane) --reason <text> --actor <label>` — Correct a Captured Lane
+
+```bash
+# A slug
+memory-engine-cli relane --machine laptop --event-id 01J9ZQ --event-id 01J9ZR \
+  --lane me-1215 --reason "lane file was stale" --actor michael
+# A provisional label, quoted
+memory-engine-cli relane --machine laptop --event-id 01J9ZS --lane '~ avatar stage' \
+  --reason "agent had not named its lane yet" --actor michael
+# The events had no lane
+memory-engine-cli relane --machine laptop --event-id 01J9ZT --no-lane \
+  --reason "a sibling session's lane leaked in" --actor michael
+```
+
+A captured event keeps the lane its client declared, and a wrong one is corrected by an appended `maintenance` record,
+never by a model tool and never by rewriting the event (ADR-0021 §12, ADR-0001). The record names the machine, the
+events (by row ID), the new lane or none, the reason and the actor. One run appends one record for the whole batch.
+
+- **IDs.** `--event-id` is the delivery ID the machine gave the event, scoped to `--machine` (a lowercase DNS label):
+  two machines may use the same ID. A repeated ID counts once. Every ID must name exactly one surviving capture of the
+  machine, live or backfilled; otherwise the whole command is refused and writes nothing. After an erasure a missing
+  target and an erased one cannot be told apart, and the error gives the position of the ID, never its value.
+- **Lane.** `--lane` takes the decoded text: a slug (`[A-Za-z0-9_%][A-Za-z0-9_.%-]*`) or, for any other text, a provisional
+  label (written with a leading `~` by convention, and never an Audience lane), at most 256 bytes, no control character. A lane
+  that holds a machine token is refused. `--no-lane` gives the events no lane. Exactly one of the two is given.
+- **Audit.** `--actor` is the operator's own label (an OS user may be a shared service identity, so none is guessed):
+  it must be non-blank and unchanged by redaction, so it cannot hold a secret. `--reason` is redacted like any stored
+  text, and the secrets it lost are counted in `status`.
+- **Repeats.** When every named event already has the lane asked for, nothing is appended (`unchanged`), whatever
+  reason or actor you give. Another correction in between makes the same command a change again.
+- **Lock.** It takes the store lock before it reads, and keeps it from the check to the commit, so a running server
+  or another maintenance command cannot interleave: stop the server first. A store from an older schema is refused with
+  the instruction to run `migrate`; `relane` never migrates.
+
+Output: `relaned 2 event(s): record 1412` or `unchanged: 2 event(s) already have that lane`;
+`{"appended":true,"record":1412,"events":2}` (`"record":null` when unchanged); `appended=true`, `record=1412`,
+`events=2`. The record is committed even if closing the store then fails, and the error says so.
+
+What a reader sees (`MemoryEngine::effective_lane`) folds the records in log order over the captured lane: a later
+record wins, an explicit clear wins over the capture, and a record that names a row stored after it, or another
+machine's row, never applies. A tool call recorded by the MCP server has the lane its request carried, otherwise the
+effective lane of the first tool event linked to it by order key (a cleared lane included), so correcting that tool
+event corrects the call. `dump`, event replay and fact provenance still show the lane as captured: the correction is a
+separate record. Since the capture of a tool event now stores its link to the call (`linked_call_event`, ADR-0020 §8),
+a correction of an earlier event copies the receipt-only links of the calls it affects into its record, so replaying
+the event rows alone, or restoring a snapshot that holds the record, gives the same answers. A link lost before a
+correction (an old event-only export) cannot be recovered. A snapshot taken before the correction does not hold it,
+and a reader older than this release reports the captured lane. `erase --machine` deletes the machine's records with
+its events.
 
 #### `dump [facts|events|all]` — Debug Listing
 

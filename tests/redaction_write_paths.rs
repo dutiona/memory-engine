@@ -57,6 +57,10 @@ const GATED: &[(&str, &str)] = &[
         "record_lifecycle_event",
         "a_captured_event_redacts_its_texts",
     ),
+    (
+        "relane",
+        "relane_redacts_its_reason_and_refuses_a_secret_actor",
+    ),
     ("record_injection", "an_injection_redacts_every_free_value"),
     ("record_injection_or", "an_otherwise_injection_is_redacted"),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
@@ -122,6 +126,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("ensure_scope_path", "a scope path is an identifier"),
     ("record_outcome", "an outcome is an enum"),
     ("injection_held", "a read: no write"),
+    ("effective_lane", "a read: no write"),
     ("embed_queue_status", "a read: no write"),
     ("newest_facts", "a read: no write"),
     ("newest_facts_where", "a read: no write"),
@@ -796,6 +801,65 @@ async fn event_payloads_redact_all_but_genuine_provenance() {
         read_redaction_counts(&db).unwrap().redacted,
         1 + 4 + 2 + 4 + 1
     );
+    assert_store_files_clean(db.parent().unwrap(), &c);
+}
+
+/// A correction's reason is redacted and counted; its actor, which names the operator and must
+/// stay what they typed, is refused when redaction would change it. Neither canary reaches a file.
+#[tokio::test]
+async fn relane_redacts_its_reason_and_refuses_a_secret_actor() {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1".into(),
+        body_sha256: [7; 32],
+        body_size: 10,
+        received_at: now,
+        home: "user:u/project:p".into(),
+        provenance: json!({ "facts": { "lane": "alpha" }, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record = NeutralRecord {
+        session_id: "s".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some("hello".into()),
+        },
+    };
+    store
+        .engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+    let ids = ["e1".to_owned()];
+
+    let refused = store
+        .engine
+        .relane("laptop", &ids, Some("beta"), "why", &c.text())
+        .await
+        .unwrap_err();
+    assert_no_canary_in(&refused.to_string(), &c);
+
+    store
+        .engine
+        .relane("laptop", &ids, Some("beta"), &c.text(), "operator")
+        .await
+        .unwrap();
+    let stored = events(&store.engine).await;
+    let record = stored.iter().find(|p| p["op"] == "relane").unwrap();
+    assert_eq!(record["reason"], SCRUBBED);
+    assert_eq!(record["actor"], "operator");
+    let (_dir, db) = store.close().await;
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 

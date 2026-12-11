@@ -24,7 +24,7 @@ use me_types::types::EventType;
 use me_types::types::inspect::{LifecycleReceiptSnapshot, LifecycleSegmentSnapshot};
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Injection, Keyed, Kind,
-    MemoryWrite, OrderKey, SegmentState, Step, preview_digest, step,
+    LINKED_CALL_EVENT, MemoryWrite, OrderKey, SegmentState, Step, preview_digest, step,
 };
 
 /// The idempotency key of one delivery, with the digest of its body and the time it arrived.
@@ -334,8 +334,15 @@ fn capture_event(
 ) -> Result<Applied> {
     let scopes = ScopeStore::new(tx);
     let leaf = scopes.ensure_path(&capture.home)?;
+    let call_event = match &capture.call {
+        Some(call) => linked_call(tx, call, key.machine)?,
+        None => None,
+    };
     let mut event = capture.event.clone();
     event.scope_id = leaf;
+    if let (Some(call_event), Some(payload)) = (call_event, event.payload.as_object_mut()) {
+        payload.insert(LINKED_CALL_EVENT.to_owned(), call_event.into());
+    }
     let event_row = EventStore::new(tx, registry).insert(&event)?;
     if let Some((activity, window)) = &capture.activity {
         let mut activity = activity.clone();
@@ -350,10 +357,6 @@ fn capture_event(
             Some(embed_queue::queue(tx, &fact, embed_dim, key.received_at)?)
         }
         _ => None,
-    };
-    let call_event = match &capture.call {
-        Some(call) => linked_call(tx, call, key.machine)?,
-        None => None,
     };
     let seen = Seen {
         kind: capture.kind,
@@ -421,6 +424,80 @@ fn linked_call(tx: &Transaction<'_>, call: &str, machine: &str) -> Result<Option
         .optional()
         .map_err(classify)?;
     Ok(id)
+}
+
+/// The calls of `machine` that `rows` touch: `rows` that are its call records, and the calls its
+/// captures' receipts name. A receipt's call is a link verified when it was written, so a
+/// receipt of another machine never names one here.
+const TOUCHED_CALLS: &str = "SELECT c.id FROM events c
+      WHERE c.id = ?2 AND c.source = 'mcp' AND c.event_type = ?3
+        AND CASE WHEN json_valid(c.payload) THEN json_extract(c.payload, '$.machine') END = ?1
+      UNION
+     SELECT r.call_event FROM lifecycle_receipts r
+      WHERE r.machine = ?1 AND r.event_row = ?2 AND r.call_event IS NOT NULL";
+
+/// The tool captures of `machine` that a receipt links to the call `?2`, stored after it and
+/// holding no link in their own payload. `idx_lifecycle_receipts_call` is the key.
+const LEGACY_TOOL_EVENTS: &str = "SELECT e.id, e.timestamp,
+            CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.seq') END,
+            CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.event_id') END
+       FROM lifecycle_receipts r JOIN events e ON e.id = r.event_row
+      WHERE r.machine = ?1 AND r.call_event = ?2 AND e.id > ?2 AND e.event_type = ?3
+        AND CASE WHEN json_valid(e.payload)
+                 THEN json_type(e.payload, '$.linked_call_event') END IS NULL";
+
+/// The earliest legacy tool capture of every call `rows` touch (see
+/// [`me_storage::lifecycle::Lifecycle::legacy_call_links`]).
+///
+/// # Errors
+///
+/// `Storage(Unavailable)` when the store is busy, `Storage(Backend)` for any other SQL failure.
+pub(crate) fn legacy_call_links(
+    conn: &rusqlite::Connection,
+    machine: &str,
+    rows: &[i64],
+) -> Result<Vec<(i64, i64)>> {
+    let mut touched = BTreeSet::new();
+    let mut find = conn.prepare_cached(TOUCHED_CALLS).map_err(classify)?;
+    for row in rows {
+        let calls = find
+            .query_map(
+                params![machine, row, event_type_to_str(&EventType::MemoryOp)],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(classify)?;
+        for call in calls {
+            touched.insert(call.map_err(classify)?);
+        }
+    }
+    let mut stmt = conn.prepare_cached(LEGACY_TOOL_EVENTS).map_err(classify)?;
+    let mut links = Vec::new();
+    for call in touched {
+        let mut found = stmt
+            .query(params![
+                machine,
+                call,
+                event_type_to_str(&EventType::ToolCall)
+            ])
+            .map_err(classify)?;
+        let mut first: Option<(OrderKey, i64)> = None;
+        while let Some(row) = found.next().map_err(classify)? {
+            let time: String = row.get(1).map_err(classify)?;
+            let seq: Option<i64> = row.get(2).map_err(classify)?;
+            let event_id: Option<String> = row.get(3).map_err(classify)?;
+            let key = OrderKey {
+                time: parse_timestamp(&time).map_err(classify)?,
+                seq: seq.and_then(|s| u32::try_from(s).ok()).unwrap_or_default(),
+                event_id: event_id.unwrap_or_default(),
+            };
+            let tool: i64 = row.get(0).map_err(classify)?;
+            if first.as_ref().is_none_or(|(f, _)| key < *f) {
+                first = Some((key, tool));
+            }
+        }
+        links.extend(first.map(|(_, tool)| (call, tool)));
+    }
+    Ok(links)
 }
 
 /// Record `injection` unless its `(machine, event_id)` is held: `true` when it was written. The
@@ -1235,16 +1312,25 @@ mod tests {
     }
 
     fn linked(h: &Harness, machine: &str, id: &str, call: &str) -> Option<i64> {
-        h.deliver_as(machine, id, "s", 0, Kind::ToolUse, |c| {
+        let Applied::Stored { event, .. } = h.deliver_as(machine, id, "s", 0, Kind::ToolUse, |c| {
+            c.event.event_type = EventType::ToolCall;
+            c.event.payload = json!({"machine": machine, "event_id": id, "seq": 1});
             c.call = Some(call.to_owned());
-        });
-        h.conn
+        }) else {
+            panic!("expected a stored tool event");
+        };
+        let (receipt, stored): (Option<i64>, Option<i64>) = h
+            .conn
             .query_row(
-                "SELECT call_event FROM lifecycle_receipts WHERE machine = ?1 AND event_id = ?2",
-                [machine, id],
-                |r| r.get(0),
+                "SELECT r.call_event, json_extract(e.payload, '$.linked_call_event')
+                   FROM lifecycle_receipts r JOIN events e ON e.id = r.event_row
+                  WHERE r.machine = ?1 AND r.event_id = ?2 AND e.id = ?3",
+                params![machine, id, event],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap()
+            .unwrap();
+        assert_eq!(stored, receipt, "the capture and its receipt agree");
+        receipt
     }
 
     #[test]
@@ -1284,6 +1370,66 @@ mod tests {
             linked(&h, "laptop", "e6", "dddddddddddddddd"),
             None,
             "not an MCP record"
+        );
+    }
+
+    /// A tool capture of `machine` linked to `call`, with the client time `secs`.
+    fn tool_capture(h: &Harness, machine: &str, id: &str, secs: i64, call: &str) -> i64 {
+        let Applied::Stored { event, .. } =
+            h.deliver_as(machine, id, "s", secs, Kind::ToolUse, |c| {
+                c.event.timestamp = t0() + Duration::seconds(secs);
+                c.event.event_type = EventType::ToolCall;
+                c.event.payload = json!({"machine": machine, "event_id": id, "seq": 1});
+                c.call = Some(call.to_owned());
+            })
+        else {
+            panic!("expected a stored tool event");
+        };
+        event
+    }
+
+    #[test]
+    fn a_legacy_link_is_the_earliest_capture_whose_payload_keeps_no_link() {
+        let h = Harness::new();
+        let call = "aaaaaaaaaaaaaaaa";
+        let call_row = call_record(&h, "mcp", call, "laptop");
+        let other_row = call_record(&h, "mcp", "bbbbbbbbbbbbbbbb", "laptop");
+        let late = tool_capture(&h, "laptop", "late", 30, call);
+        let early = tool_capture(&h, "laptop", "early", 10, call);
+        let kept = tool_capture(&h, "laptop", "kept", 5, call);
+        let other = tool_capture(&h, "laptop", "other", 1, "bbbbbbbbbbbbbbbb");
+        let foreign = tool_capture(&h, "desktop", "foreign", 2, call);
+        let unlinked = tool_capture(&h, "laptop", "unlinked", 3, "cccccccccccccccc");
+        // The captures written before the payload kept its link have none.
+        h.conn
+            .execute(
+                "UPDATE events SET payload = json_remove(payload, '$.linked_call_event')
+                  WHERE id IN (?1, ?2, ?3)",
+                params![late, early, other],
+            )
+            .unwrap();
+
+        let links = |rows: &[i64]| legacy_call_links(&h.conn, "laptop", rows).unwrap();
+        let want = vec![(call_row, early)];
+        assert_eq!(links(&[late]), want, "the earliest, not the one asked");
+        assert_eq!(links(&[call_row]), want, "asked by the call");
+        assert_eq!(links(&[late, early, call_row]), want, "each call once");
+        assert_eq!(
+            links(&[late, other]),
+            vec![(call_row, early), (other_row, other)],
+            "in call order"
+        );
+        assert_eq!(
+            links(&[kept]),
+            want,
+            "a capture that keeps its link touches the call"
+        );
+        assert_eq!(links(&[foreign, unlinked]), [], "no call of this machine");
+        assert_eq!(links(&[]), []);
+        assert_eq!(
+            legacy_call_links(&h.conn, "desktop", &[foreign]).unwrap(),
+            [],
+            "a call record of another machine"
         );
     }
 
