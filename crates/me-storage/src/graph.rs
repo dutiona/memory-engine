@@ -25,13 +25,29 @@ use me_types::types::{
 /// Collect the first `limit` facts matching `keep` from an importance-ordered listing that
 /// cannot filter, `limit` rows per read.
 ///
-/// `list_page(n, seen)` returns at most `n` facts by descending importance, none of them
-/// in `seen`; each page's ids join `seen`, so the next read continues where this one stopped.
-/// A page shorter than requested ends the walk. `seen` is passed by value so the returned
-/// future need not borrow from the walk.
+/// `list_page(n, seen)` returns exactly `n` facts by descending importance, none of them
+/// in `seen`, or every unseen fact when fewer remain; each page's ids join `seen`, so the
+/// next read continues where this one stopped. A page shorter than requested ends the
+/// walk. `seen` is passed by value so the returned future need not borrow from the walk.
+/// The walk reads the listing once per `limit` rows and copies `seen` per read, so it
+/// suits a fallback, not a hot path: backends should filter in their own query.
 ///
 /// # Errors
 /// Returns the first error `list_page` returns.
+///
+/// # Examples
+///
+/// ```
+/// use me_storage::page_filtered_by_importance;
+///
+/// # async fn demo() -> Result<(), me_types::error::MemoryError> {
+/// // An empty listing ends the walk after one read, whatever the filter.
+/// let kept = page_filtered_by_importance(3, |_| true, |_page, _seen| async { Ok(vec![]) }).await?;
+/// assert!(kept.is_empty());
+/// # Ok(())
+/// # }
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(demo()).unwrap();
+/// ```
 pub async fn page_filtered_by_importance<Fut>(
     limit: usize,
     keep: impl Fn(&Fact) -> bool,
@@ -203,6 +219,10 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude_ids: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
+    /// Active facts with `importance_score >= min_score` by descending importance, minus
+    /// `exclude`, which applies before `limit`: exactly `limit` facts unless fewer remain.
+    /// [`list_filtered_facts_by_importance`](Self::list_filtered_facts_by_importance)'s
+    /// fallback pages on that guarantee. Empty `scope_ids` selects all scopes.
     async fn list_facts_by_importance_score(
         &self,
         scope_ids: &[i64],
