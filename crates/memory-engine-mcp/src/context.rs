@@ -348,6 +348,7 @@ pub async fn context(
     let Some(claim) = Claim::take(&server.context_reads, key) else {
         return repeated(&server, counts).await.into_response();
     };
+    let marks = Marks::new(start);
     // A read of an event that already has its row is a repeated read: the status line alone, with
     // no retrieval, no embed and no write (ADR-0020 section 3).
     let held = tokio::time::timeout(
@@ -357,6 +358,7 @@ pub async fn context(
             .injection_held(machine.as_str(), &envelope.event_id),
     )
     .await;
+    marks.end("held");
     if matches!(held, Ok(Ok(true))) {
         return repeated(&server, counts).await.into_response();
     }
@@ -369,7 +371,7 @@ pub async fn context(
         session_id: record.session_id,
         source,
         counts,
-        start,
+        marks,
         decision: Arc::clone(&decision),
     };
     // The task holds the fence and the claim; a deadline or a client that hangs up never cancels
@@ -425,8 +427,63 @@ struct Read {
     session_id: String,
     source: Option<String>,
     counts: Counts,
-    start: Instant,
+    marks: Marks,
     decision: Arc<AtomicU8>,
+}
+
+/// When each stage of a read ended, in milliseconds after the body was complete: what the row's
+/// `ended_ms` holds. A stage that did not end is absent.
+struct Marks {
+    start: Instant,
+    ended: Mutex<serde_json::Map<String, Value>>,
+}
+
+impl Marks {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            ended: Mutex::new(serde_json::Map::new()),
+        }
+    }
+
+    /// Milliseconds since the body was complete.
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn end(&self, stage: &'static str) {
+        let at = self.elapsed_ms();
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(stage.to_owned(), json!(at));
+    }
+
+    fn ended(&self) -> Value {
+        Value::Object(
+            self.ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+}
+
+/// A build's outcome as the row needs it: what it found and the read's own cause, or the
+/// store's refusal. Only a finished build is marked `build`, so a cut one never reads as late.
+fn settle(
+    result: Result<Result<Found, MemoryError>, tokio::time::error::Elapsed>,
+    marks: &Marks,
+) -> Result<(Option<Found>, Option<&'static str>), MemoryError> {
+    match result {
+        Ok(Ok(found)) => {
+            marks.end("build");
+            let cause = found.degraded;
+            Ok((Some(found), cause))
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Ok((None, Some(TIMED_OUT))),
+    }
 }
 
 /// What the retrieval found.
@@ -437,6 +494,8 @@ struct Found {
     durable_count: usize,
     general_ids: HashSet<i64>,
     seed: Vec<i64>,
+    /// Each channel's time per lane, in `lanes` order: the row's `channels_ms`.
+    channels: Value,
 }
 
 impl Found {
@@ -471,19 +530,16 @@ impl Read {
             Ok(queue) => queue,
             Err(error) => return Reply::Status(status_of(&error)),
         };
+        self.marks.end("queue");
 
         let found = tokio::time::timeout_at(
-            (self.start + BUILD_DEADLINE).into(),
+            (self.marks.start + BUILD_DEADLINE).into(),
             self.find(&own_path, &user_path),
         )
         .await;
-        let (found, cause) = match found {
-            Ok(Ok(found)) => {
-                let cause = found.degraded;
-                (Some(found), cause)
-            }
-            Ok(Err(error)) => return Reply::Status(status_of(&error)),
-            Err(_) => (None, Some(TIMED_OUT)),
+        let (found, cause) = match settle(found, &self.marks) {
+            Ok(settled) => settled,
+            Err(error) => return Reply::Status(status_of(&error)),
         };
 
         let status = status_line(cause, Some(&queue), Timestamp::now(), self.counts);
@@ -516,6 +572,7 @@ impl Read {
                 };
                 let mut settings = self.settings(found.mode, found.degraded);
                 settings["seed"] = json!({ "facts": found.seed });
+                settings["channels_ms"] = found.channels.clone();
                 (block, selection.candidates, items, settings)
             }
         };
@@ -533,7 +590,7 @@ impl Read {
                 event_id: event_id.clone(),
             },
             read_at: Timestamp::now(),
-            duration_ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            duration_ms: self.marks.elapsed_ms(),
             settings,
             candidates,
             items: Value::Array(items),
@@ -602,6 +659,7 @@ impl Read {
             }),
         );
         settings["lanes"] = json!(["semantic", "any"]);
+        settings["ended_ms"] = self.marks.ended();
         settings
     }
 
@@ -611,6 +669,7 @@ impl Read {
         let seed_facts = engine
             .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
             .await?;
+        self.marks.end("seed");
         let separator = "\n\n";
         let joined = seed_facts
             .iter()
@@ -648,7 +707,11 @@ impl Read {
         let pending = || async {
             let provider = embedder?;
             let result = query_vector
-                .get_or_init(|| embedding::embed_query_bounded(provider, seed.clone()))
+                .get_or_init(|| async {
+                    let result = embedding::embed_query_bounded(provider, seed.clone()).await;
+                    self.marks.end("embed");
+                    result
+                })
                 .await;
             result.as_ref().ok().cloned()
         };
@@ -669,6 +732,10 @@ impl Read {
             // Neither text nor a vector: the engine answers a listing by importance.
             (false, false) => "listing",
         };
+        let channels = json!({
+            "lexical": [durable.diagnostics.lexical_ms, general.diagnostics.lexical_ms],
+            "vector": [durable.diagnostics.vector_ms, general.diagnostics.vector_ms],
+        });
         let mut results = durable.results;
         let durable_count = results.len();
         let durable_ids: HashSet<_> = results.iter().map(|r| r.fact.id).collect();
@@ -686,6 +753,7 @@ impl Read {
             durable_count,
             general_ids,
             seed: seed_ids,
+            channels,
         })
     }
 }
@@ -702,6 +770,52 @@ fn log_refused(error: &MemoryError) {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn marks_name_only_the_stages_that_ended() {
+        let marks = Marks::new(Instant::now());
+        marks.end("held");
+        marks.end("queue");
+        let ended = marks.ended();
+        let keys: Vec<&str> = ended
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["held", "queue"]);
+        assert!(ended["held"].is_u64() && ended["queue"].is_u64(), "{ended}");
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_build_is_marked() {
+        let found = || Found {
+            mode: "listing",
+            degraded: None,
+            results: Vec::new(),
+            durable_count: 0,
+            general_ids: HashSet::new(),
+            seed: Vec::new(),
+            channels: json!({}),
+        };
+        let cut = Marks::new(Instant::now());
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let (none, cause) = settle(Err(elapsed), &cut).unwrap();
+        assert!(none.is_none());
+        assert_eq!(cause, Some(TIMED_OUT));
+        assert!(
+            cut.ended().get("build").is_none(),
+            "a cut build is not marked"
+        );
+
+        let finished = Marks::new(Instant::now());
+        let (some, cause) = settle(Ok(Ok(found())), &finished).unwrap();
+        assert!(some.is_some());
+        assert_eq!(cause, None);
+        assert!(finished.ended()["build"].is_u64());
+    }
 
     fn now() -> Timestamp {
         Timestamp::from_ymd_hms(2026, 12, 6, 12, 0, 0).unwrap()

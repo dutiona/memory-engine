@@ -152,6 +152,12 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     let row = &injections(&server)[0];
     assert_eq!(row.settings["mode"], "full-text only");
     assert_eq!(row.settings["degraded"], "embedder slow");
+    assert!(
+        row.settings["ended_ms"]["embed"].as_u64().unwrap() >= 500,
+        "the embed ended at its limit: {}",
+        row.settings["ended_ms"]
+    );
+    assert_eq!(row.settings["channels_ms"]["vector"], json!([null, null]));
     for candidate in row.candidates.as_array().unwrap() {
         assert!(candidate["vector"].is_null(), "{candidate}");
         assert!(
@@ -420,6 +426,27 @@ async fn the_injection_holds_the_recall_log() {
     assert_eq!(settings["embedding_space"]["dim"], common::DIM);
     assert_eq!(settings["fusion"]["rrf_k"], 60);
     assert_eq!(settings["seed"]["facts"].as_array().unwrap().len(), 3);
+    // When each stage ended, in order, inside the read's duration (#1228).
+    let ended = &settings["ended_ms"];
+    let marks: Vec<u64> = ["held", "queue", "seed", "embed", "build"]
+        .iter()
+        .map(|stage| {
+            ended[stage]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{stage}: {ended}"))
+        })
+        .collect();
+    assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
+    assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
+    for channel in ["lexical", "vector"] {
+        let times = settings["channels_ms"][channel].as_array().unwrap();
+        assert_eq!(times.len(), 2, "one per lane: {}", settings["channels_ms"]);
+        assert!(
+            times.iter().all(Value::is_u64),
+            "{}",
+            settings["channels_ms"]
+        );
+    }
     let candidates = row.candidates.as_array().unwrap();
     assert_eq!(candidates.len(), 3);
     assert_eq!(candidates[0]["rank"], 1);
@@ -709,6 +736,11 @@ async fn a_blocked_store_answers_within_the_budget() {
     assert_eq!(row.items, json!([]));
     assert_eq!(row.candidates, json!([]));
     assert_eq!(row.settings["degraded"], "context timed out");
+    assert!(
+        row.settings["ended_ms"]["build"].is_u64(),
+        "the build finished; only the answer was late: {}",
+        row.settings["ended_ms"]
+    );
     assert_eq!(row.block_bytes, expected.len());
 }
 
@@ -848,6 +880,15 @@ async fn an_empty_home_lists_the_user_level_by_importance() {
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert_eq!(row.candidates.as_array().unwrap().len(), 1);
+    assert!(
+        row.settings["ended_ms"].get("embed").is_none(),
+        "no embed was tried: {}",
+        row.settings["ended_ms"]
+    );
+    assert_eq!(
+        row.settings["channels_ms"],
+        json!({ "lexical": [null, null], "vector": [null, null] })
+    );
 }
 
 /// A capture's metadata, as the lifecycle adapter writes it.
