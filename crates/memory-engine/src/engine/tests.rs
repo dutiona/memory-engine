@@ -3275,6 +3275,44 @@ async fn execute_query_filters_store_results_before_limiting() {
 }
 
 #[tokio::test]
+async fn execute_query_applies_pin_and_type_filters_together_before_limiting() {
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let add = |content: &'static str, fact_type, importance, pinned| {
+        let engine = &engine;
+        async move {
+            let id = engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type,
+                    source_event_id: None,
+                    scope: None,
+                    opts: Some(AddFactOptions {
+                        base_importance: Some(importance),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap();
+            if pinned {
+                engine.pin_fact(id).await.unwrap();
+            }
+            id
+        }
+    };
+    add("pinned episode", FactType::Episodic, 0.9, true).await;
+    add("unpinned lesson", FactType::Semantic, 0.8, false).await;
+    let wanted = add("pinned lesson", FactType::Semantic, 0.1, true).await;
+
+    let query = MemoryQuery::new()
+        .pinned_only()
+        .fact_type(FactType::Semantic)
+        .limit(1);
+    let results = engine.execute_query(&query).await.unwrap();
+    let ids: Vec<_> = results.results.iter().map(|r| r.fact.id).collect();
+    assert_eq!(ids, [wanted]);
+}
+
+#[tokio::test]
 async fn execute_query_future_dated_excluded() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
