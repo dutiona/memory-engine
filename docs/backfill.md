@@ -167,6 +167,7 @@ turns one store into one JSON Lines file per project, each one upload.
    claude-mem file, whose `project` is a bare name, sends the row whose `project_root` ends in a segment equal to it,
    when exactly one does; otherwise none, and `project.home` shows the machine's bucket.
 4. **Order per machine**: its transcripts and memory files first, then claude-mem, then claude-memory.
+   A file waits for every earlier-ordered file that shares one of its sessions, a held file included.
 5. **Review** as above, and also:
    - `census.skipped`: `task-notification` (a row the store flagged as the harness's own background-task message),
      `interrupt`, `interrupted turn`, `narration` (the assistant messages between tool calls, which live capture never
