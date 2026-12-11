@@ -128,6 +128,11 @@ removing that field and keep both.
 | 413 | Stop the file: it is over 256 MiB and is refused whole |
 | 422 | Stop the file and look: the reader could not read it, or its import failed |
 
+A write whose answer never arrives may have committed: once the body is read, the import runs to its
+end, and it commits whole or not at all. Never send it again blind. Wait for the slot, then take a dry run. If it
+stores nothing and its duplicates grew by what the earlier dry run stored, the write committed. If its preview is
+the earlier one's, nothing was written. Otherwise stop and look: the store changed meanwhile.
+
 Uploads go one at a time; a second one meanwhile answers 503. Memories are queued for the embedding drain, never
 embedded by the upload, so an upload works with the embedder down: full-text `recall` finds the memories at once and
 `status` shows them waiting. While a large backlog drains, live memories wait behind it for their vectors; pace the
