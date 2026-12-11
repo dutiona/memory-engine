@@ -32,6 +32,7 @@ cargo build --workspace --all-features                                 # Build (
 cargo test  --workspace --all-features                                 # Test
 cargo check -p memory-engine                                           # Facade-alone, default — the TRUE archive-OFF gate (#978)
 cargo check -p memory-engine --no-default-features --features backend-sqlite  # Facade-alone, no-default
+cargo check --locked --all-targets --all-features -p me-backend-postgres -p memory-engine-embed  # Mixed backend packages: one feature set unified across sqlite and postgres (#1224)
 export RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
 cargo doc --no-deps -p memory-engine                                   # Docs, default features (core crate only; #915 widens to --workspace)
 cargo doc --no-deps -p memory-engine --all-features                    # Docs, all features
@@ -47,7 +48,10 @@ The `fetch --locked` line before it holds the fuzz build to the committed `fuzz/
 The two facade-alone `cargo check`s are **not optional padding**: the `--workspace` builds cannot
 cover them, because feature unification turns `archive` on for the whole workspace. They are the
 only thing that compiles the configuration downstream consumers get by default — added in #978
-after exactly that coverage vanished silently.
+after exactly that coverage vanished silently. The mixed `-p me-backend-postgres -p
+memory-engine-embed` check is the same kind of gate (#1224): `--workspace --all-features` switches every
+backend's `test-util` on together, so only a narrower package selection compiles a backend without its own
+while the port's is on.
 
 **Dispatching and monitoring CI** (it will not run itself):
 

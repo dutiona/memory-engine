@@ -176,20 +176,27 @@ pub trait SchemaManager: Send + Sync {
     /// stored revision to exercise replay-time upcasting (#543).
     ///
     /// Gated to the `test-util` feature so it never reaches the public API. It is a
-    /// **feature**, not `cfg(test)`: since #816 this trait lives in `me-storage` while
-    /// the impls and the conformance suite live in the facade, and `cfg(test)` is
-    /// per-crate — never set for a dependency — so it cannot keep a cross-crate
-    /// decl+impl pair in lockstep. The feature is the single switch (the facade forwards
-    /// `test-util = ["me-storage/test-util"]`, and the #632 conformance battery that
-    /// consumes this seam is gated `cfg(all(test, feature = "test-util"))`).
+    /// **feature**, not `cfg(test)`: `cfg(test)` is per-crate — never set for a
+    /// dependency — so it cannot expose a cross-crate method.
+    ///
+    /// The default body only reports `NotImplemented`, so enabling the feature adds no
+    /// required trait item: Cargo features are additive and unify across a build, so a
+    /// backend compiled without its own `test-util` (a mixed `-p` selection) must still
+    /// implement the trait (#1224). A backend overrides it behind its own `test-util`.
     ///
     /// # Errors
     ///
     /// Returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a
-    /// SQL or backend failure, or [`MemoryError::ReadOnly`](me_types::error::MemoryError::ReadOnly)
-    /// on a read-only backend.
+    /// SQL or backend failure, [`MemoryError::ReadOnly`](me_types::error::MemoryError::ReadOnly)
+    /// on a read-only backend, or
+    /// [`MemoryError::NotImplemented`](me_types::error::MemoryError::NotImplemented) from a
+    /// backend built without its own `test-util` feature.
     #[cfg(feature = "test-util")]
-    async fn raw_exec(&self, sql: &str) -> Result<()>;
+    async fn raw_exec(&self, _sql: &str) -> Result<()> {
+        Err(me_types::error::MemoryError::NotImplemented(
+            "raw_exec: this backend was built without its own `test-util` feature".into(),
+        ))
+    }
 
     // -------------------------------------------------------------------------
     // Background reconstruction (#623) — shadow-space backfill mechanism.

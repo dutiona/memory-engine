@@ -55,7 +55,7 @@ pub trait ConformanceBackend: Send + Sync + 'static {
     /// this crate forwards `test-util` only as an opt-in feature — so this method exists
     /// exactly when the `#[cfg(all(test, feature = "test-util"))]` battery that calls it
     /// (the atomic-rollback bodies) is compiled. A default `--workspace` build compiles
-    /// neither, keeping `raw_exec` off the required-trait-item set globally.
+    /// neither, keeping `raw_exec` off the port globally.
     ///
     /// # Errors
     ///

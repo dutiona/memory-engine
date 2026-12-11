@@ -12,9 +12,8 @@ repository = "https://github.com/dutiona/memory-engine"
 # `test-util` is an OPT-IN feature here (NOT enabled unconditionally in `[dependencies]`):
 # because this crate is a `[workspace] members` entry, a bare `cargo build --workspace`
 # compiles it, and Cargo unifies features across the ONE shared build of each dep — so an
-# unconditional `me-storage/test-util` would force `SchemaManager::raw_exec` on globally,
-# making it a *required* trait method even for `me-backend-postgres` (whose `raw_exec` impl
-# is behind its OWN `test-util`, off in a default build) → E0046. Instead the battery — the
+# unconditional `me-storage/test-util` would put `SchemaManager::raw_exec` into every
+# default build, on the public port. Instead the battery — the
 # only code needing the `raw_exec` crash-injection seam — is gated on
 # `#[cfg(all(test, feature = "test-util"))]` (exactly the facade's original pattern), so a
 # default `--workspace` build compiles this crate WITHOUT `test-util` and stays clean; CI's

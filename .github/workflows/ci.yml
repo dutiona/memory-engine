@@ -83,6 +83,12 @@ jobs:
         run: cargo check -p memory-engine
       - name: cargo check (facade alone, no default features)
         run: cargo check -p memory-engine --no-default-features --features backend-sqlite
+      # Mixed package selection (#1224). `--workspace --all-features` turns every backend's
+      # `test-util` on at once and so cannot show a backend that is compiled without its own:
+      # selecting the postgres backend and the embed crate (which reaches sqlite with default
+      # features) unifies `me-storage/test-util` onto a sqlite backend lacking it.
+      - name: cargo check (mixed backend packages, all features)
+        run: cargo check --locked --all-targets --all-features -p me-backend-postgres -p memory-engine-embed
 
   test:
     name: Test

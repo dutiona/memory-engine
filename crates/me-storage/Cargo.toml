@@ -35,9 +35,11 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # `StorageBackend` umbrella (backend.rs). Forwards to `me-types/archive` so the
 # relocated `ArchiveManifestEntry` (me_types::types::archive) resolves.
 archive = ["me-types/archive"]
-# Exposes the test-only `SchemaManager::raw_exec` port hook (`#[cfg(any(test,
-# feature = "test-util"))]`). The facade forwards its own `test-util` here so the
-# trait method and its backend impl are feature-gated in lockstep (plan §D.2).
+# Exposes the test-only `SchemaManager::raw_exec` port hook (`#[cfg(feature =
+# "test-util")]`). The method has a default body, so turning this on adds no required
+# trait item: a backend built without its own `test-util` still compiles when Cargo
+# unifies this feature in from another package (#1224). Each backend forwards its own
+# `test-util` here and overrides the method behind it.
 test-util = []
 
 [lints]
