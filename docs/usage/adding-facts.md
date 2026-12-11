@@ -122,8 +122,8 @@ Override defaults by passing `AddFactOptions`:
 pub struct AddFactOptions {
     pub base_importance: Option<f64>,
     pub metadata: Option<serde_json::Value>,
-    pub t_valid: Option<DateTime<Utc>>,
-    pub t_invalid: Option<DateTime<Utc>>,
+    pub t_valid: Option<Timestamp>,
+    pub t_invalid: Option<Timestamp>,
     pub pinned: Option<bool>,
 }
 ```
@@ -138,7 +138,7 @@ All fields are `Option` and default to `None`. When `None`:
 Example with overrides:
 
 ```rust
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 use memory_engine::types::AddFactOptions;
 
 let opts = AddFactOptions {
@@ -147,7 +147,7 @@ let opts = AddFactOptions {
         "source": "deployment-pipeline",
         "confidence": 0.95
     })),
-    t_valid: Some(Utc::now()),
+    t_valid: Some(Timestamp::now()),
     t_invalid: None,  // no expiration
     ..Default::default()
 };

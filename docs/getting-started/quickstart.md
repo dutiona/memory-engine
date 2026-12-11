@@ -49,10 +49,10 @@ Events form the append-only audit log:
 
 ```rust
 use memory_engine::types::{NewEvent, EventType};
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 
 let event_id = engine.ingest(&NewEvent {
-    timestamp: Utc::now(),
+    timestamp: Timestamp::now(),
     event_type: EventType::Interaction,
     payload: serde_json::json!({"user": "alice", "message": "What is Rust?"}),
     source: "chat".into(),

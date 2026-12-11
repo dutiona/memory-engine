@@ -9,7 +9,7 @@
 //! filesystem/codec plumbing, not a port concern.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::error::Result;
 use me_types::types::archive::ArchiveManifestEntry;
@@ -26,13 +26,13 @@ pub trait ColdStorage: Send + Sync {
     async fn insert_archive_manifest(
         &self,
         pak_path: &str,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         fact_count: i64,
         edge_count: i64,
         fact_id_min: i64,
         fact_id_max: i64,
-        t_created_min: DateTime<Utc>,
-        t_created_max: DateTime<Utc>,
+        t_created_min: Timestamp,
+        t_created_max: Timestamp,
         size_bytes: i64,
         blake3_hash: &str,
     ) -> Result<i64>;
@@ -55,7 +55,7 @@ pub trait ColdStorage: Send + Sync {
     ///
     /// `Ok ⟹ all sub-ops committed; Err ⟹ store byte-identical (tx rolled back)`.
     ///
-    /// `created_at` is captured as `Utc::now()` inside the transaction, matching the
+    /// `created_at` is captured as `Timestamp::now()` inside the transaction, matching the
     /// original `commit_archive` which stamps the manifest row at commit time (not
     /// call-site time). This preserves ordering correctness for
     /// `list_archive_manifest` (`ORDER BY created_at ASC`).
@@ -71,8 +71,8 @@ pub trait ColdStorage: Send + Sync {
         edge_count: i64,
         fact_id_min: i64,
         fact_id_max: i64,
-        t_created_min: DateTime<Utc>,
-        t_created_max: DateTime<Utc>,
+        t_created_min: Timestamp,
+        t_created_max: Timestamp,
         pak_size_bytes: i64,
         blake3_hash: &str,
         fact_ids: &[i64],

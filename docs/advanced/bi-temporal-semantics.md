@@ -18,10 +18,10 @@ Every `Fact` carries four temporal fields:
 ```rust
 pub struct Fact {
     // ... other fields ...
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
-    pub t_valid: Option<DateTime<Utc>>,
-    pub t_invalid: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
+    pub t_valid: Option<Timestamp>,
+    pub t_invalid: Option<Timestamp>,
 }
 ```
 
@@ -45,10 +45,9 @@ Valid time represents when a fact holds in the real world. Both fields are optio
 Set valid time through `AddFactOptions`:
 
 ```rust
-use memory_engine::types::AddFactOptions;
-use chrono::{Utc, Duration};
+use memory_engine::types::{AddFactOptions, Duration, Timestamp};
 
-let now = Utc::now();
+let now = Timestamp::now();
 let opts = AddFactOptions {
     t_valid: Some(now - Duration::hours(1)),   // became true 1 hour ago
     t_invalid: Some(now + Duration::hours(24)), // stops being true in 24 hours
@@ -77,7 +76,7 @@ let query = SearchQuery {
     embedding: None,
     mode: SearchMode::Fts,
     limit: 10,
-    valid_at: Some(Utc::now()), // only facts valid right now
+    valid_at: Some(Timestamp::now()), // only facts valid right now
     fact_type: None,
     scope: None,
 };
@@ -115,7 +114,7 @@ The model's `forget` retraction (#1023) sets both too, `t_expired` to `coalesce(
 
 ```rust
 let opts = AddFactOptions {
-    t_valid: Some(Utc::now() + Duration::days(7)),
+    t_valid: Some(Timestamp::now() + Duration::days(7)),
     ..Default::default()
 };
 engine.add_fact(
@@ -135,7 +134,7 @@ The scheduling API provides active retrieval of due facts without requiring a fu
 // Get root-scope facts whose t_valid has arrived.
 // Pass a scope path (e.g. Some("user:alice")) to check child scopes;
 // None resolves to the root scope only.
-let due_facts = engine.list_due(Utc::now(), None)?;
+let due_facts = engine.list_due(Timestamp::now(), None)?;
 for fact in &due_facts {
     println!("Now due: {}", fact.content);
 }

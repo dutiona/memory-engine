@@ -24,7 +24,6 @@ me-storage = { path = "../me-storage" }
 # through from the facade, mirroring `me-consolidate`/`me-prune`/`me-resolve`.
 me-index = { path = "../me-index" }
 async-trait = "0.1"
-chrono = "0.4"
 # `RwLock<MemoryGraph>` — the graph handle `apply_cycle_report` takes as an explicit
 # parameter (`MemoryCtx` carries no graph state), mirroring every other L3 primitive.
 parking_lot = "0.12"

@@ -125,7 +125,7 @@ impl MemoryEngine {
                     record_event_id: stone.record_event_id,
                 },
             },
-            None => explain::determine_state(&fact, chrono::Utc::now()),
+            None => explain::determine_state(&fact, crate::types::Timestamp::now()),
         };
         let source_event = match fact.source_event_id {
             Some(event_id) => Some(self.storage.get_upcasted_event(event_id).await?),

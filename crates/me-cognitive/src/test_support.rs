@@ -113,7 +113,7 @@ impl TestEngine {
     /// they just inserted).
     pub async fn record_outcome(&self, fact_id: i64, outcome: me_types::types::Outcome) {
         let event = me_types::types::NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: me_types::types::Timestamp::now(),
             event_type: me_types::types::EventType::OutcomeSignal,
             payload: serde_json::json!({
                 "fact_id": fact_id,
@@ -168,7 +168,7 @@ impl TestEngine {
         base_importance: f64,
         scope_id: i64,
     ) -> i64 {
-        let now = chrono::Utc::now();
+        let now = me_types::types::Timestamp::now();
         self.storage
             .insert_fact(&NewFact {
                 content: content.to_owned(),
@@ -223,7 +223,7 @@ impl me_traits::DreamCtx for TestEngine {
         // Mirrors `MemoryEngine::promote_with_lineage` minus the scope-tree cache
         // update (this test double has no `ScopeTree`; no moved test promotes into a
         // non-root scope through `DreamCtx`, so `req.scope` is always `None` here).
-        let now = chrono::Utc::now();
+        let now = me_types::types::Timestamp::now();
         let mut metadata = match req.metadata.clone() {
             serde_json::Value::Object(map) => serde_json::Value::Object(map),
             _ => serde_json::json!({}),

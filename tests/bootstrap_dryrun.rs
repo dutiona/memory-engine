@@ -6,7 +6,7 @@
 //!   1. fact yield  — keyword pre-filter + `KeywordExtractor` produce facts;
 //!   2. idempotency — re-running a bootstrapped session is a no-op (`skip_existing`);
 //!   3. `t_created` backdating — facts carry the historical session timestamp,
-//!      never `Utc::now()`;
+//!      never `Timestamp::now()`;
 //!   4. cross-session dedup-with-reinforcement (#520) — the same fact in two
 //!      sessions is stored ONCE and reinforced (`access_count` bumped, `t_created` =
 //!      earliest, `last_accessed` = latest), relevant to a 9-month backfill.
@@ -19,8 +19,8 @@
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Datelike, Utc};
 use memory_engine::traits::PersistenceClassifier;
+use memory_engine::types::Timestamp;
 use memory_engine::{
     BootstrapConfig, ClassifierInput, EmbeddingFingerprint, EmbeddingProvider, Fact,
     KeywordExtractor, MemoryEngine, MemoryError, SessionExtractor,
@@ -64,13 +64,11 @@ impl PersistenceClassifier for RecordingClassifier {
 /// Build a Claude-Code-style JSONL session from (role, text) turns, assigning
 /// sequential timestamps 30s apart starting at `base` (RFC 3339).
 fn session(sid: &str, base: &str, turns: &[(&str, &str)]) -> String {
-    let base_dt = DateTime::parse_from_rfc3339(base)
-        .unwrap()
-        .with_timezone(&Utc);
+    let base_dt = Timestamp::parse_rfc3339(base).unwrap();
     let mut out = String::new();
     for (i, (role, text)) in turns.iter().enumerate() {
         let offset_secs = i64::try_from(i).unwrap() * 30;
-        let ts = (base_dt + chrono::Duration::try_seconds(offset_secs).unwrap()).to_rfc3339();
+        let ts = (base_dt + memory_engine::types::Duration::seconds(offset_secs)).to_rfc3339();
         let parent = if i == 0 {
             serde_json::Value::Null
         } else {

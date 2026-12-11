@@ -456,7 +456,9 @@ mod tests {
 
         let tx = conn.unchecked_transaction().unwrap();
         fill(second);
-        store.expire(other, chrono::Utc::now()).unwrap();
+        store
+            .expire(other, me_types::types::Timestamp::now())
+            .unwrap();
         tx.commit().unwrap();
         assert_ne!(read_fingerprint(&conn).unwrap(), after);
     }

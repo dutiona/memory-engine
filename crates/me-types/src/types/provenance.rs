@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::types::facts::FactId;
@@ -21,8 +21,8 @@ use crate::types::facts::FactId;
 pub struct PromotionProvenance {
     pub source_count: u32,
     pub session_count: u32,
-    pub date_range_start: DateTime<Utc>,
-    pub date_range_end: DateTime<Utc>,
+    pub date_range_start: Timestamp,
+    pub date_range_end: Timestamp,
     pub confidence: f64,
     pub method_version: String,
     /// 3-5 most representative source fact IDs (for quick human review).
@@ -97,8 +97,8 @@ mod tests {
         let prov = PromotionProvenance {
             source_count: 5,
             session_count: 3,
-            date_range_start: Utc::now(),
-            date_range_end: Utc::now(),
+            date_range_start: Timestamp::now(),
+            date_range_end: Timestamp::now(),
             confidence: 0.87,
             method_version: "dreamcycle-v1".into(),
             representative_ids: vec![10, 20, 30],
@@ -170,9 +170,9 @@ mod tests {
 
         /// Build a UTC timestamp from a second-offset proptest sample, clamped to a
         /// representable range so the strategy never produces an out-of-range value.
-        fn ts_from_secs(secs: i64) -> DateTime<Utc> {
+        fn ts_from_secs(secs: i64) -> Timestamp {
             let clamped = secs.clamp(-62_135_596_800, 253_402_300_799);
-            DateTime::<Utc>::from_timestamp(clamped, 0).unwrap_or_else(Utc::now)
+            Timestamp::from_timestamp(clamped, 0).unwrap_or_else(Timestamp::now)
         }
 
         proptest! {

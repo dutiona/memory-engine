@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::MemoryGraph;
@@ -282,7 +282,7 @@ pub(crate) fn build_pak(
         engine_schema_version: ARCHIVE_SCHEMA_VERSION,
         embed_dim,
         embedding_identity,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         facts: facts.to_vec(),
         edges: edges.to_vec(),
     }
@@ -297,9 +297,9 @@ fn write_pak_to_disk(archive_dir: &Path, pak: &ArchivePak) -> Result<(PathBuf, u
         ))
     })?;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let nanos = now.timestamp_subsec_nanos();
-    let pak_filename = format!("archive-{}-{nanos:08x}.pak", now.format("%Y%m%d%H%M%S"));
+    let pak_filename = format!("archive-{}-{nanos:08x}.pak", now.format_compact());
     let pak_path = archive_dir.join(&pak_filename);
 
     let blake3_hash = write_pak_and_hash(pak, &pak_path)?;
@@ -341,12 +341,12 @@ async fn commit_archive(
         .iter()
         .map(|f| f.t_created)
         .min()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Timestamp::now);
     let t_created_max = facts
         .iter()
         .map(|f| f.t_created)
         .max()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Timestamp::now);
 
     cold.commit_archive_atomic(
         pak_filename,

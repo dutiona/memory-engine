@@ -28,7 +28,7 @@ pub fn setup_memory_db() -> Connection {
 /// Insert a fact as a deferred write leaves it (#1021): `embedding = X''` plus its
 /// `embed_queue` row. Returns the fact id.
 pub fn seed_without_vector(conn: &Connection, content: &str) -> i64 {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = me_types::types::Timestamp::now().to_rfc3339();
     conn.execute(
         "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, last_accessed)
          VALUES (?1, ?2, X'', 'semantic', ?3, ?3)",

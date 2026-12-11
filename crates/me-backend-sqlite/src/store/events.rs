@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use me_types::error::StorageError;
+use me_types::types::Timestamp;
 use rusqlite::{Connection, params};
 
 use crate::store::classify;
@@ -71,11 +71,9 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     let event_type_str: String = row.get("event_type")?;
     let payload_str: String = row.get("payload")?;
 
-    let timestamp = DateTime::parse_from_rfc3339(&timestamp_str)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
-        })?;
+    let timestamp = Timestamp::parse_rfc3339(&timestamp_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     let event_type = str_to_event_type(&event_type_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
@@ -89,15 +87,13 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     let created_at = created_at_str
         .as_deref()
         .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })
+            Timestamp::parse_rfc3339(s).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
         })
         .transpose()?;
 
@@ -539,7 +535,7 @@ mod tests {
             "null_val": null
         });
         let event = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::ToolCall,
             payload: payload.clone(),
             source: "test".into(),

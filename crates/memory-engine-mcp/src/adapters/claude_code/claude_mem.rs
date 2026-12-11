@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use memory_engine::bootstrap::parse_timestamp;
 use memory_engine::types::FactType;
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     Actor, Content, ImportItem, ImportMemory, MemoryItem, NeutralRecord,
 };
@@ -103,10 +103,6 @@ pub fn export(store: &rusqlite::Connection) -> Result<Vec<Slice>, ExportError> {
 }
 
 /// What one line comes to.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one row lives at a time, then moves into its list"
-)]
 enum Row {
     Event(Raw, Value),
     Memory(ImportMemory),
@@ -199,7 +195,7 @@ fn session(object: &Map<String, Value>) -> Option<&str> {
     text(object, "content_session_id").filter(|s| !s.is_empty())
 }
 
-fn time(object: &Map<String, Value>) -> Option<DateTime<Utc>> {
+fn time(object: &Map<String, Value>) -> Option<Timestamp> {
     text(object, "created_at").and_then(parse_timestamp)
 }
 

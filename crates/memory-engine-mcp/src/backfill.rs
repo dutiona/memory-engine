@@ -19,8 +19,8 @@ use axum::extract::{Extension, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, SecondsFormat, Utc};
 use memory_engine::error::{MemoryError, StorageError};
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     BackfillEventSample, BatchMode, ImportItem, ImportOutcome, Imported, Upload,
 };
@@ -58,7 +58,7 @@ pub struct UploadEnvelope {
     /// `ME-Client-Version`, stored as sent.
     pub client_version: String,
     /// `ME-Backfill-Mtime`: the copy's modification time; required for a `memory-file`.
-    pub mtime: Option<DateTime<Utc>>,
+    pub mtime: Option<Timestamp>,
 }
 
 /// `[a-z0-9-]{1,32}`: a harness or a kind.
@@ -355,7 +355,7 @@ impl MemoryMcpServer {
         headers: &HeaderMap,
         body: &[u8],
     ) -> (StatusCode, Value, &'static str) {
-        let received_at = Utc::now();
+        let received_at = Timestamp::now();
         let Some(denylist) = self.denylist.clone() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -488,7 +488,7 @@ fn read_upload(
     envelope: &UploadEnvelope,
     home: &str,
     body: &[u8],
-    mtime: DateTime<Utc>,
+    mtime: Timestamp,
 ) -> Result<Mapped, &'static str> {
     match (envelope.harness.as_str(), envelope.kind.as_str()) {
         ("claude-code", "transcript") => claude_code::transcript::read(body),
@@ -502,8 +502,8 @@ fn read_upload(
     }
 }
 
-fn time(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn time(at: Timestamp) -> String {
+    at.to_utc_seconds()
 }
 
 /// The upload's report (decision 11 of the plan), one schema for both modes and for a 409.
@@ -525,8 +525,8 @@ struct Report<'a> {
 /// A session's line in the report.
 #[derive(Default)]
 struct Session {
-    first: Option<DateTime<Utc>>,
-    last: Option<DateTime<Utc>>,
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
     events: usize,
     superseded: usize,
 }

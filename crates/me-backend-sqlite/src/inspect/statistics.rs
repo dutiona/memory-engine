@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 use rusqlite::Connection;
 
 use me_types::error::{MemoryError, Result, StorageError};
@@ -17,7 +17,7 @@ use crate::store::summaries::str_to_level;
 ///
 /// Returns [`MemoryError::Storage`] on SQL failure.
 pub fn compute_statistics(conn: &Connection, db_path: Option<&Path>) -> Result<EngineStatistics> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let now_str = now.to_rfc3339();
 
     // Fact counts — one conditional-aggregation scan instead of five (#394).
@@ -183,7 +183,7 @@ mod tests {
             embedding: vec![0.1, 0.2, 0.3, 0.4],
             level,
             source_fact_ids: vec![n],
-            created_at: chrono::Utc::now(),
+            created_at: me_types::types::Timestamp::now(),
             scope_id: 1,
         }
     }
@@ -319,7 +319,7 @@ mod tests {
             target_fact_id: f2,
             relation_type: rel.into(),
             weight: 1.0,
-            t_created: chrono::Utc::now(),
+            t_created: me_types::types::Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         };
@@ -333,8 +333,8 @@ mod tests {
                 target_fact_id: f1,
                 relation_type: "expired_rel".into(),
                 weight: 1.0,
-                t_created: chrono::Utc::now(),
-                t_expired: Some(chrono::Utc::now()),
+                t_created: me_types::types::Timestamp::now(),
+                t_expired: Some(me_types::types::Timestamp::now()),
                 scope_id: 1,
             })
             .unwrap();
@@ -474,7 +474,7 @@ mod tests {
                 target_fact_id: f2,
                 relation_type: "relates_to".into(),
                 weight: 1.0,
-                t_created: chrono::Utc::now(),
+                t_created: me_types::types::Timestamp::now(),
                 t_expired: None,
                 scope_id: 1,
             })
@@ -485,7 +485,7 @@ mod tests {
                 target_fact_id: f1,
                 relation_type: "related_from".into(),
                 weight: 1.0,
-                t_created: chrono::Utc::now(),
+                t_created: me_types::types::Timestamp::now(),
                 t_expired: None,
                 scope_id: 2,
             })

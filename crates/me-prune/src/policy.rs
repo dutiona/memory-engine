@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::graph::MemoryGraph;
@@ -44,7 +44,7 @@ pub fn ebbinghaus_decay(age_days: f64, half_life: f64) -> f64 {
 /// off the concrete row; the trait captures only the scoring inputs.
 pub trait ImportanceInputs {
     fn fact_type(&self) -> &FactType;
-    fn last_accessed(&self) -> DateTime<Utc>;
+    fn last_accessed(&self) -> Timestamp;
     fn access_count(&self) -> i64;
     /// The static base importance prior (the consumer-supplied seed), not the
     /// computed `importance_score`.
@@ -55,7 +55,7 @@ impl ImportanceInputs for Fact {
     fn fact_type(&self) -> &FactType {
         &self.fact_type
     }
-    fn last_accessed(&self) -> DateTime<Utc> {
+    fn last_accessed(&self) -> Timestamp {
         self.last_accessed
     }
     fn access_count(&self) -> i64 {
@@ -70,7 +70,7 @@ impl ImportanceInputs for FactScoringRow {
     fn fact_type(&self) -> &FactType {
         &self.fact_type
     }
-    fn last_accessed(&self) -> DateTime<Utc> {
+    fn last_accessed(&self) -> Timestamp {
         self.last_accessed
     }
     fn access_count(&self) -> i64 {
@@ -108,7 +108,7 @@ impl ImportanceInputs for FactScoringRow {
 pub fn compute_importance(
     fact: &impl ImportanceInputs,
     graph_degree: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
     policy: &PrunePolicy,
 ) -> f64 {
     // Knowledge-shaped types don't lose validity with age: recency stays 1.0.
@@ -123,7 +123,7 @@ pub fn compute_importance(
             .unwrap_or(policy.half_life_days);
 
         #[allow(clippy::cast_precision_loss)]
-        let age_days = (now - fact.last_accessed()).num_seconds() as f64 / 86400.0;
+        let age_days = (now - fact.last_accessed()).whole_seconds() as f64 / 86400.0;
         ebbinghaus_decay(age_days.max(0.0), half_life)
     };
 
@@ -177,7 +177,7 @@ pub fn compute_importance(
 /// shows the intended call shape, not a compilable public API:
 ///
 /// ```ignore
-/// use chrono::Utc;
+/// use me_types::types::Timestamp;
 /// use parking_lot::RwLock;
 ///
 /// let ctx: MemoryCtx = /* the universal capability handle (see `MemoryEngine::mem_ctx`) */;
@@ -185,14 +185,14 @@ pub fn compute_importance(
 /// let policy = PrunePolicy::default();
 ///
 /// // Score every active fact and soft-expire the sub-threshold set.
-/// let (stats, expired) = prune(ctx, &graph, &policy, Utc::now()).await?;
+/// let (stats, expired) = prune(ctx, &graph, &policy, Timestamp::now()).await?;
 /// assert_eq!(expired.len(), stats.facts_expired);
 /// ```
 pub async fn prune(
     ctx: MemoryCtx<'_>,
     graph: &RwLock<MemoryGraph>,
     policy: &PrunePolicy,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(PruneStats, Vec<i64>)> {
     // The #742 read-fence, self-guarded at the primitive entry like every other L3
     // free function (`ingest`/`query`/`consolidate`/`resolve`/`archive`/the dream
@@ -264,8 +264,8 @@ pub async fn prune(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use me_test_support::factory::ConformanceBackend;
+    use me_types::types::Duration;
     // Seed embeddings at the SAME dim the SqliteFactory pool is provisioned with, so a
     // future change to `DIM` can't silently desync the seed length from the pool (#969).
     use me_storage::StorageBackend;
@@ -315,7 +315,7 @@ mod tests {
             read_only: false,
             reopen_required: &fenced,
         };
-        let err = prune(ctx, &graph, &PrunePolicy::default(), Utc::now())
+        let err = prune(ctx, &graph, &PrunePolicy::default(), Timestamp::now())
             .await
             .expect_err("a fenced handle must reject prune before touching storage");
         assert!(
@@ -341,7 +341,7 @@ mod tests {
             read_only: true,
             reopen_required: &NO_REOPEN,
         };
-        let err = prune(ctx, &graph, &PrunePolicy::default(), Utc::now())
+        let err = prune(ctx, &graph, &PrunePolicy::default(), Timestamp::now())
             .await
             .expect_err("a read-only handle must reject prune before touching storage");
         assert!(
@@ -370,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn high_access_recent_connected_beats_neglected_isolated() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let policy = PrunePolicy::default();
 
         // Fact A: recently accessed, high access count, connected, high importance
@@ -427,7 +427,7 @@ mod tests {
 
     #[tokio::test]
     async fn per_fact_type_half_life_override() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut overrides = HashMap::new();
         overrides.insert(FactType::Episodic, 30.0);
         overrides.insert(FactType::Procedural, 365.0);
@@ -476,7 +476,7 @@ mod tests {
     async fn prune_expires_low_importance_facts() {
         use me_types::types::NewFact;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let old_time = now - Duration::days(100);
         let embed_dim = DIM;
 
@@ -577,7 +577,7 @@ mod tests {
     async fn prune_skips_pinned_facts() {
         use me_types::types::NewFact;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let old_time = now - Duration::days(200);
         let embed_dim = DIM;
 
@@ -649,7 +649,7 @@ mod tests {
     async fn prune_materializes_importance_scores() {
         use me_types::types::NewFact;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let embed_dim = DIM;
 
         let storage = me_test_support::factory::SqliteFactory.make().await;
@@ -719,11 +719,7 @@ mod tests {
 
     /// Ancient, neglected, isolated, unpinned fact — guaranteed below any
     /// reasonable importance threshold once its recency signal has decayed.
-    fn neglected_fact(
-        fact_type: FactType,
-        hash: &str,
-        now: DateTime<Utc>,
-    ) -> me_types::types::NewFact {
+    fn neglected_fact(fact_type: FactType, hash: &str, now: Timestamp) -> me_types::types::NewFact {
         let old_time = now - Duration::days(200);
         me_types::types::NewFact {
             content: format!("neglected {fact_type}"),
@@ -746,7 +742,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_exempts_knowledge_shaped_types_by_default() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let storage = me_test_support::factory::SqliteFactory.make().await;
 
@@ -792,7 +788,7 @@ mod tests {
 
     #[tokio::test]
     async fn exempt_type_recency_does_not_decay() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let policy = PrunePolicy::default();
 
         let ancient = Fact {
@@ -828,7 +824,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_half_life_override_wins_over_exemption() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let storage = me_test_support::factory::SqliteFactory.make().await;
         storage
@@ -895,7 +891,7 @@ mod tests {
         use me_index::graph::EdgeData;
         use me_types::types::{NewEdge, NewFact};
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let old_time = now - Duration::days(200);
         let embed_dim = DIM;
 
@@ -1070,7 +1066,7 @@ mod tests {
     /// `list_active_facts_scoring` on an empty table) would otherwise be invisible.
     #[tokio::test]
     async fn prune_empty_store_returns_zero_stats() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let storage = me_test_support::factory::SqliteFactory.make().await;
 
@@ -1093,7 +1089,7 @@ mod tests {
     /// never above it and never `NaN`.
     #[tokio::test]
     async fn future_last_accessed_clamps_recency_to_one() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // recency-only policy: isolates the recency term so the score *is* recency.
         let policy = PrunePolicy {
             recency_weight: 1.0,
@@ -1207,7 +1203,7 @@ mod tests {
                 + policy.graph_degree_weight
                 + policy.base_importance_weight;
 
-            let now = Utc::now();
+            let now = Timestamp::now();
             let fact = Fact {
                 id: 1,
                 content: "prop".into(),

@@ -2,6 +2,7 @@
 
 use me_types::error::MemoryError;
 use me_types::types::lifecycle::{BatchMode, DeliveryWrite};
+use me_types::types::{EraseTarget, Timestamp};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{checkpoint, new_event, new_fact, new_summary};
@@ -38,19 +39,19 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
     );
     assert_ro!(be.set_config("k", "v"), "SchemaManager::set_config");
     assert_ro!(
-        be.forget_fact(1, &[1], "r", chrono::Utc::now(), "rec", &new_event("ro")),
+        be.forget_fact(1, &[1], "r", Timestamp::now(), "rec", &new_event("ro")),
         "Retraction::forget_fact"
     );
     assert_ro!(
-        be.unforget_fact(1, chrono::Utc::now()),
+        be.unforget_fact(1, Timestamp::now()),
         "Retraction::unforget_fact"
     );
     assert_ro!(
-        be.erase(&me_types::types::EraseTarget::Fact(1), chrono::Utc::now()),
+        be.erase(&EraseTarget::Fact(1), Timestamp::now()),
         "Retraction::erase"
     );
     assert_ro!(
-        be.erase_dry_run(&me_types::types::EraseTarget::Fact(1), chrono::Utc::now()),
+        be.erase_dry_run(&EraseTarget::Fact(1), Timestamp::now()),
         "Retraction::erase_dry_run"
     );
 
@@ -59,13 +60,13 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
             "laptop",
             "e1",
             &[0; 32],
-            chrono::Utc::now(),
+            Timestamp::now(),
             DeliveryWrite::Check
         ),
         "Lifecycle::record_delivery"
     );
     assert_ro!(
-        be.end_idle_segments(chrono::Utc::now(), chrono::Utc::now()),
+        be.end_idle_segments(Timestamp::now(), Timestamp::now()),
         "Lifecycle::end_idle_segments"
     );
     assert_ro!(
@@ -95,7 +96,7 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
     assert_ro!(
         be.record_deliveries(
             "laptop",
-            chrono::Utc::now(),
+            Timestamp::now(),
             Vec::new(),
             [0; 32],
             BatchMode::DryRun

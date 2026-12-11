@@ -16,19 +16,13 @@ all-features = true
 
 # --- Security advisories (RustSec) — the #418 gate ---------------------------------
 [advisories]
-# Policy: action every advisory; never silently suppress. Each exception below carries its
-# reason and a removal issue. An *unmaintained* notice may be ignored; a vulnerability is fixed.
+# Each exception requires a reason and a removal issue. An unmaintained notice
+# may be ignored. Vulnerabilities require a fix.
 # RUSTSEC-2026-0009 (time 0.3.45 DoS) was *fixed* — time bumped to 0.3.47, which
 # requires Rust 1.88, so the workspace MSRV was raised accordingly — not ignored.
 # RUSTSEC-2026-0459 (bundled SQLite before 3.54.0) was *fixed* — rusqlite bumped to
 # 0.43 (SQLite 3.54.1), which requires Rust 1.89, so the MSRV was raised again — not ignored.
 # RUSTSEC-2026-0462 (rmcp 1.8 streamable-HTTP client) was *fixed* — rmcp bumped to 3.x — not ignored.
-ignore = [
-    # RUSTSEC-2026-0543: chrono is unmaintained (not a vuln; all versions, no safe upgrade).
-    # Direct dependency of nine workspace crates, and pulled via rmcp -> schemars.
-    # Documented exception; replacement with jiff or time tracked by #1073.
-    "RUSTSEC-2026-0543",
-]
 
 # --- License compliance ------------------------------------------------------------
 [licenses]

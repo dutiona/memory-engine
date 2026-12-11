@@ -15,7 +15,7 @@ mod cluster;
 mod dedup;
 mod global;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 use rusqlite::Connection;
 
 use me_traits::{ConsolidationConfig, ConsolidationStats};
@@ -85,7 +85,7 @@ pub fn load_snapshot_capped(
     let watermark = facts::read_dedup_watermark(conn)?;
     let fact_store = FactStore::new(conn, embed_dim);
     let max_fact_id = fact_store.max_id()?;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Dedup, cluster and global read only the facts with a vector (#1021); one without,
     // active or not, is recorded so the watermark holds until it has one.
@@ -344,7 +344,7 @@ mod tests {
         let loser = insert_embedded(&conn, "cats purr too");
         let snapshot = load_snapshot(&conn, DIM, &ConsolidationConfig::default()).unwrap();
         FactStore::new(&conn, DIM)
-            .expire(survivor, Utc::now())
+            .expire(survivor, Timestamp::now())
             .unwrap();
         apply_plan(&conn, &merge_plan(&snapshot, loser, survivor), DIM).unwrap();
         assert!(active(&conn, loser), "the loser of a lost survivor is kept");
@@ -354,7 +354,12 @@ mod tests {
     #[test]
     fn the_first_run_drops_the_timestamp_watermark() {
         let conn = setup_memory_db();
-        set_config(&conn, "last_consolidated_at", &Utc::now().to_rfc3339()).unwrap();
+        set_config(
+            &conn,
+            "last_consolidated_at",
+            &Timestamp::now().to_rfc3339(),
+        )
+        .unwrap();
         let id = insert_embedded(&conn, "embedded");
         run(&conn);
         assert_eq!(watermark(&conn), Some(id));

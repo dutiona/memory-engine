@@ -5,9 +5,9 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
 use memory_engine::PrunePolicy;
 use memory_engine::traits::EmbeddingProvider;
+use memory_engine::types::Timestamp;
 use memory_engine::types::{AddFactOptions, AddFactRequest, EventType, FactType, NewEvent};
 
 use crate::helpers::{TestEmbedder, add_fact_with_opts, days_ago, eval_engine};
@@ -287,7 +287,7 @@ async fn well_connected_fact_survives_prune() {
     // One session whose facts will be wired into a co-session clique.
     let session = "sess-hub";
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"k": "v"}),
         source: "test".to_string(),

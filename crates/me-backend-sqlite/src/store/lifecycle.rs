@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use me_types::types::{Duration as TimeDelta, Timestamp};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -32,11 +32,11 @@ pub(crate) struct ReceiptKey<'a> {
     pub machine: &'a str,
     pub event_id: &'a str,
     pub body_sha256: &'a [u8; 32],
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
 }
 
-fn text(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Micros, true)
+fn text(time: Timestamp) -> String {
+    time.to_utc_micros()
 }
 
 /// Record the delivery `key` and what `write` carries, in one transaction that takes the write
@@ -75,7 +75,7 @@ pub(crate) fn record_deliveries(
     registry: &UpcasterRegistry,
     embed_dim: usize,
     machine: &str,
-    received_at: DateTime<Utc>,
+    received_at: Timestamp,
     items: &[Keyed],
     context: &[u8; 32],
     mode: BatchMode,
@@ -912,8 +912,8 @@ pub fn for_each_segment(
 /// As [`record_delivery`].
 pub(crate) fn end_idle_segments(
     conn: &rusqlite::Connection,
-    idle_before: DateTime<Utc>,
-    now: DateTime<Utc>,
+    idle_before: Timestamp,
+    now: Timestamp,
 ) -> Result<usize> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
     let idle: Vec<i64> = {
@@ -939,15 +939,15 @@ pub(crate) fn end_idle_segments(
 mod tests {
     use std::cell::Cell;
 
-    use chrono::{Duration, TimeZone};
+    use me_types::types::Duration;
     use rusqlite::Connection;
     use serde_json::{Value, json};
 
     use super::*;
     use me_types::types::{FactType, NewEvent, NewFact};
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
     }
 
     fn key(secs: i64, id: &str) -> OrderKey {

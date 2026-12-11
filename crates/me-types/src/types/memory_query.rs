@@ -1,7 +1,7 @@
 //! [`MemoryQuery`] — the fluent query-builder DTO.
 //!
 //! Relocated here from `me-query` (Wave 2 #816 / S4, sub-PR 3a): it is pure data
-//! + builder logic (only `chrono` + sibling `me-types` vocabulary — zero
+//! + builder logic (only sibling `me-types` vocabulary — zero
 //! `me-query`-internal dependencies), so it belongs beside its sibling search DTOs
 //! (`SearchQuery`, `SearchResult`, `QueryResponse`, …) in `types::search` rather
 //! than in the L3 retrieval crate. This is the prerequisite that lets the
@@ -12,7 +12,7 @@
 //! for file-size hygiene; re-exported from [`super::search`] as the single public
 //! path `me_types::types::search::MemoryQuery`.
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::types::search::SearchMode;
 use crate::types::{FactType, ScopeQuery};
@@ -51,9 +51,9 @@ pub struct MemoryQuery {
     /// Scope filter (exact, subtree, ancestors, or inherited).
     pub scope: Option<ScopeQuery>,
     /// Period overlap start (inclusive). Must be set together with `period_end`.
-    pub period_start: Option<DateTime<Utc>>,
+    pub period_start: Option<Timestamp>,
     /// Period overlap end (exclusive). Must be set together with `period_start`.
-    pub period_end: Option<DateTime<Utc>>,
+    pub period_end: Option<Timestamp>,
     /// Text query for FTS search.
     pub text: Option<String>,
     /// Embedding vector for vector similarity search.
@@ -69,7 +69,7 @@ pub struct MemoryQuery {
     /// Maximum number of results. Default: 50.
     pub limit: Option<usize>,
     /// Point-in-time temporal filter (mutually exclusive with `period`).
-    pub valid_at: Option<DateTime<Utc>>,
+    pub valid_at: Option<Timestamp>,
     /// Run a secondary probe for expired facts matching the FTS5 query.
     /// Adds one SQL COUNT query per execute. Only effective when `text` is set
     /// (vector-only queries have no FTS5 terms to probe — `expired_matches`
@@ -153,7 +153,7 @@ impl MemoryQuery {
     /// Point-in-time filter (existing `SearchQuery` semantics).
     /// Mutually exclusive with [`period`](Self::period).
     #[must_use]
-    pub const fn valid_at(mut self, at: DateTime<Utc>) -> Self {
+    pub const fn valid_at(mut self, at: Timestamp) -> Self {
         self.valid_at = Some(at);
         self
     }
@@ -161,7 +161,7 @@ impl MemoryQuery {
     /// Period overlap filter: facts whose `[t_valid, t_invalid)` overlaps `[start, end)`.
     /// Mutually exclusive with [`valid_at`](Self::valid_at).
     #[must_use]
-    pub const fn period(mut self, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+    pub const fn period(mut self, start: Timestamp, end: Timestamp) -> Self {
         self.period_start = Some(start);
         self.period_end = Some(end);
         self
@@ -333,8 +333,8 @@ mod tests {
 
     #[test]
     fn has_period_true_with_period() {
-        let now = chrono::Utc::now();
-        let start = now - chrono::Duration::hours(1);
+        let now = crate::types::Timestamp::now();
+        let start = now - crate::types::Duration::hours(1);
         let q = MemoryQuery::new().period(start, now);
         assert!(q.has_period());
         assert_eq!(q.period_start, Some(start));
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn valid_at_sets_point_in_time() {
-        let now = chrono::Utc::now();
+        let now = crate::types::Timestamp::now();
         let q = MemoryQuery::new().valid_at(now);
         assert_eq!(q.valid_at, Some(now));
     }
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn chaining_preserves_all_fields() {
-        let now = chrono::Utc::now();
+        let now = crate::types::Timestamp::now();
         let q = MemoryQuery::new()
             .scope_exact("s")
             .text("hello")

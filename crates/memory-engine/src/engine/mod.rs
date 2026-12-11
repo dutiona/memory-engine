@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use parking_lot::RwLock;
 
 use crate::error::{MemoryError, MigrationError, Result};
@@ -25,7 +25,7 @@ use crate::types::{AddFactRequest, ConsolidationLevel, EmbeddingFingerprint, Fac
 // `MatchType`/`SearchResult` are no longer used by this module's own (moved-to-
 // `me-query`) production code, but `engine/tests.rs`'s `use super::*;` still needs
 // them in scope — cfg(test)-gated to avoid an unused-import warning in the plain
-// (non-test) build, mirroring `engine/ingest.rs`'s own `#[cfg(test)] use chrono::Utc;`.
+// (non-test) build, mirroring `engine/ingest.rs`'s own test-only timestamp import.
 #[cfg(test)]
 use crate::types::search::{MatchType, SearchResult};
 
@@ -657,8 +657,8 @@ impl MemoryEngine {
     async fn stamp_surfaced_facts(
         &self,
         fact_ids: &[i64],
-        now: DateTime<Utc>,
-    ) -> Result<std::collections::HashMap<i64, DateTime<Utc>>> {
+        now: Timestamp,
+    ) -> Result<std::collections::HashMap<i64, Timestamp>> {
         let stamped = self.storage.stamp_facts_surfaced(fact_ids, now).await?;
         Ok(stamped.into_iter().collect())
     }
@@ -962,7 +962,7 @@ impl MemoryEngine {
         let Some(scope_id) = self.resolve_scope_path(scope_path) else {
             return Ok(Vec::new());
         };
-        let now = chrono::Utc::now();
+        let now = crate::types::Timestamp::now();
         // The store limits before the filters can run, so a limit full of facts that are not valid
         // now, or that `keep` refuses, is widened until `n` eligible ones are found or the Home is
         // read out.
@@ -1042,7 +1042,7 @@ fn restore_machine(value: &mut serde_json::Value, machine: Option<serde_json::Va
 /// Apply DB-authoritative `surfaced_at` timestamps to in-memory facts.
 fn apply_surfaced_stamps<'a>(
     facts: impl Iterator<Item = &'a mut Fact>,
-    stamped_map: &std::collections::HashMap<i64, DateTime<Utc>>,
+    stamped_map: &std::collections::HashMap<i64, Timestamp>,
 ) {
     for fact in facts {
         if let Some(&ts) = stamped_map.get(&fact.id) {
@@ -1183,7 +1183,7 @@ mod proptest_conflict {
                 // with pre-existing active edges, then sync the in-memory graph.
                 // This exercises Update/Delete cascade, which must expire these
                 // edges in both the DB and the graph simultaneously.
-                let now = chrono::Utc::now();
+                let now = crate::types::Timestamp::now();
                 for i in 0..n_extra_edges {
                     let side_content = format!("side fact {i}");
                     let side_fact = make_fact(&side_content);

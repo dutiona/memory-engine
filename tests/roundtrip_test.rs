@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
-use chrono::Utc;
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::traits::EmbeddingProvider;
+use memory_engine::types::Timestamp;
 use memory_engine::types::{AddFactRequest, EventType, FactType, NewEvent};
 use memory_engine::{MatchType, SearchMode, SearchQuery};
 
@@ -49,7 +49,7 @@ async fn full_roundtrip() {
 
     // 1. Ingest an event
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"user": "test", "msg": "learning Rust"}),
         source: "integration_test".into(),

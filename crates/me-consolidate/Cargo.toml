@@ -18,7 +18,6 @@ me-storage = { path = "../me-storage" } # StorageBackend port + MemoryCtx
 # extracted `consolidate` free fn performs when the plan expired anything (mirrors
 # the facade's pre-carve `engine/consolidation.rs` exactly).
 me-index = { path = "../me-index" }
-chrono = "0.4"
 # `RwLock<MemoryGraph>` — the graph handle `consolidate` takes as an explicit
 # parameter (`MemoryCtx` carries no graph state), mirroring `me-archive`/`me-resolve`.
 parking_lot = "0.12"

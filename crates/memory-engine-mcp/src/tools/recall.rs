@@ -282,7 +282,7 @@ fn shape(fact: &Fact, homes: &Homes) -> Result<Value, String> {
         "id": fact.id,
         "kind": MemoryKind::of(fact).label(),
         "scope": scope,
-        "date": date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "date": date.to_utc_seconds(),
         "machine": fact.metadata.get("machine").and_then(Value::as_str),
         "content": fact.content,
     }))

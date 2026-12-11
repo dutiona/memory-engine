@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use crate::types::{Duration as TimeDelta, Timestamp};
 use rusqlite::{Connection, MAIN_DB};
 
 use crate::error::{EmbedderError, MemoryError, Result, StorageError};
@@ -94,7 +94,7 @@ impl MemoryEngine {
     /// # }).unwrap();
     /// ```
     pub async fn next_embedding(&self) -> Result<NextEmbedding> {
-        self.storage.next_embedding(Utc::now()).await
+        self.storage.next_embedding(Timestamp::now()).await
     }
 
     /// The embedding queue as `status` reports it, read in-process: the waiting and failed
@@ -200,7 +200,7 @@ impl MemoryEngine {
     ) -> Result<Settled> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let error = match result {
             Ok(vector) => match self
                 .storage
@@ -238,10 +238,10 @@ impl MemoryEngine {
             }
             other => {
                 let delay = backoff.delay(item.attempts.saturating_add(1));
-                let at = TimeDelta::from_std(delay)
+                let at = TimeDelta::try_from(delay)
                     .ok()
-                    .and_then(|delay| now.checked_add_signed(delay))
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                    .and_then(|delay| now.checked_add(delay))
+                    .unwrap_or(Timestamp::MAX);
                 let answered = !matches!(other, MemoryError::Embedder(EmbedderError::NoAnswer(_)));
                 (EmbeddingFailure::Retry { at, answered }, Settled::Retrying)
             }
@@ -326,7 +326,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use chrono::Utc;
+    use crate::types::Timestamp;
     use rusqlite::OptionalExtension as _;
 
     use super::{Backoff, Settled};
@@ -563,19 +563,17 @@ mod tests {
         let first = deferred(&s.engine, "a").await;
         let second = deferred(&s.engine, "b").await;
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         assert_eq!(
             step(&s.engine, &ANSWER_503).await,
             (first, Settled::Retrying)
         );
-        let after = Utc::now();
+        let after = Timestamp::now();
         let (attempts, next_attempt_at, last_error, failed_at) = queue_row(&s.path, first).unwrap();
         assert_eq!((attempts, failed_at), (1, None));
         assert_eq!(last_error.as_deref(), Some("embedder: 503"));
-        let at = chrono::DateTime::parse_from_rfc3339(&next_attempt_at)
-            .unwrap()
-            .with_timezone(&Utc);
-        let one_second = chrono::TimeDelta::seconds(1);
+        let at = crate::types::Timestamp::parse_rfc3339(&next_attempt_at).unwrap();
+        let one_second = crate::types::Duration::seconds(1);
         assert!(before + one_second <= at && at <= after + one_second);
 
         let not_an_embedder_error = answers(|_| Err(MemoryError::Internal("broken".into())));

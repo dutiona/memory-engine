@@ -13,7 +13,7 @@
 //! `DefaultDreamCycle` is pure-Rust and deterministic, so
 //! it needs no such protection itself; the delta vocabulary exists for the *consumer*.
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{EmbeddingFingerprint, FactId, NewFact, Outcome, PromotionProvenance};
@@ -34,8 +34,8 @@ pub const MAX_ADJUSTMENT: i16 = 2;
 /// A bounded, half-open real-world time window a cycle processed: `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeWindow {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: Timestamp,
+    pub end: Timestamp,
 }
 
 /// Three-layer behavioral identity output (ANCHORS / CORE / PREDICTIONS).
@@ -130,7 +130,7 @@ pub struct CycleMetadata {
     /// no-op).
     pub cycle_id: u64,
     /// When the cycle ran.
-    pub ran_at: DateTime<Utc>,
+    pub ran_at: Timestamp,
     /// The window of facts this cycle considered.
     pub time_window: TimeWindow,
     /// Number of facts selected into the cycle's working set.
@@ -236,12 +236,10 @@ mod tests {
     use super::*;
 
     fn tw() -> TimeWindow {
-        let t = DateTime::parse_from_rfc3339("2026-06-16T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let t = Timestamp::parse_rfc3339("2026-06-16T00:00:00Z").unwrap();
         TimeWindow {
             start: t,
-            end: t + chrono::Duration::hours(1),
+            end: t + crate::types::Duration::hours(1),
         }
     }
 

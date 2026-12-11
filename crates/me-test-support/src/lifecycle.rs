@@ -4,20 +4,20 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use me_storage::StorageBackend;
 use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, Injection, Keyed, Kind, MemoryWrite,
     OrderKey,
 };
+use me_types::types::{Duration, Timestamp};
 use me_types::types::{EventFilter, FactType, NewFact, NextEmbedding};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{new_activity, new_event, new_fact, seed_facts};
 
-pub fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap()
+pub fn t0() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
 }
 
 pub fn key(secs: i64, seq: u32, id: &str) -> OrderKey {
@@ -64,7 +64,7 @@ pub async fn deliver_at(
     machine: &str,
     id: &str,
     body: u8,
-    received_at: DateTime<Utc>,
+    received_at: Timestamp,
     write: DeliveryWrite,
 ) -> Result<Applied> {
     be.record_delivery(machine, id, &[body; 32], received_at, write)
@@ -78,7 +78,7 @@ pub async fn deliver(
     body: u8,
     write: DeliveryWrite,
 ) -> Result<Applied> {
-    deliver_at(be, machine, id, body, Utc::now(), write).await
+    deliver_at(be, machine, id, body, Timestamp::now(), write).await
 }
 
 pub async fn events(be: &Arc<dyn StorageBackend>) -> i64 {
@@ -227,7 +227,7 @@ pub async fn a_delivery_commits_whole_or_not_at_all<F: ConformanceBackend>(f: &F
         "[{name}] fact"
     );
     let queue = be
-        .next_embedding(Utc::now() + Duration::days(1))
+        .next_embedding(Timestamp::now() + Duration::days(1))
         .await
         .unwrap();
     assert!(matches!(queue, NextEmbedding::Idle), "[{name}] queue row");
@@ -309,9 +309,16 @@ pub async fn a_tombstoned_text_makes_no_fact<F: ConformanceBackend>(f: &F) {
     let mut seed = new_fact("never again");
     seed.scope_id = home;
     let id = seed_facts(&be, &[seed]).await[0];
-    be.forget_fact(id, &[home], "wrong", Utc::now(), "rec", &new_event("s"))
-        .await
-        .unwrap();
+    be.forget_fact(
+        id,
+        &[home],
+        "wrong",
+        Timestamp::now(),
+        "rec",
+        &new_event("s"),
+    )
+    .await
+    .unwrap();
 
     let mut blocked = prompt("s", key(0, 1, "e1"));
     blocked.fact = Some(vectorless("never again"));
@@ -357,7 +364,7 @@ pub async fn a_tombstoned_text_makes_no_fact<F: ConformanceBackend>(f: &F) {
         "[{name}] queued without a vector"
     );
     let queue = be
-        .next_embedding(Utc::now() + Duration::days(1))
+        .next_embedding(Timestamp::now() + Duration::days(1))
         .await
         .unwrap();
     assert!(
@@ -768,7 +775,7 @@ pub async fn a_tombstone_blocks_even_with_an_active_twin<F: ConformanceBackend>(
         ids[1],
         &[other],
         "wrong",
-        Utc::now(),
+        Timestamp::now(),
         "rec",
         &new_event("s"),
     )

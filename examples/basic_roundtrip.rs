@@ -31,7 +31,7 @@ async fn main() -> Result<(), MemoryError> {
     // 1. Ingest an event (raw audit log)
     let event_id = engine
         .ingest(&NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: memory_engine::types::Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({"user": "alice", "message": "Tell me about Rust"}),
             source: "chat".into(),

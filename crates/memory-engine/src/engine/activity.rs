@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::engine::activity_filter::{
     ActivityFilterConfig, ActivityFilterDecision, PromoteAction, apply_filter,
@@ -240,7 +240,7 @@ impl MemoryEngine {
             scope_path: scope_path.map(String::from),
             summary,
             last_activity_id,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata,
         };
         self.storage.upsert_checkpoint(&checkpoint).await?;

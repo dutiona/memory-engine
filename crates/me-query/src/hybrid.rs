@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use me_storage::{FactFilter, StorageBackend, TemporalFilter};
 use me_types::error::Result;
@@ -79,7 +79,7 @@ fn assemble_results(
     // Temporal cutoff is loop-invariant — compute once. Explicit `valid_at` if
     // provided, otherwise now, so future-dated facts (t_valid > now) stay
     // invisible to regular queries (they surface only via list_due()/resume).
-    let cutoff = query.valid_at.unwrap_or_else(Utc::now);
+    let cutoff = query.valid_at.unwrap_or_else(Timestamp::now);
     let mut results = Vec::new();
     for (id, score) in ranked {
         if results.len() >= effective_limit {
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn search_query_builder_chains_set_every_field() {
-        let at = chrono::Utc::now();
+        let at = me_types::types::Timestamp::now();
         let q = SearchQuery::new(SearchMode::Fts, 3)
             .text("rust")
             .embedding(vec![1.0, 0.0, 0.0, 0.0])
@@ -371,11 +371,11 @@ mod tests {
 
     use std::sync::Arc;
 
-    use chrono::DateTime;
     use me_storage::StorageBackend;
     use me_test_support::factory::ConformanceBackend;
     use me_types::test_util::{new_fact, new_fact_with_type};
     use me_types::types::NewFact;
+    use me_types::types::Timestamp;
 
     async fn seeded_storage() -> Arc<dyn StorageBackend> {
         me_test_support::factory::SqliteFactory.make().await
@@ -385,15 +385,15 @@ mod tests {
     ///
     /// `new_fact`/`new_fact_with_type` hardcode `t_valid: None, t_invalid: None`, so
     /// the temporal post-filter in [`assemble_results`] is never exercised by the
-    /// other tests above (the `Utc::now()` cutoff never excludes a `None`-bounded
+    /// other tests above (the `Timestamp::now()` cutoff never excludes a `None`-bounded
     /// fact). This override is the seam the bi-temporal tests need to drive a fact
     /// that is future-dated (`t_valid > cutoff`) or already invalidated
     /// (`t_invalid <= cutoff`).
     fn make_fact_temporal(
         content: &str,
         embedding: Vec<f32>,
-        t_valid: Option<DateTime<Utc>>,
-        t_invalid: Option<DateTime<Utc>>,
+        t_valid: Option<Timestamp>,
+        t_invalid: Option<Timestamp>,
     ) -> NewFact {
         NewFact {
             t_valid,
@@ -555,7 +555,7 @@ mod tests {
     // The `t_valid`/`t_invalid` post-filter in `assemble_results` (the only place
     // `port_hybrid_search` enforces valid-time semantics) is otherwise never
     // exercised by the tests above: every other fixture is `t_valid: None,
-    // t_invalid: None`, so the `Utc::now()` cutoff never excludes anything.
+    // t_invalid: None`, so the `Timestamp::now()` cutoff never excludes anything.
     // `make_fact_temporal` supplies the explicit bounds these three branches need.
 
     #[tokio::test]
@@ -564,7 +564,7 @@ mod tests {
         // scheduled/not-yet-true fact: it must NOT surface in a regular query
         // (valid_at = None → cutoff = now).
         let storage = seeded_storage().await;
-        let future = Utc::now() + chrono::Duration::hours(1);
+        let future = Timestamp::now() + me_types::types::Duration::hours(1);
         storage
             .insert_fact(&new_fact("present rust fact", vec![1.0, 0.0, 0.0, 0.0]))
             .await
@@ -592,7 +592,7 @@ mod tests {
         // A fact invalidated in the past (`t_invalid <= cutoff`) is no longer
         // true at query time and must be excluded.
         let storage = seeded_storage().await;
-        let past = Utc::now() - chrono::Duration::hours(1);
+        let past = Timestamp::now() - me_types::types::Duration::hours(1);
         storage
             .insert_fact(&new_fact("current rust fact", vec![1.0, 0.0, 0.0, 0.0]))
             .await
@@ -621,8 +621,8 @@ mod tests {
         // same fact stays invisible to a now-cutoff query (proved by the
         // `excludes_future_t_valid` test above).
         let storage = seeded_storage().await;
-        let future_valid = Utc::now() + chrono::Duration::hours(1);
-        let travel_to = future_valid + chrono::Duration::seconds(1);
+        let future_valid = Timestamp::now() + me_types::types::Duration::hours(1);
+        let travel_to = future_valid + me_types::types::Duration::seconds(1);
         storage
             .insert_fact(&make_fact_temporal(
                 "scheduled rust fact",
@@ -653,8 +653,8 @@ mod tests {
         // the overfetch widening interact correctly when nearly every fetched
         // candidate is filtered out — the survivor is not lost to attrition.
         let storage = seeded_storage().await;
-        let future = Utc::now() + chrono::Duration::hours(1);
-        let past = Utc::now() - chrono::Duration::hours(1);
+        let future = Timestamp::now() + me_types::types::Duration::hours(1);
+        let past = Timestamp::now() - me_types::types::Duration::hours(1);
 
         // limit = 3 ⇒ overfetch = 9; seed 20 excluded candidates (> 3 * limit)
         // so the post-filter would empty the pool without the present fact.

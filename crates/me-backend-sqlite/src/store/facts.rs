@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::search::FilterSql;
@@ -665,7 +665,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on query failure.
-    pub fn list_active_at(&self, valid_at: DateTime<Utc>) -> Result<Vec<Fact>> {
+    pub fn list_active_at(&self, valid_at: Timestamp) -> Result<Vec<Fact>> {
         let valid_at_str = valid_at.to_rfc3339();
         let mut stmt = self
             .conn
@@ -694,7 +694,7 @@ impl<'a> FactStore<'a> {
     /// **as of `as_of`** (`t_valid <= as_of < t_invalid`).
     ///
     /// `as_of` is the injected wall-clock instant (the facade passes
-    /// [`Utc::now`]), mirroring [`list_due`](Self::list_due) and
+    /// [`Timestamp::now`]), mirroring [`list_due`](Self::list_due) and
     /// [`list_active_at`](Self::list_active_at) — the store never reads the clock
     /// itself, so temporal behavior is deterministically testable (#327).
     ///
@@ -708,7 +708,7 @@ impl<'a> FactStore<'a> {
         &self,
         importance_threshold: f64,
         scope_ids: Option<&[i64]>,
-        as_of: DateTime<Utc>,
+        as_of: Timestamp,
     ) -> Result<Vec<Fact>> {
         let now_str = as_of.to_rfc3339();
 
@@ -764,7 +764,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::NotFound` if no rows affected.
-    pub fn expire(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    pub fn expire(&self, id: i64, now: Timestamp) -> Result<()> {
         let now_str = now.to_rfc3339();
         let changed = self
             .conn
@@ -792,7 +792,7 @@ impl<'a> FactStore<'a> {
     /// was already expired (`t_expired IS NOT NULL`). The SQL `WHERE` clause
     /// filters on `t_expired IS NULL`, so both produce zero changed rows and map
     /// to the same `NotFound` error.
-    pub fn expire_and_invalidate(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    pub fn expire_and_invalidate(&self, id: i64, now: Timestamp) -> Result<()> {
         let now_str = now.to_rfc3339();
         let changed = self.conn.execute(
             "UPDATE facts SET t_expired = ?1, t_invalid = ?1 WHERE id = ?2 AND t_expired IS NULL",
@@ -829,7 +829,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::NotFound` if no rows affected.
-    pub fn increment_access(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    pub fn increment_access(&self, id: i64, now: Timestamp) -> Result<()> {
         let now_str = now.to_rfc3339();
         let changed = self.conn.execute(
             "UPDATE facts SET access_count = access_count + 1, last_accessed = ?1 WHERE id = ?2",
@@ -980,7 +980,7 @@ impl<'a> FactStore<'a> {
     /// - Returns `MemoryError::Storage` on query failure.
     pub fn list_due(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         scope_ids: &[i64],
         exclude: &[i64],
         limit: Option<usize>,
@@ -1047,11 +1047,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on query failure.
-    pub fn next_due_time(
-        &self,
-        now: DateTime<Utc>,
-        scope_ids: &[i64],
-    ) -> Result<Option<DateTime<Utc>>> {
+    pub fn next_due_time(&self, now: Timestamp, scope_ids: &[i64]) -> Result<Option<Timestamp>> {
         let now_str = now.to_rfc3339();
         let base = "SELECT MIN(t_valid) FROM facts
              WHERE t_expired IS NULL AND t_valid IS NOT NULL AND t_valid > ?1
@@ -1086,8 +1082,8 @@ impl<'a> FactStore<'a> {
     pub fn stamp_surfaced(
         &self,
         fact_ids: &[i64],
-        now: DateTime<Utc>,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>> {
+        now: Timestamp,
+    ) -> Result<Vec<(i64, Timestamp)>> {
         if fact_ids.is_empty() {
             return Ok(vec![]);
         }
@@ -1120,7 +1116,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on SQL failure, a missing `to` scope included.
-    pub fn move_scope(&self, id: i64, from: i64, to: i64, now: DateTime<Utc>) -> Result<bool> {
+    pub fn move_scope(&self, id: i64, from: i64, to: i64, now: Timestamp) -> Result<bool> {
         let rows = self
             .conn
             .execute(
@@ -1373,7 +1369,7 @@ impl<'a> FactStore<'a> {
         &self,
         ids: &[i64],
         cycle_id: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()> {
         let marker = serde_json::json!({
             "dream_cycle": { "cycled_at": now.to_rfc3339(), "cycle_id": cycle_id }
@@ -1396,8 +1392,8 @@ impl<'a> FactStore<'a> {
     /// Returns `MemoryError::Storage` on query failure.
     pub(crate) fn list_undreamt_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>> {
@@ -1695,8 +1691,8 @@ impl<'a> FactStore<'a> {
     /// Returns `MemoryError::Storage` on query failure.
     pub fn list_active_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>> {
@@ -1710,8 +1706,8 @@ impl<'a> FactStore<'a> {
     /// pass only trusted literals like a `json_extract(metadata, …) IS NULL` filter).
     fn list_active_in_period_inner(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
         extra_conditions: &[&str],
@@ -1823,7 +1819,7 @@ impl<'a> FactStore<'a> {
     /// `list_all()`.
     ///
     /// The `t_expired < ?` comparison is a string comparison on the stored
-    /// rfc3339 timestamps; this is correct because `DateTime::to_rfc3339()` emits
+    /// rfc3339 timestamps; this is correct because `Timestamp::to_rfc3339()` emits
     /// a lexicographically-ordered encoding (the same invariant
     /// [`insert_or_reinforce`](Self::insert_or_reinforce) relies on for its
     /// `min`/`max` over `t_created`).
@@ -1839,7 +1835,7 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on SQL failure.
-    pub fn list_archive_candidates(&self, expired_before: DateTime<Utc>) -> Result<Vec<Fact>> {
+    pub fn list_archive_candidates(&self, expired_before: Timestamp) -> Result<Vec<Fact>> {
         let cutoff = expired_before.to_rfc3339();
         let mut stmt = self
             .conn
@@ -1947,7 +1943,7 @@ fn row_to_scoring_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactScoringRo
 mod tests {
     use super::*;
     use crate::store::schema::{init_schema, open_memory};
-    use chrono::TimeDelta;
+    use me_types::types::Duration as TimeDelta;
 
     /// The pre-#1023 `(id, reinforced)` view of an import outcome that wrote a row.
     trait Pair {
@@ -2083,7 +2079,7 @@ mod tests {
 
         let active_id = store.insert(&make_fact("active", vec![0.1; DIM])).unwrap();
         let expired_id = store.insert(&make_fact("expired", vec![0.2; DIM])).unwrap();
-        store.expire(expired_id, Utc::now()).unwrap();
+        store.expire(expired_id, Timestamp::now()).unwrap();
 
         let ids = existing_fact_ids(&conn).unwrap();
         assert!(
@@ -2116,7 +2112,7 @@ mod tests {
         );
 
         // Expiring a fact drops it from the active count (soft delete).
-        store.expire(a, Utc::now()).unwrap();
+        store.expire(a, Timestamp::now()).unwrap();
         assert_eq!(store.count_active().unwrap(), 1, "expired fact not counted");
     }
 
@@ -2159,7 +2155,7 @@ mod tests {
         let m = store
             .insert(&make_fact("cycle output", vec![0.4; DIM]))
             .unwrap();
-        store.mark_dream_cycled(&[m], 7, Utc::now()).unwrap();
+        store.mark_dream_cycled(&[m], 7, Timestamp::now()).unwrap();
         assert_eq!(
             store.max_caller_written_fact_id().unwrap(),
             Some(c2),
@@ -2168,7 +2164,7 @@ mod tests {
 
         // An expired caller fact with a HIGHER id must be excluded.
         let e = store.insert(&make_fact("expired", vec![0.5; DIM])).unwrap();
-        store.expire(e, Utc::now()).unwrap();
+        store.expire(e, Timestamp::now()).unwrap();
         assert_eq!(
             store.max_caller_written_fact_id().unwrap(),
             Some(c2),
@@ -2254,12 +2250,12 @@ mod tests {
         // Rust filter did — `!is_pinned && t_expired.is_some_and(|te| te < cutoff)`.
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
-        let cutoff = Utc::now();
+        let cutoff = Timestamp::now();
 
         // Helper: insert a fact with explicit t_expired and is_pinned values
         // (both are persisted verbatim by insert()).
         let insert_expired =
-            |content: &str, embed: f32, expired: Option<DateTime<Utc>>, pinned: bool| {
+            |content: &str, embed: f32, expired: Option<Timestamp>, pinned: bool| {
                 let mut f = make_fact(content, vec![embed; DIM]);
                 f.t_expired = expired;
                 f.is_pinned = pinned;
@@ -2298,7 +2294,7 @@ mod tests {
     fn list_archive_candidates_skips_a_fact_without_a_vector() {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
-        let cutoff = Utc::now();
+        let cutoff = Timestamp::now();
         let candidates = || -> Vec<i64> {
             let facts = store.list_archive_candidates(cutoff).unwrap();
             facts.iter().map(|f| f.id).collect()
@@ -2331,7 +2327,7 @@ mod tests {
             .unwrap();
         assert_eq!(before.len(), 2);
 
-        store.mark_dream_cycled(&[a], 1, Utc::now()).unwrap();
+        store.mark_dream_cycled(&[a], 1, Timestamp::now()).unwrap();
 
         let after = store
             .list_undreamt_in_period(start, end, &[], None)
@@ -2377,7 +2373,7 @@ mod tests {
         assert_eq!(ids, vec![s1, s2]);
 
         // Mark one semantic fact → it drops out; the type filter still holds.
-        store.mark_dream_cycled(&[s1], 1, Utc::now()).unwrap();
+        store.mark_dream_cycled(&[s1], 1, Timestamp::now()).unwrap();
         let after = store
             .list_undreamt_in_period(start, end, &[], Some(&FactType::Semantic))
             .unwrap();
@@ -2655,7 +2651,7 @@ mod tests {
             .insert_or_reinforce(&make_fact("convention", vec![0.1; DIM]))
             .unwrap()
             .pair();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
         let (id2, reinforced) = store
             .insert_or_reinforce(&make_fact("convention", vec![0.1; DIM]))
             .unwrap()
@@ -2706,8 +2702,8 @@ mod tests {
         // chronologically correct.
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
-        let early: DateTime<Utc> = "2024-07-20T14:00:00.500+00:00".parse().unwrap();
-        let late: DateTime<Utc> = "2024-07-20T14:00:00.500123+00:00".parse().unwrap();
+        let early: Timestamp = "2024-07-20T14:00:00.500+00:00".parse().unwrap();
+        let late: Timestamp = "2024-07-20T14:00:00.500123+00:00".parse().unwrap();
         assert!(early < late, "fixture sanity: early precedes late");
 
         // Insert the LATER occurrence first, then reinforce with the EARLIER.
@@ -2737,8 +2733,8 @@ mod tests {
         // where the fractional one has `.123`; `+` (0x2B) < `.` (0x2E), so the whole second
         // (earlier) still sorts first. (With a `Z` suffix this WOULD invert — hence the
         // explicit format assertion below guarding the invariant.)
-        let whole: DateTime<Utc> = "2024-07-20T15:00:00+00:00".parse().unwrap();
-        let frac: DateTime<Utc> = "2024-07-20T15:00:00.123+00:00".parse().unwrap();
+        let whole: Timestamp = "2024-07-20T15:00:00+00:00".parse().unwrap();
+        let frac: Timestamp = "2024-07-20T15:00:00.123+00:00".parse().unwrap();
         assert!(
             whole.to_rfc3339().ends_with("+00:00") && !whole.to_rfc3339().contains('Z'),
             "to_rfc3339() must use a numeric offset, not Z: {}",
@@ -2821,7 +2817,7 @@ mod tests {
         assert_eq!(active.len(), 2);
 
         // Expire fact 1
-        store.expire(id1, Utc::now()).unwrap();
+        store.expire(id1, Timestamp::now()).unwrap();
         let active = store.list_active(None).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, id2);
@@ -2842,7 +2838,7 @@ mod tests {
         let plain_id = store.insert(&make_fact("plain", vec![0.2; DIM])).unwrap();
 
         let expired_id = store.insert(&make_fact("gone", vec![0.3; DIM])).unwrap();
-        store.expire(expired_id, Utc::now()).unwrap();
+        store.expire(expired_id, Timestamp::now()).unwrap();
 
         let rows = store.list_active_scoring().unwrap();
         assert_eq!(rows.len(), 2, "expired facts must be excluded");
@@ -2884,7 +2880,7 @@ mod tests {
     fn bi_temporal_query() {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let past = now - TimeDelta::hours(2);
         let future = now + TimeDelta::hours(2);
 
@@ -2938,7 +2934,7 @@ mod tests {
         let before = store.get(id).unwrap();
         assert_eq!(before.access_count, 0);
 
-        store.increment_access(id, Utc::now()).unwrap();
+        store.increment_access(id, Timestamp::now()).unwrap();
         let after = store.get(id).unwrap();
         assert_eq!(after.access_count, 1);
         assert!(after.last_accessed >= before.last_accessed);
@@ -3092,10 +3088,10 @@ mod tests {
     fn list_due_surfaces_facts_with_past_t_valid() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut past = make_fact("past reminder", vec![0.1; DIM]);
-        past.t_valid = Some(now - chrono::Duration::hours(1));
+        past.t_valid = Some(now - me_types::types::Duration::hours(1));
         fs.insert(&past).unwrap();
 
         let mut future = make_fact("future reminder", vec![0.2; DIM]);
@@ -3122,7 +3118,7 @@ mod tests {
     fn list_due_exclude_and_limit_match_rust_filter_take() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Six due facts, all in the past so all are due; ascending t_valid so the
         // `ORDER BY t_valid ASC` selection (and thus what LIMIT keeps) is unambiguous.
@@ -3175,11 +3171,11 @@ mod tests {
     fn list_due_membership_equals_is_temporally_due_predicate() {
         // Item-before-statements (clippy::items_after_statements): the alias keeps
         // the `cases` corpus type readable.
-        type Ts = Option<chrono::DateTime<Utc>>;
+        type Ts = Option<me_types::types::Timestamp>;
 
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let past = now - TimeDelta::hours(1);
         let future = now + TimeDelta::hours(1);
 
@@ -3247,30 +3243,30 @@ mod tests {
     fn next_due_time_returns_earliest_future_t_valid() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         assert!(fs.next_due_time(now, &[]).unwrap().is_none());
 
         let mut future = make_fact("reminder", vec![0.1; DIM]);
-        future.t_valid = Some(now + chrono::Duration::hours(2));
+        future.t_valid = Some(now + me_types::types::Duration::hours(2));
         fs.insert(&future).unwrap();
 
         let mut sooner = make_fact("sooner reminder", vec![0.2; DIM]);
-        sooner.t_valid = Some(now + chrono::Duration::hours(1));
+        sooner.t_valid = Some(now + me_types::types::Duration::hours(1));
         fs.insert(&sooner).unwrap();
 
         let next = fs.next_due_time(now, &[]).unwrap().unwrap();
-        assert!(next < now + chrono::Duration::hours(2));
+        assert!(next < now + me_types::types::Duration::hours(2));
     }
 
     #[test]
     fn next_due_time_corrupt_t_valid_is_database_error_not_migration() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut future = make_fact("reminder", vec![0.1; DIM]);
-        future.t_valid = Some(now + chrono::Duration::hours(1));
+        future.t_valid = Some(now + me_types::types::Duration::hours(1));
         let id = fs.insert(&future).unwrap();
 
         // Corrupt the stored t_valid to a non-RFC3339 string.
@@ -3311,7 +3307,7 @@ mod tests {
     fn seed_one_fact_per_scope(
         store: &FactStore<'_>,
         conn: &Connection,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> std::collections::HashMap<i64, i64> {
         for scope in 2..=4 {
             conn.execute(
@@ -3337,7 +3333,7 @@ mod tests {
     fn list_due_scope_filter_handles_zero_one_and_n_scopes() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let by_scope = seed_one_fact_per_scope(&fs, &conn, now);
 
         let due_ids = |scopes: &[i64]| -> std::collections::HashSet<i64> {
@@ -3384,7 +3380,7 @@ mod tests {
     fn next_due_time_scope_filter_handles_zero_one_and_n_scopes() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         for scope in 2..=4 {
             conn.execute(
                 "INSERT INTO scopes (id, parent_id, label, depth) VALUES (?1, 1, ?2, 1)",
@@ -3442,7 +3438,7 @@ mod tests {
     fn list_dormant_scope_filter_handles_n_scopes() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let by_scope = seed_one_fact_per_scope(&fs, &conn, now);
 
         let dormant_ids = |scopes: Option<&[i64]>| -> std::collections::HashSet<i64> {
@@ -3544,7 +3540,7 @@ mod tests {
         let f2 = insert_fact_with_event(&conn, "will expire", e2);
 
         let store = FactStore::new(&conn, DIM);
-        store.expire(f2, Utc::now()).unwrap();
+        store.expire(f2, Timestamp::now()).unwrap();
 
         let session_facts = store.list_active_by_session("s1", &[]).unwrap();
         assert_eq!(session_facts.len(), 1);
@@ -3637,7 +3633,7 @@ mod tests {
     fn period_overlap_fully_contained() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut fact = make_fact("contained", vec![0.1; DIM]);
         fact.t_valid = Some(now - TimeDelta::hours(2));
@@ -3656,7 +3652,7 @@ mod tests {
     fn period_overlap_partial() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut fact = make_fact("partial", vec![0.1; DIM]);
         fact.t_valid = Some(now - TimeDelta::hours(2));
@@ -3679,7 +3675,7 @@ mod tests {
     fn period_no_overlap_before() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut fact = make_fact("future", vec![0.1; DIM]);
         fact.t_valid = Some(now + TimeDelta::hours(1));
@@ -3702,7 +3698,7 @@ mod tests {
     fn period_null_t_valid_matches_any() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // No t_valid = unbounded start → always overlaps any period
         let fact = make_fact("unbounded start", vec![0.1; DIM]);
@@ -3723,7 +3719,7 @@ mod tests {
     fn period_null_t_invalid_matches_any() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut fact = make_fact("unbounded end", vec![0.1; DIM]);
         fact.t_valid = Some(now - TimeDelta::hours(2));
@@ -3740,7 +3736,7 @@ mod tests {
     fn period_with_scope_filter() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Create a second scope via SQL (root scope 1 exists from schema init)
         conn.execute(
@@ -3775,7 +3771,7 @@ mod tests {
     fn period_with_fact_type_filter() {
         let conn = setup();
         let fs = FactStore::new(&conn, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut f1 = make_fact("episodic", vec![0.1; DIM]);
         f1.t_valid = Some(now - TimeDelta::hours(1));
@@ -3925,7 +3921,7 @@ mod tests {
         // A third, unrequested fact must NOT be stamped or returned.
         let c = store.insert(&make_fact("c", vec![0.3; DIM])).unwrap();
 
-        let now: DateTime<Utc> = "2024-03-01T12:00:00Z".parse().unwrap();
+        let now: Timestamp = "2024-03-01T12:00:00Z".parse().unwrap();
         let mut pairs = store.stamp_surfaced(&[a, b], now).unwrap();
         pairs.sort_by_key(|(id, _)| *id);
 
@@ -3973,8 +3969,8 @@ mod tests {
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("once", vec![0.1; DIM])).unwrap();
 
-        let first: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
-        let second: DateTime<Utc> = "2024-12-31T23:59:59Z".parse().unwrap();
+        let first: Timestamp = "2024-01-01T00:00:00Z".parse().unwrap();
+        let second: Timestamp = "2024-12-31T23:59:59Z".parse().unwrap();
         assert!(first < second, "fixture sanity: the two clocks differ");
 
         let p1 = store.stamp_surfaced(&[id], first).unwrap();
@@ -4011,8 +4007,8 @@ mod tests {
         let old = store.insert(&make_fact("old", vec![0.1; DIM])).unwrap();
         let fresh = store.insert(&make_fact("fresh", vec![0.2; DIM])).unwrap();
 
-        let t_old: DateTime<Utc> = "2024-02-02T02:02:02Z".parse().unwrap();
-        let t_new: DateTime<Utc> = "2024-08-08T08:08:08Z".parse().unwrap();
+        let t_old: Timestamp = "2024-02-02T02:02:02Z".parse().unwrap();
+        let t_new: Timestamp = "2024-08-08T08:08:08Z".parse().unwrap();
         store.stamp_surfaced(&[old], t_old).unwrap();
 
         let mut pairs = store.stamp_surfaced(&[old, fresh], t_new).unwrap();
@@ -4030,7 +4026,7 @@ mod tests {
         let id = store
             .insert(&make_fact("untouched", vec![0.1; DIM]))
             .unwrap();
-        let pairs = store.stamp_surfaced(&[], Utc::now()).unwrap();
+        let pairs = store.stamp_surfaced(&[], Timestamp::now()).unwrap();
         assert!(pairs.is_empty(), "empty batch yields no pairs");
         // No collateral stamping happened.
         let surfaced: Option<String> = conn
@@ -4056,17 +4052,17 @@ mod tests {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
 
-        let valid_from: DateTime<Utc> = "2024-06-01T00:00:00Z".parse().unwrap();
-        let valid_until: DateTime<Utc> = "2024-07-01T00:00:00Z".parse().unwrap();
+        let valid_from: Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
+        let valid_until: Timestamp = "2024-07-01T00:00:00Z".parse().unwrap();
         let mut f = make_fact("windowed dormant", vec![0.1; DIM]);
         f.base_importance = 0.1; // seeds importance_score = 0.1 < threshold
         f.t_valid = Some(valid_from);
         f.t_invalid = Some(valid_until);
         let id = store.insert(&f).unwrap();
 
-        let inside: DateTime<Utc> = "2024-06-15T00:00:00Z".parse().unwrap();
-        let before: DateTime<Utc> = "2024-05-15T00:00:00Z".parse().unwrap();
-        let after: DateTime<Utc> = "2024-07-15T00:00:00Z".parse().unwrap();
+        let inside: Timestamp = "2024-06-15T00:00:00Z".parse().unwrap();
+        let before: Timestamp = "2024-05-15T00:00:00Z".parse().unwrap();
+        let after: Timestamp = "2024-07-15T00:00:00Z".parse().unwrap();
 
         // Inside the validity window → dormant.
         let hit = store.list_dormant(0.5, None, inside).unwrap();
@@ -4122,7 +4118,7 @@ mod tests {
         other.scope_id = 2;
         let other_id = store.insert(&other).unwrap();
 
-        let as_of: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
+        let as_of: Timestamp = "2100-01-01T00:00:00Z".parse().unwrap();
 
         // Scope 1 only → just the low/unpinned fact.
         let scoped = store.list_dormant(0.5, Some(&[1]), as_of).unwrap();
@@ -4154,7 +4150,7 @@ mod tests {
         let waiting = crate::test_util::seed_without_vector(&conn, "waiting");
         store.update_importance_score(waiting, 0.2).unwrap();
 
-        let as_of: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
+        let as_of: Timestamp = "2100-01-01T00:00:00Z".parse().unwrap();
         let dormant = store.list_dormant(0.5, None, as_of).unwrap();
         assert_eq!(dormant.iter().map(|f| f.id).collect::<Vec<_>>(), [embedded]);
     }
@@ -4273,7 +4269,7 @@ mod tests {
         let mut gone = make_fact("gone", vec![0.1; DIM]);
         gone.base_importance = 0.99;
         let gone_id = store.insert(&gone).unwrap();
-        store.expire(gone_id, Utc::now()).unwrap();
+        store.expire(gone_id, Timestamp::now()).unwrap();
         // Scope 2 high importance → excluded by scope filter.
         let mut other = make_fact("other", vec![0.1; DIM]);
         other.base_importance = 0.99;
@@ -4561,7 +4557,7 @@ mod tests {
 
         let live = store.insert(&make_fact("live", vec![0.1; DIM])).unwrap();
         let gone = store.insert(&make_fact("gone", vec![0.2; DIM])).unwrap();
-        store.expire(gone, Utc::now()).unwrap();
+        store.expire(gone, Timestamp::now()).unwrap();
 
         let got: Vec<i64> = store
             .list_by_scopes_recent(&[1], 10, &HashSet::new())

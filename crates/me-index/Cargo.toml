@@ -22,8 +22,8 @@ me-types = { path = "../me-types" }
 me-storage = { path = "../me-storage" }
 # No `[workspace.dependencies]` table exists in the root manifest (only
 # `[workspace.package]` / `[workspace.lints]`), so third-party deps are bare
-# versions here too, matching `me-storage`'s convention (its `chrono`/`serde_json`
-# are plain `version = "..."`, not `workspace = true`) rather than the facade-style
+# versions here too, matching `me-storage`'s convention (its `serde_json` dependency
+# is plain `version = "..."`, not `workspace = true`) rather than the facade-style
 # `workspace = true` the plan sketch assumed.
 parking_lot = "0.12"
 petgraph = "0.7"

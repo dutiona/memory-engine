@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 use memory_engine::{
     BootstrapConfig, EmbeddingFingerprint, EmbeddingProvider, KeywordExtractor, MemoryEngine,
     MemoryError,
@@ -164,7 +164,7 @@ async fn bootstrap_leaves_t_valid_none_visible_but_unscheduled() {
     );
 
     // Unscheduled: list_due requires t_valid IS NOT NULL, so none are due.
-    let due = engine.list_due(Utc::now(), None).await.unwrap();
+    let due = engine.list_due(Timestamp::now(), None).await.unwrap();
     assert!(
         due.is_empty(),
         "facts with t_valid = None must not be scheduled by list_due; got {} due",

@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
@@ -149,7 +149,7 @@ pub struct LifecycleReceiptSnapshot {
     /// The SHA-256 of the body: 64 lowercase hex digits.
     pub body_sha256: String,
     /// When the server received it.
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     /// The stored event (FK → `events.id`); `None` for a quarantined body.
     pub event_row: Option<i64>,
     /// The ME call record the event's result named (FK → `events.id`).
@@ -175,7 +175,7 @@ pub struct LifecycleSegmentSnapshot {
     /// The order key of its last event, as text.
     pub last_key: String,
     /// When the server received the session's latest event.
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     /// Events per kind.
     pub counts: serde_json::Value,
     /// Main-agent prompts and stops: more than 0 makes an ended segment a checkpoint.
@@ -187,7 +187,7 @@ pub struct LifecycleSegmentSnapshot {
     /// How it ended; `None` while it is open.
     pub ended_by: Option<String>,
     /// When it ended.
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
 }
 
 /// Logical content-schema version of an [`EngineSnapshot`] — **backend-independent**.

@@ -2,7 +2,7 @@
 //! it. Each operation is one port call ([`Retraction`](me_storage::Retraction)); the facade
 //! resolves the Homes, bounds the inputs and caches the scope paths it created.
 
-use chrono::Utc;
+use crate::types::Timestamp;
 use me_types::limits::check_str_size;
 
 use crate::error::Result;
@@ -50,7 +50,7 @@ impl MemoryEngine {
     ///     .await
     ///     .unwrap();
     /// let record = NewEvent {
-    ///     timestamp: chrono::Utc::now(),
+    ///     timestamp: memory_engine::types::Timestamp::now(),
     ///     event_type: EventType::MemoryOp,
     ///     payload: serde_json::json!({ "tool": "forget" }),
     ///     source: "doc".into(),
@@ -95,7 +95,7 @@ impl MemoryEngine {
         };
         let (outcome, written) = self
             .storage
-            .forget_fact(id, &homes, &reason, Utc::now(), record_at, &record)
+            .forget_fact(id, &homes, &reason, Timestamp::now(), record_at, &record)
             .await?;
         me_index::insert_scope_chain(&self.scope_tree, written.chain);
         // The record is written whatever the outcome; the reason only with a new tombstone.
@@ -131,7 +131,7 @@ impl MemoryEngine {
     pub async fn unforget_fact(&self, id: i64) -> Result<UnforgetOutcome> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        self.storage.unforget_fact(id, Utc::now()).await
+        self.storage.unforget_fact(id, Timestamp::now()).await
     }
 
     /// Erase `target`, the store's one hard delete: facts, or everything a machine
@@ -177,7 +177,7 @@ impl MemoryEngine {
     pub async fn erase(&self, target: &EraseTarget) -> Result<EraseReport> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let report = self.storage.erase(target, Utc::now()).await?;
+        let report = self.storage.erase(target, Timestamp::now()).await?;
         let mut graph = self.graph.write();
         for &fact in &report.erased_facts {
             graph.remove_edges_by_fact(fact);
@@ -196,6 +196,6 @@ impl MemoryEngine {
     pub async fn erase_dry_run(&self, target: &EraseTarget) -> Result<EraseReport> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        self.storage.erase_dry_run(target, Utc::now()).await
+        self.storage.erase_dry_run(target, Timestamp::now()).await
     }
 }

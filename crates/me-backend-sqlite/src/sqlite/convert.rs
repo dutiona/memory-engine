@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn asof_binds_instant_twice() {
-        let t = chrono::Utc::now();
+        let t = me_types::types::Timestamp::now();
         let f = FactFilter::new().temporal(TemporalFilter::AsOf(t));
         let sql = build_filter_sql(&f, "").unwrap();
         assert!(sql.where_clause.contains("t_valid <= ?"));

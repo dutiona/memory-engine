@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use super::convert::build_filter_sql;
 use super::{SqliteBackend, stream_consumer_dropped};
@@ -175,7 +175,7 @@ impl FactGraph for SqliteBackend {
     }
 
     // WRITE
-    async fn expire_fact(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    async fn expire_fact(&self, id: i64, now: Timestamp) -> Result<()> {
         let dim = self.embed_dim;
         self.block_write(move |c| FactStore::new(c, dim).expire(id, now))
             .await?;
@@ -185,7 +185,7 @@ impl FactGraph for SqliteBackend {
         Ok(())
     }
 
-    async fn expire_and_invalidate_fact(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    async fn expire_and_invalidate_fact(&self, id: i64, now: Timestamp) -> Result<()> {
         let dim = self.embed_dim;
         self.block_write(move |c| FactStore::new(c, dim).expire_and_invalidate(id, now))
             .await?;
@@ -218,7 +218,7 @@ impl FactGraph for SqliteBackend {
     }
 
     // WRITE
-    async fn increment_fact_access(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    async fn increment_fact_access(&self, id: i64, now: Timestamp) -> Result<()> {
         let dim = self.embed_dim;
         self.block_write(move |c| FactStore::new(c, dim).increment_access(id, now))
             .await
@@ -237,7 +237,7 @@ impl FactGraph for SqliteBackend {
         &self,
         ids: &[i64],
         cycle_id: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()> {
         let ids = ids.to_vec();
         let dim = self.embed_dim;
@@ -260,8 +260,8 @@ impl FactGraph for SqliteBackend {
     async fn stamp_facts_surfaced(
         &self,
         fact_ids: &[i64],
-        now: DateTime<Utc>,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>> {
+        now: Timestamp,
+    ) -> Result<Vec<(i64, Timestamp)>> {
         let fact_ids = fact_ids.to_vec();
         let dim = self.embed_dim;
         self.block_write(move |c| FactStore::new(c, dim).stamp_surfaced(&fact_ids, now))
@@ -335,7 +335,7 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
-    async fn list_active_facts_at(&self, valid_at: DateTime<Utc>) -> Result<Vec<Fact>> {
+    async fn list_active_facts_at(&self, valid_at: Timestamp) -> Result<Vec<Fact>> {
         let dim = self.embed_dim;
         self.block_read(move |c| FactStore::new(c, dim).list_active_at(valid_at))
             .await
@@ -346,7 +346,7 @@ impl FactGraph for SqliteBackend {
         &self,
         importance_threshold: f64,
         scope_ids: Option<&[i64]>,
-        as_of: DateTime<Utc>,
+        as_of: Timestamp,
     ) -> Result<Vec<Fact>> {
         let scope_ids = scope_ids.map(<[i64]>::to_vec);
         let dim = self.embed_dim;
@@ -450,7 +450,7 @@ impl FactGraph for SqliteBackend {
     // READ
     async fn list_due_facts(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         scope_ids: &[i64],
         exclude: &[i64],
         limit: Option<usize>,
@@ -463,11 +463,7 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
-    async fn next_due_time(
-        &self,
-        now: DateTime<Utc>,
-        scope_ids: &[i64],
-    ) -> Result<Option<DateTime<Utc>>> {
+    async fn next_due_time(&self, now: Timestamp, scope_ids: &[i64]) -> Result<Option<Timestamp>> {
         let scope_ids = scope_ids.to_vec();
         let dim = self.embed_dim;
         self.block_read(move |c| FactStore::new(c, dim).next_due_time(now, &scope_ids))
@@ -513,8 +509,8 @@ impl FactGraph for SqliteBackend {
     // READ
     async fn list_active_facts_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>> {
@@ -530,8 +526,8 @@ impl FactGraph for SqliteBackend {
     // READ
     async fn list_undreamt_facts_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>> {
@@ -581,13 +577,13 @@ impl FactGraph for SqliteBackend {
     }
 
     // WRITE
-    async fn expire_edge(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    async fn expire_edge(&self, id: i64, now: Timestamp) -> Result<()> {
         self.block_write(move |c| EdgeStore::new(c).expire(id, now))
             .await
     }
 
     // WRITE
-    async fn expire_edges_by_fact(&self, fact_id: i64, now: DateTime<Utc>) -> Result<usize> {
+    async fn expire_edges_by_fact(&self, fact_id: i64, now: Timestamp) -> Result<usize> {
         self.block_write(move |c| EdgeStore::new(c).expire_by_fact(fact_id, now))
             .await
     }
@@ -838,7 +834,7 @@ impl FactGraph for SqliteBackend {
         relation: &str,
         weight: f64,
         scope_id: i64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<(i64, i64, i64)>> {
         let fact_ids = fact_ids.to_vec();
         let relation = relation.to_owned();
@@ -890,7 +886,7 @@ impl FactGraph for SqliteBackend {
         new_fact: &NewFact,
         relation: &str,
         weight: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Option<i64>, Option<i64>)> {
         use me_traits::CrudDecision;
 
@@ -1003,7 +999,7 @@ impl FactGraph for SqliteBackend {
     // READ — archive candidate selection.
     async fn select_archive_candidates(
         &self,
-        expired_before: DateTime<Utc>,
+        expired_before: Timestamp,
     ) -> Result<me_storage::ArchiveCandidates> {
         let dim = self.embed_dim;
         self.block_read(move |conn| {
@@ -1033,7 +1029,7 @@ impl FactGraph for SqliteBackend {
         &self,
         scored: &[(i64, f64)],
         to_expire: &[i64],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(me_types::types::pruning::PruneStats, Vec<i64>)> {
         let dim = self.embed_dim;
         let scored = scored.to_vec();
@@ -1080,7 +1076,7 @@ impl FactGraph for SqliteBackend {
         id: i64,
         from: i64,
         to: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         record_at: &str,
         record: &NewEvent,
     ) -> Result<ScopedWrite> {
@@ -1206,7 +1202,7 @@ impl FactGraph for SqliteBackend {
 
     // ATOMIC WRITE — the X'' row and its queue entry in one transaction; no vector, so no
     // identity stamp and no HNSW notify.
-    async fn insert_fact_deferred(&self, fact: &NewFact, now: DateTime<Utc>) -> Result<i64> {
+    async fn insert_fact_deferred(&self, fact: &NewFact, now: Timestamp) -> Result<i64> {
         let fact = fact.clone();
         let dim = self.embed_dim;
         self.block_write(move |c| crate::store::embed_queue::insert_deferred(c, &fact, dim, now))
@@ -1214,7 +1210,7 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
-    async fn next_embedding(&self, now: DateTime<Utc>) -> Result<NextEmbedding> {
+    async fn next_embedding(&self, now: Timestamp) -> Result<NextEmbedding> {
         self.block_read(move |c| crate::store::embed_queue::next(c, now))
             .await
     }
@@ -1235,7 +1231,7 @@ impl FactGraph for SqliteBackend {
         embedding: &[f32],
         fingerprint: &EmbeddingFingerprint,
         expected_dim: usize,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()> {
         let embedding = embedding.to_vec();
         let fingerprint = fingerprint.clone();
@@ -1269,7 +1265,7 @@ impl FactGraph for SqliteBackend {
         fact_id: i64,
         error: &str,
         failure: EmbeddingFailure,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()> {
         let error = error.to_owned();
         self.block_write(move |c| {
@@ -1284,7 +1280,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -1303,7 +1299,7 @@ mod tests {
             content_hash: String::new(),
             embedding: embedding.to_vec(),
             fact_type: FactType::Episodic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
@@ -1311,7 +1307,7 @@ mod tests {
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         }
@@ -1382,7 +1378,7 @@ mod tests {
         }
         let ro = ConnectionPool::open_read_only(&path, DIM, 2).unwrap();
         let be = SqliteBackend::from_pool(Arc::new(ro), Arc::new(UpcasterRegistry::new()));
-        let err = be.expire_fact(1, Utc::now()).await.unwrap_err();
+        let err = be.expire_fact(1, Timestamp::now()).await.unwrap_err();
         assert!(matches!(err, MemoryError::ReadOnly), "got {err:?}");
     }
 
@@ -1444,10 +1440,10 @@ mod tests {
         reason = "write guard is intentionally held across the seed block"
     )]
     async fn list_due_facts_exclude_and_limit_through_port() {
-        use chrono::TimeDelta;
+        use me_types::types::Duration as TimeDelta;
 
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut seeded_ids = Vec::new();
         {
             let conn = pool.write();
@@ -1684,7 +1680,7 @@ mod tests {
         // Get the id of the second fact.
         let all = be.list_all_facts().await.unwrap();
         let expire_id = all.iter().find(|f| f.content == "to_expire").unwrap().id;
-        be.expire_fact(expire_id, Utc::now()).await.unwrap();
+        be.expire_fact(expire_id, Timestamp::now()).await.unwrap();
         let active = be.list_active_facts(None).await.unwrap();
         assert_eq!(active.len(), 1);
         assert!(
@@ -1706,7 +1702,7 @@ mod tests {
             target_fact_id: tgt_id,
             relation_type: "related_to".into(),
             weight: 0.9,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         };
@@ -1848,7 +1844,7 @@ mod tests {
             .await
             .unwrap();
         let err = be
-            .mark_facts_dream_cycled(&[real_id, 9999], 7, Utc::now())
+            .mark_facts_dream_cycled(&[real_id, 9999], 7, Timestamp::now())
             .await
             .unwrap_err();
         assert!(
@@ -2001,7 +1997,7 @@ mod tests {
         let be = backend(Arc::clone(&pool));
         let all = be.list_all_facts().await.unwrap();
         let fact_ids: Vec<i64> = all.iter().map(|f| f.id).collect();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let new_edges = be
             .insert_cosession_edges_atomic(&fact_ids, "co_session", 0.5, 1, now)
             .await
@@ -2025,7 +2021,7 @@ mod tests {
         let be = backend(Arc::clone(&pool));
         let all = be.list_all_facts().await.unwrap();
         let fact_ids: Vec<i64> = all.iter().map(|f| f.id).collect();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let first = be
             .insert_cosession_edges_atomic(&fact_ids, "co_session", 0.5, 1, now)
             .await
@@ -2082,7 +2078,7 @@ mod tests {
         let fake_id: i64 = 99_999;
         let fact_ids = vec![real_a, real_b, fake_id];
         let err = be
-            .insert_cosession_edges_atomic(&fact_ids, "co_session", 0.5, 1, Utc::now())
+            .insert_cosession_edges_atomic(&fact_ids, "co_session", 0.5, 1, Timestamp::now())
             .await
             .unwrap_err();
         assert!(
@@ -2120,7 +2116,7 @@ mod tests {
                 &new,
                 "contradicts",
                 1.0,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
             .unwrap();
@@ -2167,7 +2163,7 @@ mod tests {
                 &bad,
                 "contradicts",
                 1.0,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
             .unwrap_err();
@@ -2211,7 +2207,7 @@ mod tests {
             &fact("ignored", [0.0; DIM]),
             "",
             1.0,
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
         .unwrap();
@@ -2224,7 +2220,7 @@ mod tests {
                 &fact("supplement", [0.5; DIM]),
                 "supplements",
                 1.0,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
             .unwrap_err();
@@ -2254,9 +2250,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::significant_drop_tightening)]
     async fn select_archive_candidates_parity_with_direct_store() {
-        use chrono::Duration;
+        use me_types::types::Duration;
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
-        let cutoff = Utc::now();
+        let cutoff = Timestamp::now();
         {
             let conn = pool.write();
             let store = FactStore::new(&conn, DIM);
@@ -2293,11 +2289,11 @@ mod tests {
     /// in the same transaction; an unstamped store records none.
     #[tokio::test]
     async fn select_archive_candidates_reads_the_identity_with_its_candidates() {
-        use chrono::Duration;
+        use me_types::types::Duration;
         use me_types::types::EmbeddingFingerprint;
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
         let be = backend(Arc::clone(&pool));
-        let later = Utc::now() + Duration::hours(1);
+        let later = Timestamp::now() + Duration::hours(1);
         assert_eq!(
             be.select_archive_candidates(later)
                 .await
@@ -2334,7 +2330,7 @@ mod tests {
         let be = backend(Arc::new(ConnectionPool::open_memory(DIM).unwrap()));
         let fp = EmbeddingFingerprint::new("mock", "test", DIM);
         let marker = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::SystemEvent,
             payload: serde_json::json!({ "action": "bootstrap_session", "session_id": "s1" }),
             source: "bootstrap".into(),
@@ -2412,7 +2408,7 @@ mod tests {
         let be = backend(Arc::clone(&pool));
         let fp = EmbeddingFingerprint::new("mock", "test", DIM);
         let marker = me_types::types::NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: me_types::types::EventType::SystemEvent,
             payload: serde_json::json!({}),
             source: "bootstrap".into(),
@@ -2484,7 +2480,7 @@ mod tests {
                     &fact("forgotten", [0.1; DIM]),
                     "related",
                     1.0,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .await
                 .unwrap_err();
@@ -2526,7 +2522,7 @@ mod tests {
     async fn a_deferred_insert_writes_the_row_and_its_queue_entry_together() {
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
         let be = backend(Arc::clone(&pool));
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = be
             .insert_fact_deferred(&without_vector("later"), now)
             .await
@@ -2574,7 +2570,7 @@ mod tests {
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
         let be = backend(Arc::clone(&pool));
         let dim = || crate::store::schema::get_config(&pool.write(), "embed_dim").unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let first = be
             .insert_fact_deferred(&without_vector("first"), now)
@@ -2622,7 +2618,7 @@ mod tests {
             )
             .unwrap();
         let be = backend(Arc::clone(&pool));
-        be.insert_fact_deferred(&without_vector("later"), Utc::now())
+        be.insert_fact_deferred(&without_vector("later"), Timestamp::now())
             .await
             .unwrap_err();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM facts"), 0);
@@ -2639,7 +2635,7 @@ mod tests {
         let be = SqliteBackend::from_pool(Arc::clone(&pool), Arc::new(UpcasterRegistry::new()))
             .with_search_config(SearchConfig { ann_threshold: 0 })
             .unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let a = be
             .insert_fact_deferred(&without_vector("convention a"), now)
             .await

@@ -594,7 +594,7 @@ fn request(content: String, metadata: Value) -> AddFactRequest {
 
 fn event(payload: Value) -> NewEvent {
     NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload,
         source: "test".into(),
@@ -1012,7 +1012,7 @@ async fn a_read_only_engine_answers_read_only_first() {
                         args: json!({ "content": text }),
                         result: Some(text.clone()),
                         session_id: "s".into(),
-                        timestamp: chrono::Utc::now(),
+                        timestamp: memory_engine::types::Timestamp::now(),
                         scope_path: None,
                         outcome_class: None,
                         touched_paths: vec![],
@@ -1426,7 +1426,7 @@ async fn cycle_history_and_oversized_deltas() {
     );
     let mut report = store.engine.run_dream_cycle(&raw).await.unwrap();
     report.metadata.method_version = format!("v1 {}", c.aws);
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     report.deltas = vec![
         CycleDelta::Quarantine {
             fact_id: kept,
@@ -1583,7 +1583,7 @@ async fn a_captured_event_redacts_its_texts() {
 
     let c = Canaries::new();
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let send = |id: &str, content: Content| {
         let delivery = Delivery {
             machine: "laptop".into(),
@@ -1687,7 +1687,7 @@ async fn an_injection_redacts_every_free_value() {
 
     let c = Canaries::new();
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let injection = Injection {
         machine: "laptop".into(),
         event_id: "e1".into(),
@@ -1766,7 +1766,7 @@ async fn an_injection_redacts_the_author_denylist() {
 
     let literal = "orion-internal-codename";
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let injection = Injection {
         machine: "laptop".into(),
         event_id: "e1".into(),
@@ -1843,7 +1843,7 @@ async fn an_otherwise_injection_is_redacted() {
 
     let c = Canaries::new();
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let injection = |text: String| Injection {
         machine: "laptop".into(),
         event_id: "e1".into(),
@@ -1924,7 +1924,7 @@ async fn an_injection_counts_only_the_row_it_writes() {
 
     let c = Canaries::new();
     let store = Store::new();
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let injection = |text: String| Injection {
         machine: "laptop".into(),
         event_id: "e1".into(),
@@ -1993,7 +1993,7 @@ async fn an_import_redacts_with_the_denylist() {
         client_version: "0.1.0".into(),
         kind: kind.into(),
         source: format!("projects/{host}/{}", c.aws),
-        received_at: chrono::Utc::now(),
+        received_at: memory_engine::types::Timestamp::now(),
         home: "user:u/project:p".into(),
         provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
         body_sha256: [7; 32],
@@ -2003,7 +2003,7 @@ async fn an_import_redacts_with_the_denylist() {
     let event = |n: u8, content: Content| {
         ImportItem::Event(ImportEvent {
             event_id: format!("bf.{n}.x"),
-            time: chrono::Utc::now() - chrono::Duration::days(1),
+            time: memory_engine::types::Timestamp::now() - memory_engine::types::Duration::days(1),
             seq: u32::from(n),
             body_sha256: [n; 32],
             body_size: 10,
@@ -2059,7 +2059,7 @@ async fn an_import_redacts_with_the_denylist() {
             text: format!("{text}, remembered"),
             fact_type: FactType::Semantic,
             importance: 0.6,
-            time: chrono::Utc::now() - chrono::Duration::days(2),
+            time: memory_engine::types::Timestamp::now() - memory_engine::types::Duration::days(2),
             metadata: json!({ "source": "memory-dir", "file": "m.md", "description": text }),
         },
     })];

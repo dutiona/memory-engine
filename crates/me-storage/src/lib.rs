@@ -20,7 +20,7 @@
 //! concrete backends are NOT re-exported here — the facade selects one.
 //!
 //! `async_trait` everywhere (the umbrella must be `dyn`-safe); timestamps cross as
-//! `chrono::DateTime<Utc>`.
+//! `me_types::types::Timestamp`.
 
 // Panic-safety gate (#725, workspace lints). This crate's own `#[cfg(test)]` unit
 // tests are exempt — a panic there is the intended failure signal.

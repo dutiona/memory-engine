@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_storage::{FactFilter, MetadataPredicate, TemporalFilter};
 use me_types::error::{ConflictError, MemoryError};
@@ -16,7 +16,7 @@ use super::factory::ConformanceBackend;
 use super::fixtures::{DIM, new_event, new_fact, seed_facts};
 
 /// Parse a fixed UTC instant for the bi-temporal bodies (deterministic, no `now()`).
-fn instant(s: &str) -> DateTime<Utc> {
+fn instant(s: &str) -> Timestamp {
     s.parse().expect("parse instant")
 }
 
@@ -93,7 +93,7 @@ pub async fn active_excludes_expired<F: ConformanceBackend>(f: &F) {
         "[{}] seeded fact must be active",
         f.name()
     );
-    be.expire_fact(id, Utc::now()).await.expect("expire");
+    be.expire_fact(id, Timestamp::now()).await.expect("expire");
     assert!(
         !be.list_active_facts(None)
             .await
@@ -113,7 +113,7 @@ pub async fn include_expired_surfaces_soft_deleted<F: ConformanceBackend>(f: &F)
     let be = f.make().await;
     let id = seed_facts(&be, &[new_fact("soft delete me")]).await[0];
     let emb = vec![0.1_f32; DIM];
-    be.expire_fact(id, Utc::now()).await.expect("expire");
+    be.expire_fact(id, Timestamp::now()).await.expect("expire");
     let active = be
         .vector_search(
             &emb,
@@ -151,7 +151,7 @@ pub async fn include_expired_surfaces_soft_deleted<F: ConformanceBackend>(f: &F)
 /// return empty and fail (the doc says "the #632 conformance suite pins it").
 pub async fn scope_ids_empty_slice_means_all<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let past = instant("2020-01-01T00:00:00Z");
     let future = instant("2099-01-01T00:00:00Z");
     let empty_excl: HashSet<i64> = HashSet::new();
@@ -512,7 +512,7 @@ pub async fn edge_insert_get_list_expire<F: ConformanceBackend>(f: &F) {
         target_fact_id: tgt,
         relation_type: "relates".into(),
         weight: 0.7,
-        t_created: Utc::now(),
+        t_created: Timestamp::now(),
         t_expired: None,
         scope_id: 1,
     };
@@ -537,7 +537,7 @@ pub async fn edge_insert_get_list_expire<F: ConformanceBackend>(f: &F) {
         "[{}] edge_exists_active must be true",
         f.name()
     );
-    be.expire_edge(edge_id, Utc::now())
+    be.expire_edge(edge_id, Timestamp::now())
         .await
         .expect("expire_edge");
     assert!(
@@ -605,7 +605,7 @@ pub async fn move_fact_atomic_moves_and_records<F: ConformanceBackend>(f: &F) {
     let mut record = new_event("sess");
     record.payload = serde_json::json!({ "move": true });
     let moved = be
-        .move_fact_atomic(id, a, "a/b", Utc::now(), "m", &record)
+        .move_fact_atomic(id, a, "a/b", Timestamp::now(), "m", &record)
         .await
         .expect("move_fact_atomic");
     let after = be.get_fact(id).await.expect("get_fact");
@@ -657,7 +657,7 @@ pub async fn move_fact_atomic_to_its_own_scope_records_only<F: ConformanceBacken
     let (id, a) = fact_at_a(&be).await;
     let before = be.get_fact(id).await.expect("get_fact");
     let moved = be
-        .move_fact_atomic(id, a, "a", Utc::now(), "a", &new_event("sess"))
+        .move_fact_atomic(id, a, "a", Timestamp::now(), "a", &new_event("sess"))
         .await
         .expect("move_fact_atomic");
     assert!(
@@ -677,10 +677,10 @@ pub async fn move_fact_atomic_to_its_own_scope_records_only<F: ConformanceBacken
 pub async fn move_fact_atomic_moves_a_fact_invalid_only_later<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let a = be.ensure_scope_path("a").await.expect("ensure a");
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut fact = new_fact("valid for an hour");
     fact.scope_id = a;
-    fact.t_invalid = Some(now + chrono::Duration::hours(1));
+    fact.t_invalid = Some(now + me_types::types::Duration::hours(1));
     let id = seed_facts(&be, &[fact]).await[0];
     be.move_fact_atomic(id, a, "a/b", now, "m", &new_event("sess"))
         .await

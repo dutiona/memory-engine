@@ -5,7 +5,7 @@
 //! erasure of its fact. Every function takes the caller's connection: the writes run inside
 //! the caller's transaction.
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
@@ -93,7 +93,7 @@ pub fn forget(
     id: i64,
     homes: &[i64],
     reason: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     record: i64,
 ) -> Result<(ForgetOutcome, Vec<i64>)> {
     let homes_json = serde_json::to_string(homes).map_err(StorageError::backend)?;
@@ -174,7 +174,7 @@ pub fn unforget(
     conn: &Connection,
     registry: &UpcasterRegistry,
     id: i64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Vec<(i64, bool)>>> {
     let Some(named) = get(conn, id)? else {
         return Ok(None);
@@ -244,7 +244,7 @@ pub fn append_maintenance(
     conn: &Connection,
     registry: &UpcasterRegistry,
     payload: serde_json::Value,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<i64> {
     EventStore::new(conn, registry).insert(&NewEvent {
         timestamp: now,

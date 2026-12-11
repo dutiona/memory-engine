@@ -3,7 +3,7 @@
 //!
 //! Queue-wide state lives in `config` keys, named here once.
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::store::facts::FactStore;
@@ -43,7 +43,7 @@ pub fn insert_deferred(
     conn: &Connection,
     fact: &NewFact,
     embed_dim: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<i64> {
     let tx = conn
         .unchecked_transaction()
@@ -60,7 +60,7 @@ pub(crate) fn queue(
     tx: &Transaction,
     fact: &NewFact,
     embed_dim: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<i64> {
     let id = FactStore::new(tx, embed_dim).insert_without_vector(fact)?;
     tx.execute(
@@ -84,7 +84,7 @@ pub(crate) fn queue_or_reinforce(
     tx: &Transaction,
     fact: &NewFact,
     embed_dim: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(Option<i64>, bool)> {
     if crate::store::tombstones::blocks(tx, &fact.content)? {
         return Ok((None, false));
@@ -101,7 +101,7 @@ pub(crate) fn queue_or_reinforce(
 /// # Errors
 ///
 /// Returns `MemoryError::Storage` on a query failure or an unparseable timestamp.
-pub fn next(conn: &Connection, now: DateTime<Utc>) -> Result<NextEmbedding> {
+pub fn next(conn: &Connection, now: Timestamp) -> Result<NextEmbedding> {
     let row = conn
         .query_row(
             "SELECT q.fact_id, f.content, q.attempts, q.next_attempt_at
@@ -148,7 +148,7 @@ pub fn complete(
     embedding: &[f32],
     fingerprint: &EmbeddingFingerprint,
     expected_dim: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<bool> {
     if embedding.len() != expected_dim {
         return Err(MemoryError::EmbeddingDimension {
@@ -196,7 +196,7 @@ pub fn record_failure(
     fact_id: i64,
     error: &str,
     failure: EmbeddingFailure,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
     let now = now.to_rfc3339();
     let tx = conn
@@ -295,7 +295,7 @@ pub fn read_status(tx: &Transaction) -> Result<EmbedQueueStatus> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(StorageError::backend)?;
-    let time = |key: &str| -> Result<Option<DateTime<Utc>>> {
+    let time = |key: &str| -> Result<Option<Timestamp>> {
         parse_optional_timestamp(get_config(tx, key)?.as_deref())
             .map_err(|e| StorageError::backend(e).into())
     };

@@ -4,7 +4,7 @@
 //! (composing `compute_dedup` + `apply_dedup` for that file's unit tests) keeps
 //! resolving unchanged.
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::Transaction;
 
 use me_types::error::{MemoryError, Result};
@@ -54,7 +54,7 @@ pub fn apply_dedup(
     tx: &Transaction,
     embed_dim: usize,
     computed: &DedupComputed,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<DedupApplied> {
     let fact_store = FactStore::new(tx, embed_dim);
     let edge_store = EdgeStore::new(tx);

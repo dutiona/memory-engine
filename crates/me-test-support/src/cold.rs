@@ -4,7 +4,7 @@
 //! pair sharing ONE underlying store (a fact inserted via the storage handle is
 //! visible to a `commit_archive_atomic` on the cold handle).
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{new_fact, seed_facts};
@@ -17,8 +17,8 @@ pub async fn manifest_insert_list_oldest_first<F: ConformanceBackend>(f: &F) {
     // Distinct created_at so "oldest first" tests the ORDER BY created_at contract,
     // not an insertion-order tie-break SQLite happens to provide but the contract
     // (and Postgres) does not guarantee for equal keys.
-    let now = Utc::now();
-    let later = now + chrono::Duration::seconds(1);
+    let now = Timestamp::now();
+    let later = now + me_types::types::Duration::seconds(1);
     let id1 = cold
         .insert_archive_manifest("a.pak", now, 10, 5, 1, 10, now, now, 1024, HASH)
         .await
@@ -36,7 +36,7 @@ pub async fn manifest_insert_list_oldest_first<F: ConformanceBackend>(f: &F) {
 /// `delete_archive_manifest` returns `true` for an existing id, `false` otherwise.
 pub async fn manifest_delete_existing_and_nonexistent<F: ConformanceBackend>(f: &F) {
     let (_storage, cold) = f.make_with_cold().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let id = cold
         .insert_archive_manifest("d.pak", now, 1, 0, 1, 1, now, now, 1, HASH)
         .await
@@ -61,7 +61,7 @@ pub async fn manifest_delete_existing_and_nonexistent<F: ConformanceBackend>(f: 
 /// Manifest fields round-trip through insert → list.
 pub async fn manifest_round_trip_fields<F: ConformanceBackend>(f: &F) {
     let (_storage, cold) = f.make_with_cold().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let id = cold
         .insert_archive_manifest("full.pak", now, 42, 7, 100, 141, now, now, 65536, HASH)
         .await
@@ -83,7 +83,7 @@ pub async fn manifest_round_trip_fields<F: ConformanceBackend>(f: &F) {
 /// `break_facts_table` instead of a direct `pool.write()` drop.
 pub async fn commit_archive_atomic_rollback<F: ConformanceBackend>(f: &F) {
     let (storage, cold) = f.make_with_cold().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let fact_ids = seed_facts(&storage, &[new_fact("f1"), new_fact("f2")]).await;
     let before_id = cold
         .insert_archive_manifest("before.pak", now, 1, 0, 1, 1, now, now, 1, HASH)

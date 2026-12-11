@@ -6,7 +6,7 @@
 //! operators (`?`, `->>`, `@>`). `None` on an optional field means "no constraint
 //! on this dimension".
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::types::FactType;
 
@@ -101,11 +101,11 @@ pub enum TemporalFilter {
     /// (t_valid IS NULL OR t_valid <= t) AND (t_invalid IS NULL OR t_invalid > t)`.
     /// Mirrors the store's `list_active_at` — soft-deleted rows never surface here
     /// (only [`IncludeExpired`](Self::IncludeExpired) does).
-    AsOf(DateTime<Utc>),
+    AsOf(Timestamp),
     /// Active *and* "due now": `t_expired IS NULL AND t_valid IS NOT NULL AND
     /// t_valid <= now AND (t_invalid IS NULL OR t_invalid > now)`. Mirrors the
     /// store's `list_due`.
-    ValidDue(DateTime<Utc>),
+    ValidDue(Timestamp),
     /// No system-time filter — include expired (soft-deleted) rows.
     IncludeExpired,
 }
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn temporal_default_is_active_and_variants_carry_instant() {
         assert_eq!(TemporalFilter::default(), TemporalFilter::Active);
-        let t = chrono::Utc::now();
+        let t = me_types::types::Timestamp::now();
         assert!(matches!(TemporalFilter::AsOf(t), TemporalFilter::AsOf(_)));
         assert!(matches!(
             TemporalFilter::ValidDue(t),

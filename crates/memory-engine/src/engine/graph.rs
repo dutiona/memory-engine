@@ -1,4 +1,4 @@
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::error::{MemoryError, Result};
 use crate::graph::EdgeData;
@@ -66,7 +66,7 @@ impl MemoryEngine {
             return Ok(0);
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Batch-dedup + edge inserts run in one transaction below the seam
         // (`insert_cosession_edges_atomic`). The engine resolves `scope_ids`
@@ -132,7 +132,7 @@ impl MemoryEngine {
     ///   failure.
     pub async fn expire_edge(&self, edge_id: i64) -> Result<()> {
         self.ensure_writable()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         // DB write below the seam first. On NotFound/ReadOnly/Database the graph
         // is deliberately left untouched (no edge transitioned to expired).
         self.storage.expire_edge(edge_id, now).await?;

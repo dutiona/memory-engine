@@ -14,7 +14,7 @@
 //! is proven by the facade's own `engine/cognitive.rs` test module, unchanged by this
 //! carve.
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_traits::{DreamCtx, DreamCycle};
 use me_types::error::{MemoryError, MigrationError, Result};
@@ -177,21 +177,19 @@ async fn build_cycle_context<'a>(
     ctx: MemoryCtx<'a>,
     dream: &'a dyn DreamCtx,
 ) -> Result<CycleContext<'a>> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     // Prior wisdom = ALL active pinned facts (port read). The dream cycle
     // genuinely wants the full pinned set as prior wisdom, so it passes
     // `usize::MAX` (no cap) — the #395 cap is a resume-tier concern only.
     let prior_wisdom = ctx.storage.list_pinned_facts(&[], None).await?;
     // Watermark: the default window start.
     let start = match ctx.storage.get_config("last_dream_cycle_at").await? {
-        Some(s) => DateTime::parse_from_rfc3339(&s)
-            .map_err(|e| {
-                MemoryError::Migration(MigrationError::Incompatible(format!(
-                    "invalid last_dream_cycle_at: {e}"
-                )))
-            })?
-            .with_timezone(&Utc),
-        None => DateTime::from_timestamp(0, 0).expect("unix epoch is a valid timestamp"),
+        Some(s) => Timestamp::parse_rfc3339(&s).map_err(|e| {
+            MemoryError::Migration(MigrationError::Incompatible(format!(
+                "invalid last_dream_cycle_at: {e}"
+            )))
+        })?,
+        None => Timestamp::from_timestamp(0, 0).expect("unix epoch is a valid timestamp"),
     };
     // Recent cycle-metadata history ring.
     let prior_reports = match ctx.storage.get_config("dream_cycle_history").await? {

@@ -619,7 +619,7 @@ mod tests {
         // Timestamps must be RFC3339 — SQLite's datetime('now') produces a
         // format that the row mappers cannot parse.
         let emb = serialize_embedding(&[0.1, 0.2, 0.3, 0.4]);
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = me_types::types::Timestamp::now().to_rfc3339();
         conn.execute(
             "INSERT INTO facts (content, content_hash, embedding, fact_type,
                     t_created, last_accessed, metadata, scope_id, is_pinned, importance_score)
@@ -704,7 +704,7 @@ mod tests {
         migrate(&conn, None).unwrap();
 
         let emb = serialize_embedding(&[0.1, 0.2, 0.3, 0.4]);
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = me_types::types::Timestamp::now().to_rfc3339();
 
         // Batch-insert 10K facts via raw SQL for speed.
         conn.execute_batch("BEGIN").unwrap();
@@ -1107,7 +1107,7 @@ mod tests {
 
         // Two facts (raw SQL — the FK target for fact_vectors).
         let emb = serialize_embedding(&[0.1, 0.2, 0.3, 0.4]);
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = me_types::types::Timestamp::now().to_rfc3339();
         for (content, hash) in [("alpha", "h1"), ("beta", "h2")] {
             conn.execute(
                 "INSERT INTO facts (content, content_hash, embedding, fact_type,
@@ -1296,7 +1296,7 @@ mod tests {
         use me_types::types::lifecycle::{CaptureWrite, DeliveryWrite, Kind, OrderKey};
         use me_types::types::{EventType, NewEvent};
 
-        let now = chrono::Utc::now();
+        let now = me_types::types::Timestamp::now();
         let capture = CaptureWrite {
             home: "p".into(),
             event: NewEvent {

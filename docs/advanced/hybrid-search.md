@@ -62,7 +62,7 @@ The constant `k=60` dampens the impact of rank position. Items appearing in both
 
 ## Overfetch Strategy
 
-The search computes an effective candidate target from `rerank_depth` (if set) or `limit`, clamped to at least `limit`. The effective target is always multiplied by 3x to compensate for post-filter attrition -- the temporal post-filter runs unconditionally (cutoff defaults to `Utc::now()` when `valid_at` is `None`), and Hybrid mode benefits from extra candidates for RRF fusion quality. On the HNSW path, overfetch is adaptive: the widening loop doubles it on each retry (3x → 6x → 12x) before falling back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
+The search computes an effective candidate target from `rerank_depth` (if set) or `limit`, clamped to at least `limit`. The effective target is always multiplied by 3x to compensate for post-filter attrition -- the temporal post-filter runs unconditionally (cutoff defaults to `Timestamp::now()` when `valid_at` is `None`), and Hybrid mode benefits from extra candidates for RRF fusion quality. On the HNSW path, overfetch is adaptive: the widening loop doubles it on each retry (3x → 6x → 12x) before falling back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
 
 ```rust
 let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
@@ -105,7 +105,7 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     pub limit: usize,
     pub rerank_depth: Option<usize>,          // over-fetch for reranker (clamped to >= limit)
-    pub valid_at: Option<DateTime<Utc>>,      // temporal post-filter
+    pub valid_at: Option<Timestamp>,      // temporal post-filter
     pub fact_type: Option<FactType>,          // SQL-level filter
     pub scope: Option<ScopeQuery>,            // SQL-level filter
 }
@@ -193,7 +193,7 @@ Facts are content-hashed with Blake3 at insertion time. The 32-character hex has
 let query = SearchQuery::new(SearchMode::Hybrid, 10)
     .text("memory consolidation")
     .embedding(embedder.embed("memory consolidation")?)
-    .valid_at(Utc::now())
+    .valid_at(Timestamp::now())
     .fact_type(FactType::Semantic);
 
 let results = engine.query(&query).await?;

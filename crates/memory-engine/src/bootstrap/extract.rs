@@ -138,7 +138,7 @@ fn build_content(episode: &CandidateEpisode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::types::Timestamp;
 
     use super::super::filter::ConversationTurn;
 
@@ -150,7 +150,7 @@ mod tests {
         CandidateEpisode {
             category,
             turns: vec![ConversationTurn {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 user_text: user_text.into(),
                 assistant_text: assistant_text.into(),
                 tool_calls: vec![],
@@ -158,7 +158,7 @@ mod tests {
             }],
             matched_keywords: vec!["test".into()],
             session_id: "sess-1".into(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -272,14 +272,14 @@ mod tests {
 
         use super::super::build_content;
         use crate::bootstrap::filter::{CandidateEpisode, ConversationTurn, EpisodeCategory};
-        use chrono::Utc;
+        use crate::types::Timestamp;
 
         /// Build a one-turn episode from arbitrary user/assistant text.
         fn episode(user: String, assistant: String) -> CandidateEpisode {
             CandidateEpisode {
                 category: EpisodeCategory::Bug,
                 turns: vec![ConversationTurn {
-                    timestamp: Utc::now(),
+                    timestamp: Timestamp::now(),
                     user_text: user,
                     assistant_text: assistant,
                     tool_calls: vec![],
@@ -287,7 +287,7 @@ mod tests {
                 }],
                 matched_keywords: vec![],
                 session_id: "s".into(),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
             }
         }
 

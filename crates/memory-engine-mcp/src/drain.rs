@@ -63,7 +63,9 @@ pub async fn run(
         let item = match engine.next_embedding().await {
             Ok(NextEmbedding::Due(item)) => item,
             Ok(NextEmbedding::NotBefore(at)) => {
-                let wait = (at - chrono::Utc::now()).to_std().unwrap_or_default();
+                let wait =
+                    std::time::Duration::try_from(at - memory_engine::types::Timestamp::now())
+                        .unwrap_or_default();
                 tokio::select! {
                     () = engine.embed_work_arrived() => {}
                     () = tokio::time::sleep(wait) => {}

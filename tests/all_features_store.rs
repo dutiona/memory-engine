@@ -26,13 +26,13 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::inspect_types::DumpFormat;
 use memory_engine::search::SearchConfig;
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::types::{AddFactRequest, FactType};
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
     ArchivePolicy, EmbeddingFingerprint, EngineConfig, MatchType, MemoryQuery, PrunePolicy,
     SearchMode, SearchQuery,
@@ -220,7 +220,7 @@ async fn ann_archive_compress_end_to_end() {
     // --- Archive the expired (odd-topic) facts into a cold .pak.
     let stats = engine
         .archive(&ArchivePolicy {
-            expired_before: Utc::now() + Duration::hours(1),
+            expired_before: Timestamp::now() + Duration::hours(1),
             min_facts: 1,
         })
         .await

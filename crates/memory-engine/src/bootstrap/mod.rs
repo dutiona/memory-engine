@@ -18,7 +18,7 @@ pub(crate) mod parse;
 use std::io::BufRead;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::error::Result;
 use crate::traits::{EmbeddingProvider, PersistenceClassifier};
@@ -123,7 +123,7 @@ pub(crate) fn prepare_session(
     // the seam (its id backfills every fact's source_event_id). Counted now because
     // the returned (successful) report always reflects one ingested marker.
     let marker = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::SystemEvent,
         payload: serde_json::json!({
             "action": "bootstrap_session",
@@ -251,7 +251,7 @@ fn redact_turns(turns: &mut [ConversationTurn], denylist: &[String]) -> usize {
 fn prepare_extracted_fact(
     ctx: &PrepareCtx<'_>,
     fact: &ExtractedFact,
-    effective_created: DateTime<Utc>,
+    effective_created: Timestamp,
 ) -> Result<Option<(NewFact, usize)>> {
     // Defense-in-depth redaction (#45/#51): the turns were already scrubbed upfront
     // (see `redact_turns`), so `fact.content` is normally clean — but this guards

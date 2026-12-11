@@ -296,7 +296,7 @@ mod tests {
     use super::*;
     use crate::pak::write_pak_and_hash;
     use crate::types::{ArchivePak, CURRENT_PAK_VERSION};
-    use chrono::Utc;
+    use me_types::types::Timestamp;
     use me_types::types::archive::ARCHIVE_SCHEMA_VERSION;
     use me_types::types::{Fact, FactType};
 
@@ -306,7 +306,7 @@ mod tests {
     /// and `id` for identification) carry meaningful values; everything else is a
     /// neutral default so tests stay focused on the search logic.
     fn fact(id: i64, content: &str, fact_type: FactType, embedding: Vec<f32>) -> Fact {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Fact {
             id,
             content: content.to_owned(),
@@ -341,7 +341,7 @@ mod tests {
             engine_schema_version: ARCHIVE_SCHEMA_VERSION,
             embed_dim: facts.first().map_or(0, |f| f.embedding.len()),
             embedding_identity: Some(identity("a")),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             facts,
             edges: vec![],
         }
@@ -360,17 +360,17 @@ mod tests {
             .iter()
             .map(|f| f.t_created)
             .min()
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(Timestamp::now);
         let t_created_max = pak
             .facts
             .iter()
             .map(|f| f.t_created)
             .max()
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(Timestamp::now);
         ArchiveManifestEntry {
             id: 1,
             pak_path: name.to_owned(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             fact_count: i64::try_from(pak.facts.len()).expect("fixture fact count fits i64"),
             edge_count: 0,
             fact_id_min,
@@ -526,13 +526,13 @@ mod tests {
         let entry = ArchiveManifestEntry {
             id: 1,
             pak_path: rel,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             fact_count: 1,
             edge_count: 0,
             fact_id_min: 1,
             fact_id_max: 1,
-            t_created_min: Utc::now(),
-            t_created_max: Utc::now(),
+            t_created_min: Timestamp::now(),
+            t_created_max: Timestamp::now(),
             size_bytes: 0,
             blake3_hash: String::new(),
         };
@@ -560,13 +560,13 @@ mod tests {
         let absent = ArchiveManifestEntry {
             id: 2,
             pak_path: "absent.pak".to_owned(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             fact_count: 1,
             edge_count: 0,
             fact_id_min: 99,
             fact_id_max: 99,
-            t_created_min: Utc::now(),
-            t_created_max: Utc::now(),
+            t_created_min: Timestamp::now(),
+            t_created_max: Timestamp::now(),
             size_bytes: 0,
             blake3_hash: String::new(),
         };
@@ -739,10 +739,10 @@ mod tests {
 
         // A valid-time period query must NOT prune by t_created (unsound): the
         // matching fact must still be found.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let query = MemoryQuery::new().text("needle").period(
-            now - chrono::Duration::days(365),
-            now + chrono::Duration::days(365),
+            now - me_types::types::Duration::days(365),
+            now + me_types::types::Duration::days(365),
         );
         assert!(!entry_is_prunable(&entry, &query));
 
@@ -763,11 +763,11 @@ mod tests {
         // keeps `t_created = now` (inside the period), so it cannot expose such a
         // prune — this case can, and asserts the fact is still found.
         let dir = tempfile::tempdir().expect("tempdir");
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Created long ago (800 days back), but valid *now* (inside the window).
         let mut early_fact = fact(7, "needle", FactType::Episodic, vec![]);
-        early_fact.t_created = now - chrono::Duration::days(800);
+        early_fact.t_created = now - me_types::types::Duration::days(800);
         early_fact.t_valid = Some(now);
 
         let pak = pak_with(vec![early_fact]);
@@ -775,11 +775,11 @@ mod tests {
 
         // The manifest's `t_created_{min,max}` now sit entirely before the query
         // period, so any `t_created`-vs-period prune would skip this pak.
-        assert!(entry.t_created_max < now - chrono::Duration::days(365));
+        assert!(entry.t_created_max < now - me_types::types::Duration::days(365));
 
         let query = MemoryQuery::new().text("needle").period(
-            now - chrono::Duration::days(365),
-            now + chrono::Duration::days(365),
+            now - me_types::types::Duration::days(365),
+            now + me_types::types::Duration::days(365),
         );
 
         // No sound prune is expressible (#387), and pruning on the system-time

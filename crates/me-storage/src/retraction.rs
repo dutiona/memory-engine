@@ -7,7 +7,7 @@
 //! checks inside its own write.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::error::Result;
 use me_types::types::{
@@ -44,7 +44,7 @@ pub trait Retraction: Send + Sync {
         id: i64,
         homes: &[i64],
         reason: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         record_at: &str,
         record: &NewEvent,
     ) -> Result<(ForgetOutcome, ScopedWrite)>;
@@ -61,7 +61,7 @@ pub trait Retraction: Send + Sync {
     /// `Ok ⟹ committed; Err ⟹ store unchanged`, except a post-commit
     /// [`IndexInconsistent`](me_types::error::MemoryError) from a vector-index notify: the
     /// write succeeded, rebuild the index rather than retry.
-    async fn unforget_fact(&self, id: i64, now: DateTime<Utc>) -> Result<UnforgetOutcome>;
+    async fn unforget_fact(&self, id: i64, now: Timestamp) -> Result<UnforgetOutcome>;
 
     /// The tombstone that names fact `id`, if any.
     async fn tombstone(&self, fact_id: i64) -> Result<Option<Tombstone>>;
@@ -98,7 +98,7 @@ pub trait Retraction: Send + Sync {
     ///
     /// `Conflict(PolicyParameter)` for a machine name that is not a lowercase DNS label;
     /// `Conflict(PayloadTooLarge)` when the erasure record would exceed the event limit.
-    async fn erase(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport>;
+    async fn erase(&self, target: &EraseTarget, now: Timestamp) -> Result<EraseReport>;
 
     /// What [`erase`](Self::erase) would delete, reported as it would be and rolled back:
     /// no row is kept, no purge runs, and the report's `purged` is `false`. It takes the
@@ -107,5 +107,5 @@ pub trait Retraction: Send + Sync {
     /// # Errors
     ///
     /// As [`erase`](Self::erase).
-    async fn erase_dry_run(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport>;
+    async fn erase_dry_run(&self, target: &EraseTarget, now: Timestamp) -> Result<EraseReport>;
 }

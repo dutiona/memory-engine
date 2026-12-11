@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use memory_engine::bootstrap::{parse_timestamp, records_an_interrupt};
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     Actor, Content, NeutralRecord, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
 };
@@ -46,7 +46,7 @@ struct Entry<'a> {
     object: &'a Map<String, Value>,
     uuid: &'a str,
     session: &'a str,
-    time: DateTime<Utc>,
+    time: Timestamp,
     actor: Actor,
 }
 
@@ -550,7 +550,7 @@ fn canonical(raw: &Raw) -> Value {
         Content::SessionEnd { reason } => json!({ "session_end": reason }),
     };
     json!({
-        "time": raw.time.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "time": raw.time.to_utc_millis(),
         "actor": actor,
         "harness_version": raw.record.harness_version,
         "content": content,
@@ -1232,7 +1232,7 @@ mod tests {
         value.to_string()
     }
 
-    fn keys(mapped: &Mapped) -> Vec<(String, DateTime<Utc>, u32, [u8; 32])> {
+    fn keys(mapped: &Mapped) -> Vec<(String, Timestamp, u32, [u8; 32])> {
         events(mapped)
             .into_iter()
             .map(|e| (e.event_id.clone(), e.time, e.seq, e.body_sha256))

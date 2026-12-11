@@ -28,7 +28,7 @@ pub use scopes::ScopeStore;
 // `crate::store::upcaster::{UpcasterRegistry, UpcasterFn}` keep resolving unchanged.
 pub use me_storage::{UpcasterRegistry, upcaster};
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::error::{MemoryError, Result, StorageError};
 
@@ -106,17 +106,11 @@ pub fn deserialize_embedding(blob: &[u8], dim: usize) -> Result<Vec<f32>> {
 ///
 /// Returns a `rusqlite::Error::FromSqlConversionFailure` if `s` is `Some` and
 /// not valid RFC 3339.
-pub fn parse_optional_timestamp(s: Option<&str>) -> rusqlite::Result<Option<DateTime<Utc>>> {
+pub fn parse_optional_timestamp(s: Option<&str>) -> rusqlite::Result<Option<Timestamp>> {
     s.map_or(Ok(None), |ts| {
-        DateTime::parse_from_rfc3339(ts)
-            .map(|dt| Some(dt.with_timezone(&Utc)))
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
+        Timestamp::parse_rfc3339(ts).map(Some).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })
     })
 }
 
@@ -125,12 +119,10 @@ pub fn parse_optional_timestamp(s: Option<&str>) -> rusqlite::Result<Option<Date
 /// # Errors
 ///
 /// Returns a `rusqlite::Error::FromSqlConversionFailure` if `s` is not valid RFC 3339.
-pub fn parse_timestamp(s: &str) -> rusqlite::Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-        })
+pub fn parse_timestamp(s: &str) -> rusqlite::Result<Timestamp> {
+    Timestamp::parse_rfc3339(s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 #[cfg(test)]
@@ -231,7 +223,7 @@ mod tests {
     /// Property coverage for the two TEXT-column timestamp parsers (#487).
     ///
     /// `parse_timestamp` / `parse_optional_timestamp` wrap
-    /// `DateTime::parse_from_rfc3339` and re-map any parse failure into a
+    /// `Timestamp::parse_rfc3339` and re-map any parse failure into a
     /// `rusqlite::Error::FromSqlConversionFailure`. The example tests above (none
     /// existed for these helpers) cannot cover the arbitrary-instant roundtrip nor
     /// the arbitrary-garbage rejection; these proptests do both from two angles.
@@ -240,14 +232,14 @@ mod tests {
         use proptest::prelude::*;
 
         prop_compose! {
-            /// A `DateTime<Utc>` at whole-second precision over a wide but valid
+            /// A `Timestamp` at whole-second precision over a wide but valid
             /// range (1970-01-01 .. ~2096). Whole seconds (`nanos == 0`) render
             /// without a fractional part in `to_rfc3339`, so the string roundtrips
             /// back to the *exact* same instant — the property under test. The
             /// range stays inside what `from_timestamp` always accepts, so the
             /// `expect` is infallible.
-            fn arb_instant()(s in 0i64..=4_000_000_000) -> DateTime<Utc> {
-                DateTime::<Utc>::from_timestamp(s, 0)
+            fn arb_instant()(s in 0i64..=4_000_000_000) -> Timestamp {
+                Timestamp::from_timestamp(s, 0)
                     .expect("0..=4e9 is a valid Unix second range")
             }
         }
@@ -285,7 +277,7 @@ mod tests {
             fn parse_timestamp_rejects_non_rfc3339(
                 s in any::<String>().prop_filter(
                     "exclude accidentally-valid RFC3339 strings",
-                    |s| DateTime::parse_from_rfc3339(s).is_err(),
+                    |s| Timestamp::parse_rfc3339(s).is_err(),
                 )
             ) {
                 let err = parse_timestamp(&s).unwrap_err();
@@ -302,7 +294,7 @@ mod tests {
             fn parse_optional_timestamp_some_invalid_errors(
                 s in any::<String>().prop_filter(
                     "exclude accidentally-valid RFC3339 strings",
-                    |s| DateTime::parse_from_rfc3339(s).is_err(),
+                    |s| Timestamp::parse_rfc3339(s).is_err(),
                 )
             ) {
                 let err = parse_optional_timestamp(Some(&s)).unwrap_err();

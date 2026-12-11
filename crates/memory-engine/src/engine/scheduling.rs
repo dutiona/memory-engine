@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::error::Result;
 use crate::types::Fact;
@@ -18,7 +18,7 @@ impl MemoryEngine {
     ///
     /// Returns `MemoryError::Storage` if scope resolution, the query, or
     /// surfaced-at stamping fails.
-    pub async fn list_due(&self, now: DateTime<Utc>, scope: Option<&str>) -> Result<Vec<Fact>> {
+    pub async fn list_due(&self, now: Timestamp, scope: Option<&str>) -> Result<Vec<Fact>> {
         let scope_ids = self.resolve_scope_ids(scope)?;
         // Scheduling contract: ALL due facts, uncapped and unfiltered (#396 made
         // the exclude/limit params optional precisely so this path stays uncapped).
@@ -48,8 +48,10 @@ impl MemoryEngine {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` if scope resolution or the query fails.
-    pub async fn next_due_time(&self, scope: Option<&str>) -> Result<Option<DateTime<Utc>>> {
+    pub async fn next_due_time(&self, scope: Option<&str>) -> Result<Option<Timestamp>> {
         let scope_ids = self.resolve_scope_ids(scope)?;
-        self.storage.next_due_time(Utc::now(), &scope_ids).await
+        self.storage
+            .next_due_time(Timestamp::now(), &scope_ids)
+            .await
     }
 }

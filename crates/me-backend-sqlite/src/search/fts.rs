@@ -196,7 +196,7 @@ pub fn fts_count_expired(
 pub fn fuzz_fts_query(query: &str) {
     use crate::store::facts::FactStore;
     use crate::store::schema::{init_schema, open_memory};
-    use chrono::Utc;
+    use me_types::types::Timestamp;
     use me_types::types::{FactType, NewFact};
 
     const DIM: usize = 4;
@@ -222,7 +222,7 @@ pub fn fuzz_fts_query(query: &str) {
             content_hash: String::new(),
             embedding: vec![0.1; DIM],
             fact_type: FactType::Episodic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
@@ -230,7 +230,7 @@ pub fn fuzz_fts_query(query: &str) {
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         };
@@ -261,7 +261,7 @@ mod tests {
     use super::*;
     use crate::store::facts::FactStore;
     use crate::store::schema::{init_schema, open_memory};
-    use chrono::Utc;
+    use me_types::types::Timestamp;
     use me_types::types::{FactType, NewFact};
 
     const DIM: usize = 4;
@@ -394,7 +394,7 @@ mod tests {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("Rust language")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
 
         let results = fts_search(&conn, "Rust", 10, None, None).unwrap();
         assert_eq!(results, []);
@@ -451,8 +451,8 @@ mod tests {
         let id1 = store.insert(&make_fact("Rust language")).unwrap();
         let id2 = store.insert(&make_fact("Rust compiler")).unwrap();
         store.insert(&make_fact("Python language")).unwrap(); // active, not expired
-        store.expire(id1, Utc::now()).unwrap();
-        store.expire(id2, Utc::now()).unwrap();
+        store.expire(id1, Timestamp::now()).unwrap();
+        store.expire(id2, Timestamp::now()).unwrap();
 
         // Both expired facts match "Rust"
         let count = fts_count_expired(&conn, "Rust", None, None).unwrap();
@@ -478,8 +478,8 @@ mod tests {
         let mut fact2 = make_fact("Rust compiler");
         fact2.scope_id = 2;
         let id2 = store.insert(&fact2).unwrap();
-        store.expire(id1, Utc::now()).unwrap();
-        store.expire(id2, Utc::now()).unwrap();
+        store.expire(id1, Timestamp::now()).unwrap();
+        store.expire(id2, Timestamp::now()).unwrap();
 
         // Scope [1] should only count fact1
         let count = fts_count_expired(&conn, "Rust", None, Some(&[1])).unwrap();
@@ -498,8 +498,8 @@ mod tests {
         semantic.fact_type = FactType::Semantic;
         let id1 = store.insert(&semantic).unwrap();
         let id2 = store.insert(&make_fact("Rust compiler")).unwrap(); // Episodic
-        store.expire(id1, Utc::now()).unwrap();
-        store.expire(id2, Utc::now()).unwrap();
+        store.expire(id1, Timestamp::now()).unwrap();
+        store.expire(id2, Timestamp::now()).unwrap();
 
         let count = fts_count_expired(&conn, "Rust", Some(&FactType::Semantic), None).unwrap();
         assert_eq!(count, 1);
@@ -513,7 +513,7 @@ mod tests {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("some content")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
 
         let count = fts_count_expired(&conn, "\"unbalanced", None, None).unwrap();
         assert_eq!(count, 0);
@@ -546,7 +546,7 @@ mod tests {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("Rust language")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
         store.insert(&make_fact("Rust compiler")).unwrap();
 
         for query in [
@@ -575,7 +575,7 @@ mod tests {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("Rust language")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
         conn.execute("DELETE FROM facts_fts_data", []).unwrap();
 
         let code = raw_match_code(&conn, "Rust");

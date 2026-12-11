@@ -317,7 +317,7 @@ async fn results_carry_kind_scope_date_and_machine() {
         assert_eq!(result["kind"], "remembered");
         let date = result["date"].as_str().unwrap();
         assert!(
-            chrono::DateTime::parse_from_rfc3339(date).is_ok() && date.ends_with('Z'),
+            memory_engine::types::Timestamp::parse_rfc3339(date).is_ok() && date.ends_with('Z'),
             "{date}"
         );
         assert_eq!(date.len(), "2026-11-17T00:00:00Z".len(), "{date}");

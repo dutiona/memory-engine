@@ -383,7 +383,7 @@ async fn query_filter_combined_fact_type_and_min_importance() {
 /// Create a test database with facts that have explicit `t_valid` / `t_invalid`
 /// temporal bounds, for testing --valid-at filtering.
 async fn create_temporal_db() -> (TempDir, PathBuf) {
-    use chrono::{TimeZone, Utc};
+    use memory_engine::types::Timestamp;
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("temporal.db");
@@ -414,8 +414,8 @@ async fn create_temporal_db() -> (TempDir, PathBuf) {
                 source_event_id: None,
                 scope: None,
                 opts: Some(memory_engine::AddFactOptions {
-                    t_valid: Some(Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap()),
-                    t_invalid: Some(Utc.with_ymd_and_hms(2026, 3, 31, 0, 0, 0).unwrap()),
+                    t_valid: Some(Timestamp::from_ymd_hms(2026, 3, 1, 0, 0, 0).unwrap()),
+                    t_invalid: Some(Timestamp::from_ymd_hms(2026, 3, 31, 0, 0, 0).unwrap()),
                     ..Default::default()
                 }),
             },
@@ -434,7 +434,7 @@ async fn create_temporal_db() -> (TempDir, PathBuf) {
                 source_event_id: None,
                 scope: None,
                 opts: Some(memory_engine::AddFactOptions {
-                    t_valid: Some(Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap()),
+                    t_valid: Some(Timestamp::from_ymd_hms(2026, 4, 1, 0, 0, 0).unwrap()),
                     ..Default::default()
                 }),
             },

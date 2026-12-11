@@ -51,7 +51,7 @@ impl MemoryEngine {
             .list_dormant_facts(
                 DORMANT_THRESHOLD,
                 scope_ids_owned.as_deref(),
-                chrono::Utc::now(),
+                crate::types::Timestamp::now(),
             )
             .await?;
 
@@ -169,7 +169,7 @@ mod tests {
         // Expire the fact via the storage port
         engine
             .storage
-            .expire_fact(id, chrono::Utc::now())
+            .expire_fact(id, crate::types::Timestamp::now())
             .await
             .unwrap();
 

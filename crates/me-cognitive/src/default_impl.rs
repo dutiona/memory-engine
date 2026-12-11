@@ -24,7 +24,7 @@
 //! (R9), hierarchical composition (R13), and content-based correction detection are
 //! deferred to #578.
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 use std::collections::{HashMap, HashSet};
 
 use me_traits::{CycleCtx, DreamCycle};
@@ -118,12 +118,12 @@ fn cluster_provenance(cluster: &[FactId], by_id: &HashMap<FactId, &Fact>) -> Pro
         .iter()
         .map(|f| f.t_created)
         .min()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Timestamp::now);
     let end = members
         .iter()
         .map(|f| f.t_created)
         .max()
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Timestamp::now);
     let mut representative_ids = cluster.to_vec();
     representative_ids.truncate(5);
     #[allow(clippy::cast_possible_truncation)]
@@ -236,7 +236,7 @@ impl DreamCycle for DefaultDreamCycle {
             identity: IdentityOutput::empty(),
             metadata: CycleMetadata {
                 cycle_id,
-                ran_at: Utc::now(),
+                ran_at: Timestamp::now(),
                 time_window: window,
                 facts_selected: facts.len(),
                 method_version: METHOD_VERSION.to_owned(),

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use super::SqliteBackend;
 use crate::store::lifecycle::{self, ReceiptKey};
@@ -20,7 +20,7 @@ impl Lifecycle for SqliteBackend {
         machine: &str,
         event_id: &str,
         body_sha256: &[u8; 32],
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
         write: DeliveryWrite,
     ) -> Result<Applied> {
         let machine = machine.to_owned();
@@ -44,7 +44,7 @@ impl Lifecycle for SqliteBackend {
     async fn record_deliveries(
         &self,
         machine: &str,
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
         items: Vec<Keyed>,
         context: [u8; 32],
         mode: BatchMode,
@@ -68,11 +68,7 @@ impl Lifecycle for SqliteBackend {
     }
 
     // WRITE
-    async fn end_idle_segments(
-        &self,
-        idle_before: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<usize> {
+    async fn end_idle_segments(&self, idle_before: Timestamp, now: Timestamp) -> Result<usize> {
         self.block_write(move |c| lifecycle::end_idle_segments(c, idle_before, now))
             .await
     }

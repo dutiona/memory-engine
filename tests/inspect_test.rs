@@ -5,13 +5,13 @@
 
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
-use chrono::{Duration, Utc};
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::inspect::types::*;
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+use memory_engine::types::{Duration, Timestamp};
 
 const DIM: usize = 4;
 
@@ -72,7 +72,7 @@ async fn inspection_lifecycle() {
 
     // Due fact (t_valid in the past)
     let due_opts = AddFactOptions {
-        t_valid: Some(Utc::now() - Duration::hours(1)),
+        t_valid: Some(Timestamp::now() - Duration::hours(1)),
         ..Default::default()
     };
     let due_id = engine
@@ -187,7 +187,7 @@ async fn fact_history_not_found() {
 #[tokio::test]
 async fn stamp_surfaced_on_list_due() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Add a fact with t_valid in the past so it is immediately due.
     let opts = AddFactOptions {

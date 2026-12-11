@@ -4,7 +4,7 @@
 //! `MemoryEngine::resolve_conflict` is a one-line delegate over
 //! [`resolve_conflict`], which operates on a [`MemoryCtx`] + the in-memory graph.
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::graph::{EdgeData, MemoryGraph};
@@ -42,7 +42,7 @@ pub async fn resolve_conflict(
     arbiter: &dyn ConflictArbiter,
     old_id: i64,
     new_fact: &NewFact,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ConflictResolution> {
     ctx.ensure_open()?;
     // Fail fast on a read-only engine, as the fundamental write-capability precondition

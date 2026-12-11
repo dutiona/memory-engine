@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use memory_engine::traits::EmbeddingProvider;
+use memory_engine::types::Timestamp;
 use memory_engine::{MatchType, MemoryQuery};
 use tabled::{Table, Tabled};
 
@@ -39,7 +39,7 @@ pub struct QueryArgs {
     /// Returns facts valid at this point in time:
     /// `t_valid` <= dt AND (`t_invalid` IS NULL OR `t_invalid` > dt).
     #[arg(long, value_parser = parse_datetime)]
-    valid_at: Option<DateTime<Utc>>,
+    valid_at: Option<Timestamp>,
 
     /// Embedding provider config. When `--embed-url` + `--embed-model` are set, the
     /// query text is embedded via `embed_query` (asymmetric prefix applied) for
@@ -68,11 +68,8 @@ struct ResultRow {
     content: String,
 }
 
-fn fmt_optional_dt(dt: Option<&DateTime<Utc>>) -> String {
-    dt.map_or_else(
-        || "-".into(),
-        |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    )
+fn fmt_optional_dt(dt: Option<&Timestamp>) -> String {
+    dt.map_or_else(|| "-".into(), |t| t.to_utc_seconds())
 }
 
 pub async fn run(db: &Path, args: &QueryArgs, format: OutputFormat) -> anyhow::Result<()> {

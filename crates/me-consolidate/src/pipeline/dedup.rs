@@ -1,5 +1,5 @@
 #[cfg(test)]
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 // `Connection`/`Result`/`FactStore` are production-unused here since `apply_dedup`
 // lives in me-backend-sqlite — needed only by this file's own `#[cfg(test)]`
 // `local_dedup` helper and the test module below (via `use super::*`).
@@ -193,7 +193,7 @@ fn local_dedup(
     threshold: f32,
     max_facts: usize,
     since: Option<FactId>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<DedupOutcome> {
     let computed = compute_dedup(active_facts, threshold, max_facts, since);
     if computed.skipped {
@@ -285,7 +285,7 @@ fn inherit_max_importance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use me_types::types::Duration;
 
     use me_backend_sqlite::store::schema::{init_schema, open_memory};
     use me_types::types::{FactType, NewFact};
@@ -326,7 +326,7 @@ mod tests {
         threshold: f32,
         max_facts: usize,
         since: Option<FactId>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<DedupOutcome> {
         let active = FactStore::new(conn, dim).list_active(None)?;
         local_dedup(conn, dim, &active, threshold, max_facts, since, now)
@@ -346,7 +346,7 @@ mod tests {
                 content_hash: blake3::hash(content.as_bytes()).to_hex().as_str()[..32].to_string(),
                 embedding,
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -354,7 +354,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: importance,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             })
@@ -368,7 +368,7 @@ mod tests {
         insert_fact(&conn, dim, "fact A", vec![1.0, 0.0, 0.0, 0.0], 0.5);
         insert_fact(&conn, dim, "fact B", vec![0.99, 0.01, 0.0, 0.0], 0.3);
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 1);
@@ -397,7 +397,7 @@ mod tests {
         insert_fact(&conn, dim, "identical A", emb.clone(), 0.7);
         insert_fact(&conn, dim, "identical B", emb, 0.3);
 
-        let (removed, _) = dedup(&conn, dim, 1.0, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 1.0, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 1, "threshold 1.0 must dedup exact duplicates");
@@ -416,7 +416,7 @@ mod tests {
         insert_fact(&conn, dim, "fact X", vec![1.0, 0.0, 0.0, 0.0], 0.5);
         insert_fact(&conn, dim, "fact Y", vec![0.0, 1.0, 0.0, 0.0], 0.5);
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 0);
@@ -429,9 +429,9 @@ mod tests {
     fn only_facts_above_the_watermark_drive() {
         let (conn, dim) = setup();
         // #495: derive every timestamp from a single captured `base` so the test is
-        // deterministic — no race between independent `Utc::now()` calls for the
+        // deterministic — no race between independent `Timestamp::now()` calls for the
         // fixture, the `since` filter, and the dedup clock.
-        let base = Utc::now();
+        let base = Timestamp::now();
         let old_time = base - Duration::days(10);
 
         // Insert an "old" fact
@@ -539,7 +539,7 @@ mod tests {
             0.8,
         );
 
-        dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
 
@@ -556,7 +556,7 @@ mod tests {
         insert_fact(&conn, dim, "older fact", vec![1.0, 0.0, 0.0, 0.0], 0.5);
         insert_fact(&conn, dim, "newer fact", vec![0.99, 0.01, 0.0, 0.0], 0.5);
 
-        dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
 
@@ -581,7 +581,7 @@ mod tests {
                 content_hash: blake3::hash(content.as_bytes()).to_hex().as_str()[..32].to_string(),
                 embedding,
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -589,7 +589,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: importance,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned,
             })
@@ -617,7 +617,7 @@ mod tests {
             false,
         );
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         // Neither should be deduped because one is pinned
@@ -641,7 +641,7 @@ mod tests {
             true,
         );
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 0);
@@ -662,7 +662,7 @@ mod tests {
         store.update_importance_score(1, 0.8).unwrap(); // low imp fact gets higher score
         store.update_importance_score(2, 0.4).unwrap(); // high imp fact gets lower score
 
-        dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
 
@@ -705,7 +705,7 @@ mod tests {
         store.update_importance_score(b, 0.8).unwrap(); // the true maximum
         store.update_importance_score(c, 0.5).unwrap();
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 2, "B and C both collapse onto A");
@@ -747,7 +747,7 @@ mod tests {
         store.update_importance_score(b, 0.1).unwrap();
         store.update_importance_score(a, 0.1).unwrap();
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 2, "L collapses onto B, then B onto A");
@@ -789,7 +789,7 @@ mod tests {
         store.update_importance_score(c, 0.1).unwrap();
         store.update_importance_score(d, 0.7).unwrap(); // C inherits 0.7
 
-        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 2, "one loser per group collapses (B, D)");
@@ -820,7 +820,7 @@ mod tests {
     fn empty_db_dedup_is_noop() {
         let (conn, dim) = setup();
         // No facts in the DB — dedup must return (0, []) without error.
-        let (removed, expired) = dedup(&conn, dim, 0.90, NO_CAP, None, Utc::now())
+        let (removed, expired) = dedup(&conn, dim, 0.90, NO_CAP, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 0);
@@ -842,7 +842,7 @@ mod tests {
         insert_fact(&conn, dim, "dup B", vec![0.99, 0.01, 0.0, 0.0], 0.5);
 
         // ...but a cap of 1 (corpus is 2) trips the safety skip.
-        let outcome = dedup(&conn, dim, 0.90, 1, None, Utc::now()).unwrap();
+        let outcome = dedup(&conn, dim, 0.90, 1, None, Timestamp::now()).unwrap();
         assert_eq!(
             outcome,
             DedupOutcome::Skipped { active_count: 2 },
@@ -863,7 +863,7 @@ mod tests {
         insert_fact(&conn, dim, "dup B", vec![0.99, 0.01, 0.0, 0.0], 0.5);
 
         // corpus len == cap (2 == 2): NOT over cap → runs and collapses the pair.
-        let (removed, _) = dedup(&conn, dim, 0.90, 2, None, Utc::now())
+        let (removed, _) = dedup(&conn, dim, 0.90, 2, None, Timestamp::now())
             .unwrap()
             .expect_ran();
         assert_eq!(removed, 1, "a corpus exactly at the cap must run, not skip");

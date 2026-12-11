@@ -141,7 +141,7 @@ impl SearchIndex for SqliteBackend {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -162,15 +162,15 @@ mod tests {
             content_hash: String::new(),
             embedding: embedding.to_vec(),
             fact_type: FactType::Episodic,
-            t_created: Utc::now(),
-            t_expired: expired.then(Utc::now),
+            t_created: Timestamp::now(),
+            t_expired: expired.then(Timestamp::now),
             t_valid: None,
             t_invalid: None,
             source_event_id: None,
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         }
@@ -497,9 +497,9 @@ mod tests {
         reason = "oracle read guard intentionally spans prepare + query_map"
     )]
     async fn vector_asof_matches_temporal_window_oracle() {
-        use chrono::{Duration, Utc};
         use me_storage::TemporalFilter;
-        let now = Utc::now();
+        use me_types::types::{Duration, Timestamp};
+        let now = Timestamp::now();
         // valid: [now-1h, now+1h) — visible at `now`.
         let mut in_window = fact("a", [1.0, 0.0, 0.0, 0.0], false);
         in_window.t_valid = Some(now - Duration::hours(1));
@@ -588,8 +588,8 @@ mod tests {
 
     #[tokio::test]
     async fn asof_excludes_expired_rows_even_inside_their_valid_window() {
-        use chrono::Utc;
         use me_storage::TemporalFilter;
+        use me_types::types::Timestamp;
         // Both facts have an open valid window (t_valid/t_invalid = None), so the
         // only thing that may exclude the expired one is the system-time guard
         // `t_expired IS NULL` — the store's `list_active_at` keeps it; AsOf must too.
@@ -599,7 +599,7 @@ mod tests {
         ]);
         let got = lexical_ids(
             &pool,
-            &FactFilter::new().temporal(TemporalFilter::AsOf(Utc::now())),
+            &FactFilter::new().temporal(TemporalFilter::AsOf(Timestamp::now())),
         )
         .await;
         assert_eq!(
@@ -641,7 +641,7 @@ mod tests {
 mod hnsw_tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -660,7 +660,7 @@ mod hnsw_tests {
             content_hash: String::new(),
             embedding: embedding.to_vec(),
             fact_type: FactType::Semantic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
@@ -668,7 +668,7 @@ mod hnsw_tests {
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         }
@@ -864,7 +864,7 @@ mod hnsw_tests {
         let be = backend_with_ann(Arc::clone(&pool), 0);
         let target = top(&be).await.unwrap();
         let record = me_types::types::NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: me_types::types::Timestamp::now(),
             event_type: me_types::types::EventType::MemoryOp,
             payload: serde_json::json!({}),
             source: "test".into(),
@@ -874,11 +874,20 @@ mod hnsw_tests {
             sequence_id: 0,
             created_at: None,
         };
-        be.forget_fact(target, &[1], "r", chrono::Utc::now(), "rec", &record)
+        be.forget_fact(
+            target,
+            &[1],
+            "r",
+            me_types::types::Timestamp::now(),
+            "rec",
+            &record,
+        )
+        .await
+        .unwrap();
+        assert_ne!(top(&be).await, Some(target), "a forgotten fact leaves HNSW");
+        be.unforget_fact(target, me_types::types::Timestamp::now())
             .await
             .unwrap();
-        assert_ne!(top(&be).await, Some(target), "a forgotten fact leaves HNSW");
-        be.unforget_fact(target, chrono::Utc::now()).await.unwrap();
         assert_eq!(
             top(&be).await,
             Some(target),
@@ -905,7 +914,7 @@ mod hnsw_tests {
         let be = backend_with_ann(Arc::clone(&pool), 0);
         let fp = EmbeddingFingerprint::new("test-model", "tei", DIM);
         let record = me_types::types::NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: me_types::types::EventType::MemoryOp,
             payload: serde_json::json!({}),
             source: "test".into(),
@@ -916,18 +925,18 @@ mod hnsw_tests {
             created_at: None,
         };
         for id in [early, late] {
-            be.forget_fact(id, &[1], "r", Utc::now(), "rec", &record)
+            be.forget_fact(id, &[1], "r", Timestamp::now(), "rec", &record)
                 .await
                 .unwrap();
         }
 
-        be.unforget_fact(early, Utc::now()).await.unwrap();
-        be.complete_embedding(early, &[1.0, 0.0, 0.0, 0.0], &fp, DIM, Utc::now())
+        be.unforget_fact(early, Timestamp::now()).await.unwrap();
+        be.complete_embedding(early, &[1.0, 0.0, 0.0, 0.0], &fp, DIM, Timestamp::now())
             .await
             .unwrap();
         assert_eq!(top(&be, [1.0, 0.0, 0.0, 0.0]).await, Some(early));
 
-        be.complete_embedding(late, &[0.0, 1.0, 0.0, 0.0], &fp, DIM, Utc::now())
+        be.complete_embedding(late, &[0.0, 1.0, 0.0, 0.0], &fp, DIM, Timestamp::now())
             .await
             .unwrap();
         assert_ne!(
@@ -935,7 +944,7 @@ mod hnsw_tests {
             Some(late),
             "filled while forgotten, it stays out of HNSW"
         );
-        be.unforget_fact(late, Utc::now()).await.unwrap();
+        be.unforget_fact(late, Timestamp::now()).await.unwrap();
         assert_eq!(top(&be, [0.0, 1.0, 0.0, 0.0]).await, Some(late));
     }
 
@@ -988,7 +997,7 @@ mod hnsw_tests {
             .id;
 
         // Expire it.
-        be.expire_fact(north_id, Utc::now()).await.unwrap();
+        be.expire_fact(north_id, Timestamp::now()).await.unwrap();
 
         let query = [1.0_f32, 0.0, 0.0, 0.0];
         let results = be

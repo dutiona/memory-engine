@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::engine::MemoryEngine;
 use crate::error::{MemoryError, Result};
@@ -512,7 +512,7 @@ impl MemoryEngine {
         // The provenance is merged into the stored metadata: the result must fit.
         crate::limits::check_json_size(&metadata, "fact metadata")?;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let new_fact = NewFact {
             content: req.content.clone(),
             content_hash: String::new(), // FactStore::insert computes this via blake3
@@ -560,7 +560,7 @@ fn marker(text: &str) -> String {
     format!("[omitted: {} bytes]", text.len())
 }
 
-/// The longest form `DateTime::to_rfc3339` gives: the size checks measure a stamp at its widest.
+/// The longest form `Timestamp::to_rfc3339` gives: the size checks measure a stamp at its widest.
 const LONGEST_RFC3339: &str = "1970-01-01T00:00:00.000000000+00:00";
 
 /// `metadata` with `key` set to `value`, as the store merges it: a non-object becomes an object,
@@ -622,7 +622,7 @@ mod tests {
                 identity: IdentityOutput::empty(),
                 metadata: CycleMetadata {
                     cycle_id: 0,
-                    ran_at: Utc::now(),
+                    ran_at: Timestamp::now(),
                     time_window: ctx.time_window(),
                     facts_selected: 0,
                     method_version: "noop".into(),
@@ -674,7 +674,7 @@ mod tests {
                 identity: IdentityOutput::empty(),
                 metadata: CycleMetadata {
                     cycle_id: 0,
-                    ran_at: Utc::now(),
+                    ran_at: Timestamp::now(),
                     time_window: ctx.time_window(),
                     facts_selected: 0,
                     method_version: "capability-probe".into(),
@@ -719,8 +719,8 @@ mod tests {
     }
 
     fn stub_provenance() -> PromotionProvenance {
-        use chrono::Utc;
-        let now = Utc::now();
+        use crate::types::Timestamp;
+        let now = Timestamp::now();
         PromotionProvenance {
             source_count: 3,
             session_count: 2,
@@ -821,7 +821,7 @@ mod tests {
                 identity: IdentityOutput::empty(),
                 metadata: CycleMetadata {
                     cycle_id: 0,
-                    ran_at: Utc::now(),
+                    ran_at: Timestamp::now(),
                     time_window: ctx.time_window(),
                     facts_selected: 5, // claims work...
                     method_version: "bad".into(),
@@ -1176,10 +1176,10 @@ mod tests {
             identity: IdentityOutput::empty(),
             metadata: CycleMetadata {
                 cycle_id: 1,
-                ran_at: Utc::now(),
+                ran_at: Timestamp::now(),
                 time_window: TimeWindow {
-                    start: Utc::now(),
-                    end: Utc::now(),
+                    start: Timestamp::now(),
+                    end: Timestamp::now(),
                 },
                 facts_selected: 1,
                 method_version: "test".into(),

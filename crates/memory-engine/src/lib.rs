@@ -15,6 +15,22 @@
 //! - Pure Rust brute-force vector similarity (cosine)
 //! - Optional HNSW approximate nearest-neighbour index (`ann` feature)
 //!
+//! ## Timestamps
+//!
+//! Rust APIs use [`types::Timestamp`], a UTC value. Replace Chrono constructors
+//! with `Timestamp::now()`, `Timestamp::from_timestamp(seconds, nanos)`, or
+//! string parsing. [`types::Duration`] re-exports `time::Duration` for arithmetic.
+//! JSON still writes UTC timestamps with `Z` and 0, 3, 6, or 9 fractional digits.
+//!
+//! ```
+//! use memory_engine::types::{Duration, Timestamp};
+//!
+//! let observed: Timestamp = "2026-03-19T10:00:00.120Z".parse()?;
+//! let expires = observed + Duration::hours(1);
+//! assert_eq!(expires.to_utc_millis(), "2026-03-19T11:00:00.120Z");
+//! # Ok::<(), memory_engine::types::ParseTimestampError>(())
+//! ```
+//!
 //! ## Threading
 //!
 //! `MemoryEngine` is `Send + Sync`. Thread safety is provided by an internal

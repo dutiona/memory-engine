@@ -3,8 +3,8 @@
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
 use memory_engine::bootstrap::{MEMORY_INDEX, memory_item};
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{ImportItem, ImportMemory};
 use sha2::{Digest, Sha256};
 
@@ -27,24 +27,19 @@ use crate::adapters::Mapped;
 /// # Examples
 ///
 /// ```
-/// use chrono::Utc;
+/// use memory_engine::types::Timestamp;
 /// use memory_engine::types::lifecycle::ImportItem;
 /// use memory_engine_mcp::adapters::claude_code::memory::read;
 ///
 /// let body = b"---\nname: tests-first\nmetadata:\n  type: feedback\n---\nWrite the test first.\n";
-/// let mapped = read("feedback_tests.md", "user:alice/project:p", body, Utc::now())?;
+/// let mapped = read("feedback_tests.md", "user:alice/project:p", body, Timestamp::now())?;
 /// let ImportItem::Memory(memory) = &mapped.items[0] else { panic!("a memory") };
 /// assert!(memory.event_id.starts_with("bf.m."));
 /// assert_eq!(memory.item.text, "Write the test first.");
-/// assert!(read("MEMORY.md", "user:alice/project:p", b"- [a](a.md)\n", Utc::now())?.items.is_empty());
+/// assert!(read("MEMORY.md", "user:alice/project:p", b"- [a](a.md)\n", Timestamp::now())?.items.is_empty());
 /// # Ok::<(), &'static str>(())
 /// ```
-pub fn read(
-    name: &str,
-    home: &str,
-    body: &[u8],
-    mtime: DateTime<Utc>,
-) -> Result<Mapped, &'static str> {
+pub fn read(name: &str, home: &str, body: &[u8], mtime: Timestamp) -> Result<Mapped, &'static str> {
     let text = std::str::from_utf8(body).map_err(|_| "not UTF-8")?;
     let mut mapped = Mapped {
         lines: text.lines().filter(|l| !l.trim().is_empty()).count(),
@@ -83,7 +78,6 @@ pub fn read(
 mod tests {
     use std::path::PathBuf;
 
-    use chrono::TimeZone;
     use memory_engine::types::FactType;
     use memory_engine::types::lifecycle::ImportItem;
 
@@ -97,8 +91,8 @@ mod tests {
         std::fs::read(dir.join(name)).unwrap()
     }
 
-    fn mtime() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 3, 20, 8, 0, 0).unwrap()
+    fn mtime() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 3, 20, 8, 0, 0).unwrap()
     }
 
     fn one(mapped: &Mapped) -> &memory_engine::types::lifecycle::ImportMemory {
@@ -159,7 +153,7 @@ mod tests {
         let dated = read(dated, HOME, &fixture(dated), mtime()).unwrap();
         assert_eq!(
             one(&dated).item.time,
-            Utc.with_ymd_and_hms(2026, 3, 14, 0, 0, 0).unwrap()
+            Timestamp::from_ymd_hms(2026, 3, 14, 0, 0, 0).unwrap()
         );
         assert_eq!(one(&dated).item.fact_type, FactType::Episodic);
     }

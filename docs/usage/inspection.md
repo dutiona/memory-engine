@@ -40,7 +40,7 @@ println!("DB size:      {} bytes", stats.storage.main_db_bytes);
 
 `EngineStatistics` contains:
 
-- `facts: FactStats` — total, active, expired, pinned, due (bi-temporal query at `Utc::now()`)
+- `facts: FactStats` — total, active, expired, pinned, due (bi-temporal query at `Timestamp::now()`)
 - `edges: EdgeStats` — total, active, expired
 - `summaries: SummaryStats` — total, breakdown by `ConsolidationLevel`
 - `scopes: ScopeStats` — total, max depth
@@ -165,8 +165,8 @@ filter.order = ReplayOrder::TimestampOrder;
 
 | Field        | Type                    | Default          | Description                                  |
 | ------------ | ----------------------- | ---------------- | -------------------------------------------- |
-| `since`      | `Option<DateTime<Utc>>` | `None`           | Earliest timestamp (inclusive)               |
-| `until`      | `Option<DateTime<Utc>>` | `None`           | Latest timestamp (inclusive)                 |
+| `since`      | `Option<Timestamp>` | `None`           | Earliest timestamp (inclusive)               |
+| `until`      | `Option<Timestamp>` | `None`           | Latest timestamp (inclusive)                 |
 | `id_range`   | `Option<(i64, i64)>`    | `None`           | Event ID range (min, max), both inclusive    |
 | `session_id` | `Option<String>`        | `None`           | Filter by session                            |
 | `event_type` | `Option<EventType>`     | `None`           | Filter by type                               |

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use memory_engine::types::Timestamp;
 use serde::Serialize;
 
 use crate::db::ensure_store_exists;
@@ -42,12 +42,12 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
-    let time = |t: Option<DateTime<Utc>>| t.map(|t| t.to_rfc3339());
+    let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,
         oldest_age_secs: status
             .oldest_enqueued_at
-            .map(|t| (Utc::now() - t).num_seconds().max(0)),
+            .map(|t| (Timestamp::now() - t).whole_seconds().max(0)),
         failed: status.failed,
         paused_since: time(status.paused_since),
         pause_error: status.pause_error,

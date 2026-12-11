@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -51,7 +51,7 @@ pub struct ArchivePak {
     #[serde(default)]
     pub embedding_identity: Option<EmbeddingFingerprint>,
     /// System timestamp when this pak was written (wall-clock, UTC).
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Archived facts; ordering is by `id` ascending (insertion order).
     pub facts: Vec<Fact>,
     /// Archived edges whose both endpoints are in `facts` (internal edges only).
@@ -63,7 +63,7 @@ pub struct ArchivePak {
 pub struct ArchivePolicy {
     /// Only facts whose system-time expiry (`t_expired`) is strictly before this
     /// instant are candidates for archival.
-    pub expired_before: DateTime<Utc>,
+    pub expired_before: Timestamp,
     /// Minimum number of candidate facts required to trigger an archival pass.
     /// If fewer candidates exist, `archive()` returns `None` without writing a
     /// `.pak` file.
@@ -87,7 +87,7 @@ impl Default for ArchivePolicy {
     /// explicitly) per archival run.
     fn default() -> Self {
         Self {
-            expired_before: Utc::now() - chrono::TimeDelta::days(30),
+            expired_before: Timestamp::now() - me_types::types::Duration::days(30),
             min_facts: 100,
         }
     }
@@ -126,9 +126,9 @@ mod tests {
     #[test]
     fn archive_policy_default_has_30_day_cutoff() {
         let policy = ArchivePolicy::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let diff = now - policy.expired_before;
-        assert_eq!(diff.num_days(), 30);
+        assert_eq!(diff.whole_days(), 30);
         assert_eq!(policy.min_facts, 100);
     }
 
@@ -141,7 +141,7 @@ mod tests {
     fn shape_fixture_pak() -> ArchivePak {
         use me_types::types::{Edge, Fact};
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         ArchivePak {
             pak_version: CURRENT_PAK_VERSION,
             engine_schema_version: 7,
@@ -284,7 +284,7 @@ mod tests {
             engine_schema_version: 7,
             embed_dim: 3,
             embedding_identity: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             facts: vec![],
             edges: vec![],
         };
@@ -301,9 +301,8 @@ mod tests {
     /// `surfaced_at` — is asserted to survive the JSON round-trip bit-for-bit.
     #[test]
     fn archive_pak_roundtrip_serde_populated() {
-        use chrono::TimeZone;
-        let t0 = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-        let t1 = Utc.with_ymd_and_hms(2026, 6, 7, 8, 9, 10).unwrap();
+        let t0 = Timestamp::from_ymd_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let t1 = Timestamp::from_ymd_hms(2026, 6, 7, 8, 9, 10).unwrap();
 
         // Fact A: every Option timestamp is `Some`, pinned, non-empty embedding,
         // populated metadata, and a non-zero importance_score / surfaced_at.
@@ -365,7 +364,7 @@ mod tests {
             engine_schema_version: 7,
             embed_dim: 4,
             embedding_identity: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             facts: vec![fact_a, fact_b],
             edges: vec![edge],
         };
@@ -394,9 +393,9 @@ mod tests {
 
         /// Build a UTC timestamp from a second-offset sample, clamped to a
         /// representable range so the strategy never overflows.
-        fn ts_from_secs(secs: i64) -> DateTime<Utc> {
+        fn ts_from_secs(secs: i64) -> Timestamp {
             let clamped = secs.clamp(-62_135_596_800, 253_402_300_799);
-            DateTime::<Utc>::from_timestamp(clamped, 0).unwrap_or_else(Utc::now)
+            Timestamp::from_timestamp(clamped, 0).unwrap_or_else(Timestamp::now)
         }
 
         // serde_json (default features, which this crate uses) serializes f32 with

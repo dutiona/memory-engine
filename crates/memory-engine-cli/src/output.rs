@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use clap::ValueEnum;
+use memory_engine::types::Timestamp;
 
 /// Output format for CLI commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -31,15 +31,13 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
     format!("{truncated}...")
 }
 
-/// Parse an RFC 3339 datetime string into a `DateTime<Utc>`.
+/// Parse an RFC 3339 datetime string into a `Timestamp`.
 ///
 /// # Errors
 ///
 /// Returns a `String` error message if the input is not a valid RFC 3339 timestamp.
-pub fn parse_datetime(s: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| format!("invalid RFC 3339 datetime: {e}"))
+pub fn parse_datetime(s: &str) -> Result<Timestamp, String> {
+    Timestamp::parse_rfc3339(s).map_err(|e| format!("invalid RFC 3339 datetime: {e}"))
 }
 
 /// Print a value as JSON to stdout.

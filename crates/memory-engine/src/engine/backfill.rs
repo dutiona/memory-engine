@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::types::Timestamp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -108,7 +108,7 @@ impl MemoryEngine {
     ///
     /// ```
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use chrono::{Duration, Utc};
+    /// use memory_engine::types::{Timestamp, Duration};
     /// use memory_engine::types::lifecycle::{
     ///     Actor, BatchMode, Content, ImportEvent, ImportItem, ImportOutcome, NeutralRecord,
     ///     StopOutcome, Upload,
@@ -121,7 +121,7 @@ impl MemoryEngine {
     ///     client_version: "0.1.0".into(),
     ///     kind: "transcript".into(),
     ///     source: "projects/demo/s1.jsonl".into(),
-    ///     received_at: Utc::now(),
+    ///     received_at: Timestamp::now(),
     ///     home: "user:alice/project:demo".into(),
     ///     provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
     ///     body_sha256: [9; 32],
@@ -130,7 +130,7 @@ impl MemoryEngine {
     /// };
     /// let stop = ImportItem::Event(ImportEvent {
     ///     event_id: "bf.4f6c.s".into(),
-    ///     time: Utc::now() - Duration::days(30),
+    ///     time: Timestamp::now() - Duration::days(30),
     ///     seq: 0,
     ///     body_sha256: [1; 32],
     ///     body_size: 120,
@@ -195,7 +195,7 @@ impl MemoryEngine {
     ///
     /// ```
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use chrono::Utc;
+    /// use memory_engine::types::Timestamp;
     /// use memory_engine::types::lifecycle::{
     ///     Actor, BackfillEventSample, Content, ImportEvent, ImportItem, NeutralRecord, Upload,
     /// };
@@ -207,7 +207,7 @@ impl MemoryEngine {
     ///     client_version: "0.1.0".into(),
     ///     kind: "transcript".into(),
     ///     source: "projects/demo/s1.jsonl".into(),
-    ///     received_at: Utc::now(),
+    ///     received_at: Timestamp::now(),
     ///     home: "user:alice/project:demo".into(),
     ///     provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
     ///     body_sha256: [9; 32],
@@ -216,7 +216,7 @@ impl MemoryEngine {
     /// };
     /// let prompt = ImportItem::Event(ImportEvent {
     ///     event_id: "bf.4f6c.p".into(),
-    ///     time: Utc::now(),
+    ///     time: Timestamp::now(),
     ///     seq: 0,
     ///     body_sha256: [1; 32],
     ///     body_size: 120,
@@ -808,8 +808,8 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn time(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+fn time(at: Timestamp) -> String {
+    at.to_utc_micros()
 }
 
 /// The SHA-256 of the canonical JSON (`serde_json` sorts object keys) of every effect the upload

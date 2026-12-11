@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use memory_engine::bootstrap::parse_timestamp;
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     Actor, Content, NeutralRecord, StopOutcome, TASK_NOTIFICATION,
 };
@@ -71,7 +71,7 @@ struct Message<'a> {
     session: &'a str,
     parent: Option<&'a str>,
     cwd: Option<&'a str>,
-    time: DateTime<Utc>,
+    time: Timestamp,
     user: bool,
     content: &'a str,
     notification: bool,

@@ -292,7 +292,7 @@ mod tests {
             .unwrap();
         let id = engine.list_active_facts(None).await.unwrap()[0].id;
         let record = memory_engine::types::NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: memory_engine::types::Timestamp::now(),
             event_type: memory_engine::types::EventType::MemoryOp,
             payload: serde_json::json!({}),
             source: "test".into(),

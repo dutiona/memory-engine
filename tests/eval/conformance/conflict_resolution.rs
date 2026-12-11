@@ -4,7 +4,7 @@
 //! per `conflict/temporal.rs` semantics, bi-temporal expiry fields, and
 //! the evidence provenance round-trip via `ingest` → `add_fact` → `explain_fact`.
 
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 
 use memory_engine::traits::{CrudDecision, EmbeddingProvider};
 use memory_engine::types::{AddFactRequest, EventType, FactType, NewEvent, NewFact};
@@ -14,7 +14,7 @@ use crate::helpers::{FixedArbiter, TestEmbedder, eval_engine};
 /// Build a `NewFact` suitable for `resolve_conflict`, using the `TestEmbedder`
 /// for the embedding vector.
 fn make_new_fact(content: &str) -> NewFact {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let embedding = TestEmbedder.embed(content).expect("embed failed");
     let hash = blake3::hash(content.as_bytes());
     NewFact {
@@ -251,7 +251,7 @@ async fn evidence_provenance_round_trip() {
 
     // Step 1: Ingest an event.
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"user": "alice", "action": "deploy"}),
         source: "test-harness".to_string(),

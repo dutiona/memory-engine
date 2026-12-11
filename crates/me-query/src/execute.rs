@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::ScopeTree;
@@ -112,7 +112,7 @@ fn validate_reranker_output(num_candidates: usize, output: &[(usize, f64)]) -> R
 /// Check if a fact's validity window passes the temporal cutoff.
 /// A fact passes if it's valid at the cutoff instant:
 /// `(t_valid IS NULL OR t_valid <= cutoff) AND (t_invalid IS NULL OR t_invalid > cutoff)`
-fn passes_temporal_cutoff(fact: &Fact, cutoff: DateTime<Utc>) -> bool {
+fn passes_temporal_cutoff(fact: &Fact, cutoff: Timestamp) -> bool {
     if let Some(t_valid) = fact.t_valid
         && t_valid > cutoff
     {
@@ -127,7 +127,7 @@ fn passes_temporal_cutoff(fact: &Fact, cutoff: DateTime<Utc>) -> bool {
 }
 
 /// Check if a fact's `[t_valid, t_invalid)` interval overlaps `[start, end)`.
-fn fact_overlaps_period(fact: &Fact, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+fn fact_overlaps_period(fact: &Fact, start: Timestamp, end: Timestamp) -> bool {
     // (t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)
     fact.t_valid.is_none_or(|tv| tv < end) && fact.t_invalid.is_none_or(|ti| ti > start)
 }
@@ -271,14 +271,14 @@ pub async fn execute_query(
     };
 
     // --- Compute effective temporal cutoff ---
-    // Default: Utc::now() to hide future-dated facts (scheduling model invariant).
+    // Default: Timestamp::now() to hide future-dated facts (scheduling model invariant).
     // Overridden by explicit valid_at. Disabled when period is set (period handles its own semantics).
     let effective_cutoff = if query.valid_at.is_some() {
         query.valid_at
     } else if query.has_period() {
         None // period handles temporal semantics itself
     } else {
-        Some(Utc::now()) // default: hide future-dated facts
+        Some(Timestamp::now()) // default: hide future-dated facts
     };
 
     let limit = query.effective_limit();
@@ -363,19 +363,19 @@ async fn execute_search_path(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
-    effective_cutoff: Option<DateTime<Utc>>,
+    effective_cutoff: Option<Timestamp>,
     limit: usize,
 ) -> Result<QueryResponse> {
     let mode = infer_search_mode(query);
 
     // When period is set, effective_cutoff is None — but port_hybrid_search defaults
-    // valid_at=None to Utc::now(), which would hide facts outside the current
+    // valid_at=None to Timestamp::now(), which would hide facts outside the current
     // instant. We need port_hybrid_search to return ALL temporally-viable candidates
     // so our period post-filter can apply exact interval overlap semantics.
-    // Fix: pass MAX_UTC as the cutoff to effectively disable port_hybrid_search's
+    // Fix: pass MAX as the cutoff to effectively disable port_hybrid_search's
     // built-in temporal filter. The period post-filter handles the real semantics.
     let search_cutoff = if effective_cutoff.is_none() && query.has_period() {
-        Some(DateTime::<Utc>::MAX_UTC)
+        Some(Timestamp::MAX)
     } else {
         effective_cutoff
     };
@@ -437,7 +437,7 @@ async fn execute_store_path(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
-    effective_cutoff: Option<DateTime<Utc>>,
+    effective_cutoff: Option<Timestamp>,
     limit: usize,
 ) -> Result<QueryResponse> {
     let scope_slice = scope_ids.unwrap_or(&[]);
@@ -505,7 +505,7 @@ async fn execute_store_path(
 /// helpers to their algebraic spec and to monotonicity laws.
 #[cfg(test)]
 mod proptest_temporal {
-    use chrono::{DateTime, Utc};
+    use me_types::types::Timestamp;
     use proptest::prelude::*;
 
     use super::{fact_overlaps_period, passes_temporal_cutoff};
@@ -515,21 +515,21 @@ mod proptest_temporal {
     // test fixture; semantics differ entirely from the me_types::test_util factories.
     /// Build a `Fact` carrying only the valid-time fields the helpers read;
     /// every other field is an inert placeholder.
-    fn make_fact(t_valid: Option<DateTime<Utc>>, t_invalid: Option<DateTime<Utc>>) -> Fact {
+    fn make_fact(t_valid: Option<Timestamp>, t_invalid: Option<Timestamp>) -> Fact {
         Fact {
             id: 1,
             content: String::new(),
             content_hash: String::new(),
             embedding: vec![],
             fact_type: FactType::Semantic,
-            t_created: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            t_created: Timestamp::from_timestamp(0, 0).unwrap(),
             t_expired: None,
             t_valid,
             t_invalid,
             source_event_id: None,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            last_accessed: Timestamp::from_timestamp(0, 0).unwrap(),
             metadata: serde_json::Value::Null,
             scope_id: 1,
             is_pinned: false,
@@ -541,17 +541,17 @@ mod proptest_temporal {
     prop_compose! {
         /// Timestamps as whole seconds in a wide but always-valid range, so
         /// `from_timestamp` never returns `None`.
-        fn arb_ts()(s in 0i64..=4_000_000_000) -> DateTime<Utc> {
-            DateTime::<Utc>::from_timestamp(s, 0).unwrap()
+        fn arb_ts()(s in 0i64..=4_000_000_000) -> Timestamp {
+            Timestamp::from_timestamp(s, 0).unwrap()
         }
     }
 
     /// Reference spec for `passes_temporal_cutoff`, written independently of the
     /// implementation so the proptest is a genuine cross-check, not a tautology.
     fn spec_passes(
-        t_valid: Option<DateTime<Utc>>,
-        t_invalid: Option<DateTime<Utc>>,
-        cutoff: DateTime<Utc>,
+        t_valid: Option<Timestamp>,
+        t_invalid: Option<Timestamp>,
+        cutoff: Timestamp,
     ) -> bool {
         let valid_ok = t_valid.is_none_or(|tv| tv <= cutoff);
         let invalid_ok = t_invalid.is_none_or(|ti| ti > cutoff);
@@ -560,10 +560,10 @@ mod proptest_temporal {
 
     /// Reference spec for `fact_overlaps_period`.
     fn spec_overlaps(
-        t_valid: Option<DateTime<Utc>>,
-        t_invalid: Option<DateTime<Utc>>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        t_valid: Option<Timestamp>,
+        t_invalid: Option<Timestamp>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> bool {
         t_valid.is_none_or(|tv| tv < end) && t_invalid.is_none_or(|ti| ti > start)
     }
@@ -593,7 +593,7 @@ mod proptest_temporal {
             delta in 0i64..=1_000_000,
         ) {
             let fact = make_fact(t_valid, None);
-            let later = DateTime::<Utc>::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
+            let later = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
             if passes_temporal_cutoff(&fact, cutoff) {
                 prop_assert!(passes_temporal_cutoff(&fact, later));
             }
@@ -606,7 +606,7 @@ mod proptest_temporal {
             delta in 1i64..=1_000_000,
             t_invalid in proptest::option::of(arb_ts()),
         ) {
-            let t_valid = DateTime::<Utc>::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
+            let t_valid = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
             let fact = make_fact(Some(t_valid), t_invalid);
             prop_assert!(!passes_temporal_cutoff(&fact, cutoff));
         }
@@ -646,9 +646,9 @@ mod proptest_temporal {
             let fact = make_fact(t_valid, t_invalid);
             if fact_overlaps_period(&fact, start, end) {
                 let wider_start =
-                    DateTime::<Utc>::from_timestamp(start.timestamp() - grow_left, 0).unwrap();
+                    Timestamp::from_timestamp(start.timestamp() - grow_left, 0).unwrap();
                 let wider_end =
-                    DateTime::<Utc>::from_timestamp(end.timestamp() + grow_right, 0).unwrap();
+                    Timestamp::from_timestamp(end.timestamp() + grow_right, 0).unwrap();
                 prop_assert!(fact_overlaps_period(&fact, wider_start, wider_end));
             }
         }

@@ -101,6 +101,7 @@ struct Setup {
     first_url: Option<FirstUrl>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
+    restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
 }
@@ -371,10 +372,9 @@ impl Context {
 /// The client's clock, `secs` after a fixed second.
 #[must_use]
 pub fn at(secs: i64) -> String {
-    use chrono::TimeZone;
-    (chrono::Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap() + chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    (memory_engine::types::Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
+        + memory_engine::types::Duration::seconds(secs))
+    .to_utc_seconds()
 }
 
 /// Fixture `name` as event `id`, `secs` into the client's clock with tie-break `seq`.
@@ -465,6 +465,15 @@ impl TestServer {
     pub async fn start_with_denylist(literals: &[&str]) -> Self {
         Self::start_with(Setup {
             denylist: Some(literals.iter().map(|l| (*l).to_owned()).collect()),
+            ..Setup::default()
+        })
+        .await
+    }
+
+    pub async fn start_from_snapshot(snapshot: &Path) -> Self {
+        Self::start_with(Setup {
+            restore_snapshot: Some(snapshot.to_owned()),
+            denylist: Some(vec![]),
             ..Setup::default()
         })
         .await
@@ -571,6 +580,7 @@ impl TestServer {
             timeout_secs,
             input_limit,
             denylist,
+            restore_snapshot,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -610,7 +620,14 @@ impl TestServer {
                 }
                 Arc::new(provider)
             });
-            let engine = MemoryEngine::builder(DIM).path(db).build().unwrap();
+            let engine = match restore_snapshot {
+                Some(snapshot) => MemoryEngine::restore_json(
+                    &snapshot,
+                    &memory_engine::engine::EngineConfig::new(db, DIM),
+                ),
+                None => MemoryEngine::builder(DIM).path(db).build(),
+            }
+            .unwrap();
             (Arc::new(engine), provider)
         })
         .await
@@ -861,7 +878,7 @@ impl TestServer {
         content: &str,
         metadata: Value,
         fact_type: memory_engine::types::FactType,
-        t_created: Option<chrono::DateTime<chrono::Utc>>,
+        t_created: Option<memory_engine::types::Timestamp>,
     ) -> i64 {
         use memory_engine::traits::EmbeddingProvider;
         let fingerprint = self.provider.as_ref().map_or_else(

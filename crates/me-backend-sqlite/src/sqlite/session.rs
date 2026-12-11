@@ -125,7 +125,7 @@ impl SessionStore for SqliteBackend {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -148,7 +148,7 @@ mod tests {
             args: serde_json::json!({}),
             result_summary: None,
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: None,
         }
@@ -266,7 +266,7 @@ mod tests {
             scope_path: Some("project:memory-engine".into()),
             summary: Some("initial summary".into()),
             last_activity_id: None,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata: serde_json::json!({"count": 1}),
         };
         be.upsert_checkpoint(&cp).await.unwrap();
@@ -294,7 +294,7 @@ mod tests {
             scope_path: None,
             summary: Some("first".into()),
             last_activity_id: None,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata: serde_json::json!({}),
         };
         be.upsert_checkpoint(&cp1).await.unwrap();
@@ -317,7 +317,7 @@ mod tests {
                 scope_path: None,
                 summary: None,
                 last_activity_id: None,
-                checkpoint_at: Utc::now(),
+                checkpoint_at: Timestamp::now(),
                 metadata: serde_json::json!({}),
             })
             .await

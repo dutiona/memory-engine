@@ -9,7 +9,7 @@
 //! Fields are pub for cross-crate (workspace) access; encapsulation is at the
 //! module-tree level.
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::types::{EmbeddingFingerprint, Fact, FactId, NewSummary};
 
@@ -35,7 +35,7 @@ pub struct Snapshot {
     /// generation is discarded at apply.
     pub generation: u64,
     /// Single run-level timestamp (expiry stamp).
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// The corpus exceeded BOTH safety caps, so the (expensive) `list_active` load was
     /// skipped (#659): the plan is a complete no-op (dedup skipped, clustering skipped).
     pub over_both_caps: bool,
@@ -67,7 +67,7 @@ pub struct ConsolidationPlan {
     /// (#643). Captured during compute so `apply_plan` needs no embedder.
     pub embedding_fingerprint: Option<EmbeddingFingerprint>,
     /// Run-level timestamp (expiry stamp).
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// Carried from [`Snapshot::max_fact_id`]: the watermark a successful run advances to.
     pub max_fact_id: FactId,
     /// Carried from [`Snapshot::generation`]: the apply discards the plan when it changed.

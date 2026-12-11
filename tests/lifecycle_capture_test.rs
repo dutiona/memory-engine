@@ -5,7 +5,6 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use memory_engine::MemoryEngine;
 use memory_engine::inspect::ReplayFilter;
 use memory_engine::read_quarantined;
@@ -14,6 +13,7 @@ use memory_engine::types::lifecycle::{
     Actor, BodyFault, Content, Delivery, NeutralRecord, ParseClass, ParseFailure, Recorded,
     StopOutcome, ToolOutcome,
 };
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::types::{Event, EventType, Fact};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 const DIM: usize = 4;
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
 }
 
 struct Store {
@@ -562,4 +562,48 @@ async fn an_ignored_tool_is_stored_with_no_activity() {
     assert_eq!(events[0].event_type, EventType::ToolCall);
     let (_dir, db) = s.close().await;
     assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM activities"), 0);
+}
+
+#[tokio::test]
+async fn chrono_era_prompt_receipt() {
+    use sha2::{Digest, Sha256};
+
+    let seed = include_str!("../fuzz/seeds/lifecycle_event/user-prompt-submit");
+    let parts: Vec<_> = seed.splitn(11, '\0').collect();
+    let body: Value = serde_json::from_str(parts[10]).unwrap();
+    let store = Store::new();
+    let mut delivery = delivery(parts[0], 0);
+    delivery.time = parts[1].parse().unwrap();
+    delivery.received_at = "2026-11-21T17:40:15.123400Z".parse().unwrap();
+    delivery.seq = parts[2].parse().unwrap();
+    delivery.client_version = parts[4].into();
+    delivery.body_sha256 = Sha256::digest(parts[10].as_bytes()).into();
+    delivery.body_size = parts[10].len() as u64;
+    let record = record(
+        body["session_id"].as_str().unwrap(),
+        Actor::Main,
+        prompt(body["prompt"].as_str().unwrap()),
+    );
+    store
+        .engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+    let events = store.captured().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["event_id"], "1795282815-000001-1634077");
+    assert_eq!(events[0].payload["time"], "2026-11-21T17:40:15Z");
+    let receipt: (String, String) = Connection::open(&store.db)
+        .unwrap()
+        .query_row(
+            "SELECT received_at, lower(hex(body_sha256)) FROM lifecycle_receipts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(receipt.0, "2026-11-21T17:40:15.123400Z");
+    assert_eq!(
+        receipt.1,
+        "11865059207980545b9849e21628a8cbc85b958cdf894f3f51942e54284737aa"
+    );
 }

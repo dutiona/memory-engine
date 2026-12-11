@@ -15,7 +15,6 @@ me-types = { path = "../me-types" }
 me-traits = { path = "../me-traits" }
 me-storage = { path = "../me-storage" }
 me-index = { path = "../me-index" }
-chrono = "0.4"
 parking_lot = "0.12"
 
 [lints]

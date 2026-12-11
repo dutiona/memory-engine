@@ -85,15 +85,15 @@ impl MemoryEngine {
 mod tests {
     use crate::engine::MemoryEngine;
     use crate::traits::EmbeddingProvider;
+    use crate::types::Timestamp;
     use crate::types::{AddFactRequest, FactType, NewLineageRecord, PromotionProvenance};
-    use chrono::Utc;
 
     fn test_provenance() -> PromotionProvenance {
         PromotionProvenance {
             source_count: 2,
             session_count: 1,
-            date_range_start: Utc::now(),
-            date_range_end: Utc::now(),
+            date_range_start: Timestamp::now(),
+            date_range_end: Timestamp::now(),
             confidence: 0.85,
             method_version: "dreamcycle-v1".into(),
             representative_ids: vec![],

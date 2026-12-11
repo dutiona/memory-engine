@@ -27,7 +27,7 @@ pub use me_types::test_util::new_fact_hashed;
 /// hold no single quote.
 #[cfg(feature = "test-util")]
 pub async fn seed_waiting_fact(engine: &crate::MemoryEngine, content: &str, failed: bool) -> i64 {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::types::Timestamp::now().to_rfc3339();
     let hash = &blake3::hash(content.as_bytes()).to_hex()[..32];
     let failed_at = if failed {
         format!("'{now}'")

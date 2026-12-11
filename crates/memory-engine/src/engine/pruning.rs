@@ -1,6 +1,6 @@
 //! Pruning and pinning operations for [`MemoryEngine`].
 
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::error::Result;
 use crate::pruning::{PrunePolicy, PruneStats};
@@ -27,7 +27,7 @@ impl MemoryEngine {
         // inside the backend's `expire_fact` (Stage B, #713), so the old engine-side
         // `notify_expire` loop is gone.
         let (stats, _pruned_ids) =
-            crate::pruning::prune(self.mem_ctx(), &self.graph, policy, Utc::now()).await?;
+            crate::pruning::prune(self.mem_ctx(), &self.graph, policy, Timestamp::now()).await?;
         Ok(stats)
     }
 

@@ -25,7 +25,6 @@
 
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
-use chrono::{Duration, Utc};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::PrunePolicy;
@@ -34,6 +33,7 @@ use memory_engine::traits::{
     ConsolidationConfig, EmbeddingProvider, SummarizableContent, SummaryGenerator,
 };
 use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+use memory_engine::types::{Duration, Timestamp};
 
 const DIM: usize = 128;
 
@@ -147,7 +147,7 @@ fn setup_prunable_engine(
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(ConstEmbedder { dim: DIM });
 
-    let old = Utc::now() - Duration::days(120);
+    let old = Timestamp::now() - Duration::days(120);
     rt.block_on(async {
         for i in 0..n {
             let topic = TOPICS[i % TOPICS.len()];

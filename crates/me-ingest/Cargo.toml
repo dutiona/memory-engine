@@ -15,7 +15,6 @@ me-types = { path = "../me-types" }
 me-traits = { path = "../me-traits" }
 me-storage = { path = "../me-storage" }
 me-index = { path = "../me-index" }
-chrono = "0.4"
 parking_lot = "0.12"
 # `serde_json::json!({})` — the empty-metadata default in the moved bodies
 # (not in the spec's Cargo.toml template; added because the extracted code
