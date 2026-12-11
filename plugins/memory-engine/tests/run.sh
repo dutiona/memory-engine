@@ -66,7 +66,7 @@ wrap() {
 setup_case() {
 	HOME=$C/home
 	export HOME
-	unset XDG_CONFIG_HOME XDG_STATE_HOME GIT_DIR GIT_WORK_TREE CLAUDE_PROJECT_DIR http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+	unset XDG_CONFIG_HOME XDG_STATE_HOME GIT_DIR GIT_WORK_TREE CLAUDE_PROJECT_DIR CLAUDE_CODE_SESSION_ID http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 	GIT_CONFIG_NOSYSTEM=1
 	GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 	export GIT_CONFIG_NOSYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -1690,6 +1690,232 @@ t_hostile_git_config() {
 	[ ! -e "$1" ] || fail "repository configuration ran a command: $*"
 }
 
+# ---------------------------------------------------------------- the lane (#1209, lane-file contract v2)
+
+LANE_DIR=
+SID=11111111-2222-4333-8444-555555555555
+
+# lane_set [VALUE]: the session SID's lane file holds VALUE exactly (printf %b's backslash escapes apply, a % is a %, no
+# final line feed is added), and the hook runs under that session.
+lane_set() {
+	LANE_DIR=$HOME/.local/state/agent-lane/claude-code
+	mkdir -p "$LANE_DIR"
+	printf %b "$1" >"$LANE_DIR/$SID"
+	CLAUDE_CODE_SESSION_ID=$SID
+	export CLAUDE_CODE_SESSION_ID
+}
+
+# lane_sent: one capture, then the event's ME-Lane value; the status says whether the header is there at all.
+lane_sent() {
+	hook capture <"$C/in"
+	_e=$(last)
+	_v=$(header "$O/$_e" ME-Lane)
+	if grep -q '^ME-Lane:' "$O/$_e/headers"; then
+		printf '%s\n' "$_v"
+		return 0
+	fi
+	return 1
+}
+
+# lane_none MSG: one capture that carries no ME-Lane header and exactly the five envelope headers.
+lane_none() {
+	_n=$(count)
+	hook capture <"$C/in"
+	eq "$(count)" $((_n + 1)) "$1: the event was not queued"
+	_e=$(last)
+	! grep -q '^ME-Lane' "$O/$_e/headers" || fail "$1: an ME-Lane header was sent: $(cat "$O/$_e/headers")"
+	eq "$(wc -l <"$O/$_e/headers" | tr -d ' ')" 5 "$1: the envelope headers"
+}
+
+t_lane() {
+	CLAUDE_CODE_SESSION_ID=$SID
+	export CLAUDE_CODE_SESSION_ID
+	lane_none "no file"
+	[ ! -e "$HOME/.local/state/agent-lane" ] || fail "the hook created the lane directory"
+	lane_set '\n'
+	lane_none "an empty first line"
+	: >"$LANE_DIR/$SID"
+	lane_none "an empty file"
+	lane_set '\n~ ignored\n'
+	lane_none "a later line is no lane"
+	lane_set 'me-1209\n'
+	eq "$(lane_sent)" me-1209 "a slug"
+	# The path comes from $HOME alone (contract v2, A5): XDG_STATE_HOME is ignored.
+	mkdir -p "$C/xdg/agent-lane/claude-code"
+	printf 'wrong\n' >"$C/xdg/agent-lane/claude-code/$SID"
+	XDG_STATE_HOME=$C/xdg
+	export XDG_STATE_HOME
+	eq "$(lane_sent)" me-1209 "XDG_STATE_HOME is ignored"
+	unset XDG_STATE_HOME
+	lane_set 'me-1209'
+	eq "$(lane_sent)" me-1209 "a final line with no line feed"
+	lane_set 'me-1209\nsecond line\n'
+	eq "$(lane_sent)" me-1209 "only the first line"
+	lane_set '~ avatar stage\n'
+	eq "$(lane_sent)" '~%20avatar%20stage' "a provisional label"
+	lane_set '~é"\\%\n'
+	eq "$(lane_sent)" "$(pct_oracle '~é"\%')" "the encoding of ADR-0020 §3"
+	lane_set 'a\r\n'
+	eq "$(lane_sent)" 'a%0D' "a carriage return"
+	lane_set 'x-1\n'
+	eq "$(lane_sent)" x-1 "before the amendment"
+	printf 'y-2\n' >"$LANE_DIR/$SID"
+	eq "$(lane_sent)" y-2 "after the amendment, on the next event"
+	rm "$LANE_DIR/$SID"
+	lane_none "a removed file"
+	lane_set 'x-1\n'
+	unset CLAUDE_CODE_SESSION_ID
+	lane_none "an unset variable"
+	# Another session's file is not this session's.
+	printf 'one\n' >"$LANE_DIR/s-1"
+	printf 'two\n' >"$LANE_DIR/s-2"
+	CLAUDE_CODE_SESSION_ID=s-1
+	export CLAUDE_CODE_SESSION_ID
+	eq "$(lane_sent)" one "session one"
+	CLAUDE_CODE_SESSION_ID=s-2
+	eq "$(lane_sent)" two "session two"
+	CLAUDE_CODE_SESSION_ID=s-3
+	lane_none "a third session with no file"
+	# The cap counts the value alone.
+	_v=$(py 'print("a" * 256, end="")')
+	printf '%s\n' "$_v" >"$LANE_DIR/s-1"
+	CLAUDE_CODE_SESSION_ID=s-1
+	eq "$(lane_sent)" "$_v" "256 bytes"
+	printf '%s\n' "${_v}a" >"$LANE_DIR/s-1"
+	lane_none "257 bytes"
+	py 'import sys; sys.stdout.buffer.write("é".encode() * 128)' >"$LANE_DIR/s-1"
+	eq "$(lane_sent)" "$(pct_oracle "$(cat "$LANE_DIR/s-1")")" "256 bytes of two-byte characters"
+	py 'import sys; sys.stdout.buffer.write("é".encode() * 129)' >"$LANE_DIR/s-1"
+	lane_none "258 bytes of two-byte characters"
+}
+
+t_lane_session_id() {
+	LANE_DIR=$HOME/.local/state/agent-lane/claude-code
+	mkdir -p "$LANE_DIR" "$HOME/.local/state/agent-lane/escape"
+	printf 'wrong\n' >"$HOME/.local/state/agent-lane/x"
+	printf 'wrong\n' >"$HOME/.local/state/agent-lane/escape/x"
+	printf 'wrong\n' >"$LANE_DIR/.x"
+	printf 'wrong\n' >"$LANE_DIR/-x"
+	printf 'wrong\n' >"$LANE_DIR/a b"
+	printf 'wrong\n' >"$LANE_DIR/é"
+	mkdir -p "$LANE_DIR/a"
+	printf 'wrong\n' >"$LANE_DIR/a/b"
+	_long=$(py 'print("a" * 129, end="")')
+	printf 'wrong\n' >"$LANE_DIR/$_long"
+	for id in '' .x -x ../x ../claude-code/.x 'a/b' 'a b' 'é' '.' '..' "$_long"; do
+		CLAUDE_CODE_SESSION_ID=$id
+		export CLAUDE_CODE_SESSION_ID
+		lane_none "the session ID [$id]"
+	done
+	_ok=$(py 'print("a" * 128, end="")')
+	printf 'right\n' >"$LANE_DIR/$_ok"
+	CLAUDE_CODE_SESSION_ID=$_ok
+	eq "$(lane_sent)" right "128 valid characters"
+	for id in a1 A0 a_b-c 0 Z; do
+		printf 'right\n' >"$LANE_DIR/$id"
+		CLAUDE_CODE_SESSION_ID=$id
+		eq "$(lane_sent)" right "the session ID [$id]"
+	done
+}
+
+# The lane is stamped when the event is queued: a later amendment never rewrites a queued event, and an event shaped like
+# 0.3.0's is delivered as it was.
+t_lane_queue_time() {
+	lane_set 'x-1\n'
+	queue A
+	printf 'y-2\n' >"$LANE_DIR/$SID"
+	queue B
+	rm "$LANE_DIR/$SID"
+	queue C
+	set -- $(events)
+	[ $# -eq 3 ] || fail "want 3 events, got $#"
+	eq "$(header "$O/$1" ME-Lane)" x-1 "event A"
+	eq "$(header "$O/$2" ME-Lane)" y-2 "event B"
+	! grep -q '^ME-Lane' "$O/$3/headers" || fail "event C has a lane"
+	# An event queued by 0.3.0: no ME-Lane, delivered byte for byte.
+	mkdir "$O/0000000001-000000-1"
+	printf 'ME-Event-Id: 0000000001-000000-1\nME-Event-Time: 1970-01-01T00:00:01Z\nME-Event-Seq: 000000\nME-Harness: claude-code\nME-Client-Version: 0.3.0\n' >"$O/0000000001-000000-1/headers"
+	printf '{}' >"$O/0000000001-000000-1/body"
+	cp "$O/0000000001-000000-1/headers" "$C/old.headers"
+	token
+	settle
+	flush_fg
+	eq "$(calls)" 4 "deliveries"
+	cmp "$C/old.headers" "$FAKE_CURL_DIR/calls/1/headers" || fail "the 0.3.0 event was altered"
+	eq "$(header "$FAKE_CURL_DIR/calls/2" ME-Lane)" x-1 "delivered A"
+	eq "$(header "$FAKE_CURL_DIR/calls/3" ME-Lane)" y-2 "delivered B"
+	! grep -q '^ME-Lane' "$FAKE_CURL_DIR/calls/4/headers" || fail "delivered C carries a lane"
+	# The session-start context read carries the queued event's lane.
+	printf 'ctx-1\n' >"$LANE_DIR/$SID"
+	ctx_set 200 application/json "$CTX_BODY"
+	session_start_out
+	settle
+	eq "$(header "$FAKE_CURL_DIR/ctx/1" ME-Lane)" ctx-1 "the context read's lane"
+	eq "$(header "$FAKE_CURL_DIR/calls/1" ME-Lane)" ctx-1 "the session-start event's lane"
+}
+
+# Whatever is wrong with the file, the event is still queued with today's headers.
+t_lane_noop_keeps_the_event() {
+	lane_set 'ok\n'
+	f=$LANE_DIR/$SID
+	rm "$f"
+	mkdir "$f"
+	lane_none "a directory"
+	rmdir "$f"
+	mkfifo "$f"
+	lane_none "a named pipe"
+	rm "$f"
+	printf 'secret\n' >"$C/target"
+	ln -s "$C/target" "$f"
+	lane_none "a symlink to a file"
+	rm "$f"
+	ln -s "$C/missing" "$f"
+	lane_none "a dangling symlink"
+	rm "$f"
+	mkdir "$C/dir-target"
+	ln -s "$C/dir-target" "$f"
+	lane_none "a symlink to a directory"
+	rm "$f"
+	printf 'ok\n' >"$f"
+	chmod 000 "$f"
+	if [ "$(id -u)" -ne 0 ]; then lane_none "an unreadable file"; fi
+	rm -f "$f"
+	py 'print("a" * 300)' >"$f"
+	lane_none "an oversized line"
+	printf 'ok\n' >"$f"
+	eq "$(lane_sent)" ok "a usable file again"
+	CLAUDE_CODE_SESSION_ID=../x
+	lane_none "an invalid session ID"
+}
+
+# A file another user owns (A4). The owner is changed in a user namespace that maps the user's subordinate IDs (uidmap), or
+# as root; where neither works the case says so and is skipped, so on such a host the owner rule has no machine check.
+t_lane_foreign_owner() {
+	lane_set 'stolen\n'
+	chmod 644 "$LANE_DIR/$SID"
+	if [ "$(id -u)" -eq 0 ]; then
+		chown 1 "$LANE_DIR/$SID" 2>/dev/null
+	else
+		unshare --user --map-auto --map-root-user chown 1 "$LANE_DIR/$SID" 2>/dev/null
+	fi
+	if [ -O "$LANE_DIR/$SID" ]; then
+		printf 'no way to give a file another owner here\n' >"$C/skipped"
+		return 0
+	fi
+	[ -r "$LANE_DIR/$SID" ] || fail "the foreign file is not readable, so the case proves nothing"
+	lane_none "a file owned by another user"
+}
+
+t_lane_not_on_mcp() {
+	token
+	lane_set 'me-1209\n'
+	mkrepo "$C/r"
+	for mode in me kb; do
+		printf '%s\n' "$C/r" | helper "$mode" || fail "headers $mode exited $?"
+		! grep -qi 'ME-Lane' "$C/hout" || fail "headers $mode sent a lane: $(cat "$C/hout")"
+	done
+}
+
 # ---------------------------------------------------------------- runner
 
 CASES=${CASES:-"
@@ -1708,6 +1934,7 @@ context_success context_media_type context_fallbacks context_counts context_once
 context_no_token context_cleanup context_token_once
 headers_match_capture headers_json headers_stdin headers_bytes headers_token headers_kb headers_writes_nothing
 hostile_git_config
+lane lane_session_id lane_queue_time lane_noop_keeps_the_event lane_foreign_owner lane_not_on_mcp
 "}
 
 N=0
@@ -1721,6 +1948,7 @@ for name in $CASES; do
 	if (cd "$C" && setup_case && "t_$name") >"$C/log" 2>&1; then
 		OK=$((OK + 1))
 		printf 'ok %d - %s\n' "$N" "$name"
+		[ ! -f "$C/skipped" ] || printf '# skipped: %s\n' "$(cat "$C/skipped")"
 	else
 		BAD=$((BAD + 1))
 		printf 'not ok %d - %s\n' "$N" "$name"

@@ -2,8 +2,8 @@
 
 python3 -I latency.py [--steps]
 
-Builds a scratch HOME with a token file, a checkout with origin, upstream and a linked worktree (the worktree is the
-CLAUDE_PROJECT_DIR, so the capture makes every git call), and tests/stub_server.py answering 204. It runs 10
+Builds a scratch HOME with a token file and a declared lane, a checkout with origin, upstream and a linked worktree (the
+worktree is the CLAUDE_PROJECT_DIR, so the capture makes every git call), and tests/stub_server.py answering 204. It runs 10
 unmeasured and 200 measured captures, 100 ms apart, each timed from spawn until exit and EOF on stdout and stderr:
 that is what Claude Code waits for. Exits 1 when p95 exceeds 50 ms or a capture printed or failed. --steps also times
 each external command one capture makes.
@@ -19,6 +19,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(os.path.dirname(HERE), "libexec", "me-hook")
 BUDGET_MS = 50.0
+SESSION_ID = "11111111-2222-4333-8444-555555555555"
 
 
 def git(*args, cwd):
@@ -47,6 +48,11 @@ try:
         os.path.join(ENV["HOME"], ".config", "memory-engine", "secrets", "token"), "w"
     ) as f:
         f.write("me_" + "0" * 32 + "\n")
+    # A declared lane, so that the measured path includes the lane file's read.
+    lane_dir = os.path.join(ENV["HOME"], ".local", "state", "agent-lane", "claude-code")
+    os.makedirs(lane_dir)
+    with open(os.path.join(lane_dir, SESSION_ID), "w") as f:
+        f.write("~ latency probe\n")
     repo = os.path.join(root, "dev", "proj")
     os.makedirs(repo)
     git("init", "-q", "-b", "main", cwd=repo)
@@ -77,8 +83,8 @@ try:
         + b'"}}'
     )
     # The plugin's options reach the helper as Claude Code exports them, in the environment.
-    env = dict(ENV, CLAUDE_PROJECT_DIR=worktree, CLAUDE_PLUGIN_OPTION_ME_URL=url,
-               CLAUDE_PLUGIN_OPTION_DEV_ROOT=os.path.join(root, "dev"))
+    env = dict(ENV, CLAUDE_PROJECT_DIR=worktree, CLAUDE_CODE_SESSION_ID=SESSION_ID,
+               CLAUDE_PLUGIN_OPTION_ME_URL=url, CLAUDE_PLUGIN_OPTION_DEV_ROOT=os.path.join(root, "dev"))
     argv = ["/bin/sh", HELPER, "capture"]
     times, bad = [], 0
     for i in range(210):

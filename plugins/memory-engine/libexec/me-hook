@@ -5,7 +5,7 @@ LC_ALL=C
 export LC_ALL
 umask 077
 unset GIT_DIR GIT_WORK_TREE
-ME_VERSION=0.3.0
+ME_VERSION=0.4.0
 NL='
 '
 
@@ -150,6 +150,23 @@ fact_lines() {
 	if [ -n "$F_ORIGIN" ]; then pct "$F_ORIGIN" && printf "$1" ME-Project-Origin-Url "$R" || return 1; fi
 	if [ -n "$F_BRANCH" ]; then pct "$F_BRANCH" && printf "$1" ME-Project-Branch "$R" || return 1; fi
 	return 0
+}
+
+# lane_line: the session's declared lane as one ME-Lane header line (ADR-0020 §12, lane-file contract v2), read afresh on
+# every hook, never cached. A session ID outside the grammar uses no file: it goes into a path. The file must be a
+# regular file the user owns and no symlink, or a stray link would send any file's first line. Every no-op path returns 0,
+# because capture's header group abandons the event on a failed status: only a failed printf may fail.
+lane_line() {
+	case ${CLAUDE_CODE_SESSION_ID-} in
+	'' | [!A-Za-z0-9]* | *[!A-Za-z0-9_-]*) return 0 ;;
+	esac
+	[ "${#CLAUDE_CODE_SESSION_ID}" -le 128 ] || return 0
+	_lf=$H/.local/state/agent-lane/claude-code/$CLAUDE_CODE_SESSION_ID
+	[ ! -L "$_lf" ] && [ -f "$_lf" ] && [ -O "$_lf" ] || return 0
+	read_line "$_lf" || return 0
+	[ "${#RL}" -le 256 ] || return 0
+	pct "$RL"
+	printf 'ME-Lane: %s\n' "$R"
 }
 
 # ---------------------------------------------------------------- enqueue
@@ -308,7 +325,8 @@ capture() {
 			printf 'ME-Event-Seq: %s\n' "$_seq" &&
 			printf 'ME-Harness: claude-code\n' &&
 			printf 'ME-Client-Version: %s\n' "$ME_VERSION" &&
-			fact_lines '%s: %s\n'
+			fact_lines '%s: %s\n' &&
+			lane_line
 	} >"$_t/headers" || abandon
 	if [ "$SUB" = session-start ]; then
 		count_outbox
@@ -339,8 +357,9 @@ read_token() {
 	TOK=$RL
 }
 
-# headers me|kb: Claude Code's headersHelper for the plugin's two MCP servers. It prints one JSON object of string
-# pairs and writes nothing. Every value is printable ASCII without " or \ (the token's shape, constants, pct), so
+# headers me|kb: Claude Code's headersHelper for the plugin's two MCP servers. It sends no lane: it has no session ID
+# (the variable is absent from its environment, 2.1.337), so a lane could be another session's (ADR-0020 §12). It prints
+# one JSON object of string pairs and writes nothing. Every value is printable ASCII without " or \ (the token's shape, constants, pct), so
 # nothing needs escaping. The project directory comes only from standard input, as exactly one line: the
 # here-document's ${CLAUDE_PROJECT_DIR}. The dev root is never printed here: the manifest's static header carries it,
 # and a dynamic header of the same name would override it.
