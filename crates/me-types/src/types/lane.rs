@@ -31,13 +31,10 @@ impl Lane {
             return None;
         }
         let mut bytes = text.bytes();
-        let is_slug = match bytes.next() {
-            Some(first) => {
-                (first.is_ascii_alphanumeric() || first == b'_' || first == b'%')
-                    && bytes.all(is_lane_rest_byte)
-            }
-            None => false,
-        };
+        let is_slug = bytes.next().is_some_and(|first| {
+            (first.is_ascii_alphanumeric() || matches!(first, b'_' | b'%'))
+                && bytes.all(is_lane_rest_byte)
+        });
         if is_slug {
             Some(Self::Slug(text))
         } else {
