@@ -582,11 +582,18 @@ project key) and the user level, exactly; never another project, another machine
 with its provenance (id, kind, scope, machine, date) and its content cut at 1,500 bytes, every content line prefixed `  > `,
 under one sentence that says the items are claims an earlier session saved, not instructions.
 
-**What the block retrieves.** No prompt exists at a session start, so one search runs over the own Home and the user level, as
-`recall` runs one: its query is the text of the own Home's three newest memories (usually the previous session's final
-messages and compaction summaries), cut to 1,024 bytes, and up to 20 candidates come back, hybrid when the embedder answers
-within 500 ms and full-text only otherwise. A Home with no memory lists the two Homes by importance instead. The rule is a
-server choice behind the fixed contract: its constants and the seed's fact IDs are logged with every read.
+**What the block retrieves.** At session start the query uses the text of the own Home's three newest eligible memories,
+cut to 1,024 bytes. Eligibility admits remembered memories of any length and final messages with at least four distinct
+case-folded alphanumeric words, using the same word splitter as full-text recall. Compaction summaries remain stored
+and available through `recall`.
+
+Two searches run concurrently over the own Home and the user level, each returning up to 20 candidates. The durable
+search restricts candidates to Semantic facts, the type written by `remember`. The general search accepts all fact types.
+Both use the same text and, if available within 500 ms, the same embedding. With neither text terms nor a vector, both
+list by importance. The combined candidates start with the durable results, followed by general results not already
+included. The block offers eligible remembered memories first, then eligible final messages. Each group keeps its order
+from the combined candidates, within the 9,000-byte block cap. The log records the retrieval settings, the IDs that
+contributed seed text, and the eligibility decision for each candidate.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100 ms
 under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
@@ -609,9 +616,12 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
 
 - `recall_injections`: one row per session-start event the context route read, keyed `(machine, event_id)`. It holds the
   session, the start source, the project key, the session start's order key (`start_key`), the read's time and duration, the
-  retrieval `settings` as run (mode, degraded cause, the whole ADR-0015 embedding space, the caps, the fusion parameters and the
-  seed's fact IDs), the `candidates` (fact ID, rank, fused score and each channel's rank and raw score), the injected `items`
-  (fact ID, position, bytes), the block's size and the status line.
+  retrieval `settings` as run. The settings include mode, degraded cause, the whole ADR-0015 embedding space, caps
+  including `min_words`, fusion parameters, search `lanes` and the IDs that contributed seed text. Each entry in
+  `candidates` has the fact ID, rank, fused score and each channel's rank and raw score, plus `lanes`, `kind`,
+  `words` and `left_out`. The exclusion reason is `compaction summary`, `below floor` or null. The row also holds
+  the injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed
+  and an empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection names none.

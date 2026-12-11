@@ -58,6 +58,18 @@ event and stamps the event with what it read; the server records it as provenanc
 project key, the Home or an Audience. The file's contract, the session ID it is keyed by and what was observed of
 Claude Code are in §12. What a lane means for an Audience, and which values are no lane at all, is ADR-0021 §4.
 
+### The #1203 amendment
+
+Session-start blocks filled with short acknowledgments and compaction summaries. The three newest memories supplied
+the search text, so repeated acknowledgments and summary boilerplate also biased retrieval toward more of the same
+content. §10 applies one eligibility rule to the seed and the block, and adds a Semantic search so remembered facts can
+reach the candidate pool when captures dominate the general search.
+
+Applying the rule at selection time preserves §6's capture promise and keeps every stored memory available through
+`recall`. Logging the floor and its decisions lets later evidence inform the threshold. Compaction summaries are
+excluded from the block while the derived jobs in §8 are off. Retrieval weighting and dosing remain part of
+[#247](https://github.com/dutiona/memory-engine/issues/247).
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -278,7 +290,7 @@ Some activity is not captured at all, and the promise says nothing about it: a t
 - **Order of steps.** Read the call ID (§8), redact, then truncate. Truncating first could cut a secret below its pattern.
 - **The cap is 512 bytes.** Tool input, tool result and tool error are each cut to 512 bytes of UTF-8, back to a character boundary. That is at most 512 characters, and it is what `redact::cut` in `crates/memory-engine/src/redact/mod.rs` does.
 - **A sensitive-path stub** keeps the tool, the path, the outcome and the time, plus the event's provenance. The path is the matched path only; for a shell command, the matched token and never the command. Nothing of the input, the result or the error is kept.
-- **What becomes recallable.** A main-agent `stop` with outcome `completed` and a non-empty final message, and a main-agent `compact`, each become one Episodic fact under the event's project (or the machine's bucket, §7). Full-text search finds it at once; vector search finds it once it is embedded (#1021). A stop that a hook then continues still counts: it was a final message. The fact is valid from the event's client time, or from its receipt if that is earlier, so that a fast client clock cannot schedule a memory in the future (ADR-0003).
+- **What becomes recallable.** A main-agent `stop` with outcome `completed` and a non-empty final message, and a main-agent `compact`, each become one Episodic fact under the event's project (or the machine's bucket, §7). Full-text search finds it at once; vector search finds it once it is embedded (#1021). A stop that a hook then continues still counts: it was a final message. The fact is valid from the event's client time, or from its receipt if that is earlier, so that a fast client clock cannot schedule a memory in the future (ADR-0003). §10 applies a separate eligibility rule to the session-start block. Compaction summaries and short final messages remain recallable.
 - **What stays in the event log only.** Prompts, tool events, subagent final messages and stops with outcome `api_error`. Facts the model remembers itself are stored as before.
 - **The embedding drain is rate-limited and yields to interactive queries.** The rate is one embedding input in flight, shared by ME and KB, and no other limit (owner's decision, from dutiona/infra#77's measurements): three in flight drained no faster (2.77 vs 2.80 chunks/s of 541 tokens under load) and tripled a query's p95, while during a one-input drain under load a query's p95 was 175.0 ms (130-token items), 120.4 ms (256-token) and 320.9 ms (541-token), inside §10's 500 ms.
 
@@ -406,7 +418,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
-- **Injection**, one per session-start event that was read: the first read writes it, and a repeated read writes nothing (§3). The session start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. The retrieval settings as run: the mode, the cause of a degraded read, the ADR-0015 embedding space, the caps and the fusion parameters. The candidates, each with its fact ID, its rank, its score per retrieval signal and its fused score. The injected items, each with its fact ID, position and size. The block's size and the status line.
+- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used and the IDs that contributed seed text. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
 - **Uptake**, written when a segment ends. One row per main-agent completed stop of the segment, naming the session's injection whose session start has the greatest order key below the stop's, among the injections the server holds then. A late completed stop gets its row when it is applied. A row is never rewritten, and it names no injection when none is held.
 
@@ -445,6 +457,17 @@ The context route returns the harness's finished hook output, rendered by its ad
 - The block is at most 9,000 bytes of UTF-8. That is at most 9,000 characters however they are counted, under Claude Code's cap of 10,000.
 - Every start source gets a block. A repeated read for the same event is the one exception (§3): its answer is the same object without `hookSpecificOutput`, so `systemMessage` alone.
 - The context read carries the same body and the same header file as the queued session-start event (so the session ID, the start source, the event ID and the project facts), plus the two outbox counts.
+
+#### What the block holds
+
+The own Home's newest eligible memories supply the seed. Remembered memories are eligible at any length. Final
+messages need at least four distinct case-folded alphanumeric words. Compaction summaries remain available through
+`recall`. Two searches use the same seed over the own Home and user level. The Semantic search gives remembered
+memories their own candidate pool, and the unrestricted search also retrieves eligible final messages. The block
+offers remembered memories first, then final messages, preserving the combined candidate order within each kind.
+
+The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
+budget bounds how much is shown. Retrieval weighting and dosing are left to #247.
 
 #### Status line
 
@@ -556,6 +579,7 @@ The helper accepts exactly one line holding an absolute path that names an exist
 - A quarantined body cannot be recovered from the server. The transcript on the machine still has it.
 - Restoring a backup loses up to 6 h of acknowledged events. Fact IDs issued since the backup are issued again to other facts, so an ID a model still holds from that window can name another fact.
 - Nothing is distilled or deduplicated across sessions while the derived jobs are off.
+- A final message under four distinct words or a compaction summary stays available through `recall` and is omitted from the session-start block.
 - Untrusted text can reach a final message, become a memory and come back in every later block. That is why the context block frames its items as recalled claims with their provenance, not as instructions (#1027).
 - A project with no remote is one project per machine. A session on a second machine starts without the first machine's project memories, until ADR-0021's alias joins the two.
 - The stores start empty. Nothing filed at the root scope, or under a scope path that does not follow §7, is read.
