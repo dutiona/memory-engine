@@ -187,6 +187,9 @@ turns one store into one JSON Lines file per project, each one upload.
 ## Undo
 
 - **One fact**: `forget` it from a session of its project.
+  `erase --fact` keeps the upload's event and receipt, so the erased fact stays deleted when you send the same file
+  again. The resend counts each entry with a surviving matching receipt as a duplicate. Entries that overlapped live
+  capture replay as `live_overlap`.
 - **A whole host**: `memory-engine-cli erase --machine <host>`, with the unit stopped. It takes every row the host's
   uploads wrote, beside its live captures: events, facts, queue rows, activities, receipts and segments.
 
