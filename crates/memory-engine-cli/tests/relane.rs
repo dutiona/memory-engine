@@ -707,3 +707,21 @@ async fn erasing_a_machine_erases_its_corrections_and_a_recapture_starts_clean()
         "the other machine's correction survives"
     );
 }
+
+#[tokio::test]
+async fn a_store_from_an_older_schema_is_refused_with_the_migration_instruction() {
+    let store = Store::new().await;
+    let db = &store.db;
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE config SET value = '1' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let before = events(db);
+    relane(db, "laptop", &["p1"], &args(&["--lane", "beta"]))
+        .failure()
+        .stderr(predicate::str::contains("run migrate first"));
+    assert_eq!(events(db), before);
+}
