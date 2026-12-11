@@ -145,8 +145,9 @@ naming the migration it needs (a store newer than the binary is refused too), an
 
 A store whose facts all wait has no embedding identity yet; its first fact, or the `import` that restored it,
 recorded the store's dimension, so the commands that open the engine (`stats`, `query`, `dump`, `erase`, …) open it at
-that dimension. `relane` is the exception: it appends to the event log and embeds nothing, so on such a store it opens at
-a runtime dimension of 1 and records none.
+that dimension. A store that holds only events records no dimension at all, and those commands refuse it (`database has
+no embedding identity yet`); `relane` opens it at a runtime dimension of 1, since it appends to the event log and embeds
+nothing, and records none.
 
 #### `export -o <path>` — Export State
 

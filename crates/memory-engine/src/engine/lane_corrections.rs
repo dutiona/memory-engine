@@ -465,15 +465,20 @@ impl MemoryEngine {
                 _ => break,
             }
         }
-        let missing: Vec<String> = positions
+        let mut missing: Vec<usize> = positions
             .iter()
             .filter(|(id, _)| !found.contains_key(*id))
-            .map(|(_, at)| at.to_string())
+            .map(|(_, at)| *at)
             .collect();
+        missing.sort_unstable();
         if !missing.is_empty() {
             return Err(MemoryError::NotFound(format!(
                 "no surviving capture of this machine for the event ID at position {}",
-                missing.join(", ")
+                missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
         if let Some((id, _)) = found.iter().find(|(_, events)| events.len() > 1) {
@@ -925,7 +930,7 @@ mod tests {
         let err = e
             .relane(
                 "laptop",
-                &ids(&["a", "b", "zzz-secret-id"]),
+                &ids(&["zzz-secret-id", "a", "b"]),
                 Some("beta"),
                 "r",
                 "op",
@@ -935,7 +940,7 @@ mod tests {
         let MemoryError::NotFound(why) = &err else {
             panic!("{err:?}");
         };
-        assert!(why.contains("position 2, 3"), "{why}");
+        assert!(why.contains("position 1, 3"), "{why}");
         assert!(!why.contains("zzz-secret-id"), "{why}");
         assert_eq!(all(&e).await.len(), before);
     }

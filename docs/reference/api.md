@@ -148,8 +148,6 @@ The model's `forget` tool and the maintenance commands `unforget` and `erase` (#
 | ------ | --------- | ----------- |
 | `forget_fact` | `async (&self, id: i64, homes: &[String], reason: &str, record_at: &str, record: &NewEvent) -> Result<(ForgetOutcome, i64)>` | Retract a fact filed at one of `homes` (exact scope paths), and its active identical copies there, behind tombstones, with the call record in the same transaction. Answers `Forgotten`, `AlreadyForgotten` or `NotFound` and the record's id. |
 | `unforget_fact` | `async (&self, id: i64) -> Result<UnforgetOutcome>` | Reverse the forget that retracted `id`, restoring every fact it took to its prior state. |
-| `relane` | `async (&self, machine: &str, event_ids: &[String], lane: Option<&str>, reason: &str, actor: &str) -> Result<Relaned>` | Correct the lane of the captures `event_ids` of `machine` (`None` clears it) by appending one `relane` maintenance record (ADR-0021 §12, #1215); `Unchanged` and nothing written when every capture already has that lane. All or none: each ID must be the delivery ID of one surviving capture, or `NotFound` and nothing is written. The caller holds the store lock. The reason is redacted and counted, an actor redaction would change is refused, errors never echo a value (`Conflict(PolicyParameter)`). |
-| `effective_lane` | `async (&self, event_row_id: i64) -> Result<Option<Lane>>` | The lane of an event now: its captured lane folded, in log order, with the `relane` records of its machine; for an MCP call record, the request's own lane, else that of the first linked tool capture. `NotFound` for a missing row; `Internal` for a malformed or unsupported `relane` record of the machine. |
 | `erase` | `async (&self, target: &EraseTarget) -> Result<EraseReport>` | Hard-delete facts (`Fact`, or `Facts` for several in one transaction and one purge, #1204), or what a machine wrote, with what was derived from it; purge the files after the commit. |
 | `erase_dry_run` | `async (&self, target: &EraseTarget) -> Result<EraseReport>` | What `erase` would delete, rolled back: nothing kept, no purge (#1204). |
 
@@ -166,6 +164,15 @@ never blocked.
 - `decay_exempt_types: HashSet<FactType>` -- fact types exempt from decay-driven pruning altogether (default: `{Semantic, Procedural}`); an explicit `half_life_overrides` entry wins and re-enables decay.
 - `min_importance: f64` -- expiration threshold (default: 0.1).
 - `recency_weight`, `frequency_weight`, `graph_degree_weight`, `base_importance_weight` -- signal weights (default: 0.3, 0.2, 0.3, 0.2).
+
+### Lane correction
+
+A captured event keeps the lane its client declared; the maintenance command `relane` corrects it with an appended `relane` record, and a reader folds the records (ADR-0021 §12, #1215). `Lane` (`types::Lane`) is `Slug(String)` or `Provisional(String)`; `Relaned` is `Appended { record: i64, events: usize }` or `Unchanged { events: usize }`.
+
+| Method | Signature | Description |
+| ------ | --------- | ----------- |
+| `relane` | `async (&self, machine: &str, event_ids: &[String], lane: Option<&str>, reason: &str, actor: &str) -> Result<Relaned>` | Correct the lane of the captures `event_ids` of `machine` (`None` clears it) by appending one `relane` maintenance record (ADR-0021 §12, #1215); `Unchanged` and nothing written when every capture already has that lane. All or none: each ID must be the delivery ID of one surviving capture, or `NotFound` and nothing is written. The caller holds the store lock. The reason is redacted and counted, an actor redaction would change is refused, errors never echo a value (`Conflict(PolicyParameter)`). |
+| `effective_lane` | `async (&self, event_row_id: i64) -> Result<Option<Lane>>` | The lane of an event now: its captured lane folded, in log order, with the `relane` records of its machine; for an MCP call record, the request's own lane, else that of the first linked tool capture. `NotFound` for a missing row; `Internal` for a malformed or unsupported `relane` record of the machine. |
 
 ### Lifecycle events
 

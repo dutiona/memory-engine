@@ -405,7 +405,7 @@ Every model-tool response starts with a call ID, so that the link to its session
 
 #### Maintenance
 
-- Pruning, erasure and reversing a forget are maintenance CLI operations, run with the unit stopped: `prune` (#1020), `erase` and `unforget` (#1023).
+- Pruning, erasure, reversing a forget and correcting a captured lane are maintenance CLI operations, run with the unit stopped: `prune` (#1020), `erase` and `unforget` (#1023), `relane` (#1215, ADR-0021 §12).
 - "Refuses while the server holds the store" is one mechanism for both sides. The server holds an exclusive advisory lock on a lock file next to the database for its whole life. Every `memory-engine-cli` command that opens the engine writable takes the same lock or refuses.
 - A read-only command (`explain`, `inspect`, `stats`, `query`, `dump`, `outcome-counts`, `status`) takes no lock and may run against the live store: the read-only open never migrates.
 
