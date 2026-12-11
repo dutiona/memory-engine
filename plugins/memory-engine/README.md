@@ -56,6 +56,24 @@ The last four are fixed lines, made by the hook, with `; outbox Q queued, P park
 The status line is the only text the user sees; a failed read adds nothing to the model's context. The read cannot
 lose the event: it is queued before the read and leaves the outbox only on the server's acknowledgement.
 
+## The lane
+
+A session can declare the lane it works in (a slug such as `me-1209`, or a provisional label that starts with `~`). The
+declaration is a file written by my-dotfiles, never by this plugin, and the contract is
+[dutiona/memory-engine#1209](https://github.com/dutiona/memory-engine/issues/1209#issuecomment-7604237030):
+
+```text
+~/.local/state/agent-lane/claude-code/<session ID>
+```
+
+Every hook that queues an event reads the file's first line and stamps it as the `ME-Lane` header, percent-encoded as the
+project facts are. The file is read on every hook and never cached, so an amendment shows on the next event; an event
+delivered later keeps the lane it was captured with. The session ID is `CLAUDE_CODE_SESSION_ID`, which must match
+`[A-Za-z0-9][A-Za-z0-9_-]{0,127}` or no file is read. No file, an empty first line, a line over 256 bytes, a symlink, a
+file that is not a regular file the user owns, or no session ID mean no lane and no header; none of them fails the hook,
+and a missing lane never says which. A lane the server judged bad is dropped there and flagged as `project.dropped.lane`.
+The MCP servers send no lane: a plugin's `headersHelper` gets no session ID (ADR-0020 §12).
+
 ## MCP servers
 
 The plugin declares two HTTP MCP servers: `me` (memory-engine, at `<me_url>/mcp`) and `kb` (knowledge-base, at
@@ -115,6 +133,13 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
+
+## Upgrading from 0.3.0
+
+`claude plugin update memory-engine@memory-engine` with no session open, and only once the server runs memory-engine
+0.2.0-rc.9 or later: a server that predates the lane ignores `ME-Lane`, answers 204 and the client deletes its only copy,
+so every lane captured meanwhile is lost (never an event). 0.4.0 changes nothing else: the options, the token file, the
+outbox and the watcher's stable copy are as before, and a machine with no lane file sends the same headers as 0.3.0.
 
 ## Upgrading from 0.2.0
 
