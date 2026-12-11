@@ -187,6 +187,9 @@ build on these boundaries have the durable _why_.
   **S1 review-remediation A1 finding** — the original S1 gate missed it because it never
   ran the CI MSRV job's exact `cargo build --workspace --tests --examples` (default
   features), the one command that exercises the desync.
+  _Superseded in part by #1224:_ `raw_exec` now has a default body (`NotImplemented`), so the
+  feature adds no required trait item and a mixed `-p` selection compiles; the feature is
+  still the sole switch for whether the method exists.
 - **S1 review-remediation B1 (bootstrap idempotency atomicity):** the bootstrap-seam trim
   (Opt 2) split the `skip_existing` count (facade, read pool) from the marker insert
   (`ingest_bootstrap_batch_atomic`, write pool), losing the pre-#816 check-and-write
