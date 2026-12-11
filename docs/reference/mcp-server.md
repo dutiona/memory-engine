@@ -754,10 +754,12 @@ duplicate and a row edited at the source a collision.
 **Keys, order and idempotency.** Every row hangs off a receipt keyed `(machine, event ID)`. A transcript record's ID is
 `bf.<entry uuid>.<tag>` (`p` prompt, `s` stop, `c` compaction, `t<k>` the `k`-th `tool_use` block of its entry, from 0),
 its digest the SHA-256 of its canonical JSON without its session ID and working directory; a memory file's ID is `bf.m.`
-and 24 hex digits of the SHA-256 of its Home, its file name and its body, its digest the body's SHA-256. So the same file
-re-sent is all duplicates and writes nothing, a grown transcript adds only its new entries, a forked session file's
-repeated entries meet them as duplicates, and the same body under two names or two projects is two memories. A
-record's order key is its entry's time to the second, with `seq` its millisecond × 1,000 plus its rank among the file's
+and 24 hex digits of the SHA-256 of its Home, its file name and its body, its digest the body's SHA-256. So in a re-sent
+file, the entries that hold a receipt are duplicates and write nothing; the entries that overlapped live capture got no
+receipt, so they replay as `live_overlap` again, and rows still covered by another import stay `superseded`. A grown
+transcript adds only its new entries, a forked session file's repeated entries meet them as duplicates, and the same
+body under two names or two projects is two memories.
+A record's order key is its entry's time to the second, with `seq` its millisecond × 1,000 plus its rank among the file's
 records of that millisecond; the 1,001st record of one millisecond is refused and counted. A session the plugin
 captured live is authoritative from its first live event of that machine: imported events at or after it are
 `live_overlap` and write nothing, earlier ones import as late events. A plugin store's rows are a copy: their events
@@ -766,6 +768,7 @@ their kind; otherwise, where another import (a transcript, the other store) alre
 actor and kind on that machine, they are `superseded` and write nothing. A copy never yields to its own store, a
 transcript never yields to a copy, and a store's observations and summaries never yield. Both are read inside the
 import's transaction, so a live capture or an import that commits while an upload is being prepared still wins.
+`erase --fact` keeps the erased fact's event and receipt, so a resend finds the receipt and the fact stays deleted.
 
 **One transaction.** The engine redacts and maps the whole upload outside any lock, then applies it in one
 `BEGIN IMMEDIATE`, in order-key order. The **preview** is a SHA-256 over every effect the upload would write (the items'
