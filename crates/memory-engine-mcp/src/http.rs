@@ -28,6 +28,9 @@ const CONNECTION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a stop that gave up on connections still lets finished calls send their reply.
 const RESPONSE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+// A 1 MiB remember payload can grow to 6 MiB when JSON-escaped. Leave room for the RPC envelope.
+const MCP_REQUEST_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Serve MCP on `listener` until `shutdown` resolves, then flush the sidecar snapshot.
 ///
 /// With an embedder, the embedding drain ([`crate::drain`]) runs beside the server and stops
@@ -141,8 +144,7 @@ fn router(server: MemoryMcpServer, tokens: TokenTable, allowed_hosts: Vec<String
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        // rmcp 3 caps a body at 4 MiB by default; 1.8 had no cap, and a cap is a contract change.
-        .with_max_request_body_bytes(usize::MAX);
+        .with_max_request_body_bytes(MCP_REQUEST_BODY_LIMIT_BYTES);
     config.allowed_hosts.extend(allowed_hosts);
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),

@@ -305,6 +305,11 @@ it are keyless: configure the dev root as `pwd -P` prints it.
 
 ### Tools
 
+`POST /mcp` accepts a complete encoded JSON-RPC request body up to 8 MiB (8,388,608 bytes),
+including the JSON-RPC fields and any JSON escaping. A larger body receives HTTP 413
+`Payload Too Large` before tool dispatch. The cap leaves room for a 1 MiB `remember`
+content value, which can occupy up to 6 MiB when JSON-escaped.
+
 Four tools, each taking a JSON object and refusing any argument it does not declare (`additionalProperties: false`,
 and the server refuses a stray key even when the client ignores the schema):
 
