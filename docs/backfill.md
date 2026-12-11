@@ -130,8 +130,10 @@ removing that field and keep both.
 
 A write whose answer never arrives may have committed: once the body is read, the import runs to its
 end, and it commits whole or not at all. Never send it again blind. Wait for the slot, then take a dry run. If it
-stores nothing and its duplicates grew by what the earlier dry run stored, the write committed. If its preview is
-the earlier one's, nothing was written. Otherwise stop and look: the store changed meanwhile.
+stores nothing and its duplicates grew by what the earlier dry run stored, the write most likely committed: confirm it
+from the surviving receipts and their provenance, since another file sharing its sessions may have stored the same
+entries meanwhile. If its preview is the earlier one's, nothing was written. Otherwise stop and look: the store
+changed meanwhile.
 
 After earlier writes of the machine, a dry run counts facts, redaction and tools only over the items it still stores.
 
