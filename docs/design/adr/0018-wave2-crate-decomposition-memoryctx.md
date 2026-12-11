@@ -189,8 +189,8 @@ build on these boundaries have the durable _why_.
   features), the one command that exercises the desync.
   _Superseded in part by #1224:_ `raw_exec` now has a default body (`NotImplemented`), so the
   feature adds no required trait item and the `E0046` half above no longer applies: a mixed
-  `-p` selection compiles, and a dev-dep forcing `me-storage/test-util` now costs only the
-  method's presence in every default build. The feature is still the sole switch for whether
+  `-p` selection compiles, and forcing `me-storage/test-util` now costs only the method's
+  presence in the builds that unify it (every build for a regular dep, test builds for a dev-dep). The feature is still the sole switch for whether
   the method exists.
 - **S1 review-remediation B1 (bootstrap idempotency atomicity):** the bootstrap-seam trim
   (Opt 2) split the `skip_existing` count (facade, read pool) from the marker insert
