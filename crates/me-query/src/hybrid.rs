@@ -11,10 +11,11 @@
 //! inline and never called it.
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use me_types::types::Timestamp;
 
-use me_storage::{FactFilter, StorageBackend, TemporalFilter};
+use me_storage::{FactFilter, SearchIndex, StorageBackend, TemporalFilter};
 use me_types::error::Result;
 use me_types::types::Fact;
 use me_types::types::search::{
@@ -129,67 +130,73 @@ fn assemble_results(
     (results, diagnostics)
 }
 
-/// Port-driven hybrid search: the engine's live retrieval path.
-///
-/// FTS5/vector channels + fact-fetch driven through `&dyn StorageBackend`, then
-/// RRF-fused by the pure `assemble_results`. `engine/query.rs`'s `query`/
-/// `execute_query` call this exclusively (moved to `me-query` alongside it —
-/// Wave 2 #816 / S4).
-///
-/// # Errors
-/// Propagates backend errors (`MemoryError::Storage`/`Database`,
-/// `EmbeddingDimension` on a wrong-length query embedding).
-pub async fn port_hybrid_search(
-    storage: &dyn StorageBackend,
+/// The two channels' candidate lists of one search, before fusion.
+pub(crate) struct Channels {
+    pub(crate) fts: Vec<(i64, f64)>,
+    pub(crate) vector: Vec<(i64, f64)>,
+}
+
+/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
+/// predicates) and the candidate count each fetches.
+pub(crate) fn channel_bounds(
     query: &SearchQuery,
     scope_ids: Option<&[i64]>,
-) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
+) -> (FactFilter, usize) {
     let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
     let overfetch = effective_target.saturating_mul(3).max(effective_target);
-
-    // The lexical/vector channels honor exactly `fact_type` + `scope_ids` +
-    // Active (the same SQL-level predicates the sync free functions used to push down).
     let filter = FactFilter {
         fact_type: query.fact_type,
         scope_ids: scope_ids.map(<[i64]>::to_vec),
         temporal: TemporalFilter::Active,
         ..FactFilter::default()
     };
+    (filter, overfetch)
+}
 
-    let fts_results: Vec<(i64, f64)> = if matches!(query.mode, SearchMode::Fts | SearchMode::Hybrid)
-    {
-        match query.text.as_ref() {
-            Some(text) => storage.lexical_search(text, &filter, overfetch).await?,
-            None => vec![],
-        }
-    } else {
-        vec![]
+/// Run the lexical channel over `text` and the vector channel over the embedding `embedding`
+/// yields; a channel with no input answers no candidate.
+pub(crate) async fn search_channels<F>(
+    index: &dyn SearchIndex,
+    text: Option<&str>,
+    embedding: F,
+    filter: &FactFilter,
+    k: usize,
+) -> Result<Channels>
+where
+    F: Future<Output = Option<Vec<f32>>> + Send,
+{
+    let fts = match text {
+        Some(text) => index.lexical_search(text, filter, k).await?,
+        None => vec![],
     };
+    let vector = match embedding.await {
+        Some(embedding) => index.vector_search(&embedding, filter, k).await?,
+        None => vec![],
+    };
+    Ok(Channels { fts, vector })
+}
 
-    let vec_results: Vec<(i64, f64)> =
-        if matches!(query.mode, SearchMode::Vector | SearchMode::Hybrid) {
-            match query.embedding.as_ref() {
-                Some(emb) => storage.vector_search(emb, &filter, overfetch).await?,
-                None => vec![],
-            }
-        } else {
-            vec![]
-        };
-
-    let fts_candidate_count = fts_results.len();
-    let vec_candidate_count = vec_results.len();
-    let fts_scores = channel_scores(&fts_results);
-    let vec_scores = channel_scores(&vec_results);
+/// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts and
+/// assemble the results.
+pub(crate) async fn fuse_and_fetch(
+    storage: &dyn StorageBackend,
+    query: &SearchQuery,
+    channels: Channels,
+) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
+    let Channels { fts, vector } = channels;
+    let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
+    let fts_scores = channel_scores(&fts);
+    let vec_scores = channel_scores(&vector);
 
     let ranked: Vec<(i64, f64)> = match query.mode {
-        SearchMode::Fts => fts_results,
-        SearchMode::Vector => vec_results,
+        SearchMode::Fts => fts,
+        SearchMode::Vector => vector,
         SearchMode::Hybrid => {
             // `rrf_merge` fuses by rank position and ignores the vector score
             // value, so the placeholder f32 is irrelevant — the vec rank order
             // (the only thing that matters) is preserved.
-            let vec_pairs: Vec<(i64, f32)> = vec_results.iter().map(|&(id, _)| (id, 0.0)).collect();
-            rrf_merge(&fts_results, &vec_pairs, RRF_K)
+            let vec_pairs: Vec<(i64, f32)> = vector.iter().map(|&(id, _)| (id, 0.0)).collect();
+            rrf_merge(&fts, &vec_pairs, RRF_K)
         }
     };
 
@@ -204,6 +211,37 @@ pub async fn port_hybrid_search(
         vec_candidate_count,
         facts_by_id,
     ))
+}
+
+/// Port-driven hybrid search: the engine's live retrieval path.
+///
+/// The lexical and vector channels, then RRF fusion by the pure `assemble_results`, all
+/// through `&dyn StorageBackend`. Called by `execute.rs`'s `query` and `execute_query`.
+///
+/// # Errors
+/// Propagates backend errors (`MemoryError::Storage`/`Database`,
+/// `EmbeddingDimension` on a wrong-length query embedding).
+pub async fn port_hybrid_search(
+    storage: &dyn StorageBackend,
+    query: &SearchQuery,
+    scope_ids: Option<&[i64]>,
+) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
+    let (filter, overfetch) = channel_bounds(query, scope_ids);
+    let text = matches!(query.mode, SearchMode::Fts | SearchMode::Hybrid)
+        .then_some(query.text.as_deref())
+        .flatten();
+    let embedding = matches!(query.mode, SearchMode::Vector | SearchMode::Hybrid)
+        .then(|| query.embedding.clone())
+        .flatten();
+    let channels = search_channels(
+        storage,
+        text,
+        std::future::ready(embedding),
+        &filter,
+        overfetch,
+    )
+    .await?;
+    fuse_and_fetch(storage, query, channels).await
 }
 
 #[cfg(test)]
