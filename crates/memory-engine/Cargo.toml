@@ -283,13 +283,12 @@ backend-postgres = ["dep:me-backend-postgres"]
 # downstream consumer building with `--features test-util` also gets the shared
 # `NewFact`/`NewEvent`/`MockEmbedder` test doubles those crates now own. Also forwards to
 # `me-backend-sqlite/test-util` (sub-PR 2b): `sqlite::schema`'s own `impl SchemaManager`
-# now lives there, and its `raw_exec` is itself `#[cfg(feature = "test-util")]` — without
-# this forward, enabling `test-util` on the facade alone does not satisfy the trait for
-# `SqliteBackend` (E0046: `raw_exec` not implemented) because Cargo features are
-# per-crate, not implicitly transitive. Also forwards (weak dep — `me-backend-postgres`
-# is optional) to `me-backend-postgres/test-util` for the same reason on the PG side:
-# `impl SchemaManager for PgBackend`'s `raw_exec` needs it, and the live-PG suite
-# itself is gated `cfg(all(test, feature = "test-util"))`.
+# now lives there, and its `raw_exec` override is itself `#[cfg(feature = "test-util")]` —
+# without this forward, `SqliteBackend` falls back to the port's default `raw_exec`, which
+# only returns `NotImplemented`, because Cargo features are per-crate, not implicitly
+# transitive. Also forwards (weak dep — `me-backend-postgres` is optional) to
+# `me-backend-postgres/test-util` for the same reason on the PG side, and the live-PG
+# suite itself is gated `cfg(all(test, feature = "test-util"))`.
 test-util = [
     "me-storage/test-util",
     "me-types/test-util",

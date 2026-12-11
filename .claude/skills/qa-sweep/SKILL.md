@@ -50,7 +50,8 @@ cover them, because feature unification turns `archive` on for the whole workspa
 only thing that compiles the configuration downstream consumers get by default — added in #978
 after exactly that coverage vanished silently. The mixed `-p me-backend-postgres -p
 memory-engine-embed` check is the same kind of gate (#1224): `--workspace --all-features` switches every
-backend's `test-util` on together, so only a narrower package selection compiles a backend without its own.
+backend's `test-util` on together, so only a narrower package selection compiles a backend without its own
+while the port's is on.
 
 **Dispatching and monitoring CI** (it will not run itself):
 

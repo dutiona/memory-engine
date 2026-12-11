@@ -35,8 +35,8 @@ testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # Exposes `SchemaManager::raw_exec` (the test-only failure-injection escape hatch) so
 # the live-PG `tests` suite can drive it. Forwards to `me-storage/test-util` since the
 # trait method itself is `#[cfg(feature = "test-util")]`-gated there (a cross-crate
-# trait method can't ride bare `cfg(test)`) — without the forward, `impl SchemaManager
-# for PgBackend` would not satisfy the trait when this crate alone builds with
+# trait method can't ride bare `cfg(test)`) — without the forward, the override below
+# would name a method the trait does not have when this crate alone builds with
 # `test-util` (Cargo features are per-crate, not implicitly transitive).
 test-util = ["me-storage/test-util"]
 
