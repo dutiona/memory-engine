@@ -509,9 +509,9 @@ impl VectorSearchStrategy for HnswStrategy {
 
     /// # Errors
     ///
-    /// Returns [`MemoryError::IndexInconsistent`] if the sequential-ID invariant
+    /// Returns [`MemoryError::IndexInconsistent`](me_types::error::MemoryError::IndexInconsistent) if the sequential-ID invariant
     /// (`index.len() == index_to_fact.len()`) does not hold — the same invariant
-    /// [`build_inner`](Self::build_inner) and [`from_snapshot`](Self::from_snapshot)
+    /// `build_inner` and `from_snapshot`
     /// enforce. This would indicate a bug in the `hnsw` crate or a concurrent
     /// modification; the `index_to_fact` / `fact_to_hnsw` mappings rely on `hnsw`
     /// handing out IDs equal to the current `index_to_fact.len()`.
@@ -522,7 +522,7 @@ impl VectorSearchStrategy for HnswStrategy {
     /// `Err` here means the durable write already succeeded and only the
     /// in-memory vector index is now inconsistent. The correct recovery is to
     /// **rebuild the index** (e.g. reopen the engine), **not** to retry the
-    /// write — which is exactly the [`IndexInconsistent`](MemoryError::IndexInconsistent)
+    /// write — which is exactly the [`IndexInconsistent`](me_types::error::MemoryError::IndexInconsistent)
     /// contract.
     #[allow(
         clippy::significant_drop_tightening,

@@ -356,7 +356,7 @@ impl SqliteBackend {
     }
 
     /// Test seam: make the next post-commit HNSW insert fail with
-    /// [`MemoryError::IndexInconsistent`](me_types::error::MemoryError::IndexInconsistent),
+    /// [`MemoryError::IndexInconsistent`],
     /// so a caller's handling of a write that committed before the index broke can be
     /// tested. No-op when no HNSW index is active.
     #[cfg(all(feature = "ann", feature = "test-util"))]
