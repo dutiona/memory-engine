@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use memory_engine::engine::MemoryEngine;
 use memory_engine::types::{EventType, NewEvent};
-use rmcp::model::{CallToolResult, Content, ErrorData, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData, Tool};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -220,8 +220,10 @@ async fn refuse(
 
 fn respond(call: &str, outcome: Result<String, String>) -> CallToolResult {
     match outcome {
-        Ok(body) => CallToolResult::success(vec![Content::text(format!("call {call}\n{body}"))]),
-        Err(message) => CallToolResult::error(vec![Content::text(format!(
+        Ok(body) => {
+            CallToolResult::success(vec![ContentBlock::text(format!("call {call}\n{body}"))])
+        }
+        Err(message) => CallToolResult::error(vec![ContentBlock::text(format!(
             "call {call}\nerror: {message}"
         ))]),
     }

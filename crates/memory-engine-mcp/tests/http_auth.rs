@@ -242,3 +242,76 @@ async fn a_remembered_fact_records_the_calling_machine() {
     );
     assert_eq!(server.fact_count().await, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_any_protocol_version_gets_an_initialize_answer() {
+    let server = TestServer::start().await;
+    // Real clients offer the newest version they know, ahead of or behind the server's.
+    for version in [
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2099-01-01",
+    ] {
+        let mut params = initialize_params();
+        params["protocolVersion"] = json!(version);
+        let response = server
+            .rpc(Some("laptop"), "initialize", &params)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{version}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["result"]["serverInfo"]["name"], "memory-engine-mcp",
+            "{version}: {body}"
+        );
+        // The server pins one version and answers it to every client, newer or older.
+        assert_eq!(
+            body["result"]["protocolVersion"], "2025-06-18",
+            "{version}: {body}"
+        );
+        assert_eq!(
+            body["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_tool_call_body_is_not_refused() {
+    let server = TestServer::start().await;
+    // An oversized query is the tool's own refusal, answered 200 as a tool result; the HTTP layer
+    // adds no body limit of its own.
+    let query = "q".repeat(5 * 1024 * 1024);
+    let response = server
+        .rpc(
+            Some("laptop"),
+            "tools/call",
+            &json!({ "name": "recall", "arguments": { "query": query } }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_body_is_a_client_error() {
+    let server = TestServer::start().await;
+    let post = |body: String| {
+        server
+            .request(Method::POST, "/mcp")
+            .bearer_auth(token("laptop"))
+            .body(body)
+    };
+    // The same headers carry a valid request, so the refusal below is the body's.
+    let control = post(jsonrpc("tools/list", &json!({})).to_string());
+    assert_eq!(control.send().await.unwrap().status(), 200);
+    let response = post("{not json".to_owned()).send().await.unwrap();
+    assert!(response.status().is_client_error(), "{}", response.status());
+    assert_eq!(server.fact_count().await, 0);
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use memory_engine::Backoff;
@@ -5,8 +6,9 @@ use memory_engine::engine::MemoryEngine;
 use rmcp::RoleServer;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ErrorData, Extensions, Implementation, InitializeResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ToolsCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Extensions, Implementation,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    ToolsCapability,
 };
 use rmcp::service::RequestContext;
 use serde_json::{Map, Value};
@@ -158,9 +160,9 @@ fn instructions() -> String {
 impl ServerHandler for MemoryMcpServer {
     fn get_info(&self) -> InitializeResult {
         let mut capabilities = ServerCapabilities::default();
-        capabilities.tools = Some(ToolsCapability {
-            list_changed: Some(false),
-        });
+        let mut tools = ToolsCapability::default();
+        tools.list_changed = Some(false);
+        capabilities.tools = Some(tools);
         InitializeResult::new(capabilities)
             .with_server_info(
                 Implementation::new("memory-engine-mcp", env!("CARGO_PKG_VERSION"))
@@ -170,6 +172,12 @@ impl ServerHandler for MemoryMcpServer {
             )
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
             .with_instructions(instructions())
+    }
+
+    /// The one version `get_info` names: rmcp would otherwise echo a newer version a client
+    /// offers, where this server has always answered its own.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2025_06_18])
     }
 
     fn list_tools(
@@ -184,12 +192,14 @@ impl ServerHandler for MemoryMcpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, rmcp::model::ErrorData> {
+    ) -> Result<CallToolResponse, rmcp::model::ErrorData> {
         let (machine, headers) = calling_request(&context.extensions)?;
         let facts = ProjectFacts::from_headers(headers);
         let _in_flight = self.in_flight.read().await;
         let args = request.arguments.unwrap_or_default();
-        self.dispatch(machine, &facts, &request.name, args).await
+        self.dispatch(machine, &facts, &request.name, args)
+            .await
+            .map(Into::into)
     }
 }
 
