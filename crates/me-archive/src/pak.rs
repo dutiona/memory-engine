@@ -367,16 +367,49 @@ mod tests {
         // Older schema version reads OK (backward-compat). empty_pak() already
         // stamps engine_schema_version = 7 (< ARCHIVE_SCHEMA_VERSION = 14).
         let older_path = dir.path().join("older.pak");
-        let older = empty_pak();
+        let mut older = empty_pak();
+        let created_at = "1969-12-31T23:59:59.123400Z";
+        older.created_at = created_at.parse().unwrap();
         assert!(
             older.engine_schema_version < ARCHIVE_SCHEMA_VERSION,
             "fixture must use an older schema version to exercise backward-compat"
         );
         write_pak(&older, &older_path).unwrap();
-        assert!(
-            read_pak(&older_path).is_ok(),
-            "older versions must still read (backward-compat)"
+        let restored = read_pak(&older_path).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored).unwrap()["created_at"],
+            created_at
         );
+    }
+
+    #[test]
+    fn pre_chrono_pak_roundtrip() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/read_pak/populated.pak");
+        let decode = |path: &Path| -> serde_json::Value {
+            let bytes = zstd::decode_all(std::fs::File::open(path).unwrap()).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let mut legacy = decode(&path);
+        let pak = read_pak(&path).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("roundtrip.pak");
+        write_pak(&pak, &out).unwrap();
+        let roundtrip = decode(&out);
+
+        for value in [&legacy, &roundtrip] {
+            for field in [
+                "/created_at",
+                "/facts/0/t_created",
+                "/facts/0/last_accessed",
+                "/edges/0/t_created",
+            ] {
+                assert_eq!(value.pointer(field).unwrap(), "2026-01-01T00:00:00Z");
+            }
+        }
+        let object = legacy.as_object_mut().unwrap();
+        object.insert("embedding_identity".into(), serde_json::Value::Null);
+        assert_eq!(roundtrip, legacy);
     }
 
     /// #1061: a pak keeps the embedding identity its vectors were made under.

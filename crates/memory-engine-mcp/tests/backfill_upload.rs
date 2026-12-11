@@ -1999,3 +1999,56 @@ fn a_sampled_text_never_reaches_the_log() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[tokio::test]
+async fn chrono_era_backfill_replay() {
+    const EVENT_ID: &str = "bf.b241ff2b-30f3-45c1-8a6d-1d32a35e3b4f.p";
+    const DIGEST: &str = "2d47ad256510bc2b9f9c15e52f5c61d43e499a776a0e469614a9628e4d097773";
+    const FRESH_PREVIEW: &str = "9699d8f91584da5497eb6c48d373c088f82b6716581e94c6f127466e957797bd";
+    const REPLAY_PREVIEW: &str = "014eaa499185ca3988dd77903e8e95da10a65d5d5f94cc39703005969a3a6849";
+
+    let body = transcript();
+    let prompt = body.split_inclusive(|&byte| byte == b'\n').nth(1).unwrap();
+    let source: Value = serde_json::from_slice(prompt).unwrap();
+    assert_eq!(source["timestamp"], "2026-03-19T10:00:00.120Z");
+    let upload = Upload::transcript().body(prompt);
+    let fresh = TestServer::start_with_denylist(&[]).await;
+    let (status, dry) = send(&fresh, "laptop", &upload).await;
+    assert_eq!(status, 200, "{dry}");
+    assert_eq!(dry["preview"], FRESH_PREVIEW);
+    let server =
+        TestServer::start_from_snapshot(&fixtures_dir().join("chrono-era-backfill.json")).await;
+
+    let events = imported_events(&server);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event_id"], EVENT_ID);
+    assert_eq!(events[0]["time"], "2026-03-19T10:00:00Z");
+    assert_eq!(events[0]["seq"], 120_000);
+    let receipt: (String, String, String) = rusqlite::Connection::open(server.db())
+        .unwrap()
+        .query_row(
+            "SELECT event_id, lower(hex(body_sha256)), received_at FROM lifecycle_receipts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(receipt.0, EVENT_ID);
+    assert_eq!(receipt.1, DIGEST);
+    assert_eq!(receipt.2, "2026-03-19T10:00:01.123400Z");
+
+    let before = table_counts(&server);
+    let (dry, write) = dry_run_then_write(&server, &upload).await;
+    assert_eq!(dry["preview"], REPLAY_PREVIEW);
+    assert_eq!(
+        dry["body"]["sha256"],
+        "90f02740838c4f9edcad5a353eb8a332baafb247f7ca8bc3e74660e47f480649"
+    );
+    for report in [dry, write] {
+        assert_eq!(report["events"]["duplicate"], 1, "{report}");
+        assert_eq!(report["events"]["collision"], 0, "{report}");
+        assert_eq!(report["events"]["stored"], 0, "{report}");
+        assert_eq!(report["facts"]["items"], json!([]));
+    }
+    assert_eq!(imported_events(&server), events);
+    assert_eq!(table_counts(&server), before);
+}

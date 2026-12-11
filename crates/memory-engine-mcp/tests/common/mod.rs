@@ -101,6 +101,7 @@ struct Setup {
     first_url: Option<FirstUrl>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
+    restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
 }
@@ -470,6 +471,15 @@ impl TestServer {
         .await
     }
 
+    pub async fn start_from_snapshot(snapshot: &Path) -> Self {
+        Self::start_with(Setup {
+            restore_snapshot: Some(snapshot.to_owned()),
+            denylist: Some(vec![]),
+            ..Setup::default()
+        })
+        .await
+    }
+
     /// [`start_with_denylist`](Self::start_with_denylist), with the embedder's port closed.
     pub async fn start_unreachable_with_denylist(literals: &[&str]) -> Self {
         Self::start_with(Setup {
@@ -571,6 +581,7 @@ impl TestServer {
             timeout_secs,
             input_limit,
             denylist,
+            restore_snapshot,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -610,7 +621,14 @@ impl TestServer {
                 }
                 Arc::new(provider)
             });
-            let engine = MemoryEngine::builder(DIM).path(db).build().unwrap();
+            let engine = match restore_snapshot {
+                Some(snapshot) => MemoryEngine::restore_json(
+                    &snapshot,
+                    &memory_engine::engine::EngineConfig::new(db, DIM),
+                ),
+                None => MemoryEngine::builder(DIM).path(db).build(),
+            }
+            .unwrap();
             (Arc::new(engine), provider)
         })
         .await

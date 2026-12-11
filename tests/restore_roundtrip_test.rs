@@ -781,3 +781,90 @@ async fn an_export_with_sequences_reads_as_a_snapshot_with_an_unknown_field() {
         serde_json::from_value(value).unwrap();
     assert_eq!(snapshot.facts.len(), 2);
 }
+
+#[tokio::test]
+async fn chrono_era_snapshot_roundtrip() {
+    use memory_engine::inspect::{ReplayFilter, ReplayOrder};
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy.json");
+    let bytes = include_bytes!("fixtures/chrono-era-snapshot.json");
+    std::fs::write(&source, bytes).unwrap();
+    let legacy: Value = serde_json::from_slice(bytes).unwrap();
+    let db = dir.path().join("restored.db");
+    let mut engine =
+        MemoryEngine::restore_json(&source, &EngineConfig::new(db.clone(), DIM)).unwrap();
+
+    let dump = dir.path().join("rewritten.json");
+    engine
+        .dump_state(&DumpFormat::Json(dump.clone()))
+        .await
+        .unwrap();
+    let rewritten: Value = serde_json::from_slice(&std::fs::read(dump).unwrap()).unwrap();
+    assert_eq!(rewritten["events"], legacy["events"]);
+    assert_eq!(
+        rewritten["events"][0]["timestamp"],
+        "1969-12-31T23:59:59.100Z"
+    );
+    assert_eq!(rewritten["events"][0]["created_at"], Value::Null);
+    assert_eq!(
+        rewritten["events"][1]["timestamp"],
+        "1970-01-01T00:00:00.123400Z"
+    );
+    assert_eq!(
+        rewritten["events"][2]["timestamp"],
+        "1970-01-01T00:00:00.123456789Z"
+    );
+
+    let backup = dir.path().join("backup.db");
+    engine
+        .dump_state(&DumpFormat::Sqlite(backup.clone()))
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    let restored_db = dir.path().join("restored-backup.db");
+    let restored =
+        MemoryEngine::restore_sqlite(&backup, &EngineConfig::new(restored_db.clone(), DIM))
+            .unwrap();
+    let mut filter = ReplayFilter::default();
+    filter.since = Some("1969-12-31T23:59:59.100Z".parse().unwrap());
+    filter.until = Some("1970-01-01T00:00:00.123400Z".parse().unwrap());
+    filter.order = ReplayOrder::TimestampOrder;
+    let events = restored.replay_events(&filter).await.unwrap();
+    assert_eq!(
+        events.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+
+    let connection = rusqlite::Connection::open(restored_db).unwrap();
+    let times = connection
+        .prepare("SELECT timestamp, created_at FROM events ORDER BY timestamp")
+        .unwrap()
+        .query_map([], |row| {
+            Ok(json!([
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?
+            ]))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        times,
+        json!([
+            ["1969-12-31T23:59:59.100+00:00", null],
+            [
+                "1970-01-01T00:00:00.123400+00:00",
+                "1970-01-01T00:00:00.123400+00:00"
+            ],
+            [
+                "1970-01-01T00:00:00.123456789+00:00",
+                "1970-01-01T00:00:00.123456789+00:00"
+            ],
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
+    );
+}
