@@ -44,10 +44,11 @@ fn is_gate_cargo(cmd: &str) -> bool {
     cmd.starts_with("cargo ") && !cmd.starts_with("cargo install ")
 }
 
-/// Record `raw` as a gate command unless it belongs to the `msrv` job (deliberately
-/// documented as prose, not in the matrix block — #991).
+/// Record `raw` as a gate command unless it belongs to a job the docs deliberately keep out of
+/// the matrix block: `msrv` (documented as prose — #991) and `docs` (the workspace rustdoc run is
+/// CI-only by Michaël's decision; the matrix keeps the core-crate rows — #915).
 fn push_cargo(raw: &str, job: &str, out: &mut BTreeSet<String>) {
-    if job == "msrv" {
+    if job == "msrv" || job == "docs" {
         return;
     }
     let cmd = norm(raw.trim().trim_matches('"').trim_matches('\''));
@@ -57,8 +58,8 @@ fn push_cargo(raw: &str, job: &str, out: &mut BTreeSet<String>) {
 }
 
 /// Every `cargo` gate command CI actually runs, parsed as a YAML subset: walk each job's
-/// steps, handling named / nameless / block-scalar / quoted `run:` forms, scoping the MSRV
-/// exception to `jobs.msrv`.
+/// steps, handling named / nameless / block-scalar / quoted `run:` forms, scoping the two
+/// exceptions to `jobs.msrv` and `jobs.docs`.
 fn ci_gate_commands(ci_yml: &str) -> BTreeSet<String> {
     let mut cmds = BTreeSet::new();
     let mut in_jobs = false;
@@ -184,7 +185,7 @@ fn parser_catches_quoted_run() {
 }
 
 #[test]
-fn parser_scopes_msrv_exclusion_to_the_job() {
+fn parser_scopes_job_exclusions_to_their_jobs() {
     let msrv =
         "jobs:\n  msrv:\n    steps:\n      - run: cargo build --workspace --tests --examples\n";
     assert!(
@@ -196,6 +197,18 @@ fn parser_scopes_msrv_exclusion_to_the_job() {
     assert!(
         ci_gate_commands(build).contains("cargo build --workspace --tests --examples"),
         "an unrelated --tests --examples gate is NOT excluded"
+    );
+    let docs =
+        "jobs:\n  docs:\n    steps:\n      - run: cargo doc --no-deps --workspace --locked\n";
+    assert!(
+        ci_gate_commands(docs).is_empty(),
+        "the CI-only docs job's gates are excluded"
+    );
+    let other =
+        "jobs:\n  lint:\n    steps:\n      - run: cargo doc --no-deps --workspace --locked\n";
+    assert!(
+        ci_gate_commands(other).contains("cargo doc --no-deps --workspace --locked"),
+        "the same command in another job is NOT excluded"
     );
 }
 
