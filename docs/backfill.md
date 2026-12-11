@@ -44,7 +44,8 @@ put on a command line; every `ME-Project-*` value but the dev root, and `ME-Back
 ADR-0020 §3 says (each byte outside 0x21 to 0x7E, and `%`, `"` and `\`, as `%HH`). The dev root is sent as configured,
 never encoded: it must be an absolute path of bytes 0x21 to 0x7E with no `%`, `"` or `\`, or the server drops it
 ([Project facts](reference/mcp-server.md#project-facts-and-the-project-key)), and an upload with no remote then files
-under the machine's bucket.
+under the machine's bucket. An upload records no lane: an `ME-Lane` header is ignored, because history's lane was never
+captured (ADR-0021 §12).
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$(cat <token-file>)" | curl -q -sS --noproxy '*' -H @- \

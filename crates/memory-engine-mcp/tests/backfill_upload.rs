@@ -588,6 +588,28 @@ async fn the_report_never_echoes_an_unredacted_byte() {
 /// The route redacts with the author denylist: every content member an upload stores loses the
 /// literal, the provenance keeps it (machine-token rule only), and the report counts it.
 #[tokio::test]
+async fn an_upload_records_no_lane() {
+    for lane in ["infra-38", "%zz"] {
+        let server = TestServer::start_with_denylist(&[]).await;
+        let upload = Upload::transcript().header("ME-Lane", lane);
+        let (dry, write) = dry_run_then_write(&server, &upload).await;
+        for report in [&dry, &write] {
+            assert!(report["project"]["facts"].get("lane").is_none(), "{report}");
+            assert!(
+                report["project"]["dropped"].get("lane").is_none(),
+                "{report}"
+            );
+        }
+        let events = imported_events(&server);
+        assert!(!events.is_empty());
+        for event in &events {
+            assert!(event["project"]["facts"].get("lane").is_none(), "{event}");
+            assert!(event["project"]["dropped"].get("lane").is_none(), "{event}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_upload_redacts_with_the_author_denylist() {
     let server = TestServer::start_with_denylist(&["verbose"]).await;
 

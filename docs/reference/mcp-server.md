@@ -237,7 +237,7 @@ bytes decoded it is dropped as `too_long`. A kept lane is stored as `project.fac
 `project.dropped.lane`, and the request goes on. The lane is provenance only: it never enters the key, the Home or an
 Audience, so it sits outside the rules version. A value matching `^[A-Za-z0-9_%][A-Za-z0-9_.%-]*$` is a slug; any other
 is a provisional label, kept but no lane for an Audience ([ADR-0021 §4](../design/adr/0021-memory-scope-model.md)).
-The Claude Code plugin sends it on captured events only.
+The Claude Code plugin sends it on captured events only. A backfill upload records none.
 
 This page holds the key rules canonically; `KEY_RULES_VERSION` in `src/project.rs` names their version, and any change
 to what follows increments it. **Rules, version 1.**
@@ -658,6 +658,7 @@ most 4,096 bytes:
 | `ME-Backfill-Event-Sample` | dry run, optional | `1`: also return the event sample (below). Absent, no sample; any other value, a repeated header or an overlong one is a 400 naming it. A write ignores it whatever it holds |
 | `ME-Client-Version` | yes | `[0-9A-Za-z.+-]{1,64}`, stored as sent |
 | `ME-Project-*` | no | The five project facts of [Project facts](#project-facts-and-the-project-key), one set for the whole upload |
+| `ME-Lane` | ignored | History's lane was never captured, so an upload records none, whatever it sends; a known lane is applied by a logged correction (ADR-0021 §12) |
 
 **Checks and statuses.** The route checks in this order and answers the first that fails. Nothing is written on any
 answer but a 200 to a write:
