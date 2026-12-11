@@ -609,14 +609,25 @@ impl Read {
         let seed_facts = engine
             .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
             .await?;
+        let separator = "\n\n";
         let joined = seed_facts
             .iter()
             .map(|f| f.content.as_str())
             .collect::<Vec<_>>()
-            .join("\n\n");
+            .join(separator);
         // An embedding input is exempt from the denylist: the denylist governs what the block shows, not the seed.
         let seed = cut(&joined, SEED_BYTES).to_owned();
-        let seed_ids = seed_facts.iter().map(|f| f.id).collect();
+        let mut offset = 0;
+        let mut seed_ids = Vec::new();
+        for fact in &seed_facts {
+            if offset >= seed.len() {
+                break;
+            }
+            if !fact.content.is_empty() {
+                seed_ids.push(fact.id);
+            }
+            offset += fact.content.len() + separator.len();
+        }
 
         let terms = fts_terms(&seed);
         let mut query = MemoryQuery::new()

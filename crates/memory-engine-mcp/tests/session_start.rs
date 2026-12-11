@@ -1028,6 +1028,37 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
 }
 
 #[tokio::test]
+async fn the_seed_logs_only_the_memories_its_text_holds() {
+    let server = TestServer::start_without_embedder().await;
+    for (text, age) in [("kestrel one", 30), ("kestrel two", 20)] {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                json!({}),
+                FactType::Semantic,
+                ago(age),
+            )
+            .await;
+    }
+    let newest = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            &"kestrel ".repeat(250),
+            json!({}),
+            FactType::Semantic,
+            ago(10),
+        )
+        .await;
+
+    server.read_context("laptop", &start(), None).await;
+    assert_eq!(
+        injections(&server)[0].settings["seed"]["facts"],
+        json!([newest])
+    );
+}
+
+#[tokio::test]
 async fn an_own_home_of_chatter_alone_lists_both_homes() {
     let server = TestServer::start().await;
     for (i, text) in ACKNOWLEDGEMENTS.iter().take(3).enumerate() {
