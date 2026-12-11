@@ -8,6 +8,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{TestServer, event, fixture};
+use memory_engine::types::FactType;
 use serde_json::{Value, json};
 use wiremock::matchers::any;
 use wiremock::{Mock, ResponseTemplate};
@@ -41,6 +42,7 @@ struct Row {
     candidates: Value,
     items: Value,
     block_bytes: usize,
+    duration_ms: u64,
     status: String,
 }
 
@@ -49,7 +51,7 @@ fn injections(server: &TestServer) -> Vec<Row> {
     let mut stmt = conn
         .prepare(
             "SELECT machine, event_id, session_id, source, project_key, start_key, settings, \
-                    candidates, items, block_bytes, status FROM recall_injections ORDER BY read_at",
+                    candidates, items, block_bytes, duration_ms, status FROM recall_injections ORDER BY read_at",
         )
         .unwrap();
     let json = |r: &rusqlite::Row<'_>, i| -> rusqlite::Result<Value> {
@@ -67,7 +69,8 @@ fn injections(server: &TestServer) -> Vec<Row> {
             candidates: json(r, 7)?,
             items: json(r, 8)?,
             block_bytes: usize::try_from(r.get::<_, i64>(9)?).unwrap(),
-            status: r.get(10)?,
+            duration_ms: u64::try_from(r.get::<_, i64>(10)?).unwrap(),
+            status: r.get(11)?,
         })
     })
     .unwrap()
@@ -411,6 +414,7 @@ async fn the_injection_holds_the_recall_log() {
     );
     let settings = &row.settings;
     assert_eq!(settings["mode"], "hybrid");
+    assert_eq!(settings["lanes"], json!(["semantic", "any"]));
     assert_eq!(settings["caps"]["candidates"], 20);
     assert_eq!(settings["caps"]["block_bytes"], 9_000);
     assert_eq!(settings["embedding_space"]["dim"], common::DIM);
@@ -844,4 +848,324 @@ async fn an_empty_home_lists_the_user_level_by_importance() {
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert_eq!(row.candidates.as_array().unwrap().len(), 1);
+}
+
+/// A capture's metadata, as the lifecycle adapter writes it.
+fn captured(kind: &str) -> Value {
+    json!({ "machine": "laptop", "capture": kind })
+}
+
+/// The newest-first reads order by `t_created`: `age` seconds ago, so a larger age is older.
+fn ago(age: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::seconds(age)
+}
+
+fn candidate(row: &Row, id: i64) -> &Value {
+    row.candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("fact {id} is not among the candidates"))
+}
+
+const ACKNOWLEDGEMENTS: [&str; 8] = [
+    "ok",
+    "OK.",
+    "ok!",
+    "Done.",
+    "done",
+    "Ok ok",
+    "Thanks.",
+    "All good.",
+];
+
+#[tokio::test]
+async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
+    let server = TestServer::start().await;
+    let remembered = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            "kestrel decision: one lock file per host, never per worker",
+            json!({ "machine": "laptop" }),
+            FactType::Semantic,
+            Some(common::at(-1).parse().unwrap()),
+        )
+        .await;
+    let final_message = event("stop", "final", 0, 1);
+    let summary_text = format!(
+        "<system-reminder>kestrel continuation {}</system-reminder>",
+        "plan ".repeat(600)
+    );
+    let summary = event("post-compact", "compact", 1, 1)
+        .json(|body| body["compact_summary"] = json!(summary_text));
+    for capture in [final_message, summary] {
+        let response = server.post_event("laptop", &capture).await;
+        assert!(response.is(204, Some("stored")), "{response:?}");
+    }
+    for (i, text) in ACKNOWLEDGEMENTS.iter().enumerate() {
+        let capture = event(
+            "stop",
+            &format!("ack-{i}"),
+            2 + i64::try_from(i).unwrap(),
+            1,
+        )
+        .json(|body| body["last_assistant_message"] = json!(text));
+        let response = server.post_event("laptop", &capture).await;
+        assert!(response.is(204, Some("stored")), "{response:?}");
+    }
+
+    // Some acknowledgements have no term in common with the seed. Wait until vector
+    // search can return every capture, so the assertion tests selection.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = server.engine.embed_queue_status().await.unwrap();
+            assert_eq!(status.failed, 0);
+            if status.waiting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("capture embeddings are ready");
+
+    let facts = server.engine.list_active_facts(None).await.unwrap();
+    let captured_id = |matches: &dyn Fn(&str) -> bool| {
+        facts
+            .iter()
+            .find(|f| matches(&f.content))
+            .expect("the lifecycle route stored the capture")
+            .id
+    };
+    let final_message = captured_id(&|text| text.contains("Everything is finished"));
+    let summary = captured_id(&|text| text == summary_text);
+    let acknowledgements = ACKNOWLEDGEMENTS.map(|ack| captured_id(&|text| text == ack));
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    let block = answer.block().unwrap();
+    let row = &injections(&server)[0];
+
+    // The seed holds the two newest memories that carry a fact, never the acknowledgements.
+    assert_eq!(
+        row.settings["seed"]["facts"],
+        json!([final_message, remembered])
+    );
+    assert_eq!(row.settings["caps"]["min_words"], 4);
+    // Precondition: the search did return the chatter and the summary, so the rule is what keeps
+    // them out.
+    for id in &acknowledgements {
+        assert_eq!(candidate(row, *id)["left_out"], "below floor", "{id}");
+    }
+    assert_eq!(candidate(row, summary)["left_out"], "compaction summary");
+    assert_eq!(candidate(row, remembered)["left_out"], Value::Null);
+    assert_eq!(candidate(row, final_message)["left_out"], Value::Null);
+    // The block shows the two, and nothing else.
+    assert!(block.contains("one lock file per host"), "{block}");
+    assert!(block.contains("Everything is finished"), "{block}");
+    for text in ACKNOWLEDGEMENTS {
+        // The real Stop fixture ends with this line as part of its retained message.
+        let expected = usize::from(text == "done");
+        assert_eq!(
+            block.matches(&format!("  > {text}\n")).count(),
+            expected,
+            "{block}"
+        );
+    }
+    assert!(!block.contains("| compaction summary |"), "{block}");
+    assert!(!block.contains("system-reminder"), "{block}");
+    let shown: Vec<i64> = row
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fact"].as_i64().unwrap())
+        .collect();
+    assert!(
+        shown
+            .iter()
+            .all(|id| [remembered, final_message].contains(id)),
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
+async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates() {
+    let server = TestServer::start_without_embedder().await;
+    for (kind, count) in [("final_message", 40), ("compaction_summary", 30)] {
+        for i in 0..count {
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel launch window confirmed capture{i}"),
+                    captured(kind),
+                    FactType::Episodic,
+                    Some(ago(10)),
+                )
+                .await;
+        }
+    }
+
+    let mut notes = Vec::new();
+    for i in 0..5 {
+        notes.push(
+            server
+                .seed_as(
+                    Some("user:alice"),
+                    &format!("kestrel note {i}"),
+                    json!({}),
+                    FactType::Semantic,
+                    Some(ago(20)),
+                )
+                .await,
+        );
+    }
+    for i in 0..60 {
+        server
+            .seed_as(
+                Some("user:alice"),
+                &format!("albatross filler {i}"),
+                json!({}),
+                FactType::Semantic,
+                Some(ago(20)),
+            )
+            .await;
+    }
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert!(answer.block().is_some(), "{answer:?}");
+    let row = &injections(&server)[0];
+    for id in &notes {
+        assert_eq!(candidate(row, *id)["lanes"], json!(["durable"]), "{id}");
+    }
+    let items = row.items.as_array().unwrap();
+    assert!(items.len() >= notes.len(), "{items:?}");
+    let shown_notes = items[..notes.len()]
+        .iter()
+        .map(|item| item["fact"].as_i64().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(shown_notes, notes.into_iter().collect());
+}
+
+#[tokio::test]
+async fn the_seed_logs_only_the_memories_its_text_holds() {
+    let server = TestServer::start_without_embedder().await;
+    for (text, age) in [("kestrel one", 30), ("kestrel two", 20)] {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                json!({}),
+                FactType::Semantic,
+                Some(ago(age)),
+            )
+            .await;
+    }
+    let newest = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            &"kestrel ".repeat(250),
+            json!({}),
+            FactType::Semantic,
+            Some(ago(10)),
+        )
+        .await;
+
+    server.read_context("laptop", &start(), None).await;
+    assert_eq!(
+        injections(&server)[0].settings["seed"]["facts"],
+        json!([newest])
+    );
+}
+
+#[tokio::test]
+async fn an_own_home_of_chatter_alone_lists_both_homes() {
+    let server = TestServer::start().await;
+    for (i, text) in ACKNOWLEDGEMENTS.iter().take(3).enumerate() {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(10 - i64::try_from(i).unwrap())),
+            )
+            .await;
+    }
+    server
+        .seed(
+            Some("user:alice"),
+            "kestrel user level",
+            json!({ "machine": "laptop" }),
+        )
+        .await;
+    let answer = server.read_context("laptop", &start(), None).await;
+    let block = answer.block().unwrap();
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(row.settings["seed"]["facts"], json!([]));
+    assert!(block.contains("user level"), "{block}");
+    for text in ACKNOWLEDGEMENTS.iter().take(3) {
+        assert!(!block.contains(&format!("  > {text}\n")), "{text}: {block}");
+    }
+}
+
+/// 930 newer memories that carry no fact sit over the three that do: the read widens past them
+/// (inside `newest_facts_where`'s 1,024 rows), seeds from the three, and answers in time.
+#[tokio::test]
+async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() {
+    let server = TestServer::start().await;
+    let mut eligible = Vec::new();
+    for (i, text) in [
+        "kestrel moved the lock file under the state directory",
+        "kestrel pinned the gateway list to both embedders",
+        "kestrel merged the plugin hook and its helper",
+    ]
+    .iter()
+    .enumerate()
+    {
+        eligible.push(
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    text,
+                    captured("final_message"),
+                    FactType::Episodic,
+                    Some(ago(100_000 - i64::try_from(i).unwrap())),
+                )
+                .await,
+        );
+    }
+    for i in 0..900_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                ACKNOWLEDGEMENTS[usize::try_from(i).unwrap() % ACKNOWLEDGEMENTS.len()],
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(90_000 - i)),
+            )
+            .await;
+    }
+    for i in 0..30_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &format!("kestrel continuation {i} {}", "plan ".repeat(4_000)),
+                captured("compaction_summary"),
+                FactType::Episodic,
+                Some(ago(80_000 - i)),
+            )
+            .await;
+    }
+    let answer = server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    eligible.reverse();
+    assert_eq!(row.settings["seed"]["facts"], json!(eligible));
+    assert!(
+        !answer.status_line().contains("timed out"),
+        "{}",
+        answer.status_line()
+    );
+    assert!(row.duration_ms < 800, "{} ms", row.duration_ms);
 }

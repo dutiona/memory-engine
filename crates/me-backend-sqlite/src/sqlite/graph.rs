@@ -19,10 +19,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use super::convert::build_filter_sql;
 use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::edges::EdgeStore;
 use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
+use me_storage::FactFilter;
 use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
@@ -400,6 +402,34 @@ impl FactGraph for SqliteBackend {
         let dim = self.embed_dim;
         self.block_read(move |c| {
             FactStore::new(c, dim).list_by_importance_score(&scope_ids, min_score, limit, &exclude)
+        })
+        .await
+    }
+
+    // READ
+    async fn list_filtered_facts_by_importance(
+        &self,
+        scope_ids: &[i64],
+        min_score: f64,
+        limit: usize,
+        fact_type: Option<FactType>,
+        pinned_only: bool,
+    ) -> Result<Vec<Fact>> {
+        let filter = FactFilter {
+            scope_ids: (!scope_ids.is_empty()).then(|| scope_ids.to_vec()),
+            fact_type,
+            pinned: pinned_only.then_some(true),
+            ..FactFilter::default()
+        };
+        let dim = self.embed_dim;
+        self.block_read(move |c| {
+            let filter = build_filter_sql(&filter, "")?;
+            FactStore::new(c, dim).list_by_importance_filter(
+                min_score,
+                limit,
+                &HashSet::new(),
+                &filter,
+            )
         })
         .await
     }

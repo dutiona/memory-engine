@@ -22,6 +22,55 @@ use me_types::types::{
     NewFact, NextEmbedding, ScopeNode, SessionFact,
 };
 
+/// Collect the first `limit` facts matching `keep` from an importance-ordered listing that
+/// cannot filter, `limit` rows per read.
+///
+/// `list_page(n, seen)` returns exactly `n` facts by descending importance, none of them
+/// in `seen`, or every unseen fact when fewer remain; each page's ids join `seen`, so the
+/// next read continues where this one stopped. A page shorter than requested ends the
+/// walk. `seen` is passed by value so the returned future need not borrow from the walk.
+/// The walk reads the listing once per `limit` rows and copies `seen` per read, so it
+/// suits a fallback, not a hot path: backends should filter in their own query.
+///
+/// # Errors
+/// Returns the first error `list_page` returns.
+///
+/// # Examples
+///
+/// ```
+/// use me_storage::page_filtered_by_importance;
+///
+/// # async fn demo() -> Result<(), me_types::error::MemoryError> {
+/// // An empty listing ends the walk after one read, whatever the filter.
+/// let kept = page_filtered_by_importance(3, |_| true, |_page, _seen| async { Ok(vec![]) }).await?;
+/// assert!(kept.is_empty());
+/// # Ok(())
+/// # }
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(demo()).unwrap();
+/// ```
+pub async fn page_filtered_by_importance<Fut>(
+    limit: usize,
+    keep: impl Fn(&Fact) -> bool,
+    list_page: impl Fn(usize, HashSet<i64>) -> Fut,
+) -> Result<Vec<Fact>>
+where
+    Fut: Future<Output = Result<Vec<Fact>>>,
+{
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    while kept.len() < limit {
+        let page = list_page(limit, seen.clone()).await?;
+        let exhausted = page.len() < limit;
+        seen.extend(page.iter().map(|f| f.id));
+        kept.extend(page.into_iter().filter(&keep));
+        if exhausted {
+            break;
+        }
+    }
+    kept.truncate(limit);
+    Ok(kept)
+}
+
 /// What [`FactGraph::select_archive_candidates`] reads, in one read transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchiveCandidates {
@@ -170,6 +219,10 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude_ids: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
+    /// Active facts with `importance_score >= min_score` by descending importance, minus
+    /// `exclude`, which applies before `limit`: exactly `limit` facts unless fewer remain.
+    /// [`list_filtered_facts_by_importance`](Self::list_filtered_facts_by_importance)'s
+    /// fallback pages on that guarantee. Empty `scope_ids` selects all scopes.
     async fn list_facts_by_importance_score(
         &self,
         scope_ids: &[i64],
@@ -177,6 +230,32 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
+    /// List active facts by descending importance, applying type and pin filters
+    /// before the limit. Empty `scope_ids` selects all scopes. Backends should
+    /// override the fallback to apply both filters in the database; the fallback
+    /// pages [`list_facts_by_importance_score`](Self::list_facts_by_importance_score)
+    /// `limit` rows at a time, so it never reads more than one page at once.
+    ///
+    /// # Errors
+    /// Returns a storage error if the listing fails.
+    async fn list_filtered_facts_by_importance(
+        &self,
+        scope_ids: &[i64],
+        min_score: f64,
+        limit: usize,
+        fact_type: Option<FactType>,
+        pinned_only: bool,
+    ) -> Result<Vec<Fact>> {
+        page_filtered_by_importance(
+            limit,
+            |f| (!pinned_only || f.is_pinned) && fact_type.is_none_or(|ft| f.fact_type == ft),
+            |page, seen| async move {
+                self.list_facts_by_importance_score(scope_ids, min_score, page, &seen)
+                    .await
+            },
+        )
+        .await
+    }
     /// List active pinned facts, ordered by `importance_score` DESC, capped at
     /// `limit` (pushed to the backend so embedding BLOBs past the cap are never
     /// materialized — #395). `None` retrieves all pinned facts — consistent with
@@ -655,4 +734,83 @@ pub trait FactGraph: Send + Sync {
         failure: EmbeddingFailure,
         now: DateTime<Utc>,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    fn fact(id: i64, fact_type: FactType, is_pinned: bool) -> Fact {
+        Fact {
+            id,
+            content: String::new(),
+            content_hash: String::new(),
+            embedding: vec![],
+            fact_type,
+            t_created: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            t_expired: None,
+            t_valid: None,
+            t_invalid: None,
+            source_event_id: None,
+            base_importance: 0.5,
+            access_count: 0,
+            last_accessed: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            metadata: serde_json::Value::Null,
+            scope_id: 1,
+            is_pinned,
+            importance_score: 0.0,
+            surfaced_at: None,
+        }
+    }
+
+    /// Ids 1..=10 by descending importance; only 7, 9 and 10 are pinned.
+    fn listing() -> Vec<Fact> {
+        (1..=10)
+            .map(|id| fact(id, FactType::Semantic, matches!(id, 7 | 9 | 10)))
+            .collect()
+    }
+
+    /// Walk `listing()` through the pager, returning the kept ids and the largest read.
+    async fn walk(limit: usize) -> (Vec<i64>, usize) {
+        let largest_read = AtomicUsize::new(0);
+        let kept = page_filtered_by_importance(
+            limit,
+            |f| f.is_pinned,
+            |n, seen| {
+                largest_read.fetch_max(n, Relaxed);
+                std::future::ready(Ok(listing()
+                    .into_iter()
+                    .filter(|f| !seen.contains(&f.id))
+                    .take(n)
+                    .collect()))
+            },
+        )
+        .await
+        .unwrap();
+        (
+            kept.iter().map(|f| f.id).collect(),
+            largest_read.load(Relaxed),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_filtered_fallback_finds_matches_beyond_the_first_page_without_reading_more_than_a_page()
+     {
+        let (ids, largest_read) = walk(2).await;
+        assert_eq!(ids, [7, 9], "the two most important pinned facts");
+        assert_eq!(largest_read, 2, "never more than `limit` rows in one read");
+    }
+
+    #[tokio::test]
+    async fn the_filtered_fallback_returns_every_match_when_fewer_than_the_limit_exist() {
+        let (ids, _) = walk(5).await;
+        assert_eq!(ids, [7, 9, 10]);
+    }
+
+    #[tokio::test]
+    async fn the_filtered_fallback_reads_nothing_for_a_zero_limit() {
+        assert_eq!(walk(0).await, (vec![], 0));
+    }
 }

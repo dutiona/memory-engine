@@ -5,9 +5,12 @@
 //! before the answer, so no session is served a block the log does not hold. The first read of
 //! `(machine, event ID)` wins; a repeated one is answered with the status line alone.
 //!
-//! The retrieval seed is the text of the session's own Home's newest memories, searched over that
-//! Home and the user level with `recall`'s pipeline. No contract fixes the rule (there is no
-//! prompt at a session start); its constants and the seed's fact IDs are logged with every read.
+//! The retrieval seed is the text of the session's own Home's newest memories the block may show
+//! ([`select`]). The same seed searches that Home and the user level for Semantic facts and for
+//! facts of any type. The log records the retrieval settings, the seed's fact IDs and candidate
+//! membership in each search.
+
+mod select;
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -25,7 +28,7 @@ use memory_engine::error::MemoryError;
 use memory_engine::redact;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::SearchResult;
-use memory_engine::types::{EmbedQueueStatus, Fact};
+use memory_engine::types::{EmbedQueueStatus, Fact, FactType};
 use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
@@ -35,11 +38,11 @@ use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
 use crate::server::MemoryMcpServer;
-use crate::tools::recall::{fts_terms, kind, results_log, settings_log};
+use crate::tools::recall::{MemoryKind, fts_terms, settings_log};
 
-/// Candidates one read retrieves.
+/// Candidates per search.
 const CANDIDATES: usize = 20;
-/// Memories of the own Home whose text seeds the retrieval.
+/// Memories of the own Home that the block may show ([`select`]) and whose text seeds the retrieval.
 const SEED_FACTS: usize = 3;
 /// The seed's size, `recall`'s own query cap.
 const SEED_BYTES: usize = 1_024;
@@ -202,7 +205,7 @@ fn item(fact: &Fact, scope: &str, denylist: &[String]) -> Result<String, MemoryE
     let header = format!(
         "- memory {} | {} | {scope} | {machine} | {date}\n",
         fact.id,
-        kind(fact)
+        MemoryKind::of(fact).label()
     );
     let (mut out, _) = redact::scrub_with(&header, denylist)?;
     let (content, _) = redact::scrub_with(&fact.content, denylist)?;
@@ -219,12 +222,12 @@ fn item(fact: &Fact, scope: &str, denylist: &[String]) -> Result<String, MemoryE
     Ok(out)
 }
 
-/// The block: the status line, then the frame and as many items, in rank order, as fit under
-/// [`BLOCK_BYTES`]. Returns it with the `{fact, position, bytes}` of each item shown, measured on
-/// the scrubbed text that is sent.
-fn block(
+/// The block: the status line, then the frame and as many `results`, in the order given, as fit
+/// under [`BLOCK_BYTES`]. Returns it with the `{fact, position, bytes}` of each item shown,
+/// measured on the scrubbed text that is sent.
+fn block<'a>(
     status: &str,
-    results: &[SearchResult],
+    results: impl IntoIterator<Item = &'a SearchResult>,
     scope_of: impl Fn(&Fact) -> String,
     denylist: &[String],
 ) -> Result<(String, Vec<Value>), MemoryError> {
@@ -429,7 +432,25 @@ struct Found {
     mode: &'static str,
     degraded: Option<&'static str>,
     results: Vec<SearchResult>,
+    durable_count: usize,
+    general_ids: HashSet<i64>,
     seed: Vec<i64>,
+}
+
+impl Found {
+    fn log_lanes(&self, candidates: &mut Value) {
+        let entries = candidates.as_array_mut().into_iter().flatten();
+        for (i, (entry, result)) in entries.zip(&self.results).enumerate() {
+            entry["lanes"] = match (
+                i < self.durable_count,
+                self.general_ids.contains(&result.fact.id),
+            ) {
+                (true, true) => json!(["durable", "general"]),
+                (true, false) => json!(["durable"]),
+                (false, _) => json!(["general"]),
+            };
+        }
+    }
 }
 
 impl Read {
@@ -485,13 +506,15 @@ impl Read {
                         label.clone()
                     }
                 };
-                let (block, items) = match block(&status, &found.results, scope_of, denylist) {
+                let mut selection = select::select(&found.results);
+                found.log_lanes(&mut selection.candidates);
+                let (block, items) = match block(&status, selection.offer, scope_of, denylist) {
                     Ok(block) => block,
                     Err(error) => return Reply::Status(status_of(&error)),
                 };
                 let mut settings = self.settings(found.mode, found.degraded);
                 settings["seed"] = json!({ "facts": found.seed });
-                (block, results_log(&found.results), items, settings)
+                (block, selection.candidates, items, settings)
             }
         };
 
@@ -556,7 +579,7 @@ impl Read {
 
     /// The retrieval settings as run.
     fn settings(&self, mode: &str, degraded: Option<&str>) -> Value {
-        settings_log(
+        let mut settings = settings_log(
             mode,
             degraded,
             self.server
@@ -569,26 +592,42 @@ impl Read {
                 "seed_facts": SEED_FACTS,
                 "seed_bytes": SEED_BYTES,
                 "item_bytes": ITEM_BYTES,
+                "min_words": select::MIN_WORDS,
                 "block_bytes": BLOCK_BYTES,
                 "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis(),
                 "build_ms": BUILD_DEADLINE.as_millis(),
                 "budget_ms": BUDGET.as_millis(),
             }),
-        )
+        );
+        settings["lanes"] = json!(["semantic", "any"]);
+        settings
     }
 
-    /// Search the own Home and the user level with the text of the own Home's newest memories.
+    /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
     async fn find(&self, own_path: &str, user_path: &str) -> Result<Found, MemoryError> {
         let engine = &self.server.engine;
-        let seed_facts = engine.newest_facts(own_path, SEED_FACTS).await?;
+        let seed_facts = engine
+            .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
+            .await?;
+        let separator = "\n\n";
         let joined = seed_facts
             .iter()
             .map(|f| f.content.as_str())
             .collect::<Vec<_>>()
-            .join("\n\n");
+            .join(separator);
         // An embedding input is exempt from the denylist: the denylist governs what the block shows, not the seed.
         let seed = cut(&joined, SEED_BYTES).to_owned();
-        let seed_ids = seed_facts.iter().map(|f| f.id).collect();
+        let mut offset = 0;
+        let mut seed_ids = Vec::new();
+        for fact in &seed_facts {
+            if offset >= seed.len() {
+                break;
+            }
+            if !fact.content.is_empty() {
+                seed_ids.push(fact.id);
+            }
+            offset += fact.content.len() + separator.len();
+        }
 
         let terms = fts_terms(&seed);
         let mut query = MemoryQuery::new()
@@ -614,11 +653,27 @@ impl Read {
             // Neither text nor a vector: the engine answers a listing by importance.
             (false, false) => "listing",
         };
-        let results = engine.execute_query(&query).await?.results;
+        let durable_query = query.clone().fact_type(FactType::Semantic);
+        let (durable, general) = tokio::try_join!(
+            engine.execute_query(&durable_query),
+            engine.execute_query(&query),
+        )?;
+        let mut results = durable.results;
+        let durable_count = results.len();
+        let durable_ids: HashSet<_> = results.iter().map(|r| r.fact.id).collect();
+        let general_ids = general.results.iter().map(|r| r.fact.id).collect();
+        results.extend(
+            general
+                .results
+                .into_iter()
+                .filter(|r| !durable_ids.contains(&r.fact.id)),
+        );
         Ok(Found {
             mode,
             degraded,
             results,
+            durable_count,
+            general_ids,
             seed: seed_ids,
         })
     }

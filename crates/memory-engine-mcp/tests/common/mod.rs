@@ -843,6 +843,26 @@ impl TestServer {
     /// Store a fact at the scope path `home` (root when `None`) without the tools, as another
     /// writer would; it carries `metadata` and the mock embedder's vector.
     pub async fn seed(&self, home: Option<&str>, content: &str, metadata: Value) -> i64 {
+        self.seed_as(
+            home,
+            content,
+            metadata,
+            memory_engine::types::FactType::Semantic,
+            None,
+        )
+        .await
+    }
+
+    /// [`seed`](Self::seed) of a given type, filed `t_created` (now when `None`). The newest-first
+    /// reads of the route order by that time, so a test that depends on the order names it.
+    pub async fn seed_as(
+        &self,
+        home: Option<&str>,
+        content: &str,
+        metadata: Value,
+        fact_type: memory_engine::types::FactType,
+        t_created: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> i64 {
         use memory_engine::traits::EmbeddingProvider;
         let fingerprint = self.provider.as_ref().map_or_else(
             || memory_engine::EmbeddingFingerprint::new("tei", "m", DIM),
@@ -852,11 +872,12 @@ impl TestServer {
             .add_fact_precomputed(
                 &memory_engine::types::AddFactRequest {
                     content: content.to_owned(),
-                    fact_type: memory_engine::types::FactType::Semantic,
+                    fact_type,
                     source_event_id: None,
                     scope: home.map(str::to_owned),
                     opts: Some(memory_engine::types::AddFactOptions {
                         metadata: Some(metadata),
+                        t_created,
                         ..Default::default()
                     }),
                 },

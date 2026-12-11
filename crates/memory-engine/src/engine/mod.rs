@@ -927,13 +927,45 @@ impl MemoryEngine {
     /// # }).unwrap();
     /// ```
     pub async fn newest_facts(&self, scope_path: &str, n: usize) -> Result<Vec<Fact>> {
+        self.newest_facts_where(scope_path, n, |_| true).await
+    }
+
+    /// [`newest_facts`](Self::newest_facts) that also leaves out every fact `keep` refuses.
+    ///
+    /// A refused fact is skipped before the limit applies, like one that is not valid now: the read
+    /// widens past it, so fewer than `n` come back only when the Home (or the 1,024 newest of it)
+    /// holds fewer facts that `keep` accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// let kept = engine
+    ///     .newest_facts_where("user:a/project:p", 3, |f| f.content.starts_with("keep"))
+    ///     .await?;
+    /// assert!(kept.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn newest_facts_where(
+        &self,
+        scope_path: &str,
+        n: usize,
+        keep: impl Fn(&Fact) -> bool,
+    ) -> Result<Vec<Fact>> {
         self.ensure_open()?;
         let Some(scope_id) = self.resolve_scope_path(scope_path) else {
             return Ok(Vec::new());
         };
         let now = chrono::Utc::now();
-        // The store limits before the validity filter can run, so a limit full of facts that are
-        // not valid now is widened until `n` eligible ones are found or the Home is read out.
+        // The store limits before the filters can run, so a limit full of facts that are not valid
+        // now, or that `keep` refuses, is widened until `n` eligible ones are found or the Home is
+        // read out.
         let mut limit = n;
         loop {
             let rows = self
@@ -946,6 +978,7 @@ impl MemoryEngine {
                 .filter(|f| {
                     f.t_valid.is_none_or(|v| v <= now) && f.t_invalid.is_none_or(|i| i > now)
                 })
+                .filter(|f| keep(f))
                 .take(n)
                 .collect();
             if facts.len() >= n || read_out || limit >= 1_024 {

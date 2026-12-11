@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::search::FilterSql;
 use crate::store::tombstones;
 use crate::store::{
     classify, deserialize_embedding, parse_optional_timestamp, parse_timestamp, serialize_embedding,
@@ -1450,8 +1451,7 @@ impl<'a> FactStore<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if `exclude` or `scope_ids` cannot be serialized to JSON —
-    /// infallible in practice for `&HashSet<i64>` / `&[i64]`.
+    /// Panics if `exclude` cannot be serialized to JSON (infallible for integers).
     ///
     /// # Errors
     ///
@@ -1463,44 +1463,36 @@ impl<'a> FactStore<'a> {
         limit: usize,
         exclude: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Fact>> {
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let exclude_json = serde_json::to_string(&exclude.iter().copied().collect::<Vec<_>>())
+        let filter = FilterSql::active("", None, (!scope_ids.is_empty()).then_some(scope_ids))?;
+        self.list_by_importance_filter(min_score, limit, exclude, &filter)
+    }
+
+    pub(crate) fn list_by_importance_filter(
+        &self,
+        min_score: f64,
+        limit: usize,
+        exclude: &std::collections::HashSet<i64>,
+        filter: &FilterSql,
+    ) -> Result<Vec<Fact>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let exclude = serde_json::to_string(&exclude.iter().copied().collect::<Vec<_>>())
             .expect("serialize exclude_ids");
-        let dim = self.embed_dim;
-
-        let base = format!(
-            "SELECT {FACT_COLUMNS} FROM facts
-                 WHERE t_expired IS NULL AND importance_score >= ?1
-                   AND id NOT IN (SELECT value FROM json_each(?2))"
+        let sql = format!(
+            "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) AND importance_score >= ?
+               AND id NOT IN (SELECT value FROM json_each(?))
+             ORDER BY importance_score DESC LIMIT ?",
+            filter.where_clause,
         );
-
-        if scope_ids.is_empty() {
-            let sql = format!("{base} ORDER BY importance_score DESC LIMIT ?3");
-            let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![min_score, exclude_json, limit_i64],
-                    |row| row_to_fact(row, dim),
-                )
-                .map_err(StorageError::backend)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| StorageError::backend(e).into())
-        } else {
-            let scope_json = serde_json::to_string(scope_ids).expect("serialize scope_ids");
-            let sql = format!(
-                "{base} AND scope_id IN (SELECT value FROM json_each(?3))
-                 ORDER BY importance_score DESC LIMIT ?4"
-            );
-            let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![min_score, exclude_json, scope_json, limit_i64],
-                    |row| row_to_fact(row, dim),
-                )
-                .map_err(StorageError::backend)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| StorageError::backend(e).into())
-        }
+        let params: [&dyn rusqlite::ToSql; 3] = [&min_score, &exclude, &limit];
+        let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(filter.bind_refs().chain(params)),
+                |row| row_to_fact(row, self.embed_dim),
+            )
+            .map_err(StorageError::backend)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::backend(e).into())
     }
 
     // --- Co-session edge support ---

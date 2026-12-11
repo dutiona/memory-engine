@@ -3088,8 +3088,6 @@ async fn execute_query_fact_type_filter() {
         .await
         .unwrap()
         .results;
-    // fact_type filtering in store path — list_by_importance_score doesn't filter by fact_type,
-    // so it should be post-filtered
     assert!(
         results
             .iter()
@@ -3194,6 +3192,124 @@ async fn execute_query_pinned_only() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].fact.content, "pinned");
     assert!(results[0].fact.is_pinned);
+}
+
+#[tokio::test]
+async fn execute_query_filters_search_results_before_limiting() {
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let add = |content: &'static str| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Episodic,
+                    source_event_id: None,
+                    scope: None,
+                    opts: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let unpinned = add("kestrel kestrel kestrel").await;
+    let pinned = add("kestrel glides above the remote mountain pass").await;
+    engine.pin_fact(pinned).await.unwrap();
+
+    let query = MemoryQuery::new().text("kestrel");
+    let ranked = engine.execute_query(&query.clone().limit(2)).await.unwrap();
+    let ids: Vec<_> = ranked.results.iter().map(|r| r.fact.id).collect();
+    assert_eq!(ids, [unpinned, pinned]);
+
+    let filtered = engine
+        .execute_query(&query.pinned_only().limit(1))
+        .await
+        .unwrap();
+    let ids: Vec<_> = filtered.results.iter().map(|r| r.fact.id).collect();
+    assert_eq!(ids, [pinned]);
+}
+
+#[tokio::test]
+async fn execute_query_filters_store_results_before_limiting() {
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let add = |content: String, fact_type, importance| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content,
+                    fact_type,
+                    source_event_id: None,
+                    scope: None,
+                    opts: Some(AddFactOptions {
+                        base_importance: Some(importance),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    for i in 0..3 {
+        add(format!("high importance {i}"), FactType::Episodic, 0.9).await;
+    }
+    let wanted = add("durable fact".into(), FactType::Semantic, 0.1).await;
+    engine.pin_fact(wanted).await.unwrap();
+
+    let results = engine
+        .execute_query(&MemoryQuery::new().limit(3))
+        .await
+        .unwrap();
+    assert_eq!(results.results.len(), 3);
+    assert!(results.results.iter().all(|r| r.fact.id != wanted));
+
+    for query in [
+        MemoryQuery::new().pinned_only(),
+        MemoryQuery::new().fact_type(FactType::Semantic),
+    ] {
+        let query = query.limit(1);
+        let results = engine.execute_query(&query).await.unwrap();
+        let ids: Vec<_> = results.results.iter().map(|r| r.fact.id).collect();
+        assert_eq!(ids, [wanted], "{query:?}");
+    }
+}
+
+#[tokio::test]
+async fn execute_query_applies_pin_and_type_filters_together_before_limiting() {
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let add = |content: &'static str, fact_type, importance, pinned| {
+        let engine = &engine;
+        async move {
+            let id = engine
+                .add_fact_deferred(&AddFactRequest {
+                    content: content.into(),
+                    fact_type,
+                    source_event_id: None,
+                    scope: None,
+                    opts: Some(AddFactOptions {
+                        base_importance: Some(importance),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap();
+            if pinned {
+                engine.pin_fact(id).await.unwrap();
+            }
+            id
+        }
+    };
+    add("pinned episode", FactType::Episodic, 0.9, true).await;
+    add("unpinned lesson", FactType::Semantic, 0.8, false).await;
+    let wanted = add("pinned lesson", FactType::Semantic, 0.1, true).await;
+
+    let query = MemoryQuery::new()
+        .pinned_only()
+        .fact_type(FactType::Semantic)
+        .limit(1);
+    let results = engine.execute_query(&query).await.unwrap();
+    let ids: Vec<_> = results.results.iter().map(|r| r.fact.id).collect();
+    assert_eq!(ids, [wanted]);
 }
 
 #[tokio::test]
@@ -6778,6 +6894,39 @@ async fn newest_facts_read_one_home_exactly() {
             .resolve_scope_path("user:a/project:unknown")
             .is_none(),
         "and nothing is created"
+    );
+}
+
+#[tokio::test]
+async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
+    use crate::types::{AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    for content in ["keep one", "keep two", "skip a", "skip b", "skip c"] {
+        engine
+            .add_fact_deferred(&AddFactRequest {
+                content: content.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some("user:a/project:p".into()),
+                opts: None,
+            })
+            .await
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let kept: Vec<String> = engine
+        .newest_facts_where("user:a/project:p", 2, |f| f.content.starts_with("keep"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(
+        kept,
+        ["keep two", "keep one"],
+        "the limit widens past the refused"
     );
 }
 
