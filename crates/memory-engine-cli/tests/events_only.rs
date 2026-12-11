@@ -236,6 +236,25 @@ async fn erase_dry_run_and_a_missing_fact_work_on_a_store_with_no_fact() {
 }
 
 #[tokio::test]
+async fn the_commands_that_need_a_dimension_say_why_they_refuse() {
+    let (_dir, db) = events_only().await;
+    for args in [
+        vec!["query", "hello"],
+        vec!["inspect", "1"],
+        vec!["explain", "1"],
+        vec!["outcome-counts", "--fact-id", "1"],
+        vec!["export", "-o", "/dev/null"],
+    ] {
+        cli(&db)
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("holds no fact"))
+            .stderr(predicate::str::contains("stats, dump, erase and relane"));
+    }
+}
+
+#[tokio::test]
 async fn a_store_at_an_older_schema_with_no_dimension_is_refused_with_the_migration_instruction() {
     let (_dir, db) = events_only().await;
     rusqlite::Connection::open(&db)

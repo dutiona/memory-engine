@@ -26,8 +26,10 @@ pub fn peek_embed_dim_from_db(path: &Path) -> anyhow::Result<usize> {
         .dim()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "database has no embedding identity yet (nothing has been embedded) — \
-             add a fact first, or is this a memory-engine database?"
+                "database records no embedding dimension: it holds no fact, not even one waiting \
+                 for its vector (a store of captured events only), or it is not a memory-engine \
+                 database. This command needs a dimension; stats, dump, erase and relane work \
+                 without one, and a first fact gives the store one"
             )
         })
 }
@@ -340,8 +342,8 @@ mod tests {
         let err = peek_embed_dim_from_db(&db_path).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("no embedding identity") || msg.contains("embed_dim"),
-            "expected 'no embedding identity' or 'embed_dim' in error, got: {msg}"
+            msg.contains("holds no fact") && msg.contains("stats, dump, erase and relane"),
+            "expected the cause and the commands that work in the error, got: {msg}"
         );
     }
 
