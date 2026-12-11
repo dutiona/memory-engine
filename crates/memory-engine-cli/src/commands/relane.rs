@@ -33,10 +33,10 @@ pub struct RelaneArgs {
 #[derive(clap::Args)]
 #[group(required = true, multiple = false)]
 struct Lane {
-    /// The lane the events had: a slug, or a provisional label such as '~ stage 2'
+    /// The lane the events should have: a slug, or a provisional label such as '~ stage 2'
     #[arg(long, allow_hyphen_values = true)]
     lane: Option<String>,
-    /// The events had no lane
+    /// The events should have no lane
     #[arg(long)]
     no_lane: bool,
 }

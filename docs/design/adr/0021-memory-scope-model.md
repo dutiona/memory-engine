@@ -381,13 +381,23 @@ History is re-filed from the ADR-0001 log without re-capture *(defaulted, for re
 - **Rows with no lane** *(#1209)*: an event or call record captured without a lane has no `facts.lane`, and means "no
   lane declared": it matches no lane Audience (C10). No upcaster invents one and no migration is needed. A missing lane
   never says why; `dropped.lane` names a value the server dropped.
-- **Correcting a lane** *(#1209)*: a turn's lane is corrected by an appended maintenance record, made by the
-  maintenance CLI with the server stopped, never by a model tool and never by rewriting the captured event (ADR-0001).
-  It names the events, the new lane or none, the reason and the actor; a reader folds the records in log order over the
-  captured lane. The command and its record's shape are not built yet (see "Not decided here").
+- **Correcting a lane** *(#1209, #1215)*: a turn's lane is corrected by an appended maintenance record, made by the
+  maintenance CLI (`relane`) with the server stopped, never by a model tool and never by rewriting the captured event
+  (ADR-0001). The record is a `SystemEvent` with `source = maintenance` and the payload
+  `{"op": "relane", "version": 1, "machine", "event_rows", "lane", "reason", "actor", "legacy_call_links"}`: the
+  captured event rows it names (row IDs, resolved from the machine's delivery IDs, all or none), the new lane or an
+  explicit `null` for none, the reason, the operator's actor label, and the receipt-only tool links of the calls it
+  affects (below). A top-level `machine` makes `erase --machine` take it with the machine's events. A reader folds the
+  records of the event's machine in log (row ID) order over the captured lane; a record applies only to a row stored
+  before it, so a record naming a row that did not exist yet, or another machine's row, is inert. A record this
+  reader cannot apply (a malformed one, or an unknown `version`) fails the read of its machine instead of being
+  skipped. The command appends nothing when every named event already has the lane asked for.
+  A capture's `lane` is the lane as the client declared it (a slug or a provisional label); the correction applies
+  ADR-0020 §3's decoding and the capture machine-token rule to the new value. The captured event is never changed, so
+  dump, replay and fact provenance keep showing the lane as captured.
 - **The Capture context of each memory kind**: a server-derived memory from its lifecycle event; a `remember` or a
   `set_level` from its call record, which keeps the request's decoded project facts and machine (ADR-0020 §8) and
-  its lane, the request's own or the one observed on the linked tool event. The call record MUST be part of the ADR-0001 log (an appended event, or a record the log
+  its lane, the request's own or the one observed on the linked tool event: the effective lane, corrections included, of the first tool event linked to the call by order key (ADR-0020 §8). The call record MUST be part of the ADR-0001 log (an appended event, or a record the log
   replays with the same guarantees), so replaying the log alone re-files remembered facts and level changes; a call
   table kept beside the log would not satisfy this; any other fact through `source_event_id`; a derived memory through its
   `source_fact_ids`; an edge through its ends. Events are read through the schema-evolution upcaster
@@ -544,7 +554,6 @@ L2.
 - The physical schema and its migrations.
 - Tool names and arguments for the narrowing intents and the alias operations.
 - The header names of the remaining new wire facts (the client's home, its checkout top level, the role).
-- The command that corrects a turn's lane, and its record's shape (a follow-up of #1209).
 - Role and session write intents.
 - Publication (adding an Audience) as an agent tool.
 - Capability-based applicability: "needs CUDA" stays a descriptive tag.
