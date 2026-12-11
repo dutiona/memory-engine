@@ -28,7 +28,8 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
 
 /// What the block is offered, and the retrieved candidates as the recall log keeps them.
 pub(super) struct Selection<'a> {
-    /// The memories the block may show, in the search's rank order.
+    /// The memories the block may show: remembered ones first, then final messages, each in the
+    /// search's rank order.
     pub offer: Vec<&'a SearchResult>,
     /// Every candidate as retrieved, in rank order, with its kind, its word count and why the
     /// block may not show it.
@@ -43,10 +44,12 @@ pub(super) fn select(results: &[SearchResult]) -> Selection<'_> {
         entry["words"] = json!(words(&result.fact.content).count());
         entry["left_out"] = json!(left_out(&result.fact));
     }
-    let offer = results
+    let mut offer: Vec<&SearchResult> = results
         .iter()
         .filter(|r| left_out(&r.fact).is_none())
         .collect();
+    // Stable: rank order holds within each kind.
+    offer.sort_by_key(|r| MemoryKind::of(&r.fact) != MemoryKind::Remembered);
     Selection { offer, candidates }
 }
 
@@ -142,7 +145,7 @@ mod tests {
         ];
         let selection = select(&results);
         let offered: Vec<i64> = selection.offer.iter().map(|r| r.fact.id).collect();
-        assert_eq!(offered, [1, 2]);
+        assert_eq!(offered, [2, 1], "remembered first");
 
         let logged = selection.candidates.as_array().unwrap();
         let ids: Vec<i64> = logged.iter().map(|c| c["id"].as_i64().unwrap()).collect();
@@ -153,5 +156,27 @@ mod tests {
         assert_eq!(logged[3]["words"], 1);
         assert_eq!(logged[1]["left_out"], Value::Null);
         assert_eq!(logged[1]["kind"], "remembered");
+    }
+
+    #[test]
+    fn remembered_memories_come_first_each_group_in_rank_order() {
+        let long = "the lock rework landed and the gateway list feeds both embedders";
+        let results = [
+            final_message(1, long),
+            remembered(2, "uv"),
+            final_message(3, long),
+            remembered(4, "never tag on a Friday"),
+        ];
+        let selection = select(&results);
+        let offered: Vec<i64> = selection.offer.iter().map(|r| r.fact.id).collect();
+        assert_eq!(offered, [2, 4, 1, 3]);
+        let ids: Vec<i64> = selection
+            .candidates
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 4], "the log stays in the retrieved order");
     }
 }
