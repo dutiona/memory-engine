@@ -8,7 +8,7 @@ To record an event, construct a `NewEvent`:
 
 ```rust
 pub struct NewEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event_type: EventType,
     pub payload: serde_json::Value,
     pub source: String,
@@ -42,13 +42,13 @@ pub enum EventType {
 Call `engine.ingest(&event)` to append an event. It returns the database-assigned event ID.
 
 ```rust
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 use memory_engine::{MemoryEngine, NewEvent, EventType};
 
 let engine = MemoryEngine::builder(384).build()?;
 
 let event = NewEvent {
-    timestamp: Utc::now(),
+    timestamp: Timestamp::now(),
     event_type: EventType::Interaction,
     payload: serde_json::json!({
         "role": "user",

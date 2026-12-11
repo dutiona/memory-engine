@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{OptionalExtension, params};
 
 use super::SqliteBackend;
@@ -29,7 +29,7 @@ impl Retraction for SqliteBackend {
         id: i64,
         homes: &[i64],
         reason: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         record_at: &str,
         record: &NewEvent,
     ) -> Result<(ForgetOutcome, ScopedWrite)> {
@@ -68,7 +68,7 @@ impl Retraction for SqliteBackend {
     }
 
     // WRITE
-    async fn unforget_fact(&self, id: i64, now: DateTime<Utc>) -> Result<UnforgetOutcome> {
+    async fn unforget_fact(&self, id: i64, now: Timestamp) -> Result<UnforgetOutcome> {
         let registry = Arc::clone(&self.upcaster_registry);
         let dim = self.embed_dim;
         let (outcome, embeddings) = self
@@ -129,7 +129,7 @@ impl Retraction for SqliteBackend {
     }
 
     // WRITE
-    async fn erase(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport> {
+    async fn erase(&self, target: &EraseTarget, now: Timestamp) -> Result<EraseReport> {
         erase::validate(target)?;
         let sidecar = self.pool.path().map(crate::snapshot::snapshot_path);
         let target = target.clone();
@@ -183,7 +183,7 @@ impl Retraction for SqliteBackend {
     }
 
     // WRITE
-    async fn erase_dry_run(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport> {
+    async fn erase_dry_run(&self, target: &EraseTarget, now: Timestamp) -> Result<EraseReport> {
         erase::validate(target)?;
         let target = target.clone();
         let registry = Arc::clone(&self.upcaster_registry);
@@ -209,8 +209,8 @@ impl Retraction for SqliteBackend {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use me_storage::retraction::Retraction;
+    use me_types::types::Timestamp;
     use me_types::types::{EraseTarget, FactType, NewFact};
 
     use super::SqliteBackend;
@@ -254,7 +254,7 @@ mod tests {
             .unwrap();
         }
         backend(&pool)
-            .erase(&EraseTarget::Fact(1), Utc::now())
+            .erase(&EraseTarget::Fact(1), Timestamp::now())
             .await
             .unwrap();
         let conn = pool.write();
@@ -297,7 +297,7 @@ mod tests {
             )
             .unwrap();
         let report = backend(&pool)
-            .erase(&EraseTarget::Machine("laptop".into()), Utc::now())
+            .erase(&EraseTarget::Machine("laptop".into()), Timestamp::now())
             .await
             .unwrap();
         assert_eq!(report.deleted["events"], 1);
@@ -326,13 +326,19 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
             .unwrap();
         let be = backend(&pool);
-        let report = be.erase(&EraseTarget::Fact(id), Utc::now()).await.unwrap();
+        let report = be
+            .erase(&EraseTarget::Fact(id), Timestamp::now())
+            .await
+            .unwrap();
         assert_eq!(report.erased_facts, vec![id]);
         assert!(!report.purged);
         assert!(report.purge_error.is_some());
         reader.execute_batch("COMMIT").unwrap();
         drop(reader);
-        let retry = be.erase(&EraseTarget::Fact(id), Utc::now()).await.unwrap();
+        let retry = be
+            .erase(&EraseTarget::Fact(id), Timestamp::now())
+            .await
+            .unwrap();
         assert_eq!(retry.erased_facts, Vec::<i64>::new());
         assert!(retry.purged, "{:?}", retry.purge_error);
     }
@@ -365,13 +371,13 @@ mod tests {
             .unwrap();
         let be = backend(&pool);
         let report = be
-            .erase(&EraseTarget::Facts(ids.clone()), Utc::now())
+            .erase(&EraseTarget::Facts(ids.clone()), Timestamp::now())
             .await
             .unwrap();
         assert_eq!(report.erased_facts, ids);
         assert!(report.purged, "{:?}", report.purge_error);
         assert_eq!(vacuums.load(Ordering::Relaxed), 1);
-        be.erase_dry_run(&EraseTarget::Facts(ids), Utc::now())
+        be.erase_dry_run(&EraseTarget::Facts(ids), Timestamp::now())
             .await
             .unwrap();
         assert_eq!(
@@ -390,7 +396,7 @@ mod tests {
         let id = crate::test_util::seed_without_vector(&pool.write(), "waiting");
         let be = backend(&pool);
         let record = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::MemoryOp,
             payload: serde_json::json!({}),
             source: "test".into(),
@@ -400,11 +406,11 @@ mod tests {
             sequence_id: 0,
             created_at: None,
         };
-        be.forget_fact(id, &[1], "wrong", Utc::now(), "rec", &record)
+        be.forget_fact(id, &[1], "wrong", Timestamp::now(), "rec", &record)
             .await
             .unwrap();
         assert_eq!(
-            be.unforget_fact(id, Utc::now()).await.unwrap(),
+            be.unforget_fact(id, Timestamp::now()).await.unwrap(),
             UnforgetOutcome::Restored {
                 facts: vec![(id, true)]
             }
@@ -440,7 +446,10 @@ mod tests {
             (EraseTarget::Machine("laptop".into()), by_machine),
         ] {
             assert_eq!(
-                be.erase(&target, Utc::now()).await.unwrap().erased_facts,
+                be.erase(&target, Timestamp::now())
+                    .await
+                    .unwrap()
+                    .erased_facts,
                 vec![id]
             );
         }
@@ -481,7 +490,7 @@ mod tests {
                 id,
                 error,
                 EmbeddingFailure::Hold { paused },
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         };
@@ -490,7 +499,7 @@ mod tests {
 
         fail(paused_by, "401: alpha", true);
         fail(kept, "refused: gamma", false);
-        be.erase(&EraseTarget::Fact(paused_by), Utc::now())
+        be.erase(&EraseTarget::Fact(paused_by), Timestamp::now())
             .await
             .unwrap();
         assert_eq!(config(PAUSE_ERROR), None);
@@ -498,7 +507,7 @@ mod tests {
         assert_eq!(config(LAST_ERROR).as_deref(), Some("refused: gamma"));
 
         fail(laptop, "refused: beta", false);
-        be.erase(&EraseTarget::Machine("laptop".into()), Utc::now())
+        be.erase(&EraseTarget::Machine("laptop".into()), Timestamp::now())
             .await
             .unwrap();
         assert_eq!(config(LAST_ERROR), None);
@@ -515,7 +524,7 @@ mod tests {
         std::fs::write(&sidecar, b"snapshot").unwrap();
         let pool = Arc::new(ConnectionPool::open_read_only(&path, DIM, 1).unwrap());
         let err = backend(&pool)
-            .erase(&EraseTarget::Fact(1), Utc::now())
+            .erase(&EraseTarget::Fact(1), Timestamp::now())
             .await
             .unwrap_err();
         assert!(

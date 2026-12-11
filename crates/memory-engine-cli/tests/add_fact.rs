@@ -29,7 +29,7 @@ async fn create_db_with_event() -> (TempDir, PathBuf) {
 
     engine
         .ingest(&memory_engine::NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: memory_engine::types::Timestamp::now(),
             event_type: memory_engine::EventType::Interaction,
             payload: serde_json::json!({"test": true}),
             source: "test".into(),

@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Timelike, Utc};
 use memory_engine::bootstrap::read_json_lines;
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{ImportEvent, ImportItem, NeutralRecord};
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value};
@@ -41,7 +41,7 @@ const PER_MILLISECOND: u32 = 1000;
 /// A record, in file order, before its order key.
 pub(crate) struct Raw {
     pub(crate) line: usize,
-    pub(crate) time: DateTime<Utc>,
+    pub(crate) time: Timestamp,
     pub(crate) event_id: String,
     pub(crate) record: NeutralRecord,
 }
@@ -99,7 +99,7 @@ pub(crate) fn keyed(
         let canonical = value.to_string();
         items.push(ImportItem::Event(ImportEvent {
             event_id: raw.event_id,
-            time: raw.time.with_nanosecond(0).unwrap_or(raw.time),
+            time: raw.time.truncate_to_second(),
             seq,
             body_sha256: Sha256::digest(canonical.as_bytes()).into(),
             body_size: canonical.len() as u64,

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -247,7 +247,7 @@ pub fn erase(
     registry: &UpcasterRegistry,
     target: &EraseTarget,
     dim: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<EraseReport> {
     validate(target)?;
     let sel = select(conn, target)?;

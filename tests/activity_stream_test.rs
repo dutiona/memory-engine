@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 use memory_engine::{ActivityFilterConfig, ActivityStatus, MemoryEngine, RecordActivityRequest};
 
 /// Minimal embedder for testing (returns zero-vector of fixed dim).
@@ -49,7 +49,7 @@ async fn record_activity_stores_and_deduplicates() {
         args: serde_json::json!({"path": "/foo/bar.rs"}),
         result: Some("200 lines".into()),
         session_id: "sess-1".into(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![],
@@ -78,7 +78,7 @@ async fn record_activity_ignore_drops_silently() {
         args: serde_json::json!({}),
         result: None,
         session_id: "sess-1".into(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![],
@@ -101,7 +101,7 @@ async fn record_activity_promotes_to_fact() {
         args: serde_json::json!({"msg": "feat: add feature"}),
         result: Some("committed abc123".into()),
         session_id: "sess-1".into(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![],
@@ -144,7 +144,7 @@ async fn record_activity_promote_failure_falls_back_to_recorded() {
         args: serde_json::json!({"msg": "feat: add feature"}),
         result: Some("committed abc123".into()),
         session_id: "sess-1".into(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![],
@@ -191,7 +191,7 @@ async fn checkpoint_and_load_context_cycle() {
             args: serde_json::json!({"i": i}),
             result: Some(format!("result {i}")),
             session_id: "sess-1".into(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_path: Some("project:test".into()),
             outcome_class: None,
             touched_paths: vec![],
@@ -244,7 +244,7 @@ async fn a_forgotten_activity_promotion_is_recorded_not_promoted() {
         args: serde_json::json!({"msg": "feat: add feature"}),
         result: Some("committed abc123".into()),
         session_id: session.into(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![],
@@ -256,7 +256,7 @@ async fn a_forgotten_activity_promotion_is_recorded_not_promoted() {
         .unwrap();
     let id = first.promoted_fact_id.unwrap();
     let record = memory_engine::types::NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: memory_engine::types::EventType::MemoryOp,
         payload: serde_json::json!({}),
         source: "test".into(),
@@ -284,8 +284,8 @@ async fn a_forgotten_activity_promotion_is_recorded_not_promoted() {
 mod capture {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use memory_engine::types::OutcomeClass;
+    use memory_engine::types::Timestamp;
     use memory_engine::{
         ActivityFilterConfig, ActivityStatus, MemoryEngine, RecordActivityRequest,
     };
@@ -310,7 +310,7 @@ mod capture {
             args,
             result,
             session_id: "s1".into(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_path: Some(SCOPE.into()),
             outcome_class: None,
             touched_paths: vec![],
@@ -608,7 +608,7 @@ mod capture {
             .await
             .unwrap();
         let record = memory_engine::types::NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: memory_engine::types::EventType::MemoryOp,
             payload: json!({}),
             source: "test".into(),
@@ -665,7 +665,7 @@ mod capture {
             .unwrap();
         let id = first.promoted_fact_id.unwrap();
         let record = memory_engine::types::NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: memory_engine::types::EventType::MemoryOp,
             payload: json!({}),
             source: "test".into(),
@@ -704,7 +704,7 @@ mod capture {
             "w".repeat(100),
             "w".repeat(2 * 1024 * 1024)
         );
-        let at = Utc::now();
+        let at = Timestamp::now();
         let call = || RecordActivityRequest {
             timestamp: at,
             ..request("Write", json!({ "content": huge }), Some(huge.clone()))

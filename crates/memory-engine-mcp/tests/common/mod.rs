@@ -372,10 +372,9 @@ impl Context {
 /// The client's clock, `secs` after a fixed second.
 #[must_use]
 pub fn at(secs: i64) -> String {
-    use chrono::TimeZone;
-    (chrono::Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap() + chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    (memory_engine::types::Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
+        + memory_engine::types::Duration::seconds(secs))
+    .to_utc_seconds()
 }
 
 /// Fixture `name` as event `id`, `secs` into the client's clock with tie-break `seq`.
@@ -879,7 +878,7 @@ impl TestServer {
         content: &str,
         metadata: Value,
         fact_type: memory_engine::types::FactType,
-        t_created: Option<chrono::DateTime<chrono::Utc>>,
+        t_created: Option<memory_engine::types::Timestamp>,
     ) -> i64 {
         use memory_engine::traits::EmbeddingProvider;
         let fingerprint = self.provider.as_ref().map_or_else(

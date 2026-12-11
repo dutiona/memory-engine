@@ -1209,9 +1209,9 @@ async fn the_server_ends_idle_segments_at_start() {
         .to_owned();
     assert_eq!(segments(&server, &session)[0].ended_by, None);
     server.stop().await;
-    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1))
-        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-        .to_string();
+    let hour_ago = (memory_engine::types::Timestamp::now()
+        - memory_engine::types::Duration::hours(1))
+    .to_utc_micros();
     server.sql(&format!(
         "UPDATE lifecycle_segments SET received_at = '{hour_ago}'"
     ));

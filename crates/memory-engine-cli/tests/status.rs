@@ -159,7 +159,7 @@ async fn status_reports_the_counters() {
         args: serde_json::json!({ "file_path": dotenv }),
         result: None,
         session_id: "s1".into(),
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         scope_path: None,
         outcome_class: None,
         touched_paths: vec![dotenv.clone()],
@@ -273,7 +273,7 @@ async fn status_counts_quarantined_events() {
     use memory_engine::types::lifecycle::{BodyFault, Delivery, ParseClass, ParseFailure};
 
     let (_dir, db, mut engine) = store(&[]).await;
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     for id in ["q1", "q2"] {
         let delivery = Delivery {
             machine: "laptop".into(),
@@ -325,7 +325,7 @@ async fn status_reports_capture_skips_by_reason() {
     };
 
     let (_dir, db, mut engine) = store(&[]).await;
-    let now = chrono::Utc::now();
+    let now = memory_engine::types::Timestamp::now();
     let delivery = Delivery {
         machine: "laptop".into(),
         event_id: "n1".into(),

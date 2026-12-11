@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use super::SqliteBackend;
 use crate::pool::ConnectionPool;
@@ -31,7 +31,7 @@ fn new_fact() -> NewFact {
         content_hash: String::new(),
         embedding: vec![0.1; DIM],
         fact_type: FactType::Episodic,
-        t_created: Utc::now(),
+        t_created: Timestamp::now(),
         t_expired: None,
         t_valid: None,
         t_invalid: None,
@@ -39,7 +39,7 @@ fn new_fact() -> NewFact {
         scope_id: 1,
         base_importance: 0.5,
         access_count: 0,
-        last_accessed: Utc::now(),
+        last_accessed: Timestamp::now(),
         metadata: serde_json::json!({}),
         is_pinned: false,
     }
@@ -47,7 +47,7 @@ fn new_fact() -> NewFact {
 
 fn new_event() -> NewEvent {
     NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({ "k": "v" }),
         source: "t8".into(),

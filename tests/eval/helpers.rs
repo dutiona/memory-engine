@@ -3,7 +3,6 @@
 //! Self-contained — does NOT deduplicate helpers in other test files
 //! (e.g., `ann_recall_test.rs` uses intentionally different embedder variants).
 
-use chrono::{DateTime, Duration, Utc};
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::PrunePolicy;
 use memory_engine::engine::MemoryEngine;
@@ -13,6 +12,7 @@ use memory_engine::traits::{
     SummaryGenerator,
 };
 use memory_engine::types::{AddFactOptions, AddFactRequest, ClassifierInput, Fact, FactType};
+use memory_engine::types::{Duration, Timestamp};
 
 use crate::corpus::CorpusDefinition;
 
@@ -225,6 +225,6 @@ pub fn aggressive_prune_policy() -> PrunePolicy {
 }
 
 /// Compute the age offset: `now - days`.
-pub fn days_ago(days: i64) -> DateTime<Utc> {
-    Utc::now() - Duration::days(days)
+pub fn days_ago(days: i64) -> Timestamp {
+    Timestamp::now() - Duration::days(days)
 }

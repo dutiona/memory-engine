@@ -4,7 +4,7 @@
 //! past-invalidated facts are excluded, period overlap semantics are correct,
 //! and event sequence IDs are monotonically increasing.
 
-use chrono::{Duration, Utc};
+use memory_engine::types::{Duration, Timestamp};
 
 use memory_engine::MemoryQuery;
 use memory_engine::types::{AddFactOptions, EventType, FactType, NewEvent};
@@ -15,7 +15,7 @@ use crate::helpers::{add_fact_with_opts, days_ago, eval_engine};
 async fn future_t_valid_fact_invisible_at_now() {
     let engine = eval_engine();
 
-    let future = Utc::now() + Duration::days(30);
+    let future = Timestamp::now() + Duration::days(30);
     let _future_id = add_fact_with_opts(
         &engine,
         "future deployment schedule",
@@ -45,7 +45,7 @@ async fn future_t_valid_fact_invisible_at_now() {
 async fn future_t_valid_fact_visible_with_valid_at() {
     let engine = eval_engine();
 
-    let future = Utc::now() + Duration::days(30);
+    let future = Timestamp::now() + Duration::days(30);
     let future_id = add_fact_with_opts(
         &engine,
         "future deployment schedule visible",
@@ -135,7 +135,7 @@ async fn period_overlap_includes_overlapping_facts() {
 
     // Store-path period query: 10 days ago to now — should overlap with both facts.
     let response = engine
-        .execute_query(&MemoryQuery::new().period(days_ago(10), Utc::now()))
+        .execute_query(&MemoryQuery::new().period(days_ago(10), Timestamp::now()))
         .await
         .expect("query failed");
 
@@ -170,7 +170,7 @@ async fn period_excludes_non_overlapping_facts() {
 
     // Store-path period query: last 5 days — should NOT overlap with the old fact.
     let response = engine
-        .execute_query(&MemoryQuery::new().period(days_ago(5), Utc::now()))
+        .execute_query(&MemoryQuery::new().period(days_ago(5), Timestamp::now()))
         .await
         .expect("query failed");
 
@@ -187,7 +187,7 @@ async fn event_sequence_ids_increase_monotonically() {
     let mut event_ids = Vec::new();
     for i in 0..3 {
         let event = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({"step": i}),
             source: "test".to_string(),
@@ -233,7 +233,7 @@ async fn system_time_independent_of_real_world_time() {
     let fact = engine.get_fact(id).await.expect("get_fact failed");
 
     // System time (t_created) should be recent (within last minute).
-    let age = Utc::now() - fact.t_created;
+    let age = Timestamp::now() - fact.t_created;
     assert!(
         age < Duration::minutes(1),
         "t_created should be near now, not backdated to t_valid"

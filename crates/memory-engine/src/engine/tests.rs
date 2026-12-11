@@ -166,7 +166,7 @@ async fn open_memory_succeeds() {
 async fn ingest_returns_event_id() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"msg": "hello"}),
         source: "test".into(),
@@ -1080,7 +1080,7 @@ async fn a_retracted_waiting_fact_is_compared_as_new_once_embedded() {
 
     let duplicate = engine.add_fact_deferred(&request).await.unwrap();
     let record = NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: crate::types::Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload: serde_json::json!({ "tool": "forget" }),
         source: "test".into(),
@@ -1143,7 +1143,7 @@ async fn dedup_compares_a_backdated_fact() {
     assert_eq!(duplicates_removed(&engine).await, 0);
 
     let opts = AddFactOptions {
-        t_created: Some(chrono::TimeZone::with_ymd_and_hms(&Utc, 2000, 1, 1, 0, 0, 0).unwrap()),
+        t_created: Some(Timestamp::from_ymd_hms(2000, 1, 1, 0, 0, 0).unwrap()),
         ..Default::default()
     };
     add_animal(&engine, "cats meow", Some(opts)).await;
@@ -1158,7 +1158,7 @@ async fn dedup_compares_an_unforgotten_fact() {
     assert_eq!(duplicates_removed(&engine).await, 0);
 
     let record = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload: serde_json::json!({ "tool": "forget" }),
         source: "test".into(),
@@ -1402,8 +1402,8 @@ async fn prune_expires_stale_facts() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
 
     // Insert a fact with very low importance
-    let now = Utc::now();
-    let old_time = now - chrono::Duration::days(200);
+    let now = Timestamp::now();
+    let old_time = now - crate::types::Duration::days(200);
     insert_raw_fact(
         &engine,
         &NewFact::builder("ancient fact", vec![0.1; DIM], FactType::Episodic)
@@ -1628,7 +1628,7 @@ async fn resolve_conflict_delete_cascades_edges() {
             target_fact_id: fact_b,
             relation_type: "related".into(),
             weight: 1.0,
-            t_created: chrono::Utc::now(),
+            t_created: crate::types::Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         })
@@ -1703,7 +1703,7 @@ async fn resolve_conflict_update_cascade_rebuilds_graph() {
             target_fact_id: fact_b,
             relation_type: "related".into(),
             weight: 1.0,
-            t_created: chrono::Utc::now(),
+            t_created: crate::types::Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         })
@@ -1900,10 +1900,10 @@ async fn add_fact_with_temporal_bounds() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let opts = AddFactOptions {
-        t_valid: Some(now - chrono::Duration::hours(1)),
-        t_invalid: Some(now + chrono::Duration::hours(1)),
+        t_valid: Some(now - crate::types::Duration::hours(1)),
+        t_invalid: Some(now + crate::types::Duration::hours(1)),
         ..Default::default()
     };
     let id = engine
@@ -2195,7 +2195,7 @@ async fn resume_rejects_invalid_config() {
 
 // --- Issue #279: ResumeConfig::default() is pure (no wall-clock capture) ---
 
-/// `ResumeConfig::default()` must not capture `Utc::now()` at construction — the
+/// `ResumeConfig::default()` must not capture `Timestamp::now()` at construction — the
 /// `now` field defaults to `None`, and the engine resolves the wall-clock instant
 /// once at call time. This makes `Default` deterministic and stops stored configs
 /// from operating on a stale timestamp.
@@ -2211,8 +2211,8 @@ async fn resume_stamps_surfaced_at_on_pinned_due_fact() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
-    let past = now - chrono::Duration::hours(1);
+    let now = Timestamp::now();
+    let past = now - crate::types::Duration::hours(1);
 
     // Pinned fact that is ALSO due (t_valid in the past).
     // It will land in the pinned tier, not the due tier.
@@ -2259,8 +2259,8 @@ async fn resume_stamps_surfaced_at_on_high_importance_due_fact() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
-    let past = now - chrono::Duration::hours(1);
+    let now = Timestamp::now();
+    let past = now - crate::types::Duration::hours(1);
 
     // High-importance fact that is ALSO due. Not pinned.
     // importance=0.9 → importance_score=0.9, which exceeds the 0.7 threshold.
@@ -2307,9 +2307,9 @@ async fn resume_does_not_stamp_invalidated_pinned_due_fact() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
-    let past = now - chrono::Duration::hours(2);
-    let past_invalid = now - chrono::Duration::hours(1);
+    let now = Timestamp::now();
+    let past = now - crate::types::Duration::hours(2);
+    let past_invalid = now - crate::types::Duration::hours(1);
 
     // Pinned fact that WAS due but is now bi-temporally invalidated:
     // t_valid in the past, t_invalid ALSO in the past (before now).
@@ -2368,9 +2368,9 @@ async fn resume_surfaced_at_is_idempotent() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
-    let past = now - chrono::Duration::hours(1);
-    let later = now + chrono::Duration::hours(2);
+    let now = Timestamp::now();
+    let past = now - crate::types::Duration::hours(1);
+    let later = now + crate::types::Duration::hours(2);
 
     // A plain due fact (t_valid in the past) — lands in the `due` tier.
     engine
@@ -2430,9 +2430,9 @@ async fn list_due_surfaced_at_is_idempotent() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
-    let past = now - chrono::Duration::hours(1);
-    let later = now + chrono::Duration::hours(2);
+    let now = Timestamp::now();
+    let past = now - crate::types::Duration::hours(1);
+    let later = now + crate::types::Duration::hours(2);
 
     engine
         .add_fact(
@@ -2632,8 +2632,8 @@ async fn list_due_returns_scheduled_facts() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let past = Utc::now() - chrono::Duration::hours(1);
-    let future = Utc::now() + chrono::Duration::hours(1);
+    let past = Timestamp::now() - crate::types::Duration::hours(1);
+    let future = Timestamp::now() + crate::types::Duration::hours(1);
 
     // Past-due fact
     engine
@@ -2689,7 +2689,7 @@ async fn list_due_returns_scheduled_facts() {
         .await
         .unwrap();
 
-    let due = engine.list_due(Utc::now(), None).await.unwrap();
+    let due = engine.list_due(Timestamp::now(), None).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].content.contains("check release"));
 
@@ -3336,7 +3336,7 @@ async fn execute_query_future_dated_excluded() {
 
     // Future-dated fact
     let future_opts = AddFactOptions {
-        t_valid: Some(Utc::now() + chrono::Duration::hours(24)),
+        t_valid: Some(Timestamp::now() + crate::types::Duration::hours(24)),
         ..Default::default()
     };
     engine
@@ -3376,13 +3376,13 @@ async fn execute_query_future_dated_excluded() {
 #[tokio::test]
 async fn execute_query_period_mutual_exclusion() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let result = engine
         .execute_query(
             &MemoryQuery::new()
                 .valid_at(now)
-                .period(now - chrono::Duration::hours(1), now),
+                .period(now - crate::types::Duration::hours(1), now),
         )
         .await;
     assert!(result.is_err());
@@ -3438,12 +3438,12 @@ async fn execute_query_period_filter() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Fact valid in the past
     let past_opts = AddFactOptions {
-        t_valid: Some(now - chrono::Duration::hours(3)),
-        t_invalid: Some(now - chrono::Duration::hours(1)),
+        t_valid: Some(now - crate::types::Duration::hours(3)),
+        t_invalid: Some(now - crate::types::Duration::hours(1)),
         ..Default::default()
     };
     engine
@@ -3480,8 +3480,8 @@ async fn execute_query_period_filter() {
     // Period query covering only the past window
     let results = engine
         .execute_query(&MemoryQuery::new().period(
-            now - chrono::Duration::hours(4),
-            now - chrono::Duration::minutes(30),
+            now - crate::types::Duration::hours(4),
+            now - crate::types::Duration::minutes(30),
         ))
         .await
         .unwrap()
@@ -4093,7 +4093,7 @@ async fn add_session_fact(engine: &MemoryEngine, content: &str, session_id: &str
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"msg": content}),
         source: "test".into(),
@@ -4231,7 +4231,11 @@ async fn link_session_facts_ignores_expired() {
     let (_, f3) = add_session_fact(&engine, "will_expire", "s1").await;
 
     // Expire f3 before linking
-    engine.storage().expire_fact(f3, Utc::now()).await.unwrap();
+    engine
+        .storage()
+        .expire_fact(f3, Timestamp::now())
+        .await
+        .unwrap();
 
     let created = engine.link_session_facts("s1", None).await.unwrap();
     assert_eq!(created, 2); // Only f1↔active2, not f3
@@ -4322,7 +4326,7 @@ async fn add_scoped_session_fact(
     let embedder: std::sync::Arc<dyn EmbeddingProvider> =
         std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM));
     let event = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"msg": content}),
         source: "test".into(),
@@ -5217,7 +5221,7 @@ async fn add_facts_batch_temporal_consistency() {
     }
     let first_created = facts[0].t_created;
     for fact in &facts {
-        let diff = (fact.t_created - first_created).num_milliseconds().abs();
+        let diff = (fact.t_created - first_created).whole_milliseconds().abs();
         assert!(
             diff == 0,
             "batch facts should share the same timestamp, diff: {diff}ms"
@@ -5541,7 +5545,7 @@ async fn builder_threads_upcaster_registry_in_memory() {
     // no-op, and replay would leave `upcasted` absent.
     let id = engine
         .ingest(&NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: crate::types::Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({ "msg": "hello" }),
             source: "test".into(),
@@ -6322,7 +6326,10 @@ mod expired_probe_e2e {
         let expired_id = add_indexed_fact(&engine, "quasar discovered last year").await;
         engine
             .storage()
-            .expire_fact(expired_id, Utc::now() - chrono::Duration::hours(1))
+            .expire_fact(
+                expired_id,
+                Timestamp::now() - crate::types::Duration::hours(1),
+            )
             .await
             .unwrap();
 
@@ -6350,7 +6357,10 @@ mod expired_probe_e2e {
         let expired_id = add_indexed_fact(&engine, "pulsar timing glitch").await;
         engine
             .storage()
-            .expire_fact(expired_id, Utc::now() - chrono::Duration::hours(1))
+            .expire_fact(
+                expired_id,
+                Timestamp::now() - crate::types::Duration::hours(1),
+            )
             .await
             .unwrap();
 
@@ -6375,7 +6385,10 @@ mod expired_probe_e2e {
         let expired_id = add_indexed_fact(&engine, "nebula collapses inward").await;
         engine
             .storage()
-            .expire_fact(expired_id, Utc::now() - chrono::Duration::hours(1))
+            .expire_fact(
+                expired_id,
+                Timestamp::now() - crate::types::Duration::hours(1),
+            )
             .await
             .unwrap();
 
@@ -6403,7 +6416,10 @@ mod expired_probe_e2e {
         let expired_id = add_indexed_fact(&engine, "pulsar spins rapidly").await;
         engine
             .storage()
-            .expire_fact(expired_id, Utc::now() - chrono::Duration::hours(1))
+            .expire_fact(
+                expired_id,
+                Timestamp::now() - crate::types::Duration::hours(1),
+            )
             .await
             .unwrap();
 
@@ -6460,7 +6476,7 @@ mod scope_writes {
 
     fn record(payload: serde_json::Value) -> NewEvent {
         NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::MemoryOp,
             payload,
             source: "test".into(),
@@ -6935,7 +6951,7 @@ async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
     use crate::types::{AddFactOptions, AddFactRequest, FactType};
 
     let engine = MemoryEngine::builder(4).build().unwrap();
-    let file = |content: &'static str, t_valid: Option<chrono::DateTime<chrono::Utc>>| {
+    let file = |content: &'static str, t_valid: Option<crate::types::Timestamp>| {
         let engine = &engine;
         async move {
             engine
@@ -6954,7 +6970,7 @@ async fn newest_facts_skip_the_not_yet_valid_before_limiting() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     };
-    let later = Some(chrono::Utc::now() + chrono::Duration::days(1));
+    let later = Some(crate::types::Timestamp::now() + crate::types::Duration::days(1));
     file("valid one", None).await;
     file("valid two", None).await;
     file("future one", later).await;

@@ -2,7 +2,7 @@
 //! one transaction, and end the segments of sessions that went quiet.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::error::Result;
 use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
@@ -46,7 +46,7 @@ pub trait Lifecycle: Send + Sync {
         machine: &str,
         event_id: &str,
         body_sha256: &[u8; 32],
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
         write: DeliveryWrite,
     ) -> Result<Applied>;
 
@@ -83,7 +83,7 @@ pub trait Lifecycle: Send + Sync {
     async fn record_deliveries(
         &self,
         machine: &str,
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
         items: Vec<Keyed>,
         context: [u8; 32],
         mode: BatchMode,
@@ -91,11 +91,7 @@ pub trait Lifecycle: Send + Sync {
 
     /// End, as idle, every open segment whose latest event was received before `idle_before`,
     /// in one transaction; returns how many. A second call ends none of them again.
-    async fn end_idle_segments(
-        &self,
-        idle_before: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<usize>;
+    async fn end_idle_segments(&self, idle_before: Timestamp, now: Timestamp) -> Result<usize>;
 
     /// Record what a session-start read served (ADR-0020 section 9), once per
     /// `(machine, event_id)`: `Ok(true)` when it is written, `Ok(false)` when the key is held and

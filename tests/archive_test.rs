@@ -1,7 +1,6 @@
 #![cfg(feature = "archive")]
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
-use chrono::{Duration, Utc};
 use memory_engine::ArchivePolicy;
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::MemoryQuery;
@@ -10,6 +9,7 @@ use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::types::{AddFactRequest, FactType};
+use memory_engine::types::{Duration, Timestamp};
 
 const DIM: usize = 8;
 
@@ -91,7 +91,7 @@ async fn archive_lifecycle_roundtrip() {
 
     // Archive with cutoff in the future (all expired facts qualify)
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 10,
     };
     let stats = engine
@@ -164,7 +164,7 @@ async fn archive_skips_pinned_facts() {
 
     // Archive
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 1,
     };
     let stats = engine
@@ -188,7 +188,7 @@ async fn archive_returns_none_below_min_facts() {
 
     // Empty engine — no expired facts
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 100,
     };
     let result = engine.archive(&archive_policy).await.unwrap();
@@ -216,7 +216,7 @@ async fn archive_one_pak(engine: &MemoryEngine, n: usize) -> std::path::PathBuf 
     );
 
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 1,
     };
     let stats = engine
@@ -416,7 +416,7 @@ async fn archive_search_finds_archived_facts() {
 
     // Archive all expired facts
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 1,
     };
     let stats = engine
@@ -464,7 +464,7 @@ async fn archive_leaves_a_forgotten_fact_in_place() {
     let engine = open_file_engine(dir.path());
     let ids = add_facts(&engine, 1).await;
     let record = memory_engine::types::NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: memory_engine::types::EventType::MemoryOp,
         payload: serde_json::json!({}),
         source: "test".into(),
@@ -480,7 +480,7 @@ async fn archive_leaves_a_forgotten_fact_in_place() {
         .unwrap();
     let archived = engine
         .archive(&ArchivePolicy {
-            expired_before: Utc::now() + Duration::hours(1),
+            expired_before: Timestamp::now() + Duration::hours(1),
             min_facts: 1,
         })
         .await
@@ -521,7 +521,7 @@ async fn an_old_pak_is_not_vector_scored_after_a_reconstruction() {
     };
     engine.prune(&prune_policy).await.unwrap();
     let archive_policy = ArchivePolicy {
-        expired_before: Utc::now() + Duration::hours(1),
+        expired_before: Timestamp::now() + Duration::hours(1),
         min_facts: 1,
     };
     engine.archive(&archive_policy).await.unwrap().unwrap();

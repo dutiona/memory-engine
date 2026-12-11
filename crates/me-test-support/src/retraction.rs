@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
 use me_storage::{FactFilter, StorageBackend};
+use me_types::types::{Duration, Timestamp};
 use me_types::types::{EventFilter, ForgetOutcome, NewFact, UnforgetOutcome};
 
 use super::factory::ConformanceBackend;
@@ -34,7 +34,7 @@ fn at(content: &str, scope: i64) -> NewFact {
 
 async fn forget(be: &Arc<dyn StorageBackend>, id: i64, homes: &[i64]) -> (ForgetOutcome, i64) {
     let (outcome, written) = be
-        .forget_fact(id, homes, "wrong", Utc::now(), "rec", &new_event("s"))
+        .forget_fact(id, homes, "wrong", Timestamp::now(), "rec", &new_event("s"))
         .await
         .expect("forget_fact");
     (outcome, written.id)
@@ -94,7 +94,7 @@ pub async fn forget_retracts_active_copies_in_its_homes_only<F: ConformanceBacke
     let be = f.make().await;
     let s = homes(&be).await;
     let mut expired = at("twin", s.u);
-    expired.t_expired = Some(Utc::now() - Duration::hours(1));
+    expired.t_expired = Some(Timestamp::now() - Duration::hours(1));
     let ids = seed_facts(
         &be,
         &[at("twin", s.h), at("twin", s.u), at("twin", s.o), expired],
@@ -129,7 +129,14 @@ pub async fn forget_twice_is_already_forgotten<F: ConformanceBackend>(f: &F) {
     forget(&be, id, &[s.h]).await;
     let first = be.tombstone(id).await.unwrap();
     let (outcome, _) = be
-        .forget_fact(id, &[s.h], "again", Utc::now(), "rec", &new_event("s"))
+        .forget_fact(
+            id,
+            &[s.h],
+            "again",
+            Timestamp::now(),
+            "rec",
+            &new_event("s"),
+        )
         .await
         .unwrap();
     assert_eq!(outcome, ForgetOutcome::AlreadyForgotten, "[{}]", f.name());
@@ -141,8 +148,8 @@ pub async fn forget_twice_is_already_forgotten<F: ConformanceBackend>(f: &F) {
 pub async fn forget_of_an_expired_fact_keeps_its_history<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let s = homes(&be).await;
-    let expired_at = Utc::now() - Duration::hours(2);
-    let invalid_at = Utc::now() - Duration::hours(3);
+    let expired_at = Timestamp::now() - Duration::hours(2);
+    let invalid_at = Timestamp::now() - Duration::hours(3);
     let mut fact = at("pruned", s.h);
     fact.t_expired = Some(expired_at);
     fact.t_invalid = Some(invalid_at);
@@ -152,7 +159,7 @@ pub async fn forget_of_an_expired_fact_keeps_its_history<F: ConformanceBackend>(
     let after = be.get_fact(id).await.unwrap();
     assert_eq!(after.t_expired, before.t_expired, "[{}]", f.name());
     assert_eq!(after.t_invalid, before.t_invalid, "[{}]", f.name());
-    let outcome = be.unforget_fact(id, Utc::now()).await.unwrap();
+    let outcome = be.unforget_fact(id, Timestamp::now()).await.unwrap();
     assert_eq!(
         outcome,
         UnforgetOutcome::Restored {
@@ -194,7 +201,7 @@ pub async fn a_forgotten_fact_leaves_lexical_and_vector_search<F: ConformanceBac
     forget(&be, id, &[s.h]).await;
     assert!(lexical(Arc::clone(&be)).await.is_empty(), "[{}]", f.name());
     assert!(vector(Arc::clone(&be)).await.is_empty(), "[{}]", f.name());
-    be.unforget_fact(id, Utc::now()).await.unwrap();
+    be.unforget_fact(id, Timestamp::now()).await.unwrap();
     assert_eq!(lexical(Arc::clone(&be)).await, vec![id], "[{}]", f.name());
     assert_eq!(vector(Arc::clone(&be)).await, vec![id], "[{}]", f.name());
 }
@@ -207,7 +214,7 @@ pub async fn unforget_restores_the_prior_state_and_records_it<F: ConformanceBack
     let before = be.get_fact(id).await.unwrap();
     forget(&be, id, &[s.h]).await;
     let events = be.count_events(&EventFilter::default()).await.unwrap();
-    let outcome = be.unforget_fact(id, Utc::now()).await.unwrap();
+    let outcome = be.unforget_fact(id, Timestamp::now()).await.unwrap();
     assert_eq!(
         outcome,
         UnforgetOutcome::Restored {
@@ -250,7 +257,7 @@ pub async fn unforget_reverses_the_whole_forget<F: ConformanceBackend>(f: &F) {
     forget(&be, ids[0], &[s.h, s.u]).await;
     forget(&be, ids[2], &[s.h, s.u]).await;
     erase(&be, EraseTarget::Fact(ids[3])).await;
-    let outcome = be.unforget_fact(ids[1], Utc::now()).await.unwrap();
+    let outcome = be.unforget_fact(ids[1], Timestamp::now()).await.unwrap();
     assert_eq!(
         outcome,
         UnforgetOutcome::Restored {
@@ -277,14 +284,14 @@ pub async fn unforget_reports_active_only_when_recall_would_show_it<F: Conforman
     let be = f.make().await;
     let s = homes(&be).await;
     let mut ended = at("ended", s.h);
-    ended.t_invalid = Some(Utc::now() - Duration::hours(1));
+    ended.t_invalid = Some(Timestamp::now() - Duration::hours(1));
     let mut ending = at("ending", s.h);
-    ending.t_invalid = Some(Utc::now() + Duration::hours(1));
+    ending.t_invalid = Some(Timestamp::now() + Duration::hours(1));
     let ids = seed_facts(&be, &[ended, ending]).await;
     for (id, active) in [(ids[0], false), (ids[1], true)] {
         forget(&be, id, &[s.h]).await;
         assert_eq!(
-            be.unforget_fact(id, Utc::now()).await.unwrap(),
+            be.unforget_fact(id, Timestamp::now()).await.unwrap(),
             UnforgetOutcome::Restored {
                 facts: vec![(id, active)]
             },
@@ -300,13 +307,13 @@ pub async fn unforget_of_a_live_or_missing_fact<F: ConformanceBackend>(f: &F) {
     let id = seed_facts(&be, &[new_fact("live")]).await[0];
     let events = be.count_events(&EventFilter::default()).await.unwrap();
     assert_eq!(
-        be.unforget_fact(id, Utc::now()).await.unwrap(),
+        be.unforget_fact(id, Timestamp::now()).await.unwrap(),
         UnforgetOutcome::NotForgotten,
         "[{}]",
         f.name()
     );
     assert_eq!(
-        be.unforget_fact(id + 100, Utc::now()).await.unwrap(),
+        be.unforget_fact(id + 100, Timestamp::now()).await.unwrap(),
         UnforgetOutcome::NotFound,
         "[{}]",
         f.name()
@@ -351,8 +358,8 @@ fn provenance() -> PromotionProvenance {
     PromotionProvenance {
         source_count: 1,
         session_count: 0,
-        date_range_start: Utc::now(),
-        date_range_end: Utc::now(),
+        date_range_start: Timestamp::now(),
+        date_range_end: Timestamp::now(),
         confidence: 1.0,
         method_version: "conformance".into(),
         representative_ids: Vec::new(),
@@ -365,14 +372,14 @@ fn edge(source: i64, target: i64, relation: RelationType) -> NewEdge {
         target_fact_id: target,
         relation_type: relation,
         weight: 1.0,
-        t_created: Utc::now(),
+        t_created: Timestamp::now(),
         t_expired: None,
         scope_id: 1,
     }
 }
 
 async fn erase(be: &Arc<dyn StorageBackend>, target: EraseTarget) -> EraseReport {
-    be.erase(&target, Utc::now()).await.expect("erase")
+    be.erase(&target, Timestamp::now()).await.expect("erase")
 }
 
 /// The erasure records, newest last.
@@ -513,7 +520,7 @@ pub async fn erase_dry_run_reports_and_keeps_everything<F: ConformanceBackend>(f
         .unwrap();
     let target = EraseTarget::Facts(ids.clone());
     let dry = be
-        .erase_dry_run(&target, Utc::now())
+        .erase_dry_run(&target, Timestamp::now())
         .await
         .expect("dry run");
     assert_eq!(dry.erased_facts, ids, "[{}]", f.name());
@@ -569,9 +576,9 @@ pub async fn erase_fact_keeps_its_source_event_and_links_it<F: ConformanceBacken
 pub async fn erase_reports_orphans_and_copies<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let mut old = new_fact("old version");
-    old.t_expired = Some(Utc::now());
+    old.t_expired = Some(Timestamp::now());
     let mut contradicted = new_fact("contradicted version");
-    contradicted.t_expired = Some(Utc::now());
+    contradicted.t_expired = Some(Timestamp::now());
     let ids = seed_facts(
         &be,
         &[
@@ -644,7 +651,7 @@ pub async fn erase_machine_takes_what_names_it_or_sits_in_its_bucket<F: Conforma
             ids[3],
             &[user],
             "wrong",
-            Utc::now(),
+            Timestamp::now(),
             "unscoped:laptop",
             &new_event("s"),
         )
@@ -708,7 +715,7 @@ pub async fn erase_of_a_missing_fact_deletes_nothing<F: ConformanceBackend>(f: &
     assert!(report.erased_facts.is_empty(), "[{}]", f.name());
     assert!(erase_records(&be).await.is_empty(), "[{}]", f.name());
     let err = be
-        .erase(&EraseTarget::Machine("a/b".into()), Utc::now())
+        .erase(&EraseTarget::Machine("a/b".into()), Timestamp::now())
         .await
         .unwrap_err();
     assert!(
@@ -799,7 +806,7 @@ pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
         .await
         .unwrap();
     }
-    let later = Utc::now() + Duration::days(1);
+    let later = Timestamp::now() + Duration::days(1);
     assert_eq!(
         be.end_idle_segments(later, later).await.unwrap(),
         2,
@@ -870,7 +877,7 @@ pub async fn erase_machine_takes_its_lifecycle_rows<F: ConformanceBackend>(f: &F
         "[{name}]"
     );
     let queue = be
-        .next_embedding(Utc::now() + Duration::days(1))
+        .next_embedding(Timestamp::now() + Duration::days(1))
         .await
         .unwrap();
     assert!(
@@ -887,7 +894,7 @@ pub async fn erase_machine_takes_its_lifecycle_rows<F: ConformanceBackend>(f: &F
         "[{name}] captured events"
     );
     let sweep = be
-        .end_idle_segments(Utc::now() + Duration::days(1), Utc::now())
+        .end_idle_segments(Timestamp::now() + Duration::days(1), Timestamp::now())
         .await
         .unwrap();
     assert_eq!(sweep, 1, "[{name}] only desktop's segment is left");

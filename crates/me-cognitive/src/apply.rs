@@ -690,7 +690,7 @@ mod tests {
             .await
             .unwrap();
         let sentinel = "2099-01-01T00:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
+            .parse::<me_types::types::Timestamp>()
             .unwrap();
         assert!(
             prov.date_range_end < sentinel,

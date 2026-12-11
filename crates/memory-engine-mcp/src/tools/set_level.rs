@@ -1,9 +1,9 @@
 //! `set_level(id, level)` (ADR-0020 §8, ADR-0021 §7): move one of the session's memories
 //! between its project (its machine's bucket outside a project) and the user level.
 
-use chrono::{DateTime, Utc};
 use memory_engine::MemoryError;
 use memory_engine::types::Fact;
+use memory_engine::types::Timestamp;
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub fn definition() -> Tool {
 }
 
 /// A fact `recall` could return now: not expired, and valid now or until later.
-fn live(fact: &Fact, now: DateTime<Utc>) -> bool {
+fn live(fact: &Fact, now: Timestamp) -> bool {
     fact.t_expired.is_none() && fact.t_invalid.is_none_or(|end| end > now)
 }
 
@@ -49,7 +49,7 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
     // A memory of another Home, a forgotten one and a missing id all answer the same, as a
     // normal answer like forget's (#1095): not found is not a failure.
     let (fact, held) = match super::owned_fact(ctx, id).await {
-        Ok(Some((fact, held))) if live(&fact, Utc::now()) => (fact, held),
+        Ok(Some((fact, held))) if live(&fact, Timestamp::now()) => (fact, held),
         Ok(_) => {
             let mut detail = serde_json::Map::new();
             detail.insert("fact_ids".to_owned(), json!([id]));

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::{Connection, params};
 
 use crate::store::{parse_optional_timestamp, parse_timestamp};
@@ -92,7 +92,7 @@ impl<'a> EdgeStore<'a> {
     /// Returns `MemoryError::NotFound` if no active edge with `id` exists (the id
     /// is unknown, or the edge was already expired) — the UPDATE affected 0 rows.
     /// Returns `MemoryError::Storage` on SQL failure.
-    pub fn expire(&self, id: i64, now: DateTime<Utc>) -> Result<()> {
+    pub fn expire(&self, id: i64, now: Timestamp) -> Result<()> {
         let changed = self
             .conn
             .execute(
@@ -114,7 +114,7 @@ impl<'a> EdgeStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on SQL failure.
-    pub fn expire_by_fact(&self, fact_id: i64, now: DateTime<Utc>) -> Result<usize> {
+    pub fn expire_by_fact(&self, fact_id: i64, now: Timestamp) -> Result<usize> {
         let count = self
             .conn
             .execute(
@@ -417,7 +417,7 @@ mod tests {
             target_fact_id: target,
             relation_type: rel.into(),
             weight: 1.0,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         }
@@ -442,7 +442,7 @@ mod tests {
         let conn = setup();
         let store = EdgeStore::new(&conn);
         let id = store.insert(&make_edge(1, 2, "test")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
         let got = store.get(id).unwrap();
         assert!(got.t_expired.is_some());
     }
@@ -455,7 +455,7 @@ mod tests {
         let conn = setup();
         let store = EdgeStore::new(&conn);
         let err = store
-            .expire(9999, Utc::now())
+            .expire(9999, Timestamp::now())
             .expect_err("expiring a nonexistent edge id must return NotFound");
         assert!(
             matches!(err, MemoryError::NotFound(_)),
@@ -472,9 +472,9 @@ mod tests {
         let conn = setup();
         let store = EdgeStore::new(&conn);
         let id = store.insert(&make_edge(1, 2, "test")).unwrap();
-        store.expire(id, Utc::now()).unwrap();
+        store.expire(id, Timestamp::now()).unwrap();
         let err = store
-            .expire(id, Utc::now())
+            .expire(id, Timestamp::now())
             .expect_err("re-expiring an already-expired edge must return NotFound");
         assert!(
             matches!(err, MemoryError::NotFound(_)),
@@ -488,7 +488,7 @@ mod tests {
         let store = EdgeStore::new(&conn);
         let id1 = store.insert(&make_edge(1, 2, "a")).unwrap();
         store.insert(&make_edge(1, 3, "b")).unwrap();
-        store.expire(id1, Utc::now()).unwrap();
+        store.expire(id1, Timestamp::now()).unwrap();
 
         let active = store.list_active().unwrap();
         assert_eq!(active.len(), 1);
@@ -541,7 +541,7 @@ mod tests {
 
         // Expire the edge
         let edges = store.list_active_by_source(1).unwrap();
-        store.expire(edges[0].id, Utc::now()).unwrap();
+        store.expire(edges[0].id, Timestamp::now()).unwrap();
         assert!(!store.exists_active(1, 2, "co_session").unwrap());
     }
 
@@ -554,7 +554,7 @@ mod tests {
         store.insert(&make_edge(2, 1, "c")).unwrap(); // target = 1
         store.insert(&make_edge(2, 3, "d")).unwrap(); // unrelated
 
-        let expired_count = store.expire_by_fact(1, Utc::now()).unwrap();
+        let expired_count = store.expire_by_fact(1, Timestamp::now()).unwrap();
         assert_eq!(expired_count, 3); // edges a, b, c all involve fact 1
 
         let active = store.list_active().unwrap();
@@ -615,7 +615,7 @@ mod tests {
 
         let active = store.insert(&make_edge(1, 2, "active")).unwrap();
         let expired = store.insert(&make_edge(2, 1, "expired")).unwrap();
-        store.expire(expired, Utc::now()).unwrap();
+        store.expire(expired, Timestamp::now()).unwrap();
 
         let got: Vec<i64> = store
             .list_internal_by_facts(&[1, 2])

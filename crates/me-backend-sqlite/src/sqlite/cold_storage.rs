@@ -6,7 +6,7 @@
 //! functions in `archive/pak.rs` — filesystem/codec plumbing, not a port concern.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use super::SqliteBackend;
 use crate::store::archive_manifest::{ArchiveManifestStore, NewArchiveManifest};
@@ -21,13 +21,13 @@ impl ColdStorage for SqliteBackend {
     async fn insert_archive_manifest(
         &self,
         pak_path: &str,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         fact_count: i64,
         edge_count: i64,
         fact_id_min: i64,
         fact_id_max: i64,
-        t_created_min: DateTime<Utc>,
-        t_created_max: DateTime<Utc>,
+        t_created_min: Timestamp,
+        t_created_max: Timestamp,
         size_bytes: i64,
         blake3_hash: &str,
     ) -> Result<i64> {
@@ -68,7 +68,7 @@ impl ColdStorage for SqliteBackend {
 
     // ATOMIC WRITE — manifest insert + hard-delete edges + hard-delete facts.
     //
-    // `created_at` is captured as `Utc::now()` inside the transaction, which keeps
+    // `created_at` is captured as `Timestamp::now()` inside the transaction, which keeps
     // ordering correct for `list_archive_manifest` (`ORDER BY created_at ASC`).
     #[allow(clippy::cast_possible_wrap, clippy::too_many_arguments)]
     async fn commit_archive_atomic(
@@ -78,8 +78,8 @@ impl ColdStorage for SqliteBackend {
         edge_count: i64,
         fact_id_min: i64,
         fact_id_max: i64,
-        t_created_min: DateTime<Utc>,
-        t_created_max: DateTime<Utc>,
+        t_created_min: Timestamp,
+        t_created_max: Timestamp,
         pak_size_bytes: i64,
         blake3_hash: &str,
         fact_ids: &[i64],
@@ -96,7 +96,7 @@ impl ColdStorage for SqliteBackend {
         self.block_write(move |conn| {
             // Capture `now` at the transaction boundary, then manifest insert + FK-safe edge delete + fact
             // hard-delete, all in one transaction.
-            let now = Utc::now();
+            let now = Timestamp::now();
             let tx = conn.unchecked_transaction().map_err(|e| {
                 ArchiveError::Transaction(format!("failed to begin transaction: {e}"))
             })?;
@@ -137,7 +137,7 @@ impl ColdStorage for SqliteBackend {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -163,7 +163,7 @@ mod tests {
             target_fact_id: target,
             relation_type: "related".into(),
             weight: 1.0,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         }
@@ -175,22 +175,22 @@ mod tests {
             content_hash: String::new(),
             embedding: vec![0.1_f32; DIM],
             fact_type: FactType::Episodic,
-            t_created: Utc::now(),
-            t_expired: Some(Utc::now()), // pre-expired so it qualifies as archive candidate
+            t_created: Timestamp::now(),
+            t_expired: Some(Timestamp::now()), // pre-expired so it qualifies as archive candidate
             t_valid: None,
             t_invalid: None,
             source_event_id: None,
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         }
     }
 
     async fn insert_entry(be: &SqliteBackend, pak_path: &str) -> i64 {
-        let now = Utc::now();
+        let now = Timestamp::now();
         be.insert_archive_manifest(
             pak_path,
             now,
@@ -245,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn manifest_round_trip_fields() {
         let be = backend();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = be
             .insert_archive_manifest(
                 "archives/full.pak",
@@ -294,7 +294,7 @@ mod tests {
             id
         };
         let be = backend_from(Arc::clone(&pool));
-        let now = Utc::now();
+        let now = Timestamp::now();
         be.commit_archive_atomic(
             "promoted.pak",
             1,
@@ -365,7 +365,7 @@ mod tests {
             conn.execute_batch("DROP TABLE facts").unwrap();
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let err = be
             .commit_archive_atomic(
                 "crash.pak",
@@ -455,7 +455,7 @@ mod tests {
 
         let be = backend_from(Arc::clone(&pool));
         let fact_ids = vec![archived_a, archived_b];
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // The crux: this must NOT FK-violate. Pre-fix it returns an FK error.
         be.commit_archive_atomic(

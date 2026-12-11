@@ -21,8 +21,8 @@ pub fn to_event_filter(filter: &ReplayFilter) -> EventFilter {
 mod tests {
     use super::*;
     use crate::engine::MemoryEngine;
+    use crate::types::Timestamp;
     use crate::types::{EventType, NewEvent};
-    use chrono::Utc;
 
     const DIM: usize = 4;
 
@@ -31,7 +31,7 @@ mod tests {
     // source-embedding payload {"src": source} rather than the generic {"key":"value"}.
     fn make_event(source: &str) -> NewEvent {
         NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({"src": source}),
             source: source.into(),
@@ -47,18 +47,18 @@ mod tests {
     ///
     /// `to_event_filter` maps `since`/`until` onto the `timestamp` column, so the
     /// since/until/order tests must pin known timestamps rather than rely on the
-    /// `Utc::now()` of [`make_event`] (which is non-deterministic and would make
+    /// `Timestamp::now()` of [`make_event`] (which is non-deterministic and would make
     /// the `since`/`until` boundary impossible to assert against).
-    fn at(secs: i64) -> chrono::DateTime<Utc> {
-        chrono::DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+    fn at(secs: i64) -> crate::types::Timestamp {
+        crate::types::Timestamp::from_timestamp(secs, 0).expect("valid timestamp")
     }
 
     /// A fully-specified event so each test can vary exactly the field it covers
     /// (`timestamp`, `session_id`, `event_type`) — the defaults in [`make_event`]
-    /// are otherwise hard-coded to `Interaction` / `Some("s1")` / `Utc::now()`.
+    /// are otherwise hard-coded to `Interaction` / `Some("s1")` / `Timestamp::now()`.
     fn custom_event(
         source: &str,
-        timestamp: chrono::DateTime<Utc>,
+        timestamp: crate::types::Timestamp,
         session_id: Option<&str>,
         event_type: EventType,
     ) -> NewEvent {

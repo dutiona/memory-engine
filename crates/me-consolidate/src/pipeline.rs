@@ -33,12 +33,12 @@ mod cluster;
 mod dedup;
 mod global;
 
-// `Utc`/`Connection`/`get_config`/`set_config` are production-unused here
+// `Timestamp`/`Connection`/`get_config`/`set_config` are production-unused here
 // since `load_snapshot`/`load_snapshot_capped`/`apply_plan` live in me-backend-sqlite —
 // they're needed only by this file's own `#[cfg(test)]` `consolidate`/
 // `consolidate_with_caps` helpers and the test module below (via `use super::*`).
 #[cfg(test)]
-use chrono::Utc;
+use me_types::types::Timestamp;
 #[cfg(test)]
 use rusqlite::Connection;
 
@@ -325,7 +325,7 @@ mod tests {
                 content_hash: String::new(),
                 embedding,
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -333,7 +333,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: importance,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             })
@@ -575,7 +575,7 @@ mod tests {
         conn.execute(
             "UPDATE facts SET t_created = ?1 WHERE id = ?2",
             rusqlite::params![
-                (snapshot.now - chrono::TimeDelta::hours(1)).to_rfc3339(),
+                (snapshot.now - me_types::types::Duration::hours(1)).to_rfc3339(),
                 late
             ],
         )
@@ -594,7 +594,7 @@ mod tests {
         insert_fact(&conn, "the sky is blue", vec![1.0, 0.0, 0.0, 0.0], 0.5);
         assert_eq!(run(&conn), 0);
         let late = insert_fact(&conn, "the sky is blue!", vec![1.0, 0.0, 0.0, 0.0], 0.3);
-        let backdated = (Utc::now() - chrono::TimeDelta::days(10)).to_rfc3339();
+        let backdated = (Timestamp::now() - me_types::types::Duration::days(10)).to_rfc3339();
         conn.execute(
             "UPDATE facts SET embedding = X'', t_created = ?1 WHERE id = ?2",
             rusqlite::params![backdated, late],
@@ -953,7 +953,7 @@ mod tests {
 
         // Simulate a concurrent writer expiring the loser between snapshot and apply.
         FactStore::new(&conn, DIM)
-            .expire(loser, Utc::now())
+            .expire(loser, Timestamp::now())
             .unwrap();
 
         // apply_plan must NOT error; the loser is already gone, so this run expires
@@ -997,7 +997,7 @@ mod tests {
 
         // Concurrently expire the SURVIVOR between snapshot and apply.
         FactStore::new(&conn, DIM)
-            .expire(survivor, Utc::now())
+            .expire(survivor, Timestamp::now())
             .unwrap();
 
         let (stats, expired) = apply_plan(&conn, &plan, DIM).unwrap();
@@ -1038,7 +1038,7 @@ mod tests {
                 level: ConsolidationLevel::Cluster,
                 source_fact_ids: vec![1, 2],
                 scope_id: 1,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             })
             .unwrap();
 
@@ -1060,7 +1060,7 @@ mod tests {
 
         // Concurrently expire the survivor → the plan's summary view is now stale.
         FactStore::new(&conn, DIM)
-            .expire(survivor, Utc::now())
+            .expire(survivor, Timestamp::now())
             .unwrap();
 
         let (stats, _) = apply_plan(&conn, &plan, DIM).unwrap();

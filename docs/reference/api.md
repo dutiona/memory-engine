@@ -94,14 +94,14 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `mode: SearchMode` -- `Fts`, `Vector`, or `Hybrid`.
 - `limit: usize` -- max results.
 - `rerank_depth: Option<usize>` -- how many candidates to pass to the reranker before truncating to `limit`; clamped to at least `limit`, and `None` falls back to `limit`.
-- `valid_at: Option<DateTime<Utc>>` -- temporal filter on valid time.
+- `valid_at: Option<Timestamp>` -- temporal filter on valid time.
 - `fact_type: Option<FactType>` -- filter by fact type.
 - `scope: Option<ScopeQuery>` -- scope resolution strategy.
 
 `MemoryQuery` fields (all optional, AND semantics):
 
 - `scope: Option<ScopeQuery>` -- scope filter.
-- `period_start: Option<DateTime<Utc>>`, `period_end: Option<DateTime<Utc>>` -- temporal period overlap `[start, end)`.
+- `period_start: Option<Timestamp>`, `period_end: Option<Timestamp>` -- temporal period overlap `[start, end)`.
 - `text: Option<String>` -- FTS query (triggers search path).
 - `embedding: Option<Vec<f32>>` -- vector query (triggers search path).
 - `search_mode: Option<SearchMode>` -- override inferred mode (default: infer from text/embedding).
@@ -109,7 +109,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `min_importance_score: Option<f64>` -- minimum materialized importance score.
 - `pinned_only: bool` -- return only pinned facts.
 - `limit: Option<usize>` -- max results (default: 50).
-- `valid_at: Option<DateTime<Utc>>` -- point-in-time filter (mutually exclusive with period).
+- `valid_at: Option<Timestamp>` -- point-in-time filter (mutually exclusive with period).
 - `include_expired_probe: bool` -- also count expired facts matching the FTS query (one extra SQL count; needs `text`).
 - `include_archives: bool` -- also brute-force search the archived `.pak` files, merged and re-ranked by score; a slow
   fallback (`archive` feature).
@@ -173,7 +173,7 @@ The server's `POST /lifecycle/events` route applies one neutral record per harne
 | Method | Signature | Description |
 | ------ | --------- | ----------- |
 | `record_lifecycle_event` | `async (&self, delivery: &Delivery, body: Result<NeutralRecord, BodyFault>, denylist: &[String]) -> Result<Recorded>` | Apply one delivery under the capture contract, its content redacted with `denylist` too (never an identifier; `&[]` for signatures only, #1121), in one transaction with its `(machine, event ID)` receipt. A held key answers `Duplicate` or `Collision` and writes nothing; an unparseable body (`BodyFault::Parse`) is held as metadata only (`Quarantined`); an unmappable one, a refused identifier or a record off the engine's invariants is `Refused` and leaves no key; a record the capture contract does not keep (ADR-0020 §6, a task notification) is `Skipped` with its reason, leaves no key, and the store raises that reason's skip total (#1171); otherwise the event, its activity, the memory a main final message or compaction summary becomes (queued for its vector) and its segment step commit together (`Stored`). `ReadOnly` on a read-only engine; `Storage(Unavailable)` when the store cannot take the write now. |
-| `end_idle_segments` | `async (&self, now: DateTime<Utc>) -> Result<usize>` | End every open segment whose session the server has heard nothing of for 30 minutes before `now`; returns how many ended. |
+| `end_idle_segments` | `async (&self, now: Timestamp) -> Result<usize>` | End every open segment whose session the server has heard nothing of for 30 minutes before `now`; returns how many ended. |
 | `read_quarantined` | `(db: &Path) -> Result<u64>` (free function) | The quarantine records held, through one read-only SQLite connection: builds no engine, takes no lock, never migrates. |
 | `read_capture_skips` | `(db: &Path) -> Result<BTreeMap<String, u64>>` (free function) | The capture skips held, by reason (#1171), read the same way: store-wide, and it survives `erase --machine`; it counts skipped deliveries. |
 
@@ -246,8 +246,8 @@ readers judge an interrupted tool call by (#1154).
 
 | Method          | Signature                                                               | Description                                                                                                                                                                                                                                                                                                                       |
 | --------------- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_due`      | `async (&self, now: DateTime<Utc>, scope: Option<&str>) -> Result<Vec<Fact>>` | List active facts whose `t_valid <= now` (future memory that has surfaced). Stamps `surfaced_at` on first return so callers can distinguish newly-due from previously-surfaced facts — the old heuristic (`access_count > 0 && last_accessed > t_valid`) was unreliable for bootstrap/past-dated facts. `None` scope = root only. |
-| `next_due_time` | `async (&self, scope: Option<&str>) -> Result<Option<DateTime<Utc>>>`         | Scheduling hint: earliest `t_valid` among active future-dated facts. `None` scope = root only.                                                                                                                                                                                                                                    |
+| `list_due`      | `async (&self, now: Timestamp, scope: Option<&str>) -> Result<Vec<Fact>>` | List active facts whose `t_valid <= now` (future memory that has surfaced). Stamps `surfaced_at` on first return so callers can distinguish newly-due from previously-surfaced facts — the old heuristic (`access_count > 0 && last_accessed > t_valid`) was unreliable for bootstrap/past-dated facts. `None` scope = root only. |
+| `next_due_time` | `async (&self, scope: Option<&str>) -> Result<Option<Timestamp>>`         | Scheduling hint: earliest `t_valid` among active future-dated facts. `None` scope = root only.                                                                                                                                                                                                                                    |
 
 ### Resume
 
@@ -258,7 +258,7 @@ readers judge an interrupted tool call by (#1154).
 `ResumeConfig` fields:
 
 - `scope_path: Option<String>` -- scope to resume from (ancestors are included).
-- `now: Option<DateTime<Utc>>` -- evaluation instant for due facts. `None` (the default) defers to `resume_context`, which resolves `Utc::now()` once at call time; `Some(_)` pins a specific instant.
+- `now: Option<Timestamp>` -- evaluation instant for due facts. `None` (the default) defers to `resume_context`, which resolves `Timestamp::now()` once at call time; `Some(_)` pins a specific instant.
 - `pinned_cap: usize` -- max pinned facts (default: 50).
 - `high_importance_cap: usize` -- max high-importance facts (default: 20).
 - `high_importance_min: f64` -- minimum `importance_score` for tier 2 (default: 0.7).

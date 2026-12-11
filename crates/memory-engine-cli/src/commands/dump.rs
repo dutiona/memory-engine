@@ -109,7 +109,7 @@ async fn dump_facts(
                     fact_type: format!("{:?}", f.fact_type),
                     pinned: if f.is_pinned { "yes" } else { "" },
                     importance_score: format!("{:.2}", f.importance_score),
-                    created: f.t_created.format("%Y-%m-%d %H:%M").to_string(),
+                    created: f.t_created.format_minute(),
                     content: truncate_str(&f.content, 60),
                 })
                 .collect();
@@ -143,7 +143,7 @@ async fn dump_events(
                     id: e.id,
                     event_type: format!("{:?}", e.event_type),
                     source: e.source.clone(),
-                    timestamp: e.timestamp.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    timestamp: e.timestamp.format_second(),
                     session: e.session_id.clone().unwrap_or_default(),
                 })
                 .collect();

@@ -9,7 +9,7 @@
 //!   fault (prune's edge cascade, apply-cycle's config watermark); those read the
 //!   specific non-dropped tables (the dropped one is unreadable afterward).
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use me_types::error::MemoryError;
 use me_types::types::{EmbeddingFingerprint, FactType, NewFact};
@@ -119,7 +119,7 @@ pub async fn resolve_conflict_atomic_rollback_leaves_old_active<F: ConformanceBa
             &wrong_dim_fact("successor"),
             "contradicts",
             1.0,
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
         .expect_err("wrong-dim successor must fault the transaction");
@@ -155,7 +155,7 @@ pub async fn prune_atomic_rollback<F: ConformanceBackend>(f: &F) {
         .expect("drop edges (crash injection)");
     let scored: Vec<(i64, f64)> = ids.iter().map(|&id| (id, 0.0)).collect();
     let err = be
-        .prune_atomic(&scored, &[ids[0]], Utc::now())
+        .prune_atomic(&scored, &[ids[0]], Timestamp::now())
         .await
         .expect_err("prune must fault on the dropped edge cascade");
     // `facts` is intact: the victim must still be active (the tx rolled back).
@@ -193,7 +193,7 @@ pub async fn apply_cycle_deltas_atomic_rollback<F: ConformanceBackend>(f: &F) {
     be.raw_exec("DROP TABLE config")
         .await
         .expect("drop config (crash injection)");
-    let start: chrono::DateTime<Utc> = "2026-06-16T00:00:00Z".parse().expect("parse start");
+    let start: me_types::types::Timestamp = "2026-06-16T00:00:00Z".parse().expect("parse start");
     let provenance = PromotionProvenance {
         source_count: 1,
         session_count: 1,
@@ -307,14 +307,14 @@ async fn fact_at_a(
 /// A stale `from`, an expired fact, a fact whose validity ended, and a missing id each give
 /// `NotFound`, store identical: no event, no new scope node at either path.
 pub async fn move_fact_atomic_refuses_a_stale_source<F: ConformanceBackend>(f: &F) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let be = f.make().await;
     let (id, a) = fact_at_a(&be, new_fact("live")).await;
     let other = be.ensure_scope_path("other").await.unwrap();
     let (expired, _) = fact_at_a(&be, new_fact("expired")).await;
     be.expire_fact(expired, now).await.expect("expire_fact");
     let mut ended = new_fact("ended");
-    ended.t_invalid = Some(now - chrono::Duration::seconds(1));
+    ended.t_invalid = Some(now - me_types::types::Duration::seconds(1));
     let (ended, _) = fact_at_a(&be, ended).await;
     let before = snapshot(&be).await;
     for (fact, from, what) in [
@@ -349,7 +349,7 @@ pub async fn move_fact_atomic_rolls_back_when_its_record_fails<F: ConformanceBac
         .await
         .expect("refuse_event_inserts");
     let before = snapshot(&be).await;
-    be.move_fact_atomic(id, a, "x/y", Utc::now(), "m", &new_fact_event())
+    be.move_fact_atomic(id, a, "x/y", Timestamp::now(), "m", &new_fact_event())
         .await
         .expect_err("a refused record must fail the move");
     assert_eq!(

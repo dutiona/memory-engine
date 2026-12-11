@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::PrunePolicy;
 use memory_engine::ResumeConfig;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::traits::{EmbeddingProvider, PersistenceClassifier};
+use memory_engine::types::Timestamp;
 use memory_engine::types::{AddFactOptions, AddFactRequest, ClassifierInput, FactType};
 
 const DIM: usize = 8;
@@ -43,7 +43,7 @@ impl EmbeddingProvider for TestEmbedder {
 async fn full_lifecycle_pinned_and_future_memory() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: Arc<dyn EmbeddingProvider> = Arc::new(TestEmbedder);
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // 1. Add pinned identity fact
     let opts_pin = AddFactOptions {
@@ -67,7 +67,7 @@ async fn full_lifecycle_pinned_and_future_memory() {
         .unwrap();
 
     // 2. Add future reminder (t_valid in 24h)
-    let future = now + chrono::Duration::hours(24);
+    let future = now + memory_engine::types::Duration::hours(24);
     let opts_future = AddFactOptions {
         t_valid: Some(future),
         ..Default::default()
@@ -124,7 +124,7 @@ async fn full_lifecycle_pinned_and_future_memory() {
     assert_eq!(engine.list_due(now, None).await.unwrap(), []);
 
     // 6. list_due at future time — reminder surfaces
-    let later = now + chrono::Duration::hours(25);
+    let later = now + memory_engine::types::Duration::hours(25);
     let due = engine.list_due(later, None).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].content.contains("release notes"));
@@ -234,7 +234,7 @@ async fn classifier_auto_pins_semantic_facts() {
 async fn resume_context_4_tier_integration() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let embedder: Arc<dyn EmbeddingProvider> = Arc::new(TestEmbedder);
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Tier 1: Pinned fact
     let opts_pin = AddFactOptions {
@@ -258,7 +258,7 @@ async fn resume_context_4_tier_integration() {
         .unwrap();
 
     // Tier 3: Due fact (t_valid in the past)
-    let past = now - chrono::Duration::hours(1);
+    let past = now - memory_engine::types::Duration::hours(1);
     let opts_due = AddFactOptions {
         t_valid: Some(past),
         ..Default::default()

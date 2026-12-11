@@ -1598,8 +1598,8 @@ async fn backfill_upload_latency() {
     let mut ms: i64 = 0;
     let mut at = || {
         ms += 7;
-        (chrono::DateTime::from_timestamp_millis(1_773_914_400_000 + ms).unwrap())
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        (memory_engine::types::Timestamp::from_timestamp_millis(1_773_914_400_000 + ms).unwrap())
+            .to_utc_millis()
     };
     // 10,000 turns of five events: a prompt, three tool calls and a final message.
     for turn in 0..10_000 {
@@ -1915,7 +1915,7 @@ fn reading_ids(mapped: memory_engine_mcp::adapters::Mapped) -> Vec<String> {
 fn every_reader_mints_stable_event_ids_for_the_sample_ranking() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let seeds = repo.join("fuzz/seeds/backfill_upload");
-    let mtime = chrono::DateTime::from_timestamp(1_773_914_400, 0).unwrap();
+    let mtime = memory_engine::types::Timestamp::from_timestamp(1_773_914_400, 0).unwrap();
     let bodies: [(&str, Vec<u8>); 4] = [
         ("transcript", transcript()),
         ("memory-file", memory_file("feedback_tests_first.md")),

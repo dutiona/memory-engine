@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::types::Fact;
 
@@ -6,7 +6,7 @@ use super::types::{
     ExpiredReason, FactHistory, FactHistoryEntry, FactState, GraphContext, HistoryEventKind,
 };
 
-pub fn determine_state(fact: &Fact, now: DateTime<Utc>) -> FactState {
+pub fn determine_state(fact: &Fact, now: Timestamp) -> FactState {
     // Priority: Expired > Invalidated > Pinned > Due > Active
     if fact.t_expired.is_some() {
         // A DreamCycle quarantine leaves a `quarantine` metadata marker, letting us
@@ -106,8 +106,8 @@ mod tests {
     use crate::engine::MemoryEngine;
     use crate::graph::{EdgeData, MemoryGraph};
     use crate::traits::EmbeddingProvider;
+    use crate::types::Duration;
     use crate::types::{AddFactOptions, AddFactRequest, EventType, FactType, NewEvent};
-    use chrono::Duration;
     use std::sync::Arc;
 
     const DIM: usize = 4;
@@ -121,7 +121,7 @@ mod tests {
     /// the most direct, least-coupled way to drive every branch — including the
     /// past-`t_invalid` and `t_expired` states the engine's `add_fact` entry points
     /// cannot set.
-    fn baseline_fact(now: DateTime<Utc>) -> Fact {
+    fn baseline_fact(now: Timestamp) -> Fact {
         Fact {
             id: 1,
             content: "baseline".into(),
@@ -152,7 +152,7 @@ mod tests {
     /// `now` and `t_created` so a wrong field (e.g. echoing `now`) would fail.
     #[test]
     fn determine_state_invalidated_branch() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t_invalid = now - Duration::hours(3);
         let mut fact = baseline_fact(now);
         fact.t_invalid = Some(t_invalid);
@@ -171,7 +171,7 @@ mod tests {
     /// distinction; this one only covers the "clearly future ⇒ still Due" branch.
     #[test]
     fn determine_state_future_t_invalid_is_not_invalidated() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.t_valid = Some(now - Duration::hours(1));
         fact.t_invalid = Some(now + Duration::hours(1));
@@ -194,7 +194,7 @@ mod tests {
     /// guards the threaded instant.
     #[test]
     fn determine_state_t_invalid_at_now_is_invalidated() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         // `t_valid` stays None: a `<=` → `<` flip would route to Active (not Due),
         // making the boundary failure unambiguous.
@@ -207,7 +207,7 @@ mod tests {
     /// #314: `t_expired` set without a `quarantine` metadata marker → `Unknown`.
     #[test]
     fn determine_state_expired_unknown_reason() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.t_expired = Some(now - Duration::hours(1));
 
@@ -225,7 +225,7 @@ mod tests {
     /// reason) is caught by the asymmetry.
     #[test]
     fn determine_state_expired_quarantined_reason() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.t_expired = Some(now - Duration::hours(1));
         fact.metadata = serde_json::json!({ "quarantine": "dream-cycle" });
@@ -244,7 +244,7 @@ mod tests {
     /// re-order that put the `is_temporally_due` check before `is_pinned`.
     #[test]
     fn determine_state_pinned_beats_due() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.is_pinned = true;
         fact.t_valid = Some(now - Duration::hours(1));
@@ -258,7 +258,7 @@ mod tests {
     /// before the `t_expired` check.
     #[test]
     fn determine_state_expired_beats_pinned() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.t_expired = Some(now - Duration::hours(1));
         fact.is_pinned = true;
@@ -277,7 +277,7 @@ mod tests {
     /// the `t_invalid` check first.
     #[test]
     fn determine_state_expired_beats_invalidated() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.t_expired = Some(now - Duration::hours(1));
         fact.t_invalid = Some(now - Duration::hours(2));
@@ -296,7 +296,7 @@ mod tests {
     /// that put `is_pinned` before the `t_invalid` check.
     #[test]
     fn determine_state_invalidated_beats_pinned() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t_invalid = now - Duration::hours(2);
         let mut fact = baseline_fact(now);
         fact.t_invalid = Some(t_invalid);
@@ -444,7 +444,7 @@ mod tests {
     /// so this branch was uncovered. Realistic, chronological timestamps here.
     #[test]
     fn fact_history_includes_expired_entry() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t_created = now - Duration::hours(10);
         let t_valid = now - Duration::hours(8);
         let t_invalid = now - Duration::hours(4);
@@ -478,14 +478,14 @@ mod tests {
     /// kind-vector assertion would fail.
     #[test]
     fn fact_history_sort_is_load_bearing() {
-        let base = Utc::now() - Duration::hours(20);
+        let base = Timestamp::now() - Duration::hours(20);
         // Chronological order: valid < invalid < expired < created (created last).
         let t_valid = base + Duration::hours(1);
         let t_invalid = base + Duration::hours(2);
         let t_expired = base + Duration::hours(3);
         let t_created = base + Duration::hours(9);
 
-        let mut fact = baseline_fact(Utc::now());
+        let mut fact = baseline_fact(Timestamp::now());
         fact.t_created = t_created;
         fact.t_valid = Some(t_valid);
         fact.t_invalid = Some(t_invalid);
@@ -572,7 +572,7 @@ mod tests {
     async fn explain_due_fact() {
         let engine = MemoryEngine::builder(DIM).build().unwrap();
         let opts = AddFactOptions {
-            t_valid: Some(Utc::now() - Duration::hours(1)),
+            t_valid: Some(Timestamp::now() - Duration::hours(1)),
             ..Default::default()
         };
         let id = engine
@@ -605,8 +605,8 @@ mod tests {
     async fn fact_history_all_timestamps() {
         let engine = MemoryEngine::builder(DIM).build().unwrap();
         let opts = AddFactOptions {
-            t_valid: Some(Utc::now() - Duration::hours(2)),
-            t_invalid: Some(Utc::now() + Duration::hours(1)),
+            t_valid: Some(Timestamp::now() - Duration::hours(2)),
+            t_invalid: Some(Timestamp::now() + Duration::hours(1)),
             ..Default::default()
         };
         let id = engine
@@ -674,7 +674,7 @@ mod tests {
 
         // Ingest an event to get an event_id
         let event = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({"role": "user", "content": "hello"}),
             source: "test".to_string(),

@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use super::parse::{ContentBlock, EntryType, INTERRUPTED, SessionEntry, records_an_interrupt};
 
@@ -18,7 +18,7 @@ use super::parse::{ContentBlock, EntryType, INTERRUPTED, SessionEntry, records_a
 /// paired with its result by `tool_use_id` (`reconstruct_turns`).
 #[derive(Debug, Clone)]
 pub struct ConversationTurn {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub user_text: String,
     pub assistant_text: String,
     pub tool_calls: Vec<ToolCallRecord>,
@@ -88,7 +88,7 @@ pub struct CandidateEpisode {
     pub turns: Vec<ConversationTurn>,
     pub matched_keywords: Vec<String>,
     pub session_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +410,7 @@ fn build_turn(user: &SessionEntry, assistant: &SessionEntry) -> ConversationTurn
                 .as_deref()
                 .and_then(super::parse::parse_timestamp)
         })
-        .unwrap_or_else(Utc::now);
+        .unwrap_or_else(Timestamp::now);
 
     ConversationTurn {
         timestamp,
@@ -578,7 +578,6 @@ fn match_keywords(haystack: &str, table: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
     use serde_json::json;
 
     use super::*;
@@ -588,8 +587,8 @@ mod tests {
 
     // -- helpers --
 
-    fn ts(secs: i64) -> Option<DateTime<Utc>> {
-        Utc.timestamp_opt(secs, 0).single()
+    fn ts(secs: i64) -> Option<Timestamp> {
+        Timestamp::from_timestamp(secs, 0)
     }
 
     fn opt(s: &str) -> Option<String> {
@@ -1237,7 +1236,7 @@ mod tests {
 
     fn make_turn(user: &str, assistant: &str) -> ConversationTurn {
         ConversationTurn {
-            timestamp: Utc.timestamp_opt(1000, 0).unwrap(),
+            timestamp: Timestamp::from_timestamp(1000, 0).unwrap(),
             user_text: user.into(),
             assistant_text: assistant.into(),
             tool_calls: vec![],
@@ -1247,7 +1246,7 @@ mod tests {
 
     fn make_turn_with_stderr(user: &str, assistant: &str, stderr: &str) -> ConversationTurn {
         ConversationTurn {
-            timestamp: Utc.timestamp_opt(1000, 0).unwrap(),
+            timestamp: Timestamp::from_timestamp(1000, 0).unwrap(),
             user_text: user.into(),
             assistant_text: assistant.into(),
             tool_calls: vec![ToolCallRecord {

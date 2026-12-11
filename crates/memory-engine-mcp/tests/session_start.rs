@@ -856,8 +856,8 @@ fn captured(kind: &str) -> Value {
 }
 
 /// The newest-first reads order by `t_created`: `age` seconds ago, so a larger age is older.
-fn ago(age: i64) -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() - chrono::Duration::seconds(age)
+fn ago(age: i64) -> memory_engine::types::Timestamp {
+    memory_engine::types::Timestamp::now() - memory_engine::types::Duration::seconds(age)
 }
 
 fn candidate(row: &Row, id: i64) -> &Value {

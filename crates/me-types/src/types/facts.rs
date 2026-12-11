@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -112,17 +112,17 @@ pub struct Fact {
     pub fact_type: FactType,
     /// Transaction-time start: when the row was first written. Bootstrap backdates this
     /// to the historical turn timestamp so recency reflects the original session.
-    pub t_created: DateTime<Utc>,
+    pub t_created: Timestamp,
     /// Transaction-time end: when the row was soft-deleted; `None` = still present.
-    pub t_expired: Option<DateTime<Utc>>,
+    pub t_expired: Option<Timestamp>,
     /// Valid-time start: when the fact became true in the world. `None` = "valid since
     /// creation" (unbounded/unknown). Active-at queries treat `None` as valid from the
     /// beginning, but the due/scheduling query requires a concrete `t_valid`. Bootstrap
     /// intentionally leaves this `None`: valid-time is not externally asserted for
     /// retro-observed session facts (see issue #521).
-    pub t_valid: Option<DateTime<Utc>>,
+    pub t_valid: Option<Timestamp>,
     /// Valid-time end: when the fact stopped being true; `None` = still valid.
-    pub t_invalid: Option<DateTime<Utc>>,
+    pub t_invalid: Option<Timestamp>,
     pub source_event_id: Option<i64>,
     /// **Base importance** — the consumer-supplied prior set once at insertion
     /// (via [`AddFactOptions::base_importance`], default `0.5`), a finite value in
@@ -138,7 +138,7 @@ pub struct Fact {
     /// the serde key, however, is `base_importance` (snapshot/export break, #274).
     pub base_importance: f64,
     pub access_count: i64,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: Timestamp,
     pub metadata: serde_json::Value,
     #[serde(default = "default_root_scope_id")]
     pub scope_id: i64,
@@ -157,7 +157,7 @@ pub struct Fact {
     #[serde(default)]
     pub importance_score: f64,
     #[serde(default)]
-    pub surfaced_at: Option<DateTime<Utc>>,
+    pub surfaced_at: Option<Timestamp>,
 }
 
 impl Fact {
@@ -238,7 +238,7 @@ impl Fact {
     ///   `surfaced_at.is_none()` to pick the *unsurfaced* subset; that is a
     ///   surfacing concern, not a due concern, and stays at the call site.
     #[must_use]
-    pub fn is_temporally_due(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_temporally_due(&self, now: Timestamp) -> bool {
         self.t_valid.is_some_and(|tv| tv <= now) && self.t_invalid.is_none_or(|ti| ti > now)
     }
 }
@@ -251,8 +251,8 @@ pub struct Edge {
     pub target_fact_id: i64,
     pub relation_type: RelationType,
     pub weight: f64,
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
     pub scope_id: i64,
 }
 
@@ -264,7 +264,7 @@ pub struct Summary {
     pub embedding: Vec<f32>,
     pub level: ConsolidationLevel,
     pub source_fact_ids: Vec<i64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub scope_id: i64,
 }
 
@@ -282,17 +282,17 @@ pub struct AddFactOptions {
     /// Override default metadata (empty object).
     pub metadata: Option<serde_json::Value>,
     /// Set the real-world validity start time.
-    pub t_valid: Option<DateTime<Utc>>,
+    pub t_valid: Option<Timestamp>,
     /// Set the real-world validity end time.
-    pub t_invalid: Option<DateTime<Utc>>,
+    pub t_invalid: Option<Timestamp>,
     /// Pin this fact (never pruned). Overrides auto-classification.
     pub pinned: Option<bool>,
-    /// Override system creation time (default: `Utc::now()`).
+    /// Override system creation time (default: `Timestamp::now()`).
     /// Used by bootstrap to backdate historical facts.
-    pub t_created: Option<DateTime<Utc>>,
-    /// Override last-accessed time (default: `Utc::now()`).
+    pub t_created: Option<Timestamp>,
+    /// Override last-accessed time (default: `Timestamp::now()`).
     /// Used by bootstrap to preserve correct Ebbinghaus decay for historical facts.
-    pub last_accessed: Option<DateTime<Utc>>,
+    pub last_accessed: Option<Timestamp>,
 }
 
 /// Input descriptor for `crate::engine::MemoryEngine::add_fact` and
@@ -327,16 +327,16 @@ pub struct NewFact {
     pub content_hash: String,
     pub embedding: Vec<f32>,
     pub fact_type: FactType,
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
-    pub t_valid: Option<DateTime<Utc>>,
-    pub t_invalid: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
+    pub t_valid: Option<Timestamp>,
+    pub t_invalid: Option<Timestamp>,
     pub source_event_id: Option<i64>,
     /// **Base importance** prior. Maps to the DB column `importance` (unrenamed
     /// for on-disk compatibility); the serde key is `base_importance` (#274).
     pub base_importance: f64,
     pub access_count: i64,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: Timestamp,
     pub metadata: serde_json::Value,
     pub scope_id: i64,
     pub is_pinned: bool,
@@ -407,7 +407,7 @@ pub struct ClassifierInput {
 /// | Field             | Default                                                  |
 /// | ----------------- | -------------------------------------------------------- |
 /// | `content_hash`    | empty — `FactStore::insert` computes the blake3 hash     |
-/// | `t_created`       | `Utc::now()` at [`build`](NewFactBuilder::build)         |
+/// | `t_created`       | `Timestamp::now()` at [`build`](NewFactBuilder::build)         |
 /// | `t_expired`       | `None` (not soft-deleted)                                |
 /// | `t_valid`         | `None` (valid since creation)                            |
 /// | `t_invalid`       | `None` (still valid)                                     |
@@ -419,7 +419,7 @@ pub struct ClassifierInput {
 /// | `scope_id`        | `1` (root scope)                                         |
 /// | `is_pinned`       | `false`                                                  |
 ///
-/// `t_created` defaults to `Utc::now()` at `build()`, and `last_accessed` defaults
+/// `t_created` defaults to `Timestamp::now()` at `build()`, and `last_accessed` defaults
 /// to that resolved `t_created`, so a fact (fresh or backdated) stays coherent.
 #[must_use = "a builder does nothing until `.build()` is called"]
 #[derive(Debug, Clone)]
@@ -428,14 +428,14 @@ pub struct NewFactBuilder {
     content_hash: String,
     embedding: Vec<f32>,
     fact_type: FactType,
-    t_created: Option<DateTime<Utc>>,
-    t_expired: Option<DateTime<Utc>>,
-    t_valid: Option<DateTime<Utc>>,
-    t_invalid: Option<DateTime<Utc>>,
+    t_created: Option<Timestamp>,
+    t_expired: Option<Timestamp>,
+    t_valid: Option<Timestamp>,
+    t_invalid: Option<Timestamp>,
     source_event_id: Option<i64>,
     base_importance: f64,
     access_count: i64,
-    last_accessed: Option<DateTime<Utc>>,
+    last_accessed: Option<Timestamp>,
     metadata: serde_json::Value,
     scope_id: i64,
     is_pinned: bool,
@@ -471,27 +471,27 @@ impl NewFactBuilder {
         self
     }
 
-    /// Override the transaction-time creation timestamp (default: `Utc::now()`
+    /// Override the transaction-time creation timestamp (default: `Timestamp::now()`
     /// at `build()`). Used to backdate bootstrapped historical facts.
-    pub const fn t_created(mut self, t_created: DateTime<Utc>) -> Self {
+    pub const fn t_created(mut self, t_created: Timestamp) -> Self {
         self.t_created = Some(t_created);
         self
     }
 
     /// Set the transaction-time expiry (soft-delete marker).
-    pub const fn t_expired(mut self, t_expired: DateTime<Utc>) -> Self {
+    pub const fn t_expired(mut self, t_expired: Timestamp) -> Self {
         self.t_expired = Some(t_expired);
         self
     }
 
     /// Set the valid-time start (when the fact became true in the world).
-    pub const fn t_valid(mut self, t_valid: DateTime<Utc>) -> Self {
+    pub const fn t_valid(mut self, t_valid: Timestamp) -> Self {
         self.t_valid = Some(t_valid);
         self
     }
 
     /// Set the valid-time end (when the fact stopped being true).
-    pub const fn t_invalid(mut self, t_invalid: DateTime<Utc>) -> Self {
+    pub const fn t_invalid(mut self, t_invalid: Timestamp) -> Self {
         self.t_invalid = Some(t_invalid);
         self
     }
@@ -516,8 +516,8 @@ impl NewFactBuilder {
         self
     }
 
-    /// Override the last-accessed timestamp (default: `Utc::now()` at `build()`).
-    pub const fn last_accessed(mut self, last_accessed: DateTime<Utc>) -> Self {
+    /// Override the last-accessed timestamp (default: `Timestamp::now()` at `build()`).
+    pub const fn last_accessed(mut self, last_accessed: Timestamp) -> Self {
         self.last_accessed = Some(last_accessed);
         self
     }
@@ -541,11 +541,11 @@ impl NewFactBuilder {
     }
 
     /// Finalize into a [`NewFact`]. Unset timestamps (`t_created`,
-    /// `last_accessed`) are sampled from a single `Utc::now()` call so they are
+    /// `last_accessed`) are sampled from a single `Timestamp::now()` call so they are
     /// coherent.
     #[must_use]
     pub fn build(self) -> NewFact {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // Default last_accessed to the resolved t_created (not `now`): when a fact
         // is backdated (historical import/bootstrap), treating it as freshly
         // accessed would reset its Ebbinghaus decay and skew importance.
@@ -577,8 +577,8 @@ pub struct NewEdge {
     pub target_fact_id: i64,
     pub relation_type: RelationType,
     pub weight: f64,
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
     pub scope_id: i64,
 }
 
@@ -589,7 +589,7 @@ pub struct NewSummary {
     pub embedding: Vec<f32>,
     pub level: ConsolidationLevel,
     pub source_fact_ids: Vec<i64>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub scope_id: i64,
 }
 
@@ -607,7 +607,7 @@ pub struct NewSummary {
 pub struct FactScoringRow {
     pub id: i64,
     pub fact_type: FactType,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: Timestamp,
     pub access_count: i64,
     /// Base importance prior (DB column `importance`); see [`Fact::base_importance`].
     pub base_importance: f64,
@@ -693,8 +693,7 @@ mod tests {
 
     #[test]
     fn builder_backdated_t_created_sets_last_accessed_to_match() {
-        use chrono::TimeZone;
-        let past = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let past = Timestamp::from_ymd_hms(2020, 1, 1, 0, 0, 0).unwrap();
         // Backdate t_created without an explicit last_accessed.
         let nf = NewFact::builder("historical fact", vec![0.1; 4], FactType::Semantic)
             .t_created(past)
@@ -705,7 +704,7 @@ mod tests {
             "last_accessed must follow a backdated t_created, not default to now"
         );
         // An explicit last_accessed still wins.
-        let later = Utc.with_ymd_and_hms(2021, 6, 1, 0, 0, 0).unwrap();
+        let later = Timestamp::from_ymd_hms(2021, 6, 1, 0, 0, 0).unwrap();
         let nf2 = NewFact::builder("x", vec![0.1; 4], FactType::Semantic)
             .t_created(past)
             .last_accessed(later)
@@ -734,14 +733,14 @@ mod tests {
             content_hash: "abc".into(),
             embedding: vec![0.1; 768],
             fact_type: FactType::Episodic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
             source_event_id: Some(1),
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             scope_id: 1,
             is_pinned: false,
@@ -895,15 +894,15 @@ mod tests {
 
         /// Build a UTC timestamp from a second-offset proptest sample, clamped to a
         /// representable range so the strategy never produces an out-of-range value.
-        fn ts_from_secs(secs: i64) -> DateTime<Utc> {
-            // chrono's representable range is enormous; this band is more than wide
+        fn ts_from_secs(secs: i64) -> Timestamp {
+            // the representable timestamp range is enormous; this band is more than wide
             // enough to exercise the serialization without flirting with overflow.
             let clamped = secs.clamp(-62_135_596_800, 253_402_300_799);
-            DateTime::<Utc>::from_timestamp(clamped, 0).unwrap_or_else(Utc::now)
+            Timestamp::from_timestamp(clamped, 0).unwrap_or_else(Timestamp::now)
         }
 
         proptest! {
-            /// `Fact.surfaced_at` (a `#[serde(default)] Option<DateTime<Utc>>`)
+            /// `Fact.surfaced_at` (a `#[serde(default)] Option<Timestamp>`)
             /// round-trips for both the `Some` and `None` arms across arbitrary
             /// timestamps — the field the example tests exercise with only two fixed
             /// JSON strings.

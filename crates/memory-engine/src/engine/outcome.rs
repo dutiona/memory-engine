@@ -1,6 +1,6 @@
 use crate::error::Result;
+use crate::types::Timestamp;
 use crate::types::{EventType, NewEvent, Outcome, OutcomeCounts};
-use chrono::Utc;
 
 use super::MemoryEngine;
 
@@ -30,7 +30,7 @@ impl MemoryEngine {
         self.storage.get_fact(fact_id).await.map(|_| ())?;
 
         let event = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::OutcomeSignal,
             payload: serde_json::json!({
                 "fact_id": fact_id,

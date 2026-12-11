@@ -5,7 +5,6 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use memory_engine::MemoryEngine;
 use memory_engine::inspect::ReplayFilter;
 use memory_engine::read_redaction_counts;
@@ -14,6 +13,7 @@ use memory_engine::types::lifecycle::{
     ImportMemory, ImportOutcome, Imported, MemoryItem, NeutralRecord, Recorded, StopOutcome,
     ToolOutcome, Upload,
 };
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::types::{Event, FactType, NewEvent};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,12 +22,12 @@ const DIM: usize = 4;
 const HOME: &str = "user:alice/project:p";
 const SESSION: &str = "52c6c7b7-c890-43ec-81a5-a1cf99d3cc84";
 
-fn at(secs: i64) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap() + Duration::seconds(secs)
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 3, 19, 10, 0, 0).unwrap() + Duration::seconds(secs)
 }
 
-fn received() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 21, 12, 0, 0).unwrap()
+fn received() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 11, 21, 12, 0, 0).unwrap()
 }
 
 /// How long the owner takes to review a dry run before its write: the route's write is a second
@@ -126,7 +126,7 @@ fn tool(input: Value, result: &str, paths: &[&str]) -> Content {
     }
 }
 
-fn memory(id: &str, text: &str, time: DateTime<Utc>) -> ImportItem {
+fn memory(id: &str, text: &str, time: Timestamp) -> ImportItem {
     ImportItem::Memory(ImportMemory {
         event_id: id.into(),
         body_sha256: digest(text),
@@ -392,7 +392,7 @@ async fn imported_facts_are_backdated_to_their_event() {
 /// receipt.
 #[tokio::test]
 async fn a_future_dated_item_writes_under_its_dry_runs_preview() {
-    let base = (received() - at(0)).num_seconds();
+    let base = (received() - at(0)).whole_seconds();
     let items = vec![
         main_item(
             "bf.f.1",
@@ -547,7 +547,7 @@ async fn a_forgotten_text_is_blocked_on_reimport() {
     s.write(&upload(HOME), &items, &[]).await;
     let id = s.engine.list_active_facts(None).await.unwrap()[0].id;
     let record = NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: memory_engine::types::EventType::MemoryOp,
         payload: json!({}),
         source: "mcp".into(),

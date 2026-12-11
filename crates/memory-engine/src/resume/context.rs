@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::error::Result;
 use crate::types::Fact;
@@ -10,10 +10,10 @@ pub struct ResumeConfig {
     pub scope_path: Option<String>,
     /// Current time for due-fact evaluation. `None` (the [`Default`]) defers
     /// resolution to [`MemoryEngine::resume_context`](crate::MemoryEngine::resume_context),
-    /// which resolves it once to `Utc::now()` at call time — keeping the `Default`
+    /// which resolves it once to `Timestamp::now()` at call time — keeping the `Default`
     /// impl pure (no wall-clock capture at construction). Set `Some(_)` to pin a
     /// specific evaluation instant (e.g. for deterministic tests or replay).
-    pub now: Option<DateTime<Utc>>,
+    pub now: Option<Timestamp>,
     /// Max pinned facts. Default: 50.
     pub pinned_cap: usize,
     /// Max high-importance facts (by materialized score). Default: 20.

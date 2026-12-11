@@ -265,7 +265,7 @@ fn detect_sentiment(turns: &[super::filter::ConversationTurn]) -> Sentiment {
 mod tests {
     use super::*;
     use crate::bootstrap::filter::{ConversationTurn, ToolCallRecord};
-    use chrono::Utc;
+    use crate::types::Timestamp;
 
     fn make_turn(
         user_text: &str,
@@ -273,7 +273,7 @@ mod tests {
         tool_calls: Vec<ToolCallRecord>,
     ) -> ConversationTurn {
         ConversationTurn {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             user_text: user_text.into(),
             assistant_text: assistant_text.into(),
             tool_calls,

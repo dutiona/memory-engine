@@ -5,8 +5,8 @@
 //! embeddings where FTS5 carries retrieval — queries share keywords
 //! with relevant facts.
 
-use chrono::{DateTime, Duration, Utc};
 use memory_engine::types::FactType;
+use memory_engine::types::{Duration, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Corpus types
@@ -17,10 +17,10 @@ use memory_engine::types::FactType;
 pub struct FactOpts {
     pub importance: Option<f64>,
     pub pinned: Option<bool>,
-    pub t_valid: Option<DateTime<Utc>>,
-    pub t_invalid: Option<DateTime<Utc>>,
-    pub t_created: Option<DateTime<Utc>>,
-    pub last_accessed: Option<DateTime<Utc>>,
+    pub t_valid: Option<Timestamp>,
+    pub t_invalid: Option<Timestamp>,
+    pub t_created: Option<Timestamp>,
+    pub last_accessed: Option<Timestamp>,
 }
 
 /// A fact in the golden corpus.
@@ -58,11 +58,9 @@ pub struct CorpusDefinition {
 // Corpus epoch — all temporal offsets relative to this
 // ---------------------------------------------------------------------------
 
-fn corpus_epoch() -> DateTime<Utc> {
+fn corpus_epoch() -> Timestamp {
     // Fixed epoch: 2026-01-01T00:00:00Z
-    DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .expect("valid epoch")
-        .with_timezone(&Utc)
+    Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").expect("valid epoch")
 }
 
 // ---------------------------------------------------------------------------

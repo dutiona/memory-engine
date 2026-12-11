@@ -9,7 +9,7 @@
 //! the backend, and the query crate all share one definition. The fusion *logic*
 //! (`rrf_merge`, hybrid search) stays in the retrieval layer.
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::types::{Fact, FactType};
 
@@ -85,7 +85,7 @@ pub struct SearchQuery {
     /// Clamped to at least `limit` — can only widen the candidate pool, never shrink it.
     /// When `None`, falls back to `limit` (no over-fetch).
     pub rerank_depth: Option<usize>,
-    pub valid_at: Option<DateTime<Utc>>,
+    pub valid_at: Option<Timestamp>,
     pub fact_type: Option<FactType>,
     pub scope: Option<crate::types::ScopeQuery>,
 }
@@ -148,7 +148,7 @@ impl SearchQuery {
 
     /// Set the point-in-time temporal cutoff.
     #[must_use]
-    pub const fn valid_at(mut self, at: DateTime<Utc>) -> Self {
+    pub const fn valid_at(mut self, at: Timestamp) -> Self {
         self.valid_at = Some(at);
         self
     }

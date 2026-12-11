@@ -4,7 +4,7 @@
 //! factory functions build only `me-types` DTOs, so they live here behind the
 //! `test-util` feature and are re-exported by every consumer that needs them
 //! (the facade's own `#[cfg(test)]` code, `me-backend-sqlite`'s store tests).
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::types::{EventType, FactType, NewEvent, NewFact};
 
@@ -41,7 +41,7 @@ pub fn new_fact_with_type(content: &str, embedding: Vec<f32>, fact_type: FactTyp
         content_hash: String::new(),
         embedding,
         fact_type,
-        t_created: Utc::now(),
+        t_created: Timestamp::now(),
         t_expired: None,
         t_valid: None,
         t_invalid: None,
@@ -49,7 +49,7 @@ pub fn new_fact_with_type(content: &str, embedding: Vec<f32>, fact_type: FactTyp
         scope_id: 1,
         base_importance: 0.5,
         access_count: 0,
-        last_accessed: Utc::now(),
+        last_accessed: Timestamp::now(),
         metadata: serde_json::json!({}),
         is_pinned: false,
     }
@@ -64,7 +64,7 @@ pub fn new_fact_with_type(content: &str, embedding: Vec<f32>, fact_type: FactTyp
 #[must_use]
 pub fn new_event(source: &str, session_id: Option<&str>) -> NewEvent {
     NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({"key": "value"}),
         source: source.into(),

@@ -17,7 +17,6 @@ me-types = { path = "../me-types" }
 # Acyclic (L1 -> L0.5).
 me-traits = { path = "../me-traits" }
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1.0"
 # `rt` only — for `tokio::task::JoinError`, which `spawn_join_err` maps. This port
 # defines the offload contract (every consumer reaches storage via `spawn_blocking`),

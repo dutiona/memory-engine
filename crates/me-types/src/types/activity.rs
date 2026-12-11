@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -142,8 +142,8 @@ pub struct Activity {
     pub outcome_class: OutcomeClass,
     pub status: ActivityStatus,
     pub occurrence_count: i64,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
     pub scope_id: i64,
     pub promoted_fact_id: Option<i64>,
 }
@@ -157,7 +157,7 @@ pub struct NewActivity {
     pub args: serde_json::Value,
     pub result_summary: Option<String>,
     pub outcome_class: OutcomeClass,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub scope_id: i64,
     /// The machine that captured the call (ADR-0020 §4); `None` for a call the engine was
     /// handed directly. Part of the dedup key, so two machines never share a row, and what an
@@ -172,7 +172,7 @@ pub struct SessionCheckpoint {
     pub scope_path: Option<String>,
     pub summary: Option<String>,
     pub last_activity_id: Option<i64>,
-    pub checkpoint_at: DateTime<Utc>,
+    pub checkpoint_at: Timestamp,
     pub metadata: serde_json::Value,
 }
 
@@ -183,7 +183,7 @@ pub struct RecordActivityRequest {
     pub args: serde_json::Value,
     pub result: Option<String>,
     pub session_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub scope_path: Option<String>,
     /// Outcome class of the activity. `None` defaults to
     /// [`OutcomeClass::Success`] (the DB column default).

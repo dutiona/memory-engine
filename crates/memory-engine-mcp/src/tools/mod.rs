@@ -168,7 +168,7 @@ fn call_record(
     );
     payload.extend(detail);
     NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload: Value::Object(payload),
         source: "mcp".to_owned(),

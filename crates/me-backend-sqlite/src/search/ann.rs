@@ -756,7 +756,7 @@ mod tests {
         use crate::search::strategy::VectorSearchStrategy;
         use crate::store::facts::FactStore;
         use crate::store::schema::{init_schema, open_memory};
-        use chrono::Utc;
+        use me_types::types::Timestamp;
         use me_types::types::{FactType, NewFact};
 
         const DIM: usize = 4;
@@ -777,7 +777,7 @@ mod tests {
                     content_hash: String::new(),
                     embedding: emb,
                     fact_type: FactType::Semantic,
-                    t_created: Utc::now(),
+                    t_created: Timestamp::now(),
                     t_expired: None,
                     t_valid: None,
                     t_invalid: None,
@@ -785,7 +785,7 @@ mod tests {
                     scope_id: 1,
                     base_importance: 0.5,
                     access_count: 0,
-                    last_accessed: Utc::now(),
+                    last_accessed: Timestamp::now(),
                     metadata: serde_json::json!({}),
                     is_pinned: false,
                 };
@@ -844,7 +844,7 @@ mod tests {
                 content_hash: String::new(),
                 embedding: new_emb.clone(),
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -852,7 +852,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: 0.5,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             };
@@ -935,7 +935,7 @@ mod tests {
                 content_hash: String::new(),
                 embedding: new_emb.clone(),
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -943,7 +943,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: 0.5,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             };
@@ -1020,15 +1020,19 @@ mod tests {
                         content_hash: String::new(),
                         embedding: emb,
                         fact_type: ft,
-                        t_created: Utc::now(),
-                        t_expired: if expired { Some(Utc::now()) } else { None },
+                        t_created: Timestamp::now(),
+                        t_expired: if expired {
+                            Some(Timestamp::now())
+                        } else {
+                            None
+                        },
                         t_valid: None,
                         t_invalid: None,
                         source_event_id: None,
                         scope_id: scope,
                         base_importance: 0.5,
                         access_count: 0,
-                        last_accessed: Utc::now(),
+                        last_accessed: Timestamp::now(),
                         metadata: serde_json::json!({}),
                         is_pinned: false,
                     };
@@ -1204,7 +1208,7 @@ mod tests {
                     content_hash: String::new(),
                     embedding: emb,
                     fact_type,
-                    t_created: Utc::now(),
+                    t_created: Timestamp::now(),
                     t_expired: None,
                     t_valid: None,
                     t_invalid: None,
@@ -1212,7 +1216,7 @@ mod tests {
                     scope_id: 1,
                     base_importance: 0.5,
                     access_count: 0,
-                    last_accessed: Utc::now(),
+                    last_accessed: Timestamp::now(),
                     metadata: serde_json::json!({}),
                     is_pinned: false,
                 };

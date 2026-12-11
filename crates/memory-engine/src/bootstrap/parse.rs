@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, Read};
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
@@ -532,7 +532,7 @@ fn parse_single_block(obj: &serde_json::Value) -> ContentBlock {
     }
 }
 
-/// Parse a timestamp string to `DateTime<Utc>`, returning `None` on failure.
+/// Parse a timestamp string to `Timestamp`, returning `None` on failure.
 ///
 /// Tries RFC 3339 first, then falls back to `%Y-%m-%dT%H:%M:%S` (no timezone).
 ///
@@ -547,15 +547,10 @@ fn parse_single_block(obj: &serde_json::Value) -> ContentBlock {
 /// assert_eq!(parse_timestamp("yesterday"), None);
 /// ```
 #[must_use]
-pub fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
-    // Try RFC 3339 / ISO 8601 with timezone
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    // Fallback: naive ISO 8601 without timezone
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+pub fn parse_timestamp(s: &str) -> Option<Timestamp> {
+    Timestamp::parse_rfc3339(s)
+        .or_else(|_| Timestamp::parse_naive_utc(s))
         .ok()
-        .map(|naive| naive.and_utc())
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +559,6 @@ pub fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Datelike, Timelike};
 
     use super::*;
     use std::io::BufReader;
@@ -836,9 +830,7 @@ mod tests {
     #[test]
     fn parse_timestamp_valid() {
         let dt = parse_timestamp("2026-03-19T10:30:00Z").unwrap();
-        assert_eq!(dt.year(), 2026);
-        assert_eq!(dt.month(), 3);
-        assert_eq!(dt.day(), 19);
+        assert_eq!(dt.to_utc_seconds(), "2026-03-19T10:30:00Z");
     }
 
     #[test]
@@ -851,12 +843,7 @@ mod tests {
         // No timezone suffix: RFC 3339 parse fails, the naive fallback
         // in `parse_timestamp` takes over and interprets it as UTC.
         let dt = parse_timestamp("2026-03-19T10:30:45").unwrap();
-        assert_eq!(dt.year(), 2026);
-        assert_eq!(dt.month(), 3);
-        assert_eq!(dt.day(), 19);
-        assert_eq!(dt.hour(), 10);
-        assert_eq!(dt.minute(), 30);
-        assert_eq!(dt.second(), 45);
+        assert_eq!(dt.to_utc_seconds(), "2026-03-19T10:30:45Z");
         // The naive timestamp must be promoted to the UTC zone.
         assert_eq!(dt, parse_timestamp("2026-03-19T10:30:45Z").unwrap());
     }

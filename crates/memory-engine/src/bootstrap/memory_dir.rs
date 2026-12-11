@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use crate::types::Timestamp;
 
 use crate::error::{ConflictError, MemoryError, Result};
 use crate::traits::{EmbeddingProvider, PersistenceClassifier};
@@ -56,7 +56,7 @@ pub struct ParsedMemory {
     /// Memory `type` (`metadata.type`, or a top-level `type:`), lowercased.
     pub mem_type: Option<String>,
     /// A date parsed from a frontmatter `valid_from`/`date`/`created` field.
-    pub frontmatter_date: Option<DateTime<Utc>>,
+    pub frontmatter_date: Option<Timestamp>,
     /// Everything after the frontmatter block, trimmed. The whole input when
     /// there is no frontmatter.
     pub body: String,
@@ -196,20 +196,11 @@ fn nonempty(s: &str) -> Option<String> {
 ///
 /// The naive-datetime fallback mirrors the JSONL path's `parse::parse_timestamp`
 /// so both importers accept the same timestamp grammar.
-fn parse_date(s: &str) -> Option<DateTime<Utc>> {
+fn parse_date(s: &str) -> Option<Timestamp> {
     if s.is_empty() || s == "null" {
         return None;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
-    }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .ok()
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+    super::parse::parse_timestamp(s).or_else(|| Timestamp::parse_date_utc(s).ok())
 }
 
 /// Map a native memory `type` to an ME [`FactType`] and a route-to-KB hint.
@@ -235,7 +226,7 @@ fn classify_memory_type(mem_type: Option<&str>) -> (FactType, bool) {
 /// frontmatter date, so this is preferred over mtime — mtime tracks in-place
 /// rewrites (≈ import time), not authorship. Scans `-`/`_`-separated tokens for
 /// the first valid `4-digit / 2-digit / 2-digit` run.
-fn filename_date(path: &Path) -> Option<DateTime<Utc>> {
+fn filename_date(path: &Path) -> Option<Timestamp> {
     let stem = path.file_stem()?.to_str()?;
     let tokens: Vec<&str> = stem.split(['-', '_']).collect();
     for w in tokens.windows(3) {
@@ -249,26 +240,22 @@ fn filename_date(path: &Path) -> Option<DateTime<Utc>> {
         if !shaped {
             continue;
         }
-        if let (Ok(yy), Ok(mm), Ok(dd)) = (y.parse::<i32>(), m.parse::<u32>(), d.parse::<u32>()) {
-            // from_ymd_opt rejects impossible dates (e.g. month 13), so a numeric
-            // run that is not a real calendar date is skipped, not mis-dated.
-            if let Some(date) = NaiveDate::from_ymd_opt(yy, mm, dd) {
-                return date
-                    .and_hms_opt(0, 0, 0)
-                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
-            }
+        if let (Ok(year), Ok(month), Ok(day)) = (y.parse(), m.parse(), d.parse())
+            && let Some(date) = Timestamp::from_ymd_hms(year, month, day, 0, 0, 0)
+        {
+            return Some(date);
         }
     }
     None
 }
 
 /// File modification time as a UTC instant, if the metadata is readable.
-fn file_mtime(path: &Path) -> Option<DateTime<Utc>> {
+fn file_mtime(path: &Path) -> Option<Timestamp> {
     std::fs::metadata(path)
         .ok()?
         .modified()
         .ok()
-        .map(DateTime::<Utc>::from)
+        .map(Timestamp::from)
 }
 
 /// Recursively collect `*.md` files under `dir` into `out`.
@@ -333,21 +320,21 @@ fn build_metadata(file: &str, parsed: &ParsedMemory, route_kb: bool) -> serde_js
 /// # Examples
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
+/// use memory_engine::types::Timestamp;
 /// use memory_engine::bootstrap::memory_item;
 /// use memory_engine::types::FactType;
 ///
-/// let mtime = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+/// let mtime = Timestamp::from_ymd_hms(2026, 3, 1, 0, 0, 0).unwrap();
 /// let raw = "---\nname: tests-first\nmetadata:\n  type: feedback\n---\nWrite the test first.\n";
 /// let item = memory_item("feedback_2026_02_14.md", raw, mtime).unwrap();
 /// assert_eq!(item.fact_type, FactType::Procedural);
-/// assert_eq!(item.time, Utc.with_ymd_and_hms(2026, 2, 14, 0, 0, 0).unwrap());
+/// assert_eq!(item.time, Timestamp::from_ymd_hms(2026, 2, 14, 0, 0, 0).unwrap());
 /// assert_eq!(item.metadata["file"], "feedback_2026_02_14.md");
 /// assert!(memory_item("stub.md", "---\nname: stub\n---\n", mtime).is_none());
 /// assert!(memory_item("MEMORY.md", "- [a](a.md)\n", mtime).is_none());
 /// ```
 #[must_use]
-pub fn memory_item(name: &str, raw: &str, fallback: DateTime<Utc>) -> Option<MemoryItem> {
+pub fn memory_item(name: &str, raw: &str, fallback: Timestamp) -> Option<MemoryItem> {
     if name == MEMORY_INDEX {
         return None;
     }
@@ -405,7 +392,7 @@ pub fn prepare_memory_file(
         .unwrap_or_default();
     // mtime is the last historical signal before falling back to now(), reached only when the
     // metadata is unreadable (effectively never).
-    let fallback = file_mtime(path).unwrap_or_else(Utc::now);
+    let fallback = file_mtime(path).unwrap_or_else(Timestamp::now);
     // Files with an empty body (e.g. a frontmatter-only stub) carry no fact.
     let Some(item) = memory_item(name, &raw, fallback) else {
         return Ok(None);
@@ -645,9 +632,8 @@ mod tests {
     /// file name, then the fallback), the metadata members, and nothing for an empty body.
     #[test]
     fn memory_item_types_dates_and_describes() {
-        use chrono::TimeZone;
-        let day = |m, d| Utc.with_ymd_and_hms(2026, m, d, 0, 0, 0).unwrap();
-        let fallback = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+        let day = |m, d| Timestamp::from_ymd_hms(2026, m, d, 0, 0, 0).unwrap();
+        let fallback = Timestamp::from_ymd_hms(2026, 3, 1, 12, 0, 0).unwrap();
         let file = |kind: &str, extra: &str| {
             format!("---\nname: n\ndescription: d\n{extra}metadata:\n  type: {kind}\n---\n\nbody\n")
         };

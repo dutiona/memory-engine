@@ -34,7 +34,7 @@ pub(super) fn compute_global(
     generator: &dyn SummaryGenerator,
     embedder: &dyn EmbeddingProvider,
     embed_dim: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: me_types::types::Timestamp,
 ) -> Result<Option<NewSummary>> {
     if cluster_summaries.is_empty() {
         return Ok(None);
@@ -97,7 +97,7 @@ fn global_integration(
     generator: &dyn SummaryGenerator,
     embedder: &dyn EmbeddingProvider,
     embed_dim: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: me_types::types::Timestamp,
 ) -> Result<usize> {
     // The store hands back `Summary` (with ids); `compute_global` consumes the id-less
     // `NewSummary` the engine path produces, so bridge the stored rows into that shape.
@@ -127,7 +127,7 @@ fn global_integration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use me_backend_sqlite::store::schema::{init_schema, open_memory};
     use me_traits::test_util::MockEmbedder;
@@ -157,15 +157,21 @@ mod tests {
                     level: ConsolidationLevel::Cluster,
                     source_fact_ids: vec![i64::from(i)],
                     scope_id: 1,
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                 })
                 .unwrap();
         }
 
         let mock_gen = MockGenerator;
         let mock_embed = MockEmbedder::new(dim);
-        let count =
-            global_integration(&conn, &mock_gen, &mock_embed, dim, chrono::Utc::now()).unwrap();
+        let count = global_integration(
+            &conn,
+            &mock_gen,
+            &mock_embed,
+            dim,
+            me_types::types::Timestamp::now(),
+        )
+        .unwrap();
         assert_eq!(count, 1);
 
         let global = store.list_by_level(&ConsolidationLevel::Global).unwrap();
@@ -186,8 +192,14 @@ mod tests {
 
         let mock_gen = MockGenerator;
         let mock_embed = MockEmbedder::new(dim);
-        let count =
-            global_integration(&conn, &mock_gen, &mock_embed, dim, chrono::Utc::now()).unwrap();
+        let count = global_integration(
+            &conn,
+            &mock_gen,
+            &mock_embed,
+            dim,
+            me_types::types::Timestamp::now(),
+        )
+        .unwrap();
         assert_eq!(count, 0);
     }
 
@@ -205,7 +217,7 @@ mod tests {
                 level: ConsolidationLevel::Cluster,
                 source_fact_ids: vec![1, 2],
                 scope_id: 1,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             })
             .unwrap();
 
@@ -213,8 +225,22 @@ mod tests {
         let mock_embed = MockEmbedder::new(dim);
 
         // Run twice
-        global_integration(&conn, &mock_gen, &mock_embed, dim, chrono::Utc::now()).unwrap();
-        global_integration(&conn, &mock_gen, &mock_embed, dim, chrono::Utc::now()).unwrap();
+        global_integration(
+            &conn,
+            &mock_gen,
+            &mock_embed,
+            dim,
+            me_types::types::Timestamp::now(),
+        )
+        .unwrap();
+        global_integration(
+            &conn,
+            &mock_gen,
+            &mock_embed,
+            dim,
+            me_types::types::Timestamp::now(),
+        )
+        .unwrap();
 
         let global = store.list_by_level(&ConsolidationLevel::Global).unwrap();
         assert_eq!(global.len(), 1); // Not 2

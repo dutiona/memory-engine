@@ -1,8 +1,8 @@
 //! Fuzz target for the TEXT-column timestamp parsers (#488).
 //!
 //! `store::parse_timestamp` / `store::parse_optional_timestamp` are the helpers
-//! every row read uses to turn a TEXT timestamp column into a `DateTime<Utc>`.
-//! Both wrap `DateTime::parse_from_rfc3339` and re-map any parse failure into a
+//! every row read uses to turn a TEXT timestamp column into a `Timestamp`.
+//! Both wrap `Timestamp::parse_rfc3339` and re-map any parse failure into a
 //! `rusqlite::Error::FromSqlConversionFailure`. Because the column data is
 //! attacker-influenced (a corrupt or hand-edited DB file), the never-panic
 //! property must hold for *every* byte sequence — the property the #487 negative

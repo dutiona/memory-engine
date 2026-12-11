@@ -301,7 +301,7 @@ fn row_to_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Activity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     fn setup() -> Connection {
         crate::test_util::setup_memory_db()
@@ -318,7 +318,7 @@ mod tests {
             args: serde_json::json!({"path": "/foo/bar.rs"}),
             result_summary: Some("200 lines".into()),
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: None,
         };
@@ -343,7 +343,7 @@ mod tests {
             args: serde_json::json!({"command": "ls"}),
             result_summary: None,
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: machine.map(str::to_owned),
         };
@@ -382,7 +382,7 @@ mod tests {
             args: serde_json::json!({}),
             result_summary: None,
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 999_999, // no such scope → FK violation when enforcement is ON
             machine: None,
         };
@@ -427,7 +427,7 @@ mod tests {
                 args: serde_json::json!({"cmd": "cargo test"}),
                 result_summary: None,
                 outcome_class: expected.clone(),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 scope_id: 1,
                 machine: None,
             };
@@ -453,7 +453,7 @@ mod tests {
             args: serde_json::json!({"path": "/foo/bar.rs"}),
             result_summary: Some("200 lines".into()),
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: None,
         };
@@ -481,7 +481,7 @@ mod tests {
             args: serde_json::json!({"cmd": "cargo test"}),
             result_summary: Some("ok".into()),
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: None,
         };
@@ -509,7 +509,7 @@ mod tests {
                 args: serde_json::json!({}),
                 result_summary: None,
                 outcome_class: OutcomeClass::Success,
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 scope_id: 1,
                 machine: None,
             };
@@ -534,7 +534,7 @@ mod tests {
                 args: serde_json::json!({}),
                 result_summary: None,
                 outcome_class: OutcomeClass::Success,
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 scope_id: 1,
                 machine: None,
             };
@@ -563,7 +563,7 @@ mod tests {
             args: serde_json::json!({"cmd": "git commit"}),
             result_summary: Some("committed".into()),
             outcome_class: OutcomeClass::Success,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             scope_id: 1,
             machine: None,
         };

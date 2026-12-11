@@ -427,7 +427,7 @@ async fn post_restore_ids_dont_collide() {
 
 fn forget_record() -> memory_engine::types::NewEvent {
     memory_engine::types::NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         event_type: memory_engine::types::EventType::MemoryOp,
         payload: serde_json::json!({}),
         source: "test".into(),

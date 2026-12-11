@@ -14,7 +14,7 @@ const EMBEDDING: [f32; DIM] = [0.3, 0.1, 0.4, 0.1];
 
 fn record() -> NewEvent {
     NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload: serde_json::json!({ "tool": "forget" }),
         source: "test".into(),

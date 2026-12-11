@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -156,7 +156,7 @@ pub struct OutcomeCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: i64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event_type: EventType,
     pub payload: serde_json::Value,
     pub source: String,
@@ -169,7 +169,7 @@ pub struct Event {
     #[serde(default)]
     pub sequence_id: i64,
     /// When the event was ingested into this node's store (ingest-time).
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
     /// Schema revision of the event payload (for upcasting at read time).
     #[serde(default = "default_event_revision")]
     pub event_revision: u16,
@@ -187,7 +187,7 @@ fn default_origin_node_id() -> String {
 /// Event to insert (DB assigns id).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event_type: EventType,
     pub payload: serde_json::Value,
     pub source: String,
@@ -195,14 +195,14 @@ pub struct NewEvent {
     pub scope_id: i64,
     pub origin_node_id: String,
     pub sequence_id: i64,
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
 }
 
 /// Filter for querying the append-only event log.
 #[derive(Debug, Clone, Default)]
 pub struct EventFilter {
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
     pub session_id: Option<String>,
     pub event_type: Option<EventType>,
     pub source: Option<String>,
@@ -364,7 +364,7 @@ mod tests {
     fn event_round_trip_json() {
         let event = Event {
             id: 1,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::json!({"key": "value"}),
             source: "test".into(),

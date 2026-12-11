@@ -179,7 +179,7 @@ impl ConsolidationStore for SqliteBackend {
         Vec<i64>,
         Vec<(i64, Vec<f32>)>,
     )> {
-        use chrono::Utc;
+        use me_types::types::Timestamp;
 
         use crate::store::edges::EdgeStore;
         use crate::store::events::EventStore;
@@ -350,7 +350,7 @@ impl ConsolidationStore for SqliteBackend {
                 }
 
                 // --- Apply pass (one transaction) ---
-                let now = Utc::now();
+                let now = Timestamp::now();
 
                 let tx = conn
                     .unchecked_transaction()
@@ -763,7 +763,7 @@ impl ConsolidationStore for SqliteBackend {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
     use crate::pool::ConnectionPool;
@@ -789,7 +789,7 @@ mod tests {
             embedding: vec![0.1, 0.2, 0.3, 0.4],
             level,
             source_fact_ids: vec![1, 2],
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             scope_id: 1,
         }
     }
@@ -798,12 +798,10 @@ mod tests {
         PromotionProvenance {
             source_count: 2,
             session_count: 1,
-            date_range_start: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-            date_range_end: chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
+            date_range_start: me_types::types::Timestamp::parse_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap(),
+            date_range_end: me_types::types::Timestamp::parse_rfc3339("2026-06-01T00:00:00Z")
+                .unwrap(),
             confidence: 0.9,
             method_version: "dreamcycle-v1".into(),
             representative_ids: vec![1, 2],
@@ -827,7 +825,7 @@ mod tests {
                         content_hash: format!("h{i}"),
                         embedding: vec![0.1, 0.2, 0.3, 0.4],
                         fact_type: FactType::Semantic,
-                        t_created: Utc::now(),
+                        t_created: Timestamp::now(),
                         t_expired: None,
                         t_valid: None,
                         t_invalid: None,
@@ -835,7 +833,7 @@ mod tests {
                         scope_id: 1,
                         base_importance: 0.5,
                         access_count: 0,
-                        last_accessed: Utc::now(),
+                        last_accessed: Timestamp::now(),
                         metadata: serde_json::json!({}),
                         is_pinned: false,
                     })
@@ -1093,7 +1091,7 @@ mod tests {
                     content_hash: String::new(),
                     embedding: vec![0.1, 0.2, 0.3, 0.4],
                     fact_type: FactType::Semantic,
-                    t_created: Utc::now(),
+                    t_created: Timestamp::now(),
                     t_expired: None,
                     t_valid: None,
                     t_invalid: None,
@@ -1101,7 +1099,7 @@ mod tests {
                     scope_id: 1,
                     base_importance: 0.5,
                     access_count: 0,
-                    last_accessed: Utc::now(),
+                    last_accessed: Timestamp::now(),
                     metadata: serde_json::json!({}),
                     is_pinned: false,
                 })
@@ -1119,7 +1117,7 @@ mod tests {
             conn.execute_batch("DROP TABLE config").unwrap();
         }
 
-        let start: chrono::DateTime<Utc> = "2026-06-16T00:00:00Z".parse().unwrap();
+        let start: me_types::types::Timestamp = "2026-06-16T00:00:00Z".parse().unwrap();
         let report = CycleReport {
             deltas: vec![CycleDelta::Quarantine {
                 fact_id,
@@ -1181,7 +1179,7 @@ mod tests {
             content_hash: String::new(),
             embedding: vec![0.1, 0.2, 0.3, 0.4],
             fact_type: FactType::Semantic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
@@ -1189,7 +1187,7 @@ mod tests {
             scope_id: 1,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
         }
@@ -1232,7 +1230,7 @@ mod tests {
         use me_types::types::cycle_report::{
             CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
         };
-        let start: chrono::DateTime<Utc> = "2026-06-16T00:00:00Z".parse().unwrap();
+        let start: me_types::types::Timestamp = "2026-06-16T00:00:00Z".parse().unwrap();
         CycleReport {
             deltas,
             identity: IdentityOutput::empty(),

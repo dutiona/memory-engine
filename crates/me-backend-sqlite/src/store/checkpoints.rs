@@ -146,7 +146,7 @@ fn row_to_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionCheckpo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     fn setup() -> Connection {
         crate::test_util::setup_memory_db()
@@ -161,7 +161,7 @@ mod tests {
             scope_path: Some("project:memory-engine".into()),
             summary: Some("worked on activity stream".into()),
             last_activity_id: None,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata: serde_json::json!({"tool_count": 42}),
         };
         store.upsert(&cp).unwrap();
@@ -181,7 +181,7 @@ mod tests {
             scope_path: Some("project:foo".into()),
             summary: Some("first".into()),
             last_activity_id: None,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata: serde_json::json!({}),
         };
         store.upsert(&cp1).unwrap();
@@ -205,7 +205,7 @@ mod tests {
             scope_path: Some("project:memory-engine".into()),
             summary: None,
             last_activity_id: None,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: Timestamp::now(),
             metadata: serde_json::json!({}),
         };
         store.upsert(&cp).unwrap();
@@ -237,7 +237,7 @@ mod tests {
                 scope_path: Some("project:test".into()),
                 summary: None,
                 last_activity_id: None,
-                checkpoint_at: Utc::now(),
+                checkpoint_at: Timestamp::now(),
                 metadata: serde_json::json!({}),
             };
             store.upsert(&cp).unwrap();

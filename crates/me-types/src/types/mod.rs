@@ -39,6 +39,7 @@ pub mod search;
 /// Kept as a namespaced submodule rather than flat-re-exported: these are internal
 /// wire types, not part of the flat `crate::types::*` public vocabulary.
 pub mod snapshot;
+mod timestamp;
 
 pub use activity::*;
 pub use cognitive::*;
@@ -51,3 +52,4 @@ pub use redaction::*;
 pub use relation::*;
 pub use retraction::*;
 pub use scope::*;
+pub use timestamp::{Duration, ParseTimestampError, Timestamp};

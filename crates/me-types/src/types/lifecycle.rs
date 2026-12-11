@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use crate::types::{Duration as TimeDelta, Timestamp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -16,8 +16,6 @@ use crate::types::{FactType, NewActivity, NewEvent, NewFact, ScopeNode};
 /// The idle threshold of ADR-0020 §5: a client gap longer than this, or a session the server heard
 /// nothing of for this long, ends a segment.
 pub const IDLE: TimeDelta = TimeDelta::minutes(30);
-
-const TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
 /// The reason a harness's own background-task message is not captured (#1171), counted under this
 /// name in the live `status` totals and in the backfill report.
@@ -31,10 +29,10 @@ pub const TASK_NOTIFICATION: &str = "task-notification";
 /// # Examples
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
+/// use me_types::types::Timestamp;
 /// use me_types::types::lifecycle::OrderKey;
 ///
-/// let t = Utc.with_ymd_and_hms(2026, 11, 21, 9, 30, 0).unwrap();
+/// let t = Timestamp::from_ymd_hms(2026, 11, 21, 9, 30, 0).unwrap();
 /// let nine = OrderKey { time: t, seq: 9, event_id: "b".into() };
 /// let ten = OrderKey { time: t, seq: 10, event_id: "a".into() };
 /// assert!(nine < ten, "the seq is a number, not text");
@@ -44,7 +42,7 @@ pub const TASK_NOTIFICATION: &str = "task-notification";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OrderKey {
     /// The client's time, UTC.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// The tie-break within one second, 1 to 6 digits on the wire.
     pub seq: u32,
     /// The event ID, the last tie-break.
@@ -58,7 +56,7 @@ impl OrderKey {
     pub fn to_text(&self) -> String {
         format!(
             "{}|{:06}|{}",
-            self.time.format(TIME_FORMAT),
+            self.time.to_utc_seconds(),
             self.seq,
             self.event_id
         )
@@ -70,9 +68,7 @@ impl OrderKey {
         let (time, rest) = text.split_once('|')?;
         let (seq, event_id) = rest.split_once('|')?;
         Some(Self {
-            time: NaiveDateTime::parse_from_str(time, TIME_FORMAT)
-                .ok()?
-                .and_utc(),
+            time: Timestamp::parse_naive_utc(time.strip_suffix('Z')?).ok()?,
             seq: seq.parse().ok()?,
             event_id: event_id.to_owned(),
         })
@@ -239,7 +235,7 @@ pub struct MemoryItem {
     /// The base importance of a hand-authored memory.
     pub importance: f64,
     /// Its date: the frontmatter's, else the file name's, else the caller's fallback.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// Where it came from and what its frontmatter says.
     pub metadata: Value,
 }
@@ -288,7 +284,7 @@ pub struct Delivery {
     /// `ME-Event-Id`, as sent.
     pub event_id: String,
     /// `ME-Event-Time`.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// `ME-Event-Seq`.
     pub seq: u32,
     /// `ME-Harness`.
@@ -300,7 +296,7 @@ pub struct Delivery {
     /// The body's size in bytes.
     pub body_size: u64,
     /// When the server received it.
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     /// The scope path the event is filed under.
     pub home: String,
     /// The project facts as decoded with the resolved key and the rules version.
@@ -560,7 +556,7 @@ pub struct Upload {
     /// engine redacts it before it stores or reports it.
     pub source: String,
     /// When the server received it.
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     /// The scope path every item is filed under.
     pub home: String,
     /// The project facts as decoded, with the resolved key and the rules version.
@@ -594,7 +590,7 @@ pub struct ImportEvent {
     /// The event ID of its `(machine, event ID)` key, stable across uploads.
     pub event_id: String,
     /// Its time, to the second.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// The tie-break within that second.
     pub seq: u32,
     /// The digest a later upload of the same key is compared with.
@@ -655,7 +651,7 @@ pub struct ItemSummary {
     /// Its session; `None` for a memory.
     pub session_id: Option<String>,
     /// Its time.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// A tool call's tool, redacted.
     pub tool: Option<String>,
     /// A tool call's or a stop's outcome.
@@ -678,7 +674,7 @@ pub struct FactPreview {
     /// The scope path it is filed under.
     pub home: String,
     /// Its creation time: its event's.
-    pub t_created: DateTime<Utc>,
+    pub t_created: Timestamp,
     /// `created`, `reinforced` (an active twin) or `blocked` (a forget's tombstone).
     pub outcome: &'static str,
     /// What its reviewer may want to do: `set_level` for a `user` memory, which the default
@@ -783,7 +779,7 @@ pub struct Injection {
     /// stop's.
     pub start: OrderKey,
     /// When the server read the context.
-    pub read_at: DateTime<Utc>,
+    pub read_at: Timestamp,
     /// How long the build took, in milliseconds.
     pub duration_ms: u64,
     /// The retrieval settings as run: the mode, the degraded cause, the embedding space, the
@@ -859,11 +855,11 @@ pub enum Step {
 /// # Examples
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
+/// use me_types::types::Timestamp;
 /// use me_types::types::lifecycle::{OrderKey, SegmentState, Step, step};
 ///
 /// let key = |s: i64, seq: u32| OrderKey {
-///     time: Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap(),
+///     time: Timestamp::from_timestamp(1_800_000_000 + s, 0).unwrap(),
 ///     seq,
 ///     event_id: "e".into(),
 /// };
@@ -897,13 +893,12 @@ pub fn step(latest: Option<&SegmentState>, key: &OrderKey, boundary: bool) -> St
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
 
     use super::*;
 
     fn at(secs: i64, seq: u32, id: &str) -> OrderKey {
         OrderKey {
-            time: Utc.timestamp_opt(1_800_000_000 + secs, 0).unwrap(),
+            time: Timestamp::from_timestamp(1_800_000_000 + secs, 0).unwrap(),
             seq,
             event_id: id.into(),
         }
@@ -950,7 +945,7 @@ mod tests {
         let go = |latest: Option<&SegmentState>, secs: i64, seq: u32, boundary: bool| {
             step(latest, &at(secs, seq, "x"), boundary)
         };
-        let gap = IDLE.num_seconds();
+        let gap = IDLE.whole_seconds();
         let ends = |by| Step::Open {
             ends_latest: Some(by),
         };

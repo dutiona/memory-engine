@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 use rusqlite::Connection;
 
 use me_types::error::{Result, StorageError};
@@ -23,7 +23,7 @@ pub struct NewArchiveManifest<'a> {
     /// Relative path of the `.pak` file (unique key).
     pub pak_path: &'a str,
     /// System time the archive was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Number of facts archived into the `.pak`.
     pub fact_count: i64,
     /// Number of edges archived into the `.pak`.
@@ -33,9 +33,9 @@ pub struct NewArchiveManifest<'a> {
     /// Largest archived fact id.
     pub fact_id_max: i64,
     /// Earliest `t_created` across the archived facts.
-    pub t_created_min: DateTime<Utc>,
+    pub t_created_min: Timestamp,
     /// Latest `t_created` across the archived facts.
-    pub t_created_max: DateTime<Utc>,
+    pub t_created_max: Timestamp,
     /// Size of the `.pak` file in bytes.
     pub size_bytes: i64,
     /// BLAKE3 hash of the `.pak` file contents.
@@ -100,7 +100,7 @@ impl<'a> ArchiveManifestStore<'a> {
                 let t_created_min_str: String = row.get(7)?;
                 let t_created_max_str: String = row.get(8)?;
 
-                let parse_dt = |s: String, col_idx: usize| -> rusqlite::Result<DateTime<Utc>> {
+                let parse_dt = |s: String, col_idx: usize| -> rusqlite::Result<Timestamp> {
                     s.parse().map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             col_idx,
@@ -162,7 +162,7 @@ mod tests {
     }
 
     fn make_entry(pak_path: &str) -> NewArchiveManifest<'_> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         NewArchiveManifest {
             pak_path,
             created_at: now,

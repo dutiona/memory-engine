@@ -116,8 +116,8 @@ pub async fn lineage_insert_get_has_delete_sources<F: ConformanceBackend>(f: &F)
     let prov = PromotionProvenance {
         source_count: 2,
         session_count: 1,
-        date_range_start: chrono::Utc::now(),
-        date_range_end: chrono::Utc::now(),
+        date_range_start: me_types::types::Timestamp::now(),
+        date_range_end: me_types::types::Timestamp::now(),
         confidence: 0.9,
         method_version: "conformance".into(),
         representative_ids: vec![src_a, src_b],

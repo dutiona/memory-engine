@@ -15,7 +15,6 @@ me-types = { path = "../me-types" }
 me-traits = { path = "../me-traits" } # Reranker + SearchResult vocab
 me-storage = { path = "../me-storage" } # StorageBackend port, SearchIndex, MemoryCtx, FactFilter/TemporalFilter
 me-index = { path = "../me-index" } # ScopeTree
-chrono = "0.4"
 parking_lot = "0.12"
 # `spawn_blocking` for the reranker offload in `query()` — matches me-ingest's own
 # runtime feature set (not `rt-multi-thread`, which sibling crates only pull in as a

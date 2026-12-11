@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::ScopeTree;
@@ -77,7 +77,7 @@ pub async fn move_fact(
     check_json_size(&record.payload, "event payload")?;
     let written = ctx
         .storage
-        .move_fact_atomic(id, from, to, Utc::now(), record_at, record)
+        .move_fact_atomic(id, from, to, Timestamp::now(), record_at, record)
         .await?;
     me_index::insert_scope_chain(scope_tree, written.chain);
     Ok(written.id)
@@ -222,7 +222,7 @@ pub async fn add_fact_deferred(
     ctx.ensure_open()?;
     ctx.ensure_writable()?;
     validate_add_fact_request(req)?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let fact = prepare_new_fact(ctx, scope_tree, req, Vec::new(), None, now).await?;
     ctx.storage.insert_fact_deferred(&fact, now).await
 }
@@ -242,8 +242,15 @@ async fn insert_fact_with_embedding(
     classifier: Option<Arc<dyn PersistenceClassifier>>,
     fingerprint: EmbeddingFingerprint,
 ) -> Result<i64> {
-    let new_fact =
-        prepare_new_fact(ctx, scope_tree, req, embedding, classifier, Utc::now()).await?;
+    let new_fact = prepare_new_fact(
+        ctx,
+        scope_tree,
+        req,
+        embedding,
+        classifier,
+        Timestamp::now(),
+    )
+    .await?;
 
     // Atomic first-write below the seam: record-or-verify the embedding identity
     // (#613/#614) and insert the fact in one transaction; the backend fires the
@@ -262,7 +269,7 @@ async fn prepare_new_fact(
     req: &AddFactRequest,
     embedding: Vec<f32>,
     classifier: Option<Arc<dyn PersistenceClassifier>>,
-    now: chrono::DateTime<Utc>,
+    now: me_types::types::Timestamp,
 ) -> Result<NewFact> {
     let opts = req.opts.clone().unwrap_or_default();
 
@@ -507,7 +514,7 @@ async fn insert_validated_batch(
     }
 
     // --- Phase 2: Classify + prepare (auto-pin off the executor) ---
-    let now = Utc::now();
+    let now = Timestamp::now();
     let pins = compute_batch_pins(entries, classifier).await?;
 
     // --- Phase 3: build NewFacts (+ scope paths) for the atomic batch insert ---

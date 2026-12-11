@@ -226,8 +226,8 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 mod tests {
     use super::*;
     use crate::types::CURRENT_PAK_VERSION;
-    use chrono::Utc;
     use me_types::error::MemoryError;
+    use me_types::types::Timestamp;
 
     /// Write an `ArchivePak` as zstd-compressed JSON (test convenience wrapper).
     ///
@@ -243,7 +243,7 @@ mod tests {
             engine_schema_version: 7,
             embed_dim: 3,
             embedding_identity: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             facts: vec![],
             edges: vec![],
         }

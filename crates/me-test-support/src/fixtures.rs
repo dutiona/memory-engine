@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use me_storage::StorageBackend;
 use me_types::types::{
@@ -37,7 +37,7 @@ pub fn fingerprint() -> EmbeddingFingerprint {
 #[must_use]
 pub fn new_event(session_id: &str) -> NewEvent {
     NewEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: EventType::Interaction,
         payload: serde_json::json!({}),
         source: "conformance".into(),
@@ -57,7 +57,7 @@ pub fn new_summary(content: &str) -> NewSummary {
         embedding: vec![0.1_f32; DIM],
         level: ConsolidationLevel::Cluster,
         source_fact_ids: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         scope_id: 1,
     }
 }
@@ -72,7 +72,7 @@ pub fn new_activity(session_id: &str, tool: &str) -> NewActivity {
         args: serde_json::json!({}),
         result_summary: None,
         outcome_class: OutcomeClass::Success,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         scope_id: 1,
         machine: None,
     }
@@ -86,7 +86,7 @@ pub fn checkpoint(session_id: &str) -> SessionCheckpoint {
         scope_path: Some("conformance".into()),
         summary: Some("checkpoint summary".into()),
         last_activity_id: None,
-        checkpoint_at: Utc::now(),
+        checkpoint_at: Timestamp::now(),
         metadata: serde_json::json!({}),
     }
 }

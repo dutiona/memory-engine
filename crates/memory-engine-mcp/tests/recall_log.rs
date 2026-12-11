@@ -120,7 +120,7 @@ async fn the_served_digest_survives_the_event_scrub() {
         .ingest_at(
             "unscoped:laptop",
             &NewEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: memory_engine::types::Timestamp::now(),
                 event_type: EventType::MemoryOp,
                 payload: json!({ "settings": { "embedding_space": { "served": { "artifact_sha256": sha } } } }),
                 source: "mcp".to_owned(),

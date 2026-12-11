@@ -5,7 +5,6 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use memory_engine::MemoryEngine;
 use memory_engine::inspect::ReplayFilter;
 use memory_engine::read_quarantined;
@@ -14,6 +13,7 @@ use memory_engine::types::lifecycle::{
     Actor, BodyFault, Content, Delivery, NeutralRecord, ParseClass, ParseFailure, Recorded,
     StopOutcome, ToolOutcome,
 };
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::types::{Event, EventType, Fact};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 const DIM: usize = 4;
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
 }
 
 struct Store {

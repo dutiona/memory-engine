@@ -34,7 +34,7 @@ pub fn load_scope_tree(conn: &Connection) -> Result<ScopeTree> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use crate::types::Timestamp;
 
     use super::*;
     use crate::store::schema::{init_schema, migrate, open_memory};
@@ -59,7 +59,7 @@ mod tests {
         let conn = setup_db();
         let store = EdgeStore::new(&conn);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let e1 = NewEdge {
             source_fact_id: 1,
             target_fact_id: 2,
@@ -115,7 +115,7 @@ mod tests {
         // graph's `EdgeData.weight` (observed via the snapshot projection).
         let conn = setup_db();
         let store = EdgeStore::new(&conn);
-        let now = Utc::now();
+        let now = Timestamp::now();
         store
             .insert(&NewEdge {
                 source_fact_id: 1,
@@ -147,7 +147,7 @@ mod tests {
         // edge keeps its own edge_id/relation_type.
         let conn = setup_db();
         let store = EdgeStore::new(&conn);
-        let now = Utc::now();
+        let now = Timestamp::now();
         store
             .insert(&NewEdge {
                 source_fact_id: 1,

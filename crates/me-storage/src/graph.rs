@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use me_types::types::Timestamp;
 
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
@@ -160,27 +160,27 @@ pub trait FactGraph: Send + Sync {
     /// Insert a fact. Gated (#1023): content a forget's tombstone blocks is refused with
     /// `Conflict(Forgotten)`.
     async fn insert_fact(&self, fact: &NewFact) -> Result<i64>;
-    async fn expire_fact(&self, id: i64, now: DateTime<Utc>) -> Result<()>;
+    async fn expire_fact(&self, id: i64, now: Timestamp) -> Result<()>;
     /// Bi-temporally expire **and** invalidate a fact (set both `t_expired` and
     /// `t_invalid`) — conflict resolution's `Update`/`Delete` semantics. Fires the
     /// post-commit HNSW `notify_expire`, like [`expire_fact`](Self::expire_fact).
-    async fn expire_and_invalidate_fact(&self, id: i64, now: DateTime<Utc>) -> Result<()>;
+    async fn expire_and_invalidate_fact(&self, id: i64, now: Timestamp) -> Result<()>;
     async fn set_fact_pinned(&self, id: i64, pinned: bool) -> Result<()>;
     async fn update_fact_base_importance(&self, id: i64, base_importance: f64) -> Result<()>;
     async fn update_fact_importance_score(&self, id: i64, score: f64) -> Result<()>;
-    async fn increment_fact_access(&self, id: i64, now: DateTime<Utc>) -> Result<()>;
+    async fn increment_fact_access(&self, id: i64, now: Timestamp) -> Result<()>;
     async fn merge_fact_metadata(&self, id: i64, patch: &serde_json::Value) -> Result<()>;
     async fn mark_facts_dream_cycled(
         &self,
         ids: &[i64],
         cycle_id: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()>;
     async fn stamp_facts_surfaced(
         &self,
         fact_ids: &[i64],
-        now: DateTime<Utc>,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>>;
+        now: Timestamp,
+    ) -> Result<Vec<(i64, Timestamp)>>;
 
     // --- facts: read (single / batch / full scan) ---
     async fn get_fact(&self, id: i64) -> Result<Fact>;
@@ -195,17 +195,17 @@ pub trait FactGraph: Send + Sync {
     // --- facts: read (filtered / scored lists — explicit params, NOT FactFilter) ---
     async fn list_active_facts(&self, limit: Option<usize>) -> Result<Vec<Fact>>;
     async fn list_active_facts_scoring(&self) -> Result<Vec<FactScoringRow>>;
-    async fn list_active_facts_at(&self, valid_at: DateTime<Utc>) -> Result<Vec<Fact>>;
+    async fn list_active_facts_at(&self, valid_at: Timestamp) -> Result<Vec<Fact>>;
     /// List dormant facts (active, non-pinned, `importance_score < threshold`,
     /// temporally valid **as of `as_of`**). `as_of` is the injected wall-clock
-    /// instant — the facade passes [`Utc::now`](chrono::Utc::now) — so backends
+    /// instant — the facade passes [`Timestamp::now`](me_types::types::Timestamp::now) — so backends
     /// never read the clock themselves and temporal behavior is deterministically
     /// testable (#327). `scope_ids` `None` = all scopes, `Some` = those scopes.
     async fn list_dormant_facts(
         &self,
         importance_threshold: f64,
         scope_ids: Option<&[i64]>,
-        as_of: DateTime<Utc>,
+        as_of: Timestamp,
     ) -> Result<Vec<Fact>>;
     async fn list_facts_by_scope_importance(
         &self,
@@ -272,16 +272,12 @@ pub trait FactGraph: Send + Sync {
     /// `scope_ids` empty = **all scopes** (see the trait-level contract).
     async fn list_due_facts(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         scope_ids: &[i64],
         exclude: &[i64],
         limit: Option<usize>,
     ) -> Result<Vec<Fact>>;
-    async fn next_due_time(
-        &self,
-        now: DateTime<Utc>,
-        scope_ids: &[i64],
-    ) -> Result<Option<DateTime<Utc>>>;
+    async fn next_due_time(&self, now: Timestamp, scope_ids: &[i64]) -> Result<Option<Timestamp>>;
     async fn list_facts_by_scopes_recent(
         &self,
         scope_ids: &[i64],
@@ -305,15 +301,15 @@ pub trait FactGraph: Send + Sync {
     ) -> Result<Vec<Fact>>;
     async fn list_active_facts_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>>;
     async fn list_undreamt_facts_in_period(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>>;
@@ -336,8 +332,8 @@ pub trait FactGraph: Send + Sync {
     /// backend MUST honor this rows-affected contract. The `SQLite` impl honors
     /// it; cross-backend conformance coverage (a `#632`-style arm) is a `#635`
     /// follow-up.
-    async fn expire_edge(&self, id: i64, now: DateTime<Utc>) -> Result<()>;
-    async fn expire_edges_by_fact(&self, fact_id: i64, now: DateTime<Utc>) -> Result<usize>;
+    async fn expire_edge(&self, id: i64, now: Timestamp) -> Result<()>;
+    async fn expire_edges_by_fact(&self, fact_id: i64, now: Timestamp) -> Result<usize>;
     async fn list_all_edges(&self) -> Result<Vec<Edge>>;
     /// Stream every edge (including expired) to `f` — the streaming dump primitive.
     async fn for_each_edge(&self, f: &mut (dyn FnMut(Edge) -> Result<()> + Send)) -> Result<()>;
@@ -469,7 +465,7 @@ pub trait FactGraph: Send + Sync {
         relation: &str,
         weight: f64,
         scope_id: i64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<(i64, i64, i64)>>;
 
     /// Atomically execute an arbitrated conflict-resolution write plan in ONE
@@ -524,7 +520,7 @@ pub trait FactGraph: Send + Sync {
         new_fact: &NewFact,
         relation: &str,
         weight: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Option<i64>, Option<i64>)>;
 
     /// Select archive candidates (expired, non-pinned facts), their internal edges, and
@@ -541,7 +537,7 @@ pub trait FactGraph: Send + Sync {
     /// **not** needed at this stage.
     async fn select_archive_candidates(
         &self,
-        expired_before: DateTime<Utc>,
+        expired_before: Timestamp,
     ) -> Result<ArchiveCandidates>;
 
     /// Atomically materialize importance scores for the active set and expire the
@@ -569,7 +565,7 @@ pub trait FactGraph: Send + Sync {
         &self,
         scored: &[(i64, f64)],
         to_expire: &[i64],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(me_types::types::pruning::PruneStats, Vec<i64>)>;
 
     // -------------------------------------------------------------------------
@@ -661,7 +657,7 @@ pub trait FactGraph: Send + Sync {
         id: i64,
         from: i64,
         to: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         record_at: &str,
         record: &NewEvent,
     ) -> Result<ScopedWrite>;
@@ -683,12 +679,12 @@ pub trait FactGraph: Send + Sync {
     /// [`MemoryError::EmbeddingDimension`](me_types::error::MemoryError::EmbeddingDimension)
     /// (`expected: 0`) if `fact.embedding` is not empty, or any write error; on every
     /// error nothing is written.
-    async fn insert_fact_deferred(&self, fact: &NewFact, now: DateTime<Utc>) -> Result<i64>;
+    async fn insert_fact_deferred(&self, fact: &NewFact, now: Timestamp) -> Result<i64>;
 
     /// The waiting item to embed next: among the items not failed, the smallest
     /// `(next_attempt_at, fact_id)`, with its content. `Due` once its time is `now` or
     /// earlier, else `NotBefore` that time; `Idle` when none waits.
-    async fn next_embedding(&self, now: DateTime<Utc>) -> Result<NextEmbedding>;
+    async fn next_embedding(&self, now: Timestamp) -> Result<NextEmbedding>;
 
     /// The embedding queue as `status` reports it: the waiting and failed counts, the oldest
     /// waiting item, and the queue-wide state, every field from one commit.
@@ -719,7 +715,7 @@ pub trait FactGraph: Send + Sync {
         embedding: &[f32],
         fingerprint: &me_types::types::EmbeddingFingerprint,
         expected_dim: usize,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()>;
 
     /// Record a failed attempt on fact `fact_id`, in one transaction: `Retry` reschedules
@@ -732,7 +728,7 @@ pub trait FactGraph: Send + Sync {
         fact_id: i64,
         error: &str,
         failure: EmbeddingFailure,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()>;
 }
 
@@ -749,14 +745,14 @@ mod tests {
             content_hash: String::new(),
             embedding: vec![],
             fact_type,
-            t_created: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            t_created: Timestamp::from_timestamp(0, 0).unwrap(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
             source_event_id: None,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            last_accessed: Timestamp::from_timestamp(0, 0).unwrap(),
             metadata: serde_json::Value::Null,
             scope_id: 1,
             is_pinned,

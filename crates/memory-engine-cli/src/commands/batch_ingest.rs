@@ -2,9 +2,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
 use memory_engine::MemoryEngine;
 use memory_engine::traits::EmbeddingProvider;
+use memory_engine::types::Timestamp;
 use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
 use serde::{Deserialize, Serialize};
 
@@ -63,15 +63,15 @@ struct JsonlFact {
     #[serde(default)]
     metadata: Option<serde_json::Value>,
     #[serde(default)]
-    t_valid: Option<DateTime<Utc>>,
+    t_valid: Option<Timestamp>,
     #[serde(default)]
-    t_invalid: Option<DateTime<Utc>>,
+    t_invalid: Option<Timestamp>,
     #[serde(default)]
     pinned: Option<bool>,
     #[serde(default)]
-    t_created: Option<DateTime<Utc>>,
+    t_created: Option<Timestamp>,
     #[serde(default)]
-    last_accessed: Option<DateTime<Utc>>,
+    last_accessed: Option<Timestamp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -547,8 +547,8 @@ mod tests {
 
     #[test]
     fn validate_temporal_consistency() {
-        let t1 = "2026-06-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let t2 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let t1 = "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let t2 = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let fact = JsonlFact {
             content: "test".into(),
             fact_type: FactType::Semantic,
@@ -666,7 +666,7 @@ mod tests {
             .find(|f| f.content == "forgotten line")
             .unwrap();
         let record = memory_engine::types::NewEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: memory_engine::types::Timestamp::now(),
             event_type: memory_engine::types::EventType::MemoryOp,
             payload: serde_json::json!({}),
             source: "test".into(),

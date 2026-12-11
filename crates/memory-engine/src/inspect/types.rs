@@ -1,7 +1,7 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -46,11 +46,11 @@ pub enum FactState {
     },
     Pinned,
     Invalidated {
-        t_invalid: DateTime<Utc>,
+        t_invalid: Timestamp,
     },
     Due {
-        t_valid: DateTime<Utc>,
-        surfaced_at: Option<DateTime<Utc>>,
+        t_valid: Timestamp,
+        surfaced_at: Option<Timestamp>,
     },
 }
 
@@ -64,7 +64,7 @@ pub enum ExpiredReason {
     /// Retracted by a forget (#1023): when, why, and the forget's call record. The reason
     /// and the record are `None` once erased.
     Forgotten {
-        at: DateTime<Utc>,
+        at: Timestamp,
         reason: Option<String>,
         record_event_id: Option<i64>,
     },
@@ -126,7 +126,7 @@ pub struct FactHistory {
 /// A single entry in a fact's history timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactHistoryEntry {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub kind: HistoryEventKind,
 }
 
@@ -147,8 +147,8 @@ pub enum HistoryEventKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReplayFilter {
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
     pub id_range: Option<(i64, i64)>,
     pub session_id: Option<String>,
     pub event_type: Option<EventType>,
@@ -176,7 +176,6 @@ pub enum ReplayOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     use crate::types::{ConsolidationLevel, FactType, PromotionProvenance};
 
@@ -212,10 +211,8 @@ mod tests {
         assert_eq!(json1, json2);
     }
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0)
-            .single()
-            .expect("valid timestamp")
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_timestamp(secs, 0).expect("valid timestamp")
     }
 
     fn sample_fact() -> Fact {

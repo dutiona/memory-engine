@@ -500,7 +500,7 @@ fn restore_facts(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()> {
         ])
         .map_err(StorageError::backend)?;
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::types::Timestamp::now().to_rfc3339();
     let mut queue = conn
         .prepare(
             "INSERT INTO embed_queue (fact_id, enqueued_at, next_attempt_at) VALUES (?1, ?2, ?2)",
@@ -612,8 +612,6 @@ fn restore_tombstones(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()
 /// resend after the restore is still a duplicate and the quarantine count and the checkpoints
 /// are as they were. MUST run after the events and facts they reference.
 fn restore_lifecycle(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()> {
-    use chrono::SecondsFormat::Micros;
-
     let mut receipt = conn
         .prepare(
             "INSERT INTO lifecycle_receipts
@@ -631,7 +629,7 @@ fn restore_lifecycle(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()>
                 row.machine,
                 row.event_id,
                 digest,
-                row.received_at.to_rfc3339_opts(Micros, true),
+                row.received_at.to_utc_micros(),
                 row.event_row,
                 row.call_event,
                 row.quarantine.as_ref().map(ToString::to_string),
@@ -655,13 +653,13 @@ fn restore_lifecycle(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()>
                 row.number,
                 row.start_key,
                 row.last_key,
-                row.received_at.to_rfc3339_opts(Micros, true),
+                row.received_at.to_utc_micros(),
                 row.counts.to_string(),
                 row.main_turns,
                 row.final_key,
                 row.final_fact,
                 row.ended_by,
-                row.ended_at.map(|t| t.to_rfc3339_opts(Micros, true)),
+                row.ended_at.map(crate::types::Timestamp::to_utc_micros),
             ])
             .map_err(StorageError::backend)?;
     }
@@ -1608,21 +1606,21 @@ mod tests {
     }
 
     fn fact_with_embedding(id: i64, embedding: Vec<f32>) -> crate::types::Fact {
-        use chrono::Utc;
+        use crate::types::Timestamp;
         crate::types::Fact {
             id,
             content: format!("f{id}"),
             content_hash: format!("h{id}"),
             embedding,
             fact_type: crate::types::FactType::Semantic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
             source_event_id: None,
             base_importance: 0.0,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             scope_id: 1,
             is_pinned: false,
@@ -1632,14 +1630,14 @@ mod tests {
     }
 
     fn summary_with_embedding(id: i64, embedding: Vec<f32>) -> crate::types::Summary {
-        use chrono::Utc;
+        use crate::types::Timestamp;
         crate::types::Summary {
             id,
             content: format!("s{id}"),
             embedding,
             level: crate::types::ConsolidationLevel::Local,
             source_fact_ids: vec![],
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             scope_id: 1,
         }
     }
@@ -2027,8 +2025,8 @@ mod tests {
     )]
     fn restore_writes_canonical_column_strings() {
         use crate::store::facts::FactStore;
+        use crate::types::Timestamp;
         use crate::types::{ConsolidationLevel, FactType, NewFact};
-        use chrono::Utc;
 
         // 1. Write one fact per FactType through the canonical insert path and
         //    record the raw on-disk fact_type column string.
@@ -2036,7 +2034,7 @@ mod tests {
         init_schema(&canon).unwrap();
         migrate(&canon, None).unwrap();
         let store = FactStore::new(&canon, DIM);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut canonical_ft: HashMap<FactType, String> = HashMap::new();
         for ft in [FactType::Episodic, FactType::Semantic, FactType::Procedural] {
             let id = store
@@ -2437,8 +2435,8 @@ mod tests {
     ///   autoincrement reset would collide/reuse a low id).
     #[test]
     fn restore_roundtrip_with_lineage() {
+        use crate::types::Timestamp;
         use crate::types::{LineageSnapshotEntry, PromotionProvenance};
-        use chrono::Utc;
 
         // One wisdom fact + two source facts so the lineage references resolve.
         let wisdom = fact_with_embedding(1, vec![0.1, 0.2, 0.3, 0.4]);
@@ -2453,8 +2451,8 @@ mod tests {
             provenance: PromotionProvenance {
                 source_count: 2,
                 session_count: 1,
-                date_range_start: Utc::now(),
-                date_range_end: Utc::now(),
+                date_range_start: Timestamp::now(),
+                date_range_end: Timestamp::now(),
                 confidence: 0.77,
                 method_version: "test-v1".into(),
                 representative_ids: vec![10, 20],
@@ -2528,8 +2526,8 @@ mod tests {
                 &PromotionProvenance {
                     source_count: 1,
                     session_count: 1,
-                    date_range_start: Utc::now(),
-                    date_range_end: Utc::now(),
+                    date_range_start: Timestamp::now(),
+                    date_range_end: Timestamp::now(),
                     confidence: 0.5,
                     method_version: "post".into(),
                     representative_ids: vec![20],
@@ -2589,8 +2587,8 @@ mod tests {
                 provenance: crate::types::PromotionProvenance {
                     source_count: 0,
                     session_count: 0,
-                    date_range_start: chrono::Utc::now(),
-                    date_range_end: chrono::Utc::now(),
+                    date_range_start: crate::types::Timestamp::now(),
+                    date_range_end: crate::types::Timestamp::now(),
                     confidence: 0.0,
                     method_version: "seed".into(),
                     representative_ids: vec![],
@@ -2629,8 +2627,8 @@ mod tests {
                 &crate::types::PromotionProvenance {
                     source_count: 0,
                     session_count: 0,
-                    date_range_start: chrono::Utc::now(),
-                    date_range_end: chrono::Utc::now(),
+                    date_range_start: crate::types::Timestamp::now(),
+                    date_range_end: crate::types::Timestamp::now(),
                     confidence: 0.0,
                     method_version: "after".into(),
                     representative_ids: vec![],
@@ -2712,24 +2710,24 @@ mod tests {
 
     mod proptest_snapshot {
         use super::*;
+        use crate::types::Timestamp;
         use crate::types::{
             ConsolidationLevel, Edge, Event, EventType, Fact, FactType, LineageSnapshotEntry,
             PromotionProvenance, ScopeNode, Summary,
         };
-        use chrono::{DateTime, TimeZone, Utc};
         use proptest::prelude::*;
 
         const PDIM: usize = 4;
 
-        /// A bounded, valid UTC timestamp (avoids chrono's extreme-year edge cases
+        /// A bounded, valid UTC timestamp (avoids extreme-year edge cases
         /// that don't survive RFC3339; the snapshot wire format is RFC3339-based).
-        fn arb_ts() -> impl Strategy<Value = DateTime<Utc>> {
+        fn arb_ts() -> impl Strategy<Value = Timestamp> {
             // 2000-01-01 .. ~2100 in seconds.
             (946_684_800_i64..4_102_444_800_i64)
-                .prop_map(|s| Utc.timestamp_opt(s, 0).single().expect("valid timestamp"))
+                .prop_map(|s| Timestamp::from_timestamp(s, 0).expect("valid timestamp"))
         }
 
-        fn arb_opt_ts() -> impl Strategy<Value = Option<DateTime<Utc>>> {
+        fn arb_opt_ts() -> impl Strategy<Value = Option<Timestamp>> {
             proptest::option::of(arb_ts())
         }
 
@@ -2972,13 +2970,12 @@ mod tests {
     const CALL: &str = "0123456789abcdef";
 
     async fn send(engine: &MemoryEngine, id: &str, secs: i64, content: Content) {
-        use chrono::TimeZone;
-        let now = chrono::Utc::now();
+        let now = crate::types::Timestamp::now();
         let delivery = Delivery {
             machine: "laptop".into(),
             event_id: id.into(),
-            time: chrono::Utc.with_ymd_and_hms(2026, 11, 21, 9, 0, 0).unwrap()
-                + chrono::Duration::seconds(secs),
+            time: crate::types::Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
+                + crate::types::Duration::seconds(secs),
             seq: 1,
             harness: "claude-code".into(),
             client_version: "1.0.0".into(),
@@ -3013,7 +3010,7 @@ mod tests {
         .ingest_at(
             "unscoped:laptop",
             &NewEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: crate::types::Timestamp::now(),
                 event_type: EventType::MemoryOp,
                 payload: serde_json::json!({ "call": CALL, "machine": "laptop", "tool": "recall" }),
                 source: "mcp".into(),
@@ -3067,7 +3064,7 @@ mod tests {
     }
 
     fn quarantined_delivery() -> Delivery {
-        let now = chrono::Utc::now();
+        let now = crate::types::Timestamp::now();
         Delivery {
             machine: "laptop".into(),
             event_id: "q".into(),
@@ -3181,7 +3178,7 @@ mod tests {
             machine: "laptop".into(),
             event_id: "x".into(),
             body_sha256: "0".repeat(64),
-            received_at: chrono::Utc::now(),
+            received_at: crate::types::Timestamp::now(),
             event_row,
             call_event: None,
             quarantine,
@@ -3229,7 +3226,7 @@ mod tests {
             number: 1,
             start_key: "k".into(),
             last_key: "k".into(),
-            received_at: chrono::Utc::now(),
+            received_at: crate::types::Timestamp::now(),
             counts: serde_json::json!({}),
             main_turns: 0,
             final_key: None,

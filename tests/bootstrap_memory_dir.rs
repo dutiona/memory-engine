@@ -5,7 +5,7 @@
 //! acceptance criteria call out:
 //!   1. parse + type-routing — frontmatter `type:` maps to the right `FactType`;
 //!   2. backdating — `t_created` comes from the frontmatter date (or mtime),
-//!      never `Utc::now()`;
+//!      never `Timestamp::now()`;
 //!   3. redaction-before-write — a planted secret never reaches the store;
 //!   4. idempotency — a re-run creates 0 facts and reinforces instead;
 //!   5. sources read-only — every `.md` byte is unchanged after a run.
@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Datelike;
 use memory_engine::types::FactType;
 use memory_engine::{
     BootstrapConfig, EmbeddingFingerprint, EmbeddingProvider, MemoryEngine, MemoryError,
@@ -197,7 +196,7 @@ async fn memory_dir_import_routes_backdates_redacts_and_is_idempotent() {
     // the temp files' mtime IS the current year, so mtime-dated facts
     // legitimately carry the current year — assert only that the
     // explicitly-dated project fact is historical.
-    assert!(project.t_created < chrono::Utc::now());
+    assert!(project.t_created < memory_engine::types::Timestamp::now());
 
     // --- Idempotency: re-run creates nothing, reinforces everything ---
     let report2 = engine

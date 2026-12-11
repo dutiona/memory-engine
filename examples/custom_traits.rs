@@ -189,7 +189,7 @@ async fn main() -> Result<(), MemoryError> {
         content_hash: String::new(),
         embedding: embedder.embed("Rust 1.86 is the latest stable")?,
         fact_type: FactType::Semantic,
-        t_created: chrono::Utc::now(),
+        t_created: memory_engine::types::Timestamp::now(),
         t_expired: None,
         t_valid: None,
         t_invalid: None,
@@ -197,7 +197,7 @@ async fn main() -> Result<(), MemoryError> {
         scope_id: 1,
         base_importance: 0.5,
         access_count: 0,
-        last_accessed: chrono::Utc::now(),
+        last_accessed: memory_engine::types::Timestamp::now(),
         metadata: serde_json::json!({}),
         is_pinned: false,
     };

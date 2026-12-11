@@ -1,4 +1,4 @@
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::error::Result;
 use crate::limits::{check_json_size, check_str_size};
@@ -107,7 +107,7 @@ impl MemoryEngine {
             arbiter,
             old_id,
             &candidate,
-            Utc::now(),
+            Timestamp::now(),
         )
         .await?;
         // The candidate's metadata is written only when the arbiter stores it.

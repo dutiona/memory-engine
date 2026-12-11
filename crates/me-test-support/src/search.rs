@@ -45,7 +45,7 @@ pub async fn vector_wrong_dim_yields_embedding_dimension<F: ConformanceBackend>(
 pub async fn lexical_count_expired_counts_only_expired<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let ids = seed_facts(&be, &[new_fact("zebra alpha"), new_fact("zebra beta")]).await;
-    be.expire_fact(ids[1], chrono::Utc::now())
+    be.expire_fact(ids[1], me_types::types::Timestamp::now())
         .await
         .expect("expire one match");
     let n = be

@@ -10,7 +10,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use chrono::SecondsFormat;
 use serde_json::{Map, Value, json};
 
 use crate::error::{ConflictError, MemoryError, Result, StorageError};
@@ -135,7 +134,7 @@ impl MemoryEngine {
     /// use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord, Recorded};
     ///
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
-    /// let now = chrono::Utc::now();
+    /// let now = memory_engine::types::Timestamp::now();
     /// let delivery = Delivery {
     ///     machine: "laptop".into(),
     ///     event_id: "e1".into(),
@@ -233,11 +232,11 @@ impl MemoryEngine {
     /// ```
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
-    /// assert_eq!(engine.end_idle_segments(chrono::Utc::now()).await?, 0);
+    /// assert_eq!(engine.end_idle_segments(memory_engine::types::Timestamp::now()).await?, 0);
     /// # Ok::<(), memory_engine::MemoryError>(())
     /// # }).unwrap();
     /// ```
-    pub async fn end_idle_segments(&self, now: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+    pub async fn end_idle_segments(&self, now: crate::types::Timestamp) -> Result<usize> {
         self.ensure_open()?;
         self.ensure_writable()?;
         self.storage.end_idle_segments(now - IDLE, now).await
@@ -268,7 +267,7 @@ impl MemoryEngine {
     /// use memory_engine::types::lifecycle::{Injection, OrderKey};
     ///
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
-    /// let now = chrono::Utc::now();
+    /// let now = memory_engine::types::Timestamp::now();
     /// let injection = Injection {
     ///     machine: "laptop".into(),
     ///     event_id: "e1".into(),
@@ -331,7 +330,7 @@ impl MemoryEngine {
     /// let dir = tempfile::tempdir().unwrap();
     /// let db = dir.path().join("memory.db");
     /// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
-    /// let now = chrono::Utc::now();
+    /// let now = memory_engine::types::Timestamp::now();
     /// let row = |event_id: &str, status: &str, items: serde_json::Value| Injection {
     ///     machine: "laptop".into(),
     ///     event_id: event_id.into(),
@@ -586,7 +585,7 @@ async fn plan(
         Err(BodyFault::Unmappable(reason)) => Ok(Plan::Refuse(reason)),
         Err(BodyFault::Parse(failure)) => Ok(Plan::Write {
             write: DeliveryWrite::Quarantine(json!({
-                "client_time": delivery.time.to_rfc3339_opts(SecondsFormat::Secs, true),
+                "client_time": delivery.time.to_utc_seconds(),
                 "harness": delivery.harness,
                 "size": delivery.body_size,
                 "error": {
@@ -843,10 +842,7 @@ pub(super) fn prepare(
     for (name, value) in [
         ("machine", json!(delivery.machine)),
         ("event_id", json!(delivery.event_id)),
-        (
-            "time",
-            json!(delivery.time.to_rfc3339_opts(SecondsFormat::Secs, true)),
-        ),
+        ("time", json!(delivery.time.to_utc_seconds())),
         ("seq", json!(delivery.seq)),
         ("harness", json!(delivery.harness)),
         ("client_version", json!(delivery.client_version)),
@@ -920,12 +916,12 @@ pub(super) fn prepare(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, TimeZone, Utc};
+    use crate::types::{Duration, Timestamp};
 
     use super::*;
 
     fn delivery() -> Delivery {
-        let time = Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap();
+        let time = Timestamp::from_ymd_hms(2026, 3, 19, 10, 0, 0).unwrap();
         Delivery {
             machine: "laptop".into(),
             event_id: "bf.e.s".into(),
@@ -1109,8 +1105,7 @@ mod oversized_skip {
     /// the delivery's own bound, which is what a parsed body of that text could do.
     #[tokio::test]
     async fn a_record_off_the_text_bound_is_still_a_skip() {
-        use chrono::TimeZone;
-        let time = chrono::Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap();
+        let time = crate::types::Timestamp::from_ymd_hms(2026, 3, 19, 10, 0, 0).unwrap();
         let delivery = Delivery {
             machine: "laptop".into(),
             event_id: "e".into(),
@@ -1148,12 +1143,11 @@ mod oversized_skip {
 
 #[cfg(test)]
 mod injections {
-    use chrono::TimeZone;
 
     use super::*;
 
     fn injection(event_id: &str, session_id: &str) -> Injection {
-        let time = chrono::Utc.with_ymd_and_hms(2026, 3, 19, 10, 0, 0).unwrap();
+        let time = crate::types::Timestamp::from_ymd_hms(2026, 3, 19, 10, 0, 0).unwrap();
         Injection {
             machine: "laptop".into(),
             event_id: event_id.into(),

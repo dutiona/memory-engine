@@ -297,12 +297,10 @@ mod tests {
         PromotionProvenance {
             source_count: 2,
             session_count: 1,
-            date_range_start: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-            date_range_end: chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
+            date_range_start: me_types::types::Timestamp::parse_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap(),
+            date_range_end: me_types::types::Timestamp::parse_rfc3339("2026-03-01T00:00:00Z")
+                .unwrap(),
             confidence: 0.85,
             method_version: "dreamcycle-v1".into(),
             representative_ids: vec![10, 20],

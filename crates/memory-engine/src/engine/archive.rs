@@ -156,28 +156,28 @@ impl MemoryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
-    use chrono::Utc;
+    use crate::types::Duration;
+    use crate::types::Timestamp;
 
     use crate::graph::MemoryGraph;
     use crate::types::{FactType, NewEdge, NewFact};
 
     const DIM: usize = 8;
 
-    fn make_expired_fact(content: &str, expired_at: chrono::DateTime<Utc>) -> NewFact {
+    fn make_expired_fact(content: &str, expired_at: crate::types::Timestamp) -> NewFact {
         NewFact {
             content: content.into(),
             content_hash: String::new(),
             embedding: vec![0.1_f32; DIM],
             fact_type: FactType::Episodic,
-            t_created: Utc::now() - Duration::days(2),
+            t_created: Timestamp::now() - Duration::days(2),
             t_expired: Some(expired_at),
             t_valid: None,
             t_invalid: None,
             source_event_id: None,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             scope_id: 1,
             is_pinned: false,
@@ -189,7 +189,7 @@ mod tests {
     fn make_active_fact(content: &str) -> NewFact {
         NewFact {
             t_expired: None,
-            ..make_expired_fact(content, Utc::now())
+            ..make_expired_fact(content, Timestamp::now())
         }
     }
 
@@ -199,7 +199,7 @@ mod tests {
             target_fact_id: target,
             relation_type: "related".into(),
             weight: 1.0,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             scope_id: 1,
         }
@@ -223,7 +223,7 @@ mod tests {
 
         // Insert expired, non-pinned facts directly via the store so they qualify
         // as archive candidates.
-        let expired_at = Utc::now() - Duration::hours(1);
+        let expired_at = Timestamp::now() - Duration::hours(1);
         for i in 0..20 {
             engine
                 .storage()
@@ -242,7 +242,7 @@ mod tests {
             .unwrap();
 
         let policy = ArchivePolicy {
-            expired_before: Utc::now() + Duration::hours(1),
+            expired_before: Timestamp::now() + Duration::hours(1),
             min_facts: 1,
         };
 
@@ -306,7 +306,7 @@ mod tests {
             .unwrap();
 
         // Expired, non-pinned facts — the archive candidates.
-        let expired_at = Utc::now() - Duration::hours(1);
+        let expired_at = Timestamp::now() - Duration::hours(1);
         let mut archived_ids = Vec::new();
         for i in 0..20 {
             archived_ids.push(
@@ -351,7 +351,7 @@ mod tests {
         assert!(engine.graph_has_node(survivor_b));
 
         let policy = ArchivePolicy {
-            expired_before: Utc::now() + Duration::hours(1),
+            expired_before: Timestamp::now() + Duration::hours(1),
             min_facts: 1,
         };
         let stats = engine
@@ -425,7 +425,7 @@ mod tests {
             .unwrap();
 
         // Enough expired, non-pinned facts to clear `min_facts`.
-        let expired_at = Utc::now() - Duration::hours(1);
+        let expired_at = Timestamp::now() - Duration::hours(1);
         let mut archived_ids = Vec::new();
         for i in 0..5 {
             archived_ids.push(
@@ -471,7 +471,7 @@ mod tests {
         );
 
         let policy = ArchivePolicy {
-            expired_before: Utc::now() + Duration::hours(1),
+            expired_before: Timestamp::now() + Duration::hours(1),
             min_facts: 1,
         };
 
@@ -606,7 +606,7 @@ mod tests {
 
         // Insert expired, non-pinned facts (scope_id = 1, the root) carrying a distinctive
         // token, then archive them so they live only in the cold `.pak` + manifest.
-        let expired_at = Utc::now() - Duration::hours(1);
+        let expired_at = Timestamp::now() - Duration::hours(1);
         for i in 0..5 {
             engine
                 .storage()
@@ -619,7 +619,7 @@ mod tests {
         }
         let stats = engine
             .archive(&ArchivePolicy {
-                expired_before: Utc::now() + Duration::hours(1),
+                expired_before: Timestamp::now() + Duration::hours(1),
                 min_facts: 1,
             })
             .await

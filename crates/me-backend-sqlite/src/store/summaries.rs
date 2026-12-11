@@ -242,7 +242,7 @@ impl<'a> SummaryStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use crate::store::schema::{init_schema, open_memory};
 
@@ -258,7 +258,7 @@ mod tests {
             embedding: vec![0.1, 0.2, 0.3, 0.4],
             level,
             source_fact_ids: source_ids,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             scope_id: 1,
         }
     }

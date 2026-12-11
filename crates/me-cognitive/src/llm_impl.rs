@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::Utc;
+use me_types::types::Timestamp;
 
 use me_storage::spawn_join_err;
 use me_traits::{CycleCtx, DeltaProposer, DreamCycle, EmbeddingProvider};
@@ -121,7 +121,7 @@ impl DreamCycle for LlmDreamCycle {
                 .map_err(spawn_join_err)??
         };
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut deltas: Vec<CycleDelta> = Vec::new();
         // A source may be merged at most once across the whole report. Claiming each
         // source globally (not just within a group) is load-bearing: two groups naming

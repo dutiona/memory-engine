@@ -4,12 +4,12 @@
 //!
 //! Run with: `cargo run --example bi_temporal_query`
 
-use chrono::{Duration, Utc};
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::MemoryEngine;
 use memory_engine::error::MemoryError;
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{SearchMode, SearchQuery};
 
 struct DummyEmbedder;
@@ -28,7 +28,7 @@ impl EmbeddingProvider for DummyEmbedder {
 async fn main() -> Result<(), MemoryError> {
     let engine = MemoryEngine::builder(4).build()?;
     let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(DummyEmbedder);
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Fact valid from yesterday, no expiry
     engine
@@ -98,7 +98,7 @@ async fn main() -> Result<(), MemoryError> {
         )
         .await?;
 
-    println!("Facts valid NOW ({}):", now.format("%Y-%m-%d"));
+    println!("Facts valid NOW ({}):", now.format_date());
     for r in &results_now {
         println!("  [{}] {}", r.fact.fact_type_str(), r.fact.content);
     }
@@ -114,7 +114,7 @@ async fn main() -> Result<(), MemoryError> {
         )
         .await?;
 
-    println!("\nFacts valid 3 days ago ({}):", past.format("%Y-%m-%d"));
+    println!("\nFacts valid 3 days ago ({}):", past.format_date());
     for r in &results_past {
         println!("  [{}] {}", r.fact.fact_type_str(), r.fact.content);
     }
@@ -130,7 +130,7 @@ async fn main() -> Result<(), MemoryError> {
         )
         .await?;
 
-    println!("\nFacts valid in 2 weeks ({}):", future.format("%Y-%m-%d"));
+    println!("\nFacts valid in 2 weeks ({}):", future.format_date());
     for r in &results_future {
         println!("  [{}] {}", r.fact.fact_type_str(), r.fact.content);
     }

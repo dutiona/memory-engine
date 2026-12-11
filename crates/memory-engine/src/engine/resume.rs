@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::Utc;
+use crate::types::Timestamp;
 
 use crate::error::{MemoryError, Result};
 use crate::resume::context::{ResumeConfig, ResumeContext};
@@ -35,7 +35,7 @@ impl MemoryEngine {
         // defaults `now` to `None` (a pure `Default`); the wall-clock fallback lives
         // here so every tier read below — due-fact filtering, the bi-temporal
         // surfaced_at predicate, and the stamp — sees a single, consistent `now`.
-        let now = config.now.unwrap_or_else(Utc::now);
+        let now = config.now.unwrap_or_else(Timestamp::now);
 
         // Step 1: Resolve scope IDs from cache (short-lived read lock).
         // The scope_tree guard is taken and dropped entirely within this block —

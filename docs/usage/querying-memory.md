@@ -10,7 +10,7 @@ pub struct SearchQuery {
     pub embedding: Option<Vec<f32>>,
     pub mode: SearchMode,
     pub limit: usize,
-    pub valid_at: Option<DateTime<Utc>>,
+    pub valid_at: Option<Timestamp>,
     pub fact_type: Option<FactType>,
     pub scope: Option<ScopeQuery>,
 }
@@ -83,14 +83,14 @@ Set `valid_at` to filter facts by their real-world validity window (`t_valid` / 
 This is a post-filter applied after FTS/vector scoring. The engine over-fetches 3x to compensate for post-filter attrition.
 
 ```rust
-use chrono::Utc;
+use memory_engine::types::Timestamp;
 
 let results = engine.query(&SearchQuery {
     text: Some("API latency".into()),
     embedding: None,
     mode: SearchMode::Fts,
     limit: 5,
-    valid_at: Some(Utc::now()),  // only facts valid right now
+    valid_at: Some(Timestamp::now()),  // only facts valid right now
     fact_type: None,
     scope: None,
 })?;

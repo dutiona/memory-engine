@@ -13,7 +13,7 @@ const SENTINEL: &str = "zqxjvkpwqq";
 
 fn event(payload: serde_json::Value) -> NewEvent {
     NewEvent {
-        timestamp: chrono::Utc::now(),
+        timestamp: memory_engine::types::Timestamp::now(),
         event_type: EventType::MemoryOp,
         payload,
         source: "mcp".into(),

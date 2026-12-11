@@ -4,7 +4,7 @@
 //! Gated behind the no-op `archive` feature mirroring the facade's own
 //! `archive` feature (see `me-types`'s `Cargo.toml`).
 
-use chrono::{DateTime, Utc};
+use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Logical content-schema version of a `.pak` archive — **backend-independent**.
@@ -49,7 +49,7 @@ pub struct ArchiveManifestEntry {
     /// `..` or an absolute anchor (enforced by the path-traversal guard on read).
     pub pak_path: String,
     /// System timestamp when the archival commit completed (wall-clock, UTC).
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Number of facts stored in the pak.
     pub fact_count: i64,
     /// Number of edges stored in the pak.
@@ -59,9 +59,9 @@ pub struct ArchiveManifestEntry {
     /// Largest fact id in the pak (used for manifest-level skip optimization).
     pub fact_id_max: i64,
     /// Earliest `t_created` timestamp among facts in the pak (system time).
-    pub t_created_min: DateTime<Utc>,
+    pub t_created_min: Timestamp,
     /// Latest `t_created` timestamp among facts in the pak (system time).
-    pub t_created_max: DateTime<Utc>,
+    pub t_created_max: Timestamp,
     /// Compressed file size in bytes.
     pub size_bytes: i64,
     /// Blake3 hex digest of the compressed pak file for integrity verification.

@@ -47,7 +47,7 @@ impl MemoryEngine {
     /// use memory_engine::types::{EventType, NewEvent};
     /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
     /// let event = NewEvent {
-    ///     timestamp: chrono::Utc::now(),
+    ///     timestamp: memory_engine::types::Timestamp::now(),
     ///     event_type: EventType::MemoryOp,
     ///     payload: serde_json::json!({}),
     ///     source: "doc".into(),
@@ -90,7 +90,7 @@ impl MemoryEngine {
     /// use memory_engine::types::{EventType, NewEvent};
     /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
     /// let record = NewEvent {
-    ///     timestamp: chrono::Utc::now(),
+    ///     timestamp: memory_engine::types::Timestamp::now(),
     ///     event_type: EventType::MemoryOp,
     ///     payload: serde_json::json!({}),
     ///     source: "doc".into(),
@@ -413,12 +413,12 @@ impl MemoryEngine {
     }
 }
 
-// `Utc::now()` is called directly by the (unchanged) test bodies below; the
-// production `Utc::now()` calls moved into me-ingest along with the extracted
+// `Timestamp::now()` is called directly by the (unchanged) test bodies below; the
+// production `Timestamp::now()` calls moved into me-ingest along with the extracted
 // bodies, so this import is test-only now — `#[cfg(test)]`-gated to avoid an
 // unused-import warning in the plain (non-test) build.
 #[cfg(test)]
-use chrono::Utc;
+use crate::types::Timestamp;
 
 #[cfg(test)]
 mod tests {
@@ -437,7 +437,7 @@ mod tests {
         let engine = MemoryEngine::builder(DIM).build().unwrap();
         let big = "x".repeat(MAX_PAYLOAD_BYTES + 10);
         let event = NewEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: EventType::Interaction,
             payload: serde_json::Value::String(big),
             source: "test".into(),

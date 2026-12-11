@@ -47,8 +47,8 @@ pub struct Edge {
     pub target_fact_id: i64,
     pub relation_type: RelationType,
     pub weight: f64,
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
     pub scope_id: i64,
 }
 ```
@@ -61,8 +61,8 @@ pub struct NewEdge {
     pub target_fact_id: i64,
     pub relation_type: RelationType,
     pub weight: f64,
-    pub t_created: DateTime<Utc>,
-    pub t_expired: Option<DateTime<Utc>>,
+    pub t_created: Timestamp,
+    pub t_expired: Option<Timestamp>,
     pub scope_id: i64,
 }
 ```

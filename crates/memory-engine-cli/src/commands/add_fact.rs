@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use memory_engine::types::Timestamp;
 use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
 
 use crate::commands::embedding_args::IdentityArgs;
@@ -24,11 +24,11 @@ pub struct AddFactArgs {
 
     /// Real-world validity start (RFC 3339, e.g., "2026-03-01T00:00:00Z")
     #[arg(long, value_parser = parse_datetime)]
-    t_valid: Option<DateTime<Utc>>,
+    t_valid: Option<Timestamp>,
 
     /// Real-world validity end (RFC 3339)
     #[arg(long, value_parser = parse_datetime)]
-    t_invalid: Option<DateTime<Utc>>,
+    t_invalid: Option<Timestamp>,
 
     /// Base importance prior in [0, 1] (default: 0.5). The static seed for the
     /// computed `importance_score`, exposed as `--base-importance`.

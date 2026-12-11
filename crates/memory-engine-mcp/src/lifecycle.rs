@@ -15,8 +15,8 @@ use axum::extract::{Extension, Request, State};
 use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, NaiveDateTime, Timelike, Utc};
 use memory_engine::error::{MemoryError, StorageError};
+use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{Delivery, Recorded};
 use sha2::{Digest, Sha256};
 
@@ -44,7 +44,7 @@ pub struct Envelope {
     /// `ME-Event-Id`: unique per machine.
     pub event_id: String,
     /// `ME-Event-Time`: the client's clock, second resolution.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// `ME-Event-Seq`: the tie-break within one second.
     pub seq: u32,
     /// `ME-Harness`: selects the adapter.
@@ -146,9 +146,8 @@ fn is_event_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ`, UTC, whole seconds. The shape is checked before chrono reads it, so
-/// nothing chrono tolerates beyond the grammar gets in.
-pub(crate) fn event_time(s: &str) -> Option<DateTime<Utc>> {
+/// Read the lifecycle wire grammar: `YYYY-MM-DDTHH:MM:SSZ`, UTC, whole seconds.
+pub(crate) fn event_time(s: &str) -> Option<Timestamp> {
     let b = s.as_bytes();
     let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
     let shaped = b.len() == 20
@@ -166,9 +165,8 @@ pub(crate) fn event_time(s: &str) -> Option<DateTime<Utc>> {
     if !shaped {
         return None;
     }
-    let time = NaiveDateTime::parse_from_str(&s[..19], "%Y-%m-%dT%H:%M:%S").ok()?;
-    // A leap second parses with its extra nanosecond; the grammar has none.
-    (time.nanosecond() == 0).then(|| time.and_utc())
+    let time = Timestamp::parse_rfc3339(s).ok()?;
+    (time.timestamp_subsec_nanos() == 0).then_some(time)
 }
 
 /// Why a body was not read.
@@ -449,7 +447,7 @@ pub async fn sweep(
     loop {
         ticks.tick().await;
         let _fence = fence.read().await;
-        match engine.end_idle_segments(Utc::now()).await {
+        match engine.end_idle_segments(Timestamp::now()).await {
             Ok(0) => {}
             Ok(ended) => tracing::info!(ended, "ended idle lifecycle segments"),
             Err(error) => {
@@ -502,7 +500,7 @@ impl MemoryMcpServer {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Answer {
-        let received_at = Utc::now();
+        let received_at = Timestamp::now();
         if envelope.harness != "claude-code" {
             return Answer::status(StatusCode::UNPROCESSABLE_ENTITY);
         }

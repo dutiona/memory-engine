@@ -30,7 +30,7 @@ pub(super) struct ClusterParams {
     /// Safety cap: above this many facts the O(N²) pass is skipped (#345).
     pub(super) max_facts: usize,
     /// Single run-level timestamp shared by all summaries from this run (#495).
-    pub(super) now: chrono::DateTime<chrono::Utc>,
+    pub(super) now: me_types::types::Timestamp,
 }
 
 /// Result of the pure cluster computation: the new cluster summaries to write, plus
@@ -210,7 +210,7 @@ fn greedy_cluster(facts: &[&Fact], threshold: f32) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use me_types::types::Timestamp;
 
     use me_backend_sqlite::store::facts::FactStore;
     use me_backend_sqlite::store::schema::{init_schema, open_memory};
@@ -235,7 +235,7 @@ mod tests {
             min_cluster_size,
             cluster_threshold,
             max_facts: usize::MAX,
-            now: Utc::now(),
+            now: Timestamp::now(),
         };
         cluster_fusion(conn, &refs, generator, embedder, &params)
     }
@@ -257,7 +257,7 @@ mod tests {
                 content_hash: blake3::hash(content.as_bytes()).to_hex().as_str()[..32].to_string(),
                 embedding,
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -265,7 +265,7 @@ mod tests {
                 scope_id: 1,
                 base_importance: 0.5,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             })
@@ -418,7 +418,7 @@ mod tests {
             content_hash: String::new(),
             embedding,
             fact_type: FactType::Semantic,
-            t_created: Utc::now(),
+            t_created: Timestamp::now(),
             t_expired: None,
             t_valid: None,
             t_invalid: None,
@@ -426,7 +426,7 @@ mod tests {
             scope_id,
             base_importance: 0.5,
             access_count: 0,
-            last_accessed: Utc::now(),
+            last_accessed: Timestamp::now(),
             metadata: serde_json::json!({}),
             is_pinned: false,
             importance_score: Fact::UNSCORED_IMPORTANCE,
@@ -504,7 +504,7 @@ mod tests {
                 content_hash: blake3::hash(content.as_bytes()).to_hex().as_str()[..32].to_string(),
                 embedding,
                 fact_type: FactType::Semantic,
-                t_created: Utc::now(),
+                t_created: Timestamp::now(),
                 t_expired: None,
                 t_valid: None,
                 t_invalid: None,
@@ -512,7 +512,7 @@ mod tests {
                 scope_id,
                 base_importance: 0.5,
                 access_count: 0,
-                last_accessed: Utc::now(),
+                last_accessed: Timestamp::now(),
                 metadata: serde_json::json!({}),
                 is_pinned: false,
             })
