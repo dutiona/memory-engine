@@ -856,11 +856,11 @@ fn captured(kind: &str) -> Value {
 }
 
 /// The newest-first reads order by `t_created`: `age` seconds ago, so a larger age is older.
-fn ago(age: i64) -> Option<chrono::DateTime<chrono::Utc>> {
-    Some(chrono::Utc::now() - chrono::Duration::seconds(age))
+fn ago(age: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::seconds(age)
 }
 
-fn candidate<'a>(row: &'a Row, id: i64) -> &'a Value {
+fn candidate(row: &Row, id: i64) -> &Value {
     row.candidates
         .as_array()
         .unwrap()
@@ -889,7 +889,7 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             "kestrel decision: one lock file per host, never per worker",
             json!({ "machine": "laptop" }),
             FactType::Semantic,
-            ago(100),
+            Some(ago(100)),
         )
         .await;
     let final_message = server
@@ -898,7 +898,7 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             "kestrel merged the lock rework; the gateway list now feeds both embedders",
             captured("final_message"),
             FactType::Episodic,
-            ago(90),
+            Some(ago(90)),
         )
         .await;
     let summary = server
@@ -910,7 +910,7 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             ),
             captured("compaction_summary"),
             FactType::Episodic,
-            ago(80),
+            Some(ago(80)),
         )
         .await;
     let mut acknowledgements = Vec::new();
@@ -922,7 +922,7 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
                     text,
                     captured("final_message"),
                     FactType::Episodic,
-                    ago(70 - i64::try_from(i).unwrap()),
+                    Some(ago(70 - i64::try_from(i).unwrap())),
                 )
                 .await,
         );
@@ -980,7 +980,7 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
                     &format!("kestrel launch window confirmed capture{i}"),
                     captured(kind),
                     FactType::Episodic,
-                    ago(10),
+                    Some(ago(10)),
                 )
                 .await;
         }
@@ -995,7 +995,7 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
                     &format!("kestrel note {i}"),
                     json!({}),
                     FactType::Semantic,
-                    ago(20),
+                    Some(ago(20)),
                 )
                 .await,
         );
@@ -1007,7 +1007,7 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
                 &format!("albatross filler {i}"),
                 json!({}),
                 FactType::Semantic,
-                ago(20),
+                Some(ago(20)),
             )
             .await;
     }
@@ -1037,7 +1037,7 @@ async fn the_seed_logs_only_the_memories_its_text_holds() {
                 text,
                 json!({}),
                 FactType::Semantic,
-                ago(age),
+                Some(ago(age)),
             )
             .await;
     }
@@ -1047,7 +1047,7 @@ async fn the_seed_logs_only_the_memories_its_text_holds() {
             &"kestrel ".repeat(250),
             json!({}),
             FactType::Semantic,
-            ago(10),
+            Some(ago(10)),
         )
         .await;
 
@@ -1068,7 +1068,7 @@ async fn an_own_home_of_chatter_alone_lists_both_homes() {
                 text,
                 captured("final_message"),
                 FactType::Episodic,
-                ago(10 - i64::try_from(i).unwrap()),
+                Some(ago(10 - i64::try_from(i).unwrap())),
             )
             .await;
     }
@@ -1111,7 +1111,7 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
                     text,
                     captured("final_message"),
                     FactType::Episodic,
-                    ago(100_000 - i64::try_from(i).unwrap()),
+                    Some(ago(100_000 - i64::try_from(i).unwrap())),
                 )
                 .await,
         );
@@ -1123,7 +1123,7 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
                 ACKNOWLEDGEMENTS[usize::try_from(i).unwrap() % ACKNOWLEDGEMENTS.len()],
                 captured("final_message"),
                 FactType::Episodic,
-                ago(90_000 - i),
+                Some(ago(90_000 - i)),
             )
             .await;
     }
@@ -1134,7 +1134,7 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
                 &format!("kestrel continuation {i} {}", "plan ".repeat(4_000)),
                 captured("compaction_summary"),
                 FactType::Episodic,
-                ago(80_000 - i),
+                Some(ago(80_000 - i)),
             )
             .await;
     }
