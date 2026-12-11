@@ -3,8 +3,8 @@
 mod common;
 
 use common::{TestServer, initialize_params, jsonrpc, token};
-use reqwest::Method;
-use reqwest::header::{AUTHORIZATION, HOST, WWW_AUTHENTICATE};
+use reqwest::header::{AUTHORIZATION, HOST, TRANSFER_ENCODING, WWW_AUTHENTICATE};
+use reqwest::{Method, StatusCode, Version};
 use serde_json::{Value, json};
 
 /// The `Authorization` values a refused request carries: `None` sends no header.
@@ -280,23 +280,46 @@ async fn a_client_of_any_protocol_version_gets_an_initialize_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_large_tool_call_body_is_not_refused() {
+async fn mcp_post_body_limit() {
     let server = TestServer::start().await;
-    // An oversized query is the tool's own refusal, answered 200 as a tool result; the HTTP layer
-    // adds no body limit of its own.
-    let query = "q".repeat(5 * 1024 * 1024);
-    let response = server
-        .rpc(
-            Some("laptop"),
-            "tools/call",
-            &json!({ "name": "recall", "arguments": { "query": query } }),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["result"]["isError"], true, "{body}");
+    let message = jsonrpc("tools/list", &json!({})).to_string();
+    let post = |size| {
+        // Whitespace changes the wire size while keeping the same JSON-RPC call.
+        let mut body = message.as_bytes().to_vec();
+        body.resize(size, b' ');
+        server
+            .request(Method::POST, "/mcp")
+            .version(Version::HTTP_11)
+            .bearer_auth(token("laptop"))
+            .body(body)
+    };
+
+    for size in [8_388_607, 8_388_608] {
+        let response = post(size).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{size} bytes");
+        let body: Value = response.json().await.unwrap();
+        assert!(body["result"]["tools"].is_array(), "{body}");
+    }
+
+    for (framing, request) in [
+        ("Content-Length", post(8_388_609)),
+        (
+            "chunked",
+            post(8_388_609).header(TRANSFER_ENCODING, "chunked"),
+        ),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{framing}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(
+            body.contains("request body") && body.contains("exceeds"),
+            "{framing}: {body}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
