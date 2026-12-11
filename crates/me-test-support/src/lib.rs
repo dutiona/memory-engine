@@ -27,6 +27,7 @@
 //! contract guarantees identically across backends.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod doubles;
 pub mod factory;
 pub mod fixtures;
 

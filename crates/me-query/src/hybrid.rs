@@ -153,8 +153,8 @@ pub(crate) fn channel_bounds(
     (filter, overfetch)
 }
 
-/// Run the lexical channel over `text` and the vector channel over the embedding `embedding`
-/// yields; a channel with no input answers no candidate.
+/// Run the lexical channel over `text` and, at once, the vector channel over the embedding
+/// `embedding` yields; a channel with no input answers no candidate.
 pub(crate) async fn search_channels<F>(
     index: &dyn SearchIndex,
     text: Option<&str>,
@@ -165,14 +165,21 @@ pub(crate) async fn search_channels<F>(
 where
     F: Future<Output = Option<Vec<f32>>> + Send,
 {
-    let fts = match text {
-        Some(text) => index.lexical_search(text, filter, k).await?,
-        None => vec![],
+    // The channels are independent reads: neither waits for the other, and the lexical one
+    // never waits for the embedding.
+    let lexical = async {
+        match text {
+            Some(text) => index.lexical_search(text, filter, k).await,
+            None => Ok(vec![]),
+        }
     };
-    let vector = match embedding.await {
-        Some(embedding) => index.vector_search(&embedding, filter, k).await?,
-        None => vec![],
+    let vector = async {
+        match embedding.await {
+            Some(embedding) => index.vector_search(&embedding, filter, k).await,
+            None => Ok(vec![]),
+        }
     };
+    let (fts, vector) = tokio::try_join!(lexical, vector)?;
     Ok(Channels { fts, vector })
 }
 
@@ -852,6 +859,94 @@ mod tests {
                         "id {id} has non-positive RRF score {score}");
                 }
             }
+        }
+    }
+
+    // --- The channel stage: concurrency (#1228) ---
+
+    mod channels {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use me_storage::FactFilter;
+        use me_test_support::doubles::GatedIndex;
+        use tokio::sync::{Barrier, Notify, oneshot};
+
+        use super::super::search_channels;
+
+        const PATIENCE: Duration = Duration::from_secs(5);
+
+        #[tokio::test]
+        async fn both_channels_are_in_flight_at_once() {
+            // Each channel answers only once the other has started: run one after the other,
+            // the first waits forever.
+            let barrier = Arc::new(Barrier::new(2));
+            let (lexical, vector) = (Arc::clone(&barrier), barrier);
+            let index = GatedIndex::new(
+                move |_| {
+                    let barrier = Arc::clone(&lexical);
+                    async move {
+                        barrier.wait().await;
+                        Ok(vec![(1, -1.0)])
+                    }
+                },
+                move |_| {
+                    let barrier = Arc::clone(&vector);
+                    async move {
+                        barrier.wait().await;
+                        Ok(vec![(2, 0.9)])
+                    }
+                },
+            );
+            let filter = FactFilter::default();
+            let search = search_channels(
+                &index,
+                Some("kestrel"),
+                std::future::ready(Some(vec![1.0; 4])),
+                &filter,
+                3,
+            );
+            let channels = tokio::time::timeout(PATIENCE, search)
+                .await
+                .expect("one channel waited for the other")
+                .unwrap();
+            assert_eq!(channels.fts, vec![(1, -1.0)]);
+            assert_eq!(channels.vector, vec![(2, 0.9)]);
+        }
+
+        #[tokio::test]
+        async fn the_lexical_channel_never_waits_for_the_embedding() {
+            // The embedding arrives only after the lexical channel has started.
+            let started = Arc::new(Notify::new());
+            let fired = Arc::clone(&started);
+            let index = GatedIndex::new(
+                move |_| {
+                    let fired = Arc::clone(&fired);
+                    async move {
+                        fired.notify_one();
+                        Ok(vec![])
+                    }
+                },
+                |embedding| async move { Ok(vec![(7, f64::from(embedding[0]))]) },
+            );
+            let (tx, rx) = oneshot::channel();
+            let filter = FactFilter::default();
+            let search = search_channels(
+                &index,
+                Some("kestrel"),
+                async move { rx.await.ok() },
+                &filter,
+                3,
+            );
+            let driver = async move {
+                started.notified().await;
+                tx.send(vec![0.5; 4]).unwrap();
+            };
+            let (channels, ()) =
+                tokio::time::timeout(PATIENCE, async { tokio::join!(search, driver) })
+                    .await
+                    .expect("the lexical channel waited for the embedding");
+            assert_eq!(channels.unwrap().vector, vec![(7, 0.5)]);
         }
     }
 }
