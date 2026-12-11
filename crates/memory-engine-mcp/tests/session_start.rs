@@ -889,44 +889,58 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             "kestrel decision: one lock file per host, never per worker",
             json!({ "machine": "laptop" }),
             FactType::Semantic,
-            Some(ago(100)),
+            Some(common::at(-1).parse().unwrap()),
         )
         .await;
-    let final_message = server
-        .seed_as(
-            Some(PROJECT_HOME),
-            "kestrel merged the lock rework; the gateway list now feeds both embedders",
-            captured("final_message"),
-            FactType::Episodic,
-            Some(ago(90)),
-        )
-        .await;
-    let summary = server
-        .seed_as(
-            Some(PROJECT_HOME),
-            &format!(
-                "<system-reminder>kestrel continuation {}</system-reminder>",
-                "plan ".repeat(600)
-            ),
-            captured("compaction_summary"),
-            FactType::Episodic,
-            Some(ago(80)),
-        )
-        .await;
-    let mut acknowledgements = Vec::new();
-    for (i, text) in ACKNOWLEDGEMENTS.iter().enumerate() {
-        acknowledgements.push(
-            server
-                .seed_as(
-                    Some(PROJECT_HOME),
-                    text,
-                    captured("final_message"),
-                    FactType::Episodic,
-                    Some(ago(70 - i64::try_from(i).unwrap())),
-                )
-                .await,
-        );
+    let final_message = event("stop", "final", 0, 1);
+    let summary_text = format!(
+        "<system-reminder>kestrel continuation {}</system-reminder>",
+        "plan ".repeat(600)
+    );
+    let summary = event("post-compact", "compact", 1, 1)
+        .json(|body| body["compact_summary"] = json!(summary_text));
+    for capture in [final_message, summary] {
+        let response = server.post_event("laptop", &capture).await;
+        assert!(response.is(204, Some("stored")), "{response:?}");
     }
+    for (i, text) in ACKNOWLEDGEMENTS.iter().enumerate() {
+        let capture = event(
+            "stop",
+            &format!("ack-{i}"),
+            2 + i64::try_from(i).unwrap(),
+            1,
+        )
+        .json(|body| body["last_assistant_message"] = json!(text));
+        let response = server.post_event("laptop", &capture).await;
+        assert!(response.is(204, Some("stored")), "{response:?}");
+    }
+
+    // Some acknowledgements have no term in common with the seed. Wait until vector
+    // search can return every capture, so the assertion tests selection.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = server.engine.embed_queue_status().await.unwrap();
+            assert_eq!(status.failed, 0);
+            if status.waiting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("capture embeddings are ready");
+
+    let facts = server.engine.list_active_facts(None).await.unwrap();
+    let captured_id = |matches: &dyn Fn(&str) -> bool| {
+        facts
+            .iter()
+            .find(|f| matches(&f.content))
+            .expect("the lifecycle route stored the capture")
+            .id
+    };
+    let final_message = captured_id(&|text| text.contains("Everything is finished"));
+    let summary = captured_id(&|text| text == summary_text);
+    let acknowledgements = ACKNOWLEDGEMENTS.map(|ack| captured_id(&|text| text == ack));
 
     let answer = server.read_context("laptop", &start(), None).await;
     let block = answer.block().unwrap();
@@ -948,9 +962,15 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
     assert_eq!(candidate(row, final_message)["left_out"], Value::Null);
     // The block shows the two, and nothing else.
     assert!(block.contains("one lock file per host"), "{block}");
-    assert!(block.contains("feeds both embedders"), "{block}");
+    assert!(block.contains("Everything is finished"), "{block}");
     for text in ACKNOWLEDGEMENTS {
-        assert!(!block.contains(&format!("  > {text}\n")), "{text}: {block}");
+        // The real Stop fixture ends with this line as part of its retained message.
+        let expected = usize::from(text == "done");
+        assert_eq!(
+            block.matches(&format!("  > {text}\n")).count(),
+            expected,
+            "{block}"
+        );
     }
     assert!(!block.contains("| compaction summary |"), "{block}");
     assert!(!block.contains("system-reminder"), "{block}");
