@@ -1,7 +1,7 @@
 //! The request's project facts (ADR-0020 §3) and the project key derived from them (§7).
 //!
-//! The five `ME-Project-*` headers are decoded once, canonically: a bad fact is dropped and
-//! flagged, never the request. Both remote URLs lose their userinfo before anything holds
+//! The five `ME-Project-*` headers and `ME-Lane` are decoded once, canonically: a bad fact is
+//! dropped and flagged, never the request. The lane is provenance only: it never reaches the key. Both remote URLs lose their userinfo before anything holds
 //! them. The key follows rules version [`KEY_RULES_VERSION`], stated canonically in
 //! `docs/reference/mcp-server.md`. Nothing here depends on MCP, so the lifecycle routes
 //! (#1025) decode and derive the same way.
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use axum::http::HeaderMap;
-use memory_engine::types::MAX_SEGMENT_LEN;
+use memory_engine::types::{Lane, MAX_SEGMENT_LEN};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -28,7 +28,7 @@ pub enum Flaw {
     Repeated,
     /// The header was sent empty; a fact that does not exist has no header.
     Empty,
-    /// The value exceeds 4,096 bytes.
+    /// The value exceeds 4,096 bytes; a lane exceeds 256 once decoded.
     TooLong,
     /// The value holds a byte outside 0x21 to 0x7E.
     RawByte,
@@ -74,12 +74,16 @@ pub struct ProjectFacts {
     pub origin_url: Option<String>,
     /// The checked-out branch; provenance only.
     pub branch: Option<String>,
+    /// The session's lane as its client declared it (ADR-0021 §4); provenance only, never part of
+    /// the key. A provisional label is kept: it is no lane for an Audience, which [`Lane::slug`] says.
+    pub lane: Option<Lane>,
     /// Each dropped fact, by its record name, with the reason.
     pub dropped: BTreeMap<&'static str, Flaw>,
 }
 
 impl ProjectFacts {
-    /// Decode the five facts from `headers`. Never fails: a bad fact is dropped and flagged.
+    /// Decode the five facts and the lane from `headers`. Never fails: a bad one is dropped and
+    /// flagged.
     #[must_use]
     pub fn from_headers(headers: &HeaderMap) -> Self {
         let mut facts = Self::default();
@@ -117,6 +121,12 @@ impl ProjectFacts {
                 }
             }
         }
+        match lane(headers) {
+            Ok(found) => facts.lane = found,
+            Err(flaw) => {
+                facts.dropped.insert("lane", flaw);
+            }
+        }
         facts
     }
 
@@ -150,6 +160,9 @@ impl ProjectFacts {
                 facts.insert(name.to_owned(), value.as_str().into());
             }
         }
+        if let Some(lane) = &self.lane {
+            facts.insert("lane".to_owned(), lane.as_str().into());
+        }
         json!({
             "facts": facts,
             "dropped": self.dropped,
@@ -167,6 +180,23 @@ impl ProjectFacts {
             _ => &mut self.branch,
         }
     }
+}
+
+/// The `ME-Lane` header, judged like a fact: sent once, decoded, no machine token. It never goes
+/// through [`ProjectFacts::slot`], whose fall-through would store it as the branch.
+fn lane(headers: &HeaderMap) -> Result<Option<Lane>, Flaw> {
+    let mut values = headers.get_all("me-lane").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Flaw::Repeated);
+    }
+    let text = decode(first.as_bytes())?;
+    if holds_machine_token(&text) {
+        return Err(Flaw::MachineToken);
+    }
+    Lane::new(text).map(Some).ok_or(Flaw::TooLong)
 }
 
 fn holds_machine_token(text: &str) -> bool {
@@ -784,6 +814,93 @@ mod tests {
         assert_eq!(facts.root.as_deref(), Some("/home/alice/dev/p"));
         assert_eq!(facts.dev_root, None);
         assert!(!facts.dropped.contains_key("dev_root"));
+    }
+
+    #[test]
+    fn the_lane_is_a_fact_outside_the_key() {
+        let machine = laptop();
+        let origin = ("ME-Project-Origin-Url", &b"https://github.com/a/p"[..]);
+        let bare = ProjectFacts::from_headers(&headers(&[origin, ("ME-Project-Branch", b"main")]));
+        for (raw, want) in [
+            (&b"me-1209"[..], Lane::Slug("me-1209".into())),
+            (
+                b"~%20avatar%20stage",
+                Lane::Provisional("~ avatar stage".into()),
+            ),
+        ] {
+            let facts = ProjectFacts::from_headers(&headers(&[
+                origin,
+                ("ME-Project-Branch", b"main"),
+                ("ME-Lane", raw),
+            ]));
+            assert_eq!(facts.lane.as_ref(), Some(&want));
+            assert_eq!(facts.branch.as_deref(), Some("main"));
+            assert!(facts.dropped.is_empty());
+            assert_eq!(facts.key(&machine), bare.key(&machine));
+            assert_eq!(
+                facts.provenance(None)["facts"]["lane"],
+                want.as_str(),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(bare.lane, None);
+        assert!(bare.provenance(None)["facts"].get("lane").is_none());
+    }
+
+    #[test]
+    fn a_bad_lane_is_dropped_with_its_flaw() {
+        let token = format!("me_{}", "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay");
+        let long = "a".repeat(Lane::MAX_BYTES + 1);
+        for (raw, flaw) in [
+            (&b""[..], Flaw::Empty),
+            (b"a b", Flaw::RawByte),
+            (b"%4", Flaw::BadEscape),
+            (b"%FF", Flaw::NotUtf8),
+            (b"a%0D", Flaw::Control),
+            (long.as_bytes(), Flaw::TooLong),
+            (token.as_bytes(), Flaw::MachineToken),
+        ] {
+            let facts = ProjectFacts::from_headers(&headers(&[
+                ("ME-Project-Root", b"/home/alice/dev/p"),
+                ("ME-Lane", raw),
+            ]));
+            assert_eq!(facts.lane, None, "{raw:?}");
+            assert_eq!(facts.dropped.get("lane"), Some(&flaw), "{raw:?}");
+            assert_eq!(facts.root.as_deref(), Some("/home/alice/dev/p"));
+        }
+        let kept = "a".repeat(Lane::MAX_BYTES);
+        let facts = ProjectFacts::from_headers(&headers(&[("ME-Lane", kept.as_bytes())]));
+        assert_eq!(facts.lane, Some(Lane::Slug(kept)));
+        let facts = ProjectFacts::from_headers(&headers(&[("ME-Lane", b"a"), ("ME-Lane", b"b")]));
+        assert_eq!(facts.lane, None);
+        assert_eq!(facts.dropped.get("lane"), Some(&Flaw::Repeated));
+    }
+
+    #[test]
+    fn every_provenance_fact_is_a_redaction_fact() {
+        let facts = ProjectFacts {
+            root: Some("/r".into()),
+            dev_root: Some("/d".into()),
+            upstream_url: Some("u".into()),
+            origin_url: Some("o".into()),
+            branch: Some("b".into()),
+            lane: Lane::new("l".into()),
+            ..ProjectFacts::default()
+        };
+        let provenance = facts.provenance(None);
+        let mut names: Vec<String> = provenance["facts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        let mut want: Vec<String> = memory_engine::redact::FACT_NAMES
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        want.sort();
+        assert_eq!(names, want);
     }
 
     fn laptop() -> crate::auth::Machine {

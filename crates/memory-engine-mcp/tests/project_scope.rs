@@ -43,6 +43,7 @@ async fn every_record_keeps_the_project_facts_key_and_rules() {
         ),
         (ORIGIN, b"git@github.com:alice/fork.git"),
         (BRANCH, b"feat/x%20y"),
+        ("ME-Lane", b"~%20avatar%20stage"),
     ];
     server
         .tool_with("laptop", facts, "recall", json!({ "query": "kestrel" }))
@@ -70,6 +71,7 @@ async fn every_record_keeps_the_project_facts_key_and_rules() {
             "upstream_url": "https://github.com/example/project.git",
             "origin_url": "github.com:alice/fork.git",
             "branch": "feat/x y",
+            "lane": "~ avatar stage",
         },
         "dropped": {},
         "key": "github.com/example/project",
@@ -113,6 +115,7 @@ async fn bad_facts_are_dropped_and_flagged_never_the_call() {
             "dev_root",
             "not_plain_absolute",
         ),
+        (vec![("ME-Lane", b"a%0D")], "lane", "control"),
     ];
     for (facts, name, flaw) in cases {
         let reply = server

@@ -239,6 +239,15 @@ async fn provenance_keeps_its_paths_and_drops_machine_tokens() {
     assert_eq!(payload["project"]["dropped"]["origin_url"], "machine_token");
     assert_eq!(payload["project"]["key"], "laptop:notes");
 
+    // A lane is an identifier: a UUID-shaped slug is kept byte for byte, a machine token is dropped.
+    let uuid_lane = "9932fd5f-1a85-4237-809b-5e6ae329dda1";
+    let (_, payload, _) =
+        remember_with(&server, &facts(&[("ME-Lane", uuid_lane.to_owned())])).await;
+    assert_eq!(payload["project"]["facts"]["lane"], uuid_lane, "{payload}");
+    let (_, payload, _) = remember_with(&server, &facts(&[("ME-Lane", machine_token())])).await;
+    assert_eq!(payload["project"]["dropped"]["lane"], "machine_token");
+    assert!(payload["project"]["facts"].get("lane").is_none());
+
     server.stop().await;
     let lowered = host.to_lowercase();
     for (name, bytes) in &store_bytes(&server) {

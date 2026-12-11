@@ -65,19 +65,20 @@ fn machine() -> &'static Machine {
     })
 }
 
-/// The project headers, in the order the input's `0x00`-separated parts fill them.
-const FACT_HEADERS: [&str; 5] = [
+/// The project headers and the lane, in the order the input's `0x00`-separated parts fill them.
+const FACT_HEADERS: [&str; 6] = [
     "me-project-root",
     "me-project-dev-root",
     "me-project-upstream-url",
     "me-project-origin-url",
     "me-project-branch",
+    "me-lane",
 ];
 
 fuzz_target!(|data: &[u8]| {
     // First byte picks the tool name. The rest splits on `0x00`, which no header value and no
-    // JSON text holds: the last part is the argument object, the others fill the five project
-    // headers in order, cycling, so a sixth part repeats one; a part that is not a valid
+    // JSON text holds: the last part is the argument object, the others fill the six project
+    // and lane headers in order, cycling, so a seventh part repeats one; a part that is not a valid
     // header value is left out. An input without `0x00` is only an argument object, as before.
     // An empty argument part still drives the call with empty arguments, so
     // missing-argument validation runs; one that is not a JSON object is skipped (the

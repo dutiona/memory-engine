@@ -230,6 +230,15 @@ project. The dev root is plain ASCII and sent as configured, never decoded.
 **A bad fact is dropped, never the call**: it is named in the call record's `project.dropped` with its reason, and the
 call goes on without it.
 
+**The lane.** One more optional header, `ME-Lane` ([ADR-0020 §3](../design/adr/0020-harness-neutral-lifecycle-api.md#3-wire-contract)),
+carries the session's lane as its client read it when it queued the event, on every route. It is decoded by the rules
+below (the same percent decoding, sent once, no control character, no machine token) with one more bound: over 256
+bytes decoded it is dropped as `too_long`. A kept lane is stored as `project.facts.lane`, a bad one is flagged at
+`project.dropped.lane`, and the request goes on. The lane is provenance only: it never enters the key, the Home or an
+Audience, so it sits outside the rules version. A value matching `^[A-Za-z0-9_%][A-Za-z0-9_.%-]*$` is a slug; any other
+is a provisional label, kept but no lane for an Audience ([ADR-0021 §4](../design/adr/0021-memory-scope-model.md)).
+The Claude Code plugin sends it on captured events only.
+
 This page holds the key rules canonically; `KEY_RULES_VERSION` in `src/project.rs` names their version, and any change
 to what follows increments it. **Rules, version 1.**
 
@@ -431,7 +440,7 @@ adapter exists; `ME-Harness: claude-code` selects it.
 **Envelope.** Five headers, each present exactly once and at most 4,096 bytes: `ME-Event-Id`
 (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, unique per machine), `ME-Event-Time` (`YYYY-MM-DDTHH:MM:SSZ`, UTC, whole seconds),
 `ME-Event-Seq` (1 to 6 digits, the tie-break within one second), `ME-Harness` (`[a-z0-9-]{1,32}`) and
-`ME-Client-Version` (`[0-9A-Za-z.+-]{1,64}`, stored as sent). The optional `ME-Project-*` headers are the ones `/mcp`
+`ME-Client-Version` (`[0-9A-Za-z.+-]{1,64}`, stored as sent). The optional `ME-Project-*` headers and `ME-Lane` are the ones `/mcp`
 reads, decoded the same way, so one project has one key on both channels. The server reads the body as raw bytes and
 ignores `Content-Type`.
 
