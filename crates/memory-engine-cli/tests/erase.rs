@@ -257,6 +257,185 @@ async fn erase_fact_keeps_a_remember_record_linkable() {
     assert_eq!(linked, r#"[{"fact":1,"source_event":1}]"#);
 }
 
+/// Several facts go in one run, one report and one purge (#1204): fact 3 holds the sentinel in
+/// its earlier row versions and its tombstone, and no byte of it is left.
+#[tokio::test]
+async fn erase_takes_several_facts_in_one_run() {
+    let (dir, db) = store().await;
+    let report = json_report(&db, &["--fact", "3", "--fact", "1", "--fact", "3"]);
+    assert_eq!(
+        report["erased_facts"],
+        serde_json::json!([1, 3]),
+        "{report}"
+    );
+    assert_eq!(report["deleted"]["facts"], 2, "{report}");
+    assert_eq!(report["purged"], true, "{report}");
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 1);
+    assert_eq!(
+        sql_i64(
+            &db,
+            "SELECT COUNT(*) FROM events WHERE source = 'maintenance'"
+        ),
+        1,
+        "one record for the run"
+    );
+    assert_eq!(holds_sentinel(dir.path()), Vec::<String>::new());
+}
+
+/// An unknown id among known ones: the known go and the store is purged, so the retry
+/// the command prints after a failed purge (the same arguments) still means something; the
+/// unknown ones fail the run (exit 1) and are named.
+#[tokio::test]
+async fn erase_of_known_and_unknown_facts_takes_the_known_and_names_the_unknown() {
+    let (_dir, db) = store().await;
+    let out = cli(&db)
+        .args([
+            "--format", "json", "erase", "--fact", "98", "--fact", "1", "--fact", "99",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("facts 98, 99 not found; purged"))
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["erased_facts"], serde_json::json!([1]), "{report}");
+    assert_eq!(report["purged"], true, "{report}");
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts WHERE id = 1"), 0);
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 2);
+}
+
+/// A dry run lists what would go and keeps everything: the store file is byte for byte as it
+/// was and so is its snapshot sidecar.
+#[tokio::test]
+async fn erase_dry_run_writes_nothing() {
+    let (dir, db) = store().await;
+    let before = std::fs::read(&db).unwrap();
+    let sidecar = db.with_extension("db.snapshot");
+    let sidecar_before = std::fs::read(&sidecar).unwrap();
+    let report = json_report(&db, &["--dry-run", "--fact", "3", "--fact", "1"]);
+    assert_eq!(
+        report["erased_facts"],
+        serde_json::json!([1, 3]),
+        "{report}"
+    );
+    assert_eq!(report["deleted"]["facts"], 2, "{report}");
+    assert_eq!(report["purged"], false, "{report}");
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 3);
+    assert_eq!(
+        sql_i64(
+            &db,
+            "SELECT COUNT(*) FROM events WHERE source = 'maintenance'"
+        ),
+        0
+    );
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "the store file changed"
+    );
+    assert!(
+        std::fs::read(&sidecar).unwrap() == sidecar_before,
+        "the sidecar changed"
+    );
+    assert!(!holds_sentinel(dir.path()).is_empty(), "nothing was purged");
+}
+
+/// A dry run on a store from an older schema is refused rather than migrating it first.
+#[tokio::test]
+async fn erase_dry_run_refuses_a_store_that_needs_migrating() {
+    let (_dir, db) = store().await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE config SET value = '1' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    cli(&db)
+        .args(["erase", "--dry-run", "--fact", "1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("run migrate first"));
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "the store file changed"
+    );
+}
+
+#[tokio::test]
+async fn erase_dry_run_prints_what_would_go_and_names_the_unknown() {
+    let (_dir, db) = store().await;
+    cli(&db)
+        .args(["erase", "--dry-run", "--fact", "1", "--fact", "2"])
+        .assert()
+        .success()
+        .stdout(
+            "would erase: activities=0 checkpoints=0 edges=0 events=0 facts=2 injections=0 \
+             quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
+             would erase facts: [1, 2]\n",
+        );
+    cli(&db)
+        .args(["erase", "--dry-run", "--fact", "1", "--fact", "99"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "fact 99 not found; dry run, nothing written",
+        ));
+    cli(&db)
+        .args(["erase", "--dry-run", "--machine", "laptop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("would erase: "));
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 3);
+}
+
+/// The plain report names the facts and the copies left for `--fact`, and stays as it was for
+/// `--machine`.
+#[tokio::test]
+async fn erase_plain_lists_the_facts_it_took() {
+    let (_dir, db) = store().await;
+    let plain = |args: &[&str]| {
+        String::from_utf8(
+            cli(&db)
+                .args(["--format", "plain", "erase"])
+                .args(args)
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap()
+    };
+    let out = plain(&["--fact", "1", "--fact", "2"]);
+    assert!(out.ends_with("erased_facts=1,2\ncopies=\n"), "{out}");
+    let out = plain(&["--dry-run", "--machine", "laptop"]);
+    assert!(out.starts_with("dry_run=true\n"), "{out}");
+    let out = plain(&["--machine", "laptop"]);
+    assert!(
+        !out.contains("erased_facts") && !out.contains("dry_run"),
+        "{out}"
+    );
+}
+
+/// `--machine`'s report keeps its shape: no facts line, the same counts line.
+#[tokio::test]
+async fn erase_machine_prints_the_counts_line_alone() {
+    let (_dir, db) = store().await;
+    cli(&db)
+        .args(["erase", "--machine", "laptop"])
+        .assert()
+        .success()
+        .stdout(
+            "erased: activities=0 checkpoints=0 edges=0 events=2 facts=2 injections=0 \
+             quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n",
+        );
+}
+
 #[tokio::test]
 async fn erase_machine_keeps_every_other_machine() {
     let (_dir, db) = store().await;
@@ -362,6 +541,7 @@ async fn erase_prints_its_copies_and_orphans() {
         .stdout(
             "erased: activities=0 checkpoints=0 edges=1 events=0 facts=1 injections=0 \
              quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
+             erased facts: [1]\n\
              copies left: [4]\n\
              orphaned (still expired): [2]\n",
         );
@@ -373,6 +553,11 @@ async fn erase_needs_exactly_one_target() {
     cli(&db).arg("erase").assert().failure().code(2);
     cli(&db)
         .args(["erase", "--fact", "1", "--machine", "laptop"])
+        .assert()
+        .failure()
+        .code(2);
+    cli(&db)
+        .args(["erase", "--dry-run"])
         .assert()
         .failure()
         .code(2);

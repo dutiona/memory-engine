@@ -134,12 +134,13 @@ impl MemoryEngine {
         self.storage.unforget_fact(id, Utc::now()).await
     }
 
-    /// Erase `target`, the store's one hard delete: one fact, or everything a machine
+    /// Erase `target`, the store's one hard delete: facts, or everything a machine
     /// wrote (#1023). What it takes and leaves is
     /// [`Retraction::erase`](me_storage::Retraction::erase)'s contract; the in-memory graph
     /// drops the erased facts' nodes and edges after the commit. This is a maintenance
     /// operation, never a model tool (ADR-0020 §8), and backups keep their copies.
     ///
+    /// Several facts ([`EraseTarget::Facts`]) go in one transaction and pay the purge once.
     /// A missing fact or a machine that wrote nothing deletes nothing, and the purge still
     /// runs, so the same call retries a purge that failed ([`EraseReport::purged`]).
     ///
@@ -184,5 +185,17 @@ impl MemoryEngine {
         }
         drop(graph);
         Ok(report)
+    }
+
+    /// What [`erase`](Self::erase) would delete, without deleting it: the same report, with
+    /// nothing kept, no purge and the graph untouched ([`Retraction::erase_dry_run`](me_storage::Retraction::erase_dry_run)).
+    ///
+    /// # Errors
+    ///
+    /// As [`erase`](Self::erase).
+    pub async fn erase_dry_run(&self, target: &EraseTarget) -> Result<EraseReport> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        self.storage.erase_dry_run(target, Utc::now()).await
     }
 }

@@ -71,15 +71,17 @@ pub trait Retraction: Send + Sync {
 
     /// Erase `target`: the store's one hard delete (#1023).
     ///
-    /// - [`EraseTarget::Fact`]: the fact. Its events stay, so a `remember`'s call record
-    ///   stays linkable through the erasure record.
+    /// - [`EraseTarget::Fact`], [`EraseTarget::Facts`]: the fact, or each of them. Their
+    ///   events stay, so a `remember`'s call record stays linkable through the erasure
+    ///   record. The facts go in one transaction with one purge, however many they are; an
+    ///   id that names no fact is skipped, so it is in no [`EraseReport::erased_facts`].
     /// - [`EraseTarget::Machine`]: the facts whose `metadata.machine` names it or that sit
     ///   in its bucket subtree, the events whose top-level `payload.machine` names it or that
     ///   sit there, the facts built on those events, the bucket's activities and session
     ///   checkpoints, the activities it captured (wherever they sit), and its lifecycle
     ///   receipts, quarantine records and segments.
     ///
-    /// Both add every wisdom fact whose lineage names a taken fact (transitively), the
+    /// Every target adds every wisdom fact whose lineage names a taken fact (transitively), the
     /// summaries naming one, the activities that promoted one, and every incident edge. A
     /// tombstone of a taken fact keeps its hash and loses its reason and priors, so the
     /// block survives. One `erase` maintenance record is appended when anything was deleted.
@@ -97,4 +99,13 @@ pub trait Retraction: Send + Sync {
     /// `Conflict(PolicyParameter)` for a machine name that is not a lowercase DNS label;
     /// `Conflict(PayloadTooLarge)` when the erasure record would exceed the event limit.
     async fn erase(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport>;
+
+    /// What [`erase`](Self::erase) would delete, reported as it would be and rolled back:
+    /// no row is kept, no purge runs, and the report's `purged` is `false`. It takes the
+    /// write connection, so the store lock too.
+    ///
+    /// # Errors
+    ///
+    /// As [`erase`](Self::erase).
+    async fn erase_dry_run(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport>;
 }

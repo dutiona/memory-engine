@@ -1,64 +1,86 @@
 //! `erase` — the one maintenance command that deletes (#1023, ADR-0020 §8).
 //!
-//! It deletes a fact, or every fact and event a machine wrote, then purges the store's files
-//! of their earlier copies. It writes the store, so it takes the store lock and refuses
-//! while the server runs. Backups keep their copies.
+//! It deletes facts, or every fact and event a machine wrote, then purges the store's files
+//! of their earlier copies, once however many facts it took (#1204). It writes the store, so
+//! it takes the store lock and refuses while the server runs. Backups keep their copies.
 
 use std::path::Path;
 
-use memory_engine::types::EraseTarget;
+use memory_engine::types::{EraseReport, EraseTarget};
 
-use crate::db::open_engine_writable;
+use crate::db::{open_engine_writable, open_engine_writable_unmigrated};
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
-#[group(required = true, multiple = false)]
 pub struct EraseArgs {
-    /// The fact to delete, by id
+    #[command(flatten)]
+    target: Target,
+    /// List what would be deleted and write nothing: no row kept, no purge
     #[arg(long)]
-    fact: Option<i64>,
+    dry_run: bool,
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct Target {
+    /// A fact to delete, by id; repeat it to delete several in one run, with one purge
+    #[arg(long)]
+    fact: Vec<i64>,
     /// The machine whose facts and events to delete, by name
     #[arg(long)]
     machine: Option<String>,
 }
 
 pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::Result<()> {
-    let target = match (&args.fact, &args.machine) {
-        (Some(id), _) => EraseTarget::Fact(*id),
-        (None, Some(machine)) => EraseTarget::Machine(machine.clone()),
-        (None, None) => unreachable!("clap requires exactly one target"),
+    let mut wanted = args.target.fact.clone();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let target = match (wanted.as_slice(), &args.target.machine) {
+        ([id], _) => EraseTarget::Fact(*id),
+        ([], Some(machine)) => EraseTarget::Machine(machine.clone()),
+        ([], None) => unreachable!("clap requires exactly one target"),
+        _ => EraseTarget::Facts(wanted.clone()),
     };
-    let mut engine = open_engine_writable(db)?;
-    let report = engine.erase(&target).await?;
+    // Opening writable migrates a store from an older schema, and a dry run writes nothing.
+    let mut engine = if args.dry_run {
+        open_engine_writable_unmigrated(db)?
+    } else {
+        open_engine_writable(db)?
+    };
+    let report = if args.dry_run {
+        engine.erase_dry_run(&target).await?
+    } else {
+        engine.erase(&target).await?
+    };
     // The rows are gone whatever close does: its error must not hide the report or the retry.
-    let closed = engine.close().await;
-    match format {
-        OutputFormat::Json => crate::output::print_json(&report)?,
-        OutputFormat::Table => {
-            let counts: Vec<String> = report
-                .deleted
-                .iter()
-                .map(|(kind, n)| format!("{kind}={n}"))
-                .collect();
-            println!("erased: {}", counts.join(" "));
-            if !report.copies.is_empty() {
-                println!("copies left: {:?}", report.copies);
-            }
-            if !report.orphaned.is_empty() {
-                println!("orphaned (still expired): {:?}", report.orphaned);
-            }
-        }
-        OutputFormat::Plain => {
-            for (kind, n) in &report.deleted {
-                println!("{kind}={n}");
-            }
-        }
-    }
+    // Not a dry run's: closing rewrites the snapshot sidecar, and nothing changed to persist.
+    let closed = if args.dry_run {
+        Ok(false)
+    } else {
+        engine.close().await
+    };
+    print_report(&report, format, args.dry_run, !wanted.is_empty())?;
     let then = closed
         .as_ref()
         .err()
         .map(|e| format!("; closing the store then failed: {e}"))
         .unwrap_or_default();
+    let missing: Vec<i64> = wanted
+        .iter()
+        .copied()
+        .filter(|id| !report.erased_facts.contains(id))
+        .collect();
+    let not_found = match missing.as_slice() {
+        [] => None,
+        [id] => Some(format!("fact {id} not found")),
+        ids => Some(format!("facts {} not found", join(ids).replace(',', ", "))),
+    };
+    if args.dry_run {
+        return match not_found {
+            Some(missing) => anyhow::bail!("{missing}; dry run, nothing written"),
+            None => Ok(()),
+        };
+    }
     if let Some(cause) = &report.purge_error {
         let command = shell_command(
             std::env::args_os()
@@ -70,11 +92,64 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
              command again: memory-engine-cli {command}{then}"
         );
     }
-    if let (EraseTarget::Fact(id), true) = (&target, report.erased_facts.is_empty()) {
-        anyhow::bail!("fact {id} not found; purged{then}");
+    if let Some(missing) = not_found {
+        anyhow::bail!("{missing}; purged{then}");
     }
     closed?;
     Ok(())
+}
+
+fn print_report(
+    report: &EraseReport,
+    format: OutputFormat,
+    dry_run: bool,
+    by_fact: bool,
+) -> anyhow::Result<()> {
+    match format {
+        OutputFormat::Json => crate::output::print_json(&report)?,
+        OutputFormat::Table => {
+            let counts: Vec<String> = report
+                .deleted
+                .iter()
+                .map(|(kind, n)| format!("{kind}={n}"))
+                .collect();
+            let (verb, facts) = if dry_run {
+                ("would erase", "would erase facts")
+            } else {
+                ("erased", "erased facts")
+            };
+            println!("{verb}: {}", counts.join(" "));
+            if by_fact {
+                println!("{facts}: {:?}", report.erased_facts);
+            }
+            if !report.copies.is_empty() {
+                println!("copies left: {:?}", report.copies);
+            }
+            if !report.orphaned.is_empty() {
+                println!("orphaned (still expired): {:?}", report.orphaned);
+            }
+        }
+        OutputFormat::Plain => {
+            if dry_run {
+                println!("dry_run=true");
+            }
+            for (kind, n) in &report.deleted {
+                println!("{kind}={n}");
+            }
+            if by_fact {
+                println!("erased_facts={}", join(&report.erased_facts));
+                println!("copies={}", join(&report.copies));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join(ids: &[i64]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The arguments as a POSIX shell command line that pastes back as the same arguments.

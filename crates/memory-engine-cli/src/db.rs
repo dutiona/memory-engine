@@ -138,6 +138,22 @@ pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     build_writable(path, embed_dim, None, lock)
 }
 
+/// [`open_engine_writable`], but a store from an older schema is refused (run `migrate`)
+/// instead of migrated: for a command that promises to write nothing. The schema is read under
+/// the store lock, so no other process migrates it between the check and the open.
+pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> {
+    ensure_store_exists(path)?;
+    let lock = lock_store(path)?;
+    let live = peek_schema_version_from_db(path)?;
+    let current = memory_engine::CURRENT_SCHEMA_VERSION;
+    anyhow::ensure!(
+        live == current,
+        "schema_version {live}, this binary needs {current}: run migrate first"
+    );
+    let embed_dim = peek_embed_dim_from_db(path)?;
+    build_writable(path, embed_dim, None, lock)
+}
+
 /// Open a `MemoryEngine` with **write** capability using an explicitly known
 /// dimension, **without** peeking the database.
 ///

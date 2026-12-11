@@ -132,6 +132,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("delete_lineage", "deletes"),
     ("erase", "deletes"),
     (
+        "erase_dry_run",
+        "an erase rolled back: stores nothing, reports ids and counts",
+    ),
+    (
         "unforget_fact",
         "reverses a forget; its record holds ids only",
     ),

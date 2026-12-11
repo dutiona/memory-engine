@@ -14,5 +14,6 @@ disallowed-methods = [
     { path = "memory_engine::engine::MemoryEngine::prune", reason = "ADR-0020 §8: pruning is a maintenance command (`prune`); the retraction is forget_fact" },
     { path = "memory_engine::engine::MemoryEngine::unforget_fact", reason = "ADR-0020 §8: reversing a forget is a maintenance command (`unforget`)" },
     { path = "memory_engine::engine::MemoryEngine::erase", reason = "ADR-0020 §8: erasure is a maintenance command (`erase`); there is no admin endpoint" },
+    { path = "memory_engine::engine::MemoryEngine::erase_dry_run", reason = "ADR-0020 §8: the same maintenance command as erase (`erase --dry-run`); there is no admin endpoint" },
     { path = "memory_engine::engine::MemoryEngine::archive", reason = "ADR-0020 §8: archival hard-deletes; it is never the agent's", allow-invalid = true },
 ]

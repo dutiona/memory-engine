@@ -70,6 +70,16 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
             Vec::new(),
             ids(conn, "SELECT id FROM facts WHERE id = ?1", params![id])?,
         ),
+        EraseTarget::Facts(wanted) => (
+            None,
+            Vec::new(),
+            Vec::new(),
+            ids(
+                conn,
+                "SELECT id FROM facts WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+                params![json_ids(wanted)?],
+            )?,
+        ),
         EraseTarget::Machine(machine) => {
             let bucket = machine_bucket(machine);
             let subtree = ids(
@@ -116,7 +126,7 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
     Ok(Selection {
         machine: match target {
             EraseTarget::Machine(machine) => Some(machine.clone()),
-            EraseTarget::Fact(_) => None,
+            EraseTarget::Fact(_) | EraseTarget::Facts(_) => None,
         },
         bucket,
         subtree,

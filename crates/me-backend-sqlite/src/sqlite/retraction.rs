@@ -182,6 +182,21 @@ impl Retraction for SqliteBackend {
         Ok(report)
     }
 
+    // WRITE
+    async fn erase_dry_run(&self, target: &EraseTarget, now: DateTime<Utc>) -> Result<EraseReport> {
+        erase::validate(target)?;
+        let target = target.clone();
+        let registry = Arc::clone(&self.upcaster_registry);
+        let dim = self.embed_dim;
+        self.block_write(move |c| {
+            let tx = c.unchecked_transaction().map_err(StorageError::backend)?;
+            let report = erase::erase(&tx, &registry, &target, dim, now)?;
+            tx.rollback().map_err(StorageError::backend)?;
+            Ok(report)
+        })
+        .await
+    }
+
     // READ
     async fn is_forgotten(&self, content: &str) -> Result<bool> {
         let content = content.to_owned();
@@ -320,6 +335,50 @@ mod tests {
         let retry = be.erase(&EraseTarget::Fact(id), Utc::now()).await.unwrap();
         assert_eq!(retry.erased_facts, Vec::<i64>::new());
         assert!(retry.purged, "{:?}", retry.purge_error);
+    }
+
+    /// Several facts, one purge (#1204): the one `VACUUM` is the whole cost of an erasure on a
+    /// large store, so its count per call is the contract.
+    #[tokio::test]
+    async fn erase_of_several_facts_vacuums_once() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let pool = Arc::new(ConnectionPool::open(&path, DIM, 1, None).unwrap());
+        let ids: Vec<i64> = ["one", "two", "three"]
+            .into_iter()
+            .map(|c| FactStore::new(&pool.write(), DIM).insert(&fact(c)).unwrap())
+            .collect();
+        let vacuums = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&vacuums);
+        pool.write()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if matches!(event, TraceEvent::Stmt(_, sql) if sql.trim() == "VACUUM") {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
+            .unwrap();
+        let be = backend(&pool);
+        let report = be
+            .erase(&EraseTarget::Facts(ids.clone()), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(report.erased_facts, ids);
+        assert!(report.purged, "{:?}", report.purge_error);
+        assert_eq!(vacuums.load(Ordering::Relaxed), 1);
+        be.erase_dry_run(&EraseTarget::Facts(ids), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            vacuums.load(Ordering::Relaxed),
+            1,
+            "a dry run purges nothing"
+        );
     }
 
     /// A fact forgotten while it waits for its vector (#1021) unforgets like any other and

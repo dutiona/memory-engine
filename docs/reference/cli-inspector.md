@@ -293,17 +293,23 @@ for duplicates again at the next `consolidate`. It writes the store, so it takes
 To find what to unforget: `dump events` lists the forget call records (`"tool":"forget"`), `explain <id>` shows a
 fact's forget and its reason, then `unforget <id>`.
 
-#### `erase --fact <id> | --machine <name>` — Delete for Good
+#### `erase --fact <id>… | --machine <name> [--dry-run]` — Delete for Good
 
 ```bash
 memory-engine-cli erase --fact 412
+memory-engine-cli erase --dry-run --fact 412 --fact 413 --fact 420
 memory-engine-cli --format json erase --machine smoke
 ```
 
-The one operation that deletes (ADR-0020 §8, #1023). Exactly one target:
+The one operation that deletes (ADR-0020 §8, #1023). Exactly one kind of target:
 
-- `--fact <id>`: the fact. Its events stay, so a `remember`'s call record still links to it: the `erase` maintenance
-  record lists each erased fact with its surviving source event (`linked`).
+- `--fact <id>`, repeatable (#1204): the facts, in one transaction with one purge, however many (the purge rewrites
+  the whole store, so it is the cost of a run on a large store: put every fact in the same run). Their events stay, so a `remember`'s call record still links to it: the `erase` maintenance
+  record lists each erased fact with its surviving source event (`linked`). A table report adds an
+  `erased facts: [...]` line (the facts asked for and what was derived from them); `copies left` covers all of them.
+  An id that names no fact is not an error before the write: the others are erased, the store is purged, and the run
+  exits 1 with `facts 98, 99 not found; purged` (it does not refuse the whole run first, so the retry that a failed purge
+  prints, the same arguments, still purges).
 - `--machine <name>` (a lowercase DNS label): the facts whose `metadata.machine` is the name or that sit in the
   `unscoped:<name>` bucket or below it, user-level facts it stamped included; the events whose top-level
   `payload.machine` is the name or that sit there; the facts built on those events; the bucket's activities, and the
@@ -323,9 +329,14 @@ one, every incident edge, and the embedding queue's last error and pause error w
 (an embedder may echo its input; their times stay, and so does a pause), in one transaction. A forgotten fact's
 tombstone keeps its hash and loses its reason, so the content stays blocked from re-import; an erased fact that was
 never forgotten can come back from a source that still holds it. Expired facts a taken fact had replaced are listed as `orphaned` and stay expired; facts left with the
-same content are listed as `copies`. Output: `erased: activities=0 checkpoints=0 edges=2 events=0 facts=1 injections=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0`
+same content are listed as `copies`. `--dry-run` reports what the same arguments would delete (for either target, `would erase: …`) and keeps it: the
+transaction rolls back, no purge runs and the store file is left byte for byte as it was (a store that needs `migrate` is refused, not migrated, and the
+snapshot sidecar is not rewritten; the open itself is any writable command's, so a store missing its pre-epoch
+`storage_epoch` row, or not in WAL mode, gets that one fix). It still takes the store lock and writes
+through the store's write connection, so the server must be stopped; what it saves is the purge. An id that names
+no fact makes it exit 1 (`fact 99 not found; dry run, nothing written`), so run it before the real one. Output: `erased: activities=0 checkpoints=0 edges=2 events=0 facts=1 injections=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0`
 (every kind, so a new table needs no CLI change) and the copies and orphans when there are any; the JSON report; or one
-`kind=N` per line.
+`kind=N` per line (`dry_run=true` first under `--dry-run`), followed for `--fact` by `erased_facts=1,2` and `copies=4`.
 
 After the commit, `VACUUM` and a truncating WAL checkpoint remove the deleted rows' earlier copies from the store's
 files (a forget or any later update leaves them in free pages), and the store's snapshot sidecar (`<db>.snapshot`: the
@@ -334,7 +345,7 @@ from the store at the next close or open. `VACUUM` takes time and up to about tw
 purge does not complete (a full disk, a reader holding the WAL), the rows are gone, the command exits 1 with
 `erased, not purged: <cause>` and the exact command to run again: an erasure whose target is already gone deletes
 nothing, records nothing and still purges. An `erase --fact` that finds nothing exits 1 with `fact N not found; purged`.
-An erasure whose record would exceed the event limit is refused whole; erase by fact then.
+An erasure whose record would exceed the event limit is refused whole; erase fewer facts, or by fact, then.
 
 It does not reach backups (restic keeps older copies until its retention rotates them out), the `<db>.vN.bak`
 migration backups, `.pak` archives, or a `-wal` file left by a crash between the commit and the checkpoint. It writes
