@@ -59,7 +59,7 @@ memory-engine-cli --format plain stats   # scriptable: facts.active=42
 ```
 
 Shows fact counts (total, active, expired, pinned, due), edge counts, event count, scope depth, and storage size. It also
-reads a store that holds events and no fact (see the dimension note above).
+reads a store that holds events and no fact (see the dimension note below).
 
 #### `inspect <id>` — Fact Details
 
@@ -150,8 +150,8 @@ recorded the store's dimension, so the commands that open the engine open it at 
 A store the engine created that has captured events but never had a fact, not even one waiting for its vector, records no
 dimension at all (a store restored by `import` always records its snapshot's). Four commands need no vector and open it
 anyway, at a runtime dimension of 1 that is never recorded: `stats`, `dump`, `erase` (both targets, `--dry-run`
-included) and `relane`. None of them writes a snapshot sidecar there, and a store at an older schema is refused with `run
-migrate first`, since `migrate` itself needs a dimension. Every other command that opens the engine (`query`, `inspect`,
+included) and `relane`. None of them writes a snapshot sidecar there, and `erase` and `relane` refuse a store at an older schema with `run
+migrate first`; `migrate` itself needs a dimension, so such a store cannot be migrated by the CLI. Every other command that opens the engine (`query`, `inspect`,
 `explain`, `outcome-counts`, `export`, …) refuses such a store and says why (`database records no embedding dimension:
 it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
 snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.

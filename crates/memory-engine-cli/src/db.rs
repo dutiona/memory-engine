@@ -29,7 +29,7 @@ pub fn peek_embed_dim_from_db(path: &Path) -> anyhow::Result<usize> {
                 "database records no embedding dimension: it holds no fact, not even one waiting \
                  for its vector (a store of captured events only), or it is not a memory-engine \
                  database. This command needs a dimension; stats, dump, erase and relane work \
-                 without one, and a first fact gives the store one"
+                 without one on a store at this binary's schema, and a first fact gives the store one"
             )
         })
 }
@@ -368,6 +368,50 @@ mod tests {
         engine.close().await.unwrap();
 
         assert_eq!(peek_embed_dim_from_db(&db_path).unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_event_log_opens_fall_back_only_when_no_dimension_is_recorded() {
+        let dir = TempDir::new().unwrap();
+        let bare = dir.path().join("bare.db");
+        drop(
+            memory_engine::MemoryEngine::builder(4)
+                .path(bare.clone())
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(open_engine_event_log(&bare).unwrap().embed_dim(), 1);
+        let (engine, event_only) = open_engine_writable_or_event_log(&bare, true).unwrap();
+        assert_eq!((engine.embed_dim(), event_only), (1, true));
+        drop(engine);
+        assert_eq!(
+            memory_engine::read_recorded_embedding(&bare).unwrap(),
+            memory_engine::RecordedEmbedding::Nothing,
+            "the fallback is never recorded"
+        );
+
+        let waiting = dir.path().join("waiting.db");
+        let mut engine = memory_engine::MemoryEngine::builder(4)
+            .path(waiting.clone())
+            .build()
+            .unwrap();
+        engine
+            .add_fact_deferred(&memory_engine::AddFactRequest {
+                content: "waits for its vector".into(),
+                fact_type: memory_engine::FactType::Semantic,
+                source_event_id: None,
+                scope: None,
+                opts: None,
+            })
+            .await
+            .unwrap();
+        engine.close().await.unwrap();
+        assert_eq!(open_engine_event_log(&waiting).unwrap().embed_dim(), 4);
+        for migrate in [true, false] {
+            let (engine, event_only) =
+                open_engine_writable_or_event_log(&waiting, migrate).unwrap();
+            assert_eq!((engine.embed_dim(), event_only), (4, false));
+        }
     }
 
     // --- peek_schema_version_from_db ---
