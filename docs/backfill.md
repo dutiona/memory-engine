@@ -128,6 +128,15 @@ removing that field and keep both.
 | 413 | Stop the file: it is over 256 MiB and is refused whole |
 | 422 | Stop the file and look: the reader could not read it, or its import failed |
 
+A write whose answer never arrives may have committed: once the body is read, the import runs to its
+end, and it commits whole or not at all. Never send it again blind. Wait for the slot, then take a dry run. If it
+stores nothing and its duplicates grew by what the earlier dry run stored, the write most likely committed: confirm it
+from the surviving receipts and their provenance, since another file sharing its sessions may have stored the same
+entries meanwhile. If its preview is the earlier one's, nothing was written. Otherwise stop and look: the store
+changed meanwhile.
+
+After earlier writes of the machine, a dry run counts facts, redaction and tools only over the items it still stores.
+
 Uploads go one at a time; a second one meanwhile answers 503. Memories are queued for the embedding drain, never
 embedded by the upload, so an upload works with the embedder down: full-text `recall` finds the memories at once and
 `status` shows them waiting. While a large backlog drains, live memories wait behind it for their vectors; pace the
@@ -160,6 +169,7 @@ turns one store into one JSON Lines file per project, each one upload.
    claude-mem file, whose `project` is a bare name, sends the row whose `project_root` ends in a segment equal to it,
    when exactly one does; otherwise none, and `project.home` shows the machine's bucket.
 4. **Order per machine**: its transcripts and memory files first, then claude-mem, then claude-memory.
+   A file waits for every earlier-ordered file that shares one of its sessions, a held file included.
 5. **Review** as above, and also:
    - `census.skipped`: `task-notification` (a row the store flagged as the harness's own background-task message),
      `interrupt`, `interrupted turn`, `narration` (the assistant messages between tool calls, which live capture never
@@ -180,6 +190,9 @@ turns one store into one JSON Lines file per project, each one upload.
 ## Undo
 
 - **One fact**: `forget` it from a session of its project.
+  `erase --fact` keeps the upload's event and receipt, so the erased fact stays deleted when you send the same file
+  again. The resend counts each entry with a surviving matching receipt as a duplicate. Entries that overlapped live
+  capture replay as `live_overlap`.
 - **A whole host**: `memory-engine-cli erase --machine <host>`, with the unit stopped. It takes every row the host's
   uploads wrote, beside its live captures: events, facts, queue rows, activities, receipts and segments.
 
