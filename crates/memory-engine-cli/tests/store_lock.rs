@@ -119,6 +119,19 @@ async fn every_writable_command_refuses_while_the_store_is_held() {
     refuses_as_held(cli(&db).args(["unforget", "1"]));
     refuses_as_held(cli(&db).args(["erase", "--fact", "1"]));
     refuses_as_held(cli(&db).args(["erase", "--machine", "laptop"]));
+    refuses_as_held(cli(&db).args([
+        "relane",
+        "--machine",
+        "laptop",
+        "--event-id",
+        "e1",
+        "--lane",
+        "beta",
+        "--reason",
+        "r",
+        "--actor",
+        "o",
+    ]));
 
     assert_eq!(fact_and_event_counts(&db), before);
     assert_eq!(
