@@ -6,9 +6,9 @@
 //! `(machine, event ID)` wins; a repeated one is answered with the status line alone.
 //!
 //! The retrieval seed is the text of the session's own Home's newest memories the block may show
-//! ([`select`]), searched over that Home and the user level with `recall`'s pipeline. No contract
-//! fixes the rule (there is no prompt at a session start); its constants and the seed's fact IDs
-//! are logged with every read.
+//! ([`select`]). The same seed searches that Home and the user level for Semantic facts and for
+//! facts of any type. The log records the retrieval settings, the seed's fact IDs and candidate
+//! membership in each search.
 
 mod select;
 
@@ -28,7 +28,7 @@ use memory_engine::error::MemoryError;
 use memory_engine::redact;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::SearchResult;
-use memory_engine::types::{EmbedQueueStatus, Fact};
+use memory_engine::types::{EmbedQueueStatus, Fact, FactType};
 use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
@@ -40,7 +40,7 @@ use crate::project::ProjectFacts;
 use crate::server::MemoryMcpServer;
 use crate::tools::recall::{MemoryKind, fts_terms, settings_log};
 
-/// Candidates one read retrieves.
+/// Candidates per search.
 const CANDIDATES: usize = 20;
 /// Memories of the own Home that the block may show ([`select`]) and whose text seeds the retrieval.
 const SEED_FACTS: usize = 3;
@@ -432,7 +432,25 @@ struct Found {
     mode: &'static str,
     degraded: Option<&'static str>,
     results: Vec<SearchResult>,
+    durable_count: usize,
+    general_ids: HashSet<i64>,
     seed: Vec<i64>,
+}
+
+impl Found {
+    fn log_lanes(&self, candidates: &mut Value) {
+        let entries = candidates.as_array_mut().into_iter().flatten();
+        for (i, (entry, result)) in entries.zip(&self.results).enumerate() {
+            entry["lanes"] = match (
+                i < self.durable_count,
+                self.general_ids.contains(&result.fact.id),
+            ) {
+                (true, true) => json!(["durable", "general"]),
+                (true, false) => json!(["durable"]),
+                (false, _) => json!(["general"]),
+            };
+        }
+    }
 }
 
 impl Read {
@@ -488,7 +506,8 @@ impl Read {
                         label.clone()
                     }
                 };
-                let selection = select::select(&found.results);
+                let mut selection = select::select(&found.results);
+                found.log_lanes(&mut selection.candidates);
                 let (block, items) = match block(&status, selection.offer, scope_of, denylist) {
                     Ok(block) => block,
                     Err(error) => return Reply::Status(status_of(&error)),
@@ -560,7 +579,7 @@ impl Read {
 
     /// The retrieval settings as run.
     fn settings(&self, mode: &str, degraded: Option<&str>) -> Value {
-        settings_log(
+        let mut settings = settings_log(
             mode,
             degraded,
             self.server
@@ -579,7 +598,9 @@ impl Read {
                 "build_ms": BUILD_DEADLINE.as_millis(),
                 "budget_ms": BUDGET.as_millis(),
             }),
-        )
+        );
+        settings["lanes"] = json!(["semantic", "any"]);
+        settings
     }
 
     /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
@@ -621,11 +642,27 @@ impl Read {
             // Neither text nor a vector: the engine answers a listing by importance.
             (false, false) => "listing",
         };
-        let results = engine.execute_query(&query).await?.results;
+        let durable_query = query.clone().fact_type(FactType::Semantic);
+        let (durable, general) = tokio::try_join!(
+            engine.execute_query(&durable_query),
+            engine.execute_query(&query),
+        )?;
+        let mut results = durable.results;
+        let durable_count = results.len();
+        let durable_ids: HashSet<_> = results.iter().map(|r| r.fact.id).collect();
+        let general_ids = general.results.iter().map(|r| r.fact.id).collect();
+        results.extend(
+            general
+                .results
+                .into_iter()
+                .filter(|r| !durable_ids.contains(&r.fact.id)),
+        );
         Ok(Found {
             mode,
             degraded,
             results,
+            durable_count,
+            general_ids,
             seed: seed_ids,
         })
     }

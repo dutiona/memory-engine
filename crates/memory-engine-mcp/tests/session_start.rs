@@ -414,6 +414,7 @@ async fn the_injection_holds_the_recall_log() {
     );
     let settings = &row.settings;
     assert_eq!(settings["mode"], "hybrid");
+    assert_eq!(settings["lanes"], json!(["semantic", "any"]));
     assert_eq!(settings["caps"]["candidates"], 20);
     assert_eq!(settings["caps"]["block_bytes"], 9_000);
     assert_eq!(settings["embedding_space"]["dim"], common::DIM);
@@ -966,6 +967,64 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             .all(|id| [remembered, final_message].contains(id)),
         "{shown:?}"
     );
+}
+
+#[tokio::test]
+async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates() {
+    let server = TestServer::start_without_embedder().await;
+    for (kind, count) in [("final_message", 40), ("compaction_summary", 30)] {
+        for i in 0..count {
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel launch window confirmed capture{i}"),
+                    captured(kind),
+                    FactType::Episodic,
+                    ago(10),
+                )
+                .await;
+        }
+    }
+
+    let mut notes = Vec::new();
+    for i in 0..5 {
+        notes.push(
+            server
+                .seed_as(
+                    Some("user:alice"),
+                    &format!("kestrel note {i}"),
+                    json!({}),
+                    FactType::Semantic,
+                    ago(20),
+                )
+                .await,
+        );
+    }
+    for i in 0..60 {
+        server
+            .seed_as(
+                Some("user:alice"),
+                &format!("albatross filler {i}"),
+                json!({}),
+                FactType::Semantic,
+                ago(20),
+            )
+            .await;
+    }
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert!(answer.block().is_some(), "{answer:?}");
+    let row = &injections(&server)[0];
+    for id in &notes {
+        assert_eq!(candidate(row, *id)["lanes"], json!(["durable"]), "{id}");
+    }
+    let items = row.items.as_array().unwrap();
+    assert!(items.len() >= notes.len(), "{items:?}");
+    let shown_notes = items[..notes.len()]
+        .iter()
+        .map(|item| item["fact"].as_i64().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(shown_notes, notes.into_iter().collect());
 }
 
 #[tokio::test]
