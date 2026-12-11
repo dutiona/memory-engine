@@ -926,7 +926,18 @@ fn scrub_members(
     Ok(found)
 }
 
-const FACT_NAMES: &[&str] = &["root", "dev_root", "upstream_url", "origin_url", "branch"];
+/// The project facts and lane allowed in a provenance block.
+///
+/// The machine-token rule applies to these fields so redaction preserves long slugs and paths
+/// (decision 5 of #1024). The MCP server's `ProjectFacts::provenance` writes these fields.
+pub const FACT_NAMES: &[&str] = &[
+    "root",
+    "dev_root",
+    "upstream_url",
+    "origin_url",
+    "branch",
+    "lane",
+];
 const MAX_KEY_BYTES: usize = 256;
 
 /// Exactly the shape MCP's `ProjectFacts::provenance` writes.

@@ -363,7 +363,11 @@ impl MemoryMcpServer {
                 "denylist",
             );
         };
-        let facts = ProjectFacts::from_headers(headers);
+        let mut facts = ProjectFacts::from_headers(headers);
+        // History's lane was never captured: a header would stamp a whole upload with a claim made
+        // today. A known lane is applied by a logged correction (ADR-0021 §12).
+        facts.lane = None;
+        facts.dropped.remove("lane");
         let key = facts.key(machine);
         let home = Home::own(key.clone(), machine).path(&self.user);
         let provenance = facts.provenance(key.as_ref());

@@ -14,6 +14,7 @@ mod events;
 mod facts;
 /// Inspection statistics + dump-format DTOs.
 pub mod inspect;
+mod lane;
 /// The harness-neutral lifecycle record and ADR-0020 §5's segment rule (#1025).
 ///
 /// Namespaced, never flat-re-exported: the vocabulary of one route, not of the engine at large.
@@ -44,6 +45,7 @@ pub use cognitive::*;
 pub use embed_queue::*;
 pub use events::*;
 pub use facts::*;
+pub use lane::*;
 pub use provenance::*;
 pub use redaction::*;
 pub use relation::*;

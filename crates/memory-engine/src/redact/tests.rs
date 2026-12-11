@@ -234,6 +234,28 @@ fn genuine_provenance_keeps_its_paths_and_loses_machine_tokens() {
 }
 
 #[test]
+fn a_lane_in_the_provenance_keeps_its_bytes() {
+    // A UUID-shaped slug reads as high-entropy text under every other rule.
+    let lane = "9932fd5f-1a85-4237-809b-5e6ae329dda1";
+    let mut block = provenance("/r", &json!(null));
+    block["facts"]["lane"] = json!(lane);
+    let mut payload = json!({ PROVENANCE_KEY: block });
+    assert_eq!(scrub_payload(&mut payload).unwrap(), 0);
+    assert_eq!(payload[PROVENANCE_KEY]["facts"]["lane"], lane);
+    assert_eq!(payload[PROVENANCE_KEY]["facts"]["root"], "/r");
+
+    let mut token = provenance("/r", &json!(null));
+    token["facts"]["lane"] = json!(machine_token());
+    let mut payload = json!({ PROVENANCE_KEY: token });
+    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
+    assert_eq!(
+        payload[PROVENANCE_KEY]["facts"]["lane"],
+        "[REDACTED:machine-token]"
+    );
+    assert_eq!(payload[PROVENANCE_KEY]["facts"]["root"], "/r");
+}
+
+#[test]
 fn content_cannot_hide_under_the_provenance_key() {
     let mut payload = json!({ PROVENANCE_KEY: { "note": ghp() } });
     assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
@@ -242,6 +264,11 @@ fn content_cannot_hide_under_the_provenance_key() {
         json!({ PROVENANCE_KEY: provenance("/r", &json!("k".repeat(MAX_KEY_BYTES + 1))) });
     assert!(!is_provenance(&long_key[PROVENANCE_KEY]));
     assert_eq!(scrub_payload(&mut long_key).unwrap(), 0);
+    let mut stray = provenance("/r", &json!(null));
+    stray["facts"]["lanes"] = json!(ghp());
+    assert!(!is_provenance(&stray));
+    let mut payload = json!({ PROVENANCE_KEY: stray });
+    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
 }
 
 // ── The author denylist on the capture path (#1026) ─────────────────────────
@@ -260,6 +287,7 @@ fn the_capture_path_takes_the_denylist() {
         "prompt": format!("deploy to {host} now"),
         PROVENANCE_KEY: provenance(&format!("/srv/{host}/p"), &json!(null)),
     });
+    payload[PROVENANCE_KEY]["facts"]["lane"] = json!(host);
     assert_eq!(scrub_capture_payload(&mut payload, &denylist).unwrap(), 1);
     assert_eq!(payload["prompt"], "deploy to [REDACTED:denylist] now");
     for identifier in ["machine", "agent_id"] {
@@ -270,6 +298,7 @@ fn the_capture_path_takes_the_denylist() {
         payload[PROVENANCE_KEY]["facts"]["root"],
         format!("/srv/{host}/p")
     );
+    assert_eq!(payload[PROVENANCE_KEY]["facts"]["lane"], host);
 
     let call = capture_tool_use(
         &format!("deploy-{host}"),

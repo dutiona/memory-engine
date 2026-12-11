@@ -542,6 +542,7 @@ async fn provenance_is_stored() {
     let project = &payload["project"];
     assert_eq!(project["facts"]["root"], "/work/fixture-home/dev/proj");
     assert_eq!(project["facts"]["branch"], "main");
+    assert!(project["facts"].get("lane").is_none(), "{project}");
     assert_eq!(project["key"], "example.com/example/proj");
     assert_eq!(project["rules"], 1);
     let column: String = rusqlite::Connection::open(server.db())
@@ -554,6 +555,33 @@ async fn provenance_is_stored() {
         )
         .unwrap();
     assert_eq!(column, session);
+}
+
+#[tokio::test]
+async fn a_lane_is_stored_as_provenance() {
+    let server = TestServer::start().await;
+    stored(&server, &event("user-prompt-submit", "n1", 0, 1)).await;
+    let bare = payload_of(&server, "n1");
+    for (id, seq, raw, lane, dropped) in [
+        ("l1", 2, "me-1209", Some("me-1209"), None),
+        ("l2", 3, "~%20avatar%20stage", Some("~ avatar stage"), None),
+        ("l3", 4, "a%0D", None, Some("control")),
+    ] {
+        stored(
+            &server,
+            &event("user-prompt-submit", id, 0, seq).header("ME-Lane", raw),
+        )
+        .await;
+        let project = payload_of(&server, id)["project"].clone();
+        assert_eq!(project["facts"].get("lane").and_then(|l| l.as_str()), lane);
+        assert_eq!(
+            project["dropped"].get("lane").and_then(|l| l.as_str()),
+            dropped
+        );
+        // The lane is provenance only: the key and the rules are the lane-less event's.
+        assert_eq!(project["key"], bare["project"]["key"]);
+        assert_eq!(project["rules"], bare["project"]["rules"]);
+    }
 }
 
 #[tokio::test]

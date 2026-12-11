@@ -76,7 +76,7 @@ This record does not say "global". User-level means Home `user`. Owner-wide reca
 | user | the owner, `user:<user>`, a server setting | the top Home level | none | recorded |
 | project | an opaque project ID, found through Locators | a Home level | never a dimension | the resolved key, recorded |
 | machine | the name bound to the request's token (ADR-0020 §4), never a hostname or a path | keys the unscoped bucket | a dimension | recorded |
-| agent | the lane, one logical agent across harnesses and models, optionally narrowed by a role | none | the lane and the role are dimensions | harness, version, model and subagent type, per turn |
+| agent | the lane, one logical agent across harnesses and models, optionally narrowed by a role | none | the lane and the role are dimensions | the lane as declared at each turn, harness, version, model and subagent type |
 | session | ADR-0020's session ID with its segments | none | a dimension, unused by default | recorded |
 
 - **The agent is the lane** *(owner)*: "one logical agent. harness and model are metadata the each agent turn. I can
@@ -122,6 +122,15 @@ This section amends ADR-0007 for the memory service.
   merging never do.
 - The machine comes from the token. Lane, role and session are declared by the client, so they are a retrieval
   boundary between cooperating agents, not secrecy from the owner or from anyone who can read the database.
+- **Declaring a lane** *(owner, #1209)*: the lane is not known when a session starts, so it is declared at runtime and
+  amended at any time, outside the model's tools: the owner's tooling writes a local per-session file, and the client
+  stamps each event with the value it read when it queued it (ADR-0020 §12). An amendment applies from the next event,
+  never to events already captured. No file means no lane, and a new session ID starts with none; a resumed
+  conversation continues its lane. A value matching `^[A-Za-z0-9_%][A-Za-z0-9_.%-]*$`, at most 256 bytes, is a
+  **slug**, the same string as `~/.local/state/agent-work/<lane>/`. Anything else is a **provisional label**: kept as
+  provenance, and no lane for an Audience (C10, C14). A lane is an identifier, never a place for a secret: like a
+  branch name it takes the machine-token redaction rule alone (#1024). A worker that claims a lane it does not own is
+  handled by the owner, not enforced. A subagent acts in its parent's lane where the harness gives it its parent's session ID, which Claude Code does and, as measured, agy does not.
 - **Session and role** *(defaulted, for review)*: both are defined and matchable. No default write sets them and no
   model tool offers them until usage shows a need. Re-filing uses the session dimension to keep legacy `session:` rows
   as narrow as they were (§12).
@@ -176,7 +185,7 @@ An empty scope resolves to nothing, never to everything *(owner)*. The states, w
 | empty scope or selector | no match (`resolve_query_empty_string_is_no_match_not_everything`: in ME; in knowledge-base by #513) | C4 |
 | unknown key in `project` | a typed error, never empty results | C5 |
 | the Recall context lacks a restricted dimension | that Audience does not match | C10 |
-| narrowing to the caller's own lane or role with none declared | a typed error, nothing stored | C14 |
+| narrowing to the caller's own lane or role with none declared, or with only a provisional label as the lane | a typed error, nothing stored | C14 |
 | narrowed memory with missing Audience rows | invisible | C13 |
 | a memory at root | invisible everywhere; listed for review by re-filing (the inert root writers excepted) | C7 |
 | `user` Home | only on explicit intent: `remember`'s level, or `set_level` | C2 |
@@ -301,7 +310,7 @@ relative path under this root on the reader's machine", and nothing more.
   own context Home, never through the `project` swap. A token without a value stays literal and is flagged, and the
   agent re-interprets it.
 - **New wire facts**, which the implementing ticket adds to ADR-0020's envelope: the client's home, its checkout top
-  level, and the lane (and role). Until a fact arrives, a path under that root counts as "other", which fails closed.
+  level, and the role. The lane arrived as ADR-0020's `ME-Lane` (#1209). Until a fact arrives, a path under that root counts as "other", which fails closed.
 
 ### 10. Derived memories
 
@@ -369,9 +378,16 @@ History is re-filed from the ADR-0001 log without re-capture *(defaulted, for re
 
 - **Re-filing changes the filing only** (Home and Audiences), never content, and never re-extracts facts (ADR-0001:
   facts are consumer-derived).
+- **Rows with no lane** *(#1209)*: an event or call record captured without a lane has no `facts.lane`, and means "no
+  lane declared": it matches no lane Audience (C10). No upcaster invents one and no migration is needed. A missing lane
+  never says why; `dropped.lane` names a value the server dropped.
+- **Correcting a lane** *(#1209)*: a turn's lane is corrected by an appended maintenance record, made by the
+  maintenance CLI with the server stopped, never by a model tool and never by rewriting the captured event (ADR-0001).
+  It names the events, the new lane or none, the reason and the actor; a reader folds the records in log order over the
+  captured lane. The command and its record's shape are not built yet (see "Not decided here").
 - **The Capture context of each memory kind**: a server-derived memory from its lifecycle event; a `remember` or a
-  `set_level` from its call record, which keeps the request's decoded project facts and machine (ADR-0020 §8) and,
-  once it exists, its lane. The call record MUST be part of the ADR-0001 log (an appended event, or a record the log
+  `set_level` from its call record, which keeps the request's decoded project facts and machine (ADR-0020 §8) and
+  its lane, the request's own or the one observed on the linked tool event. The call record MUST be part of the ADR-0001 log (an appended event, or a record the log
   replays with the same guarantees), so replaying the log alone re-files remembered facts and level changes; a call
   table kept beside the log would not satisfy this; any other fact through `source_event_id`; a derived memory through its
   `source_fact_ids`; an edge through its ends. Events are read through the schema-evolution upcaster
@@ -449,11 +465,11 @@ L2.
 | C7 | a legacy root row; a co-session edge between two visible memories | the row is never read by recall, the context block or a by-ID operation; the edge is visible | shared |
 | C8 | a descriptive tag on a memory | never widens its visibility | shared |
 | C9 | a pinned memory of Q | never appears in P's context block | ME |
-| C10 | Home P, Audience {lane L} | read by L on any machine; not by L2; not by a context with no lane | shared |
+| C10 | Home P, Audience {lane L} | read by L on any machine; not by L2; not by a context with no lane or only a provisional label | shared |
 | C11 | Home `user`, Audience {machine `laptop`} | read on `laptop` in any project; on `mac` in no project | ME |
 | C12 | Audiences {lane L} or {machine `laptop`}; then one Audience {lane L, machine `laptop`} | the first: read by L anywhere and by anyone on `laptop`; the second: read by L on `laptop` only | shared |
 | C13 | a narrowed memory whose Audience rows are missing | invisible | shared |
-| C14 | a lane narrowing from a session with no lane | a typed error; nothing stored | ME |
+| C14 | a lane narrowing from a session with no lane, or with only a provisional label | a typed error; nothing stored | ME |
 | C15 | an identical write in lane L while the same content exists in lane L2 | no reinforcement across the two | ME |
 | C16 | the 50 nearest memories hidden, k = 5 | recall returns 5 visible results; no hidden memory reaches a count or the reranker | shared |
 | C17 | a memory of Q returned by `recall(project: Q)` from P; a hidden memory | `forget` and `set_level` answer `not found` for both | shared |
@@ -527,7 +543,8 @@ L2.
 
 - The physical schema and its migrations.
 - Tool names and arguments for the narrowing intents and the alias operations.
-- The header names of the new wire facts.
+- The header names of the remaining new wire facts (the client's home, its checkout top level, the role).
+- The command that corrects a turn's lane, and its record's shape (a follow-up of #1209).
 - Role and session write intents.
 - Publication (adding an Audience) as an agent tool.
 - Capability-based applicability: "needs CUDA" stays a descriptive tag.
