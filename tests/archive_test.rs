@@ -553,3 +553,83 @@ async fn an_old_pak_is_not_vector_scored_after_a_reconstruction() {
     let response = engine.execute_query(&by_text).await.unwrap();
     assert_eq!(response.results[0].fact.content, target);
 }
+
+/// Archive five facts and return the engine with the content of one of them.
+async fn archived_engine(dir: &std::path::Path) -> (MemoryEngine, &'static str) {
+    let engine = open_file_engine(dir);
+    add_facts(&engine, 5).await;
+    let prune_policy = PrunePolicy {
+        half_life_days: 0.0001,
+        min_importance: 1.0,
+        ..PrunePolicy::default()
+    };
+    engine.prune(&prune_policy).await.unwrap();
+    let archive_policy = ArchivePolicy {
+        expired_before: Timestamp::now() + Duration::hours(1),
+        min_facts: 1,
+    };
+    engine.archive(&archive_policy).await.unwrap().unwrap();
+    (engine, "archival test fact number 3")
+}
+
+/// What an archive-augmented answer holds: the contents in order and the three archive counts.
+fn archive_answer(
+    response: &memory_engine::types::search::QueryResponse,
+) -> (Vec<String>, usize, usize) {
+    (
+        response
+            .results
+            .iter()
+            .map(|r| r.fact.content.clone())
+            .collect(),
+        response.diagnostics.archive_paks_scanned,
+        response.diagnostics.archive_paks_unscored,
+    )
+}
+
+/// #1228: the archive fallback sees the embedding that arrived while the query ran, with or
+/// without text, exactly as the query carrying it from the start does.
+#[tokio::test]
+async fn a_pending_embedding_reaches_the_archive_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, target) = archived_engine(dir.path()).await;
+    let vector = TestEmbedder.embed(target).unwrap();
+    for query in [
+        MemoryQuery::new().text("zebra").include_archives(),
+        MemoryQuery::new().include_archives(),
+    ] {
+        let got = engine
+            .execute_query_with_pending_embedding(&query, async { Some(vector.clone()) })
+            .await
+            .unwrap();
+        let want = engine
+            .execute_query(&query.clone().embedding(vector.clone()))
+            .await
+            .unwrap();
+        assert_eq!(archive_answer(&got), archive_answer(&want), "{query:?}");
+        assert_eq!(got.results[0].fact.content, target, "{query:?}");
+    }
+}
+
+/// #1228: an explicit full-text mode ignores a pending embedding everywhere, archive scoring
+/// included: the answer is the unembedded query's.
+#[tokio::test]
+async fn an_explicit_full_text_query_ignores_a_pending_embedding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, target) = archived_engine(dir.path()).await;
+    let vector = TestEmbedder.embed(target).unwrap();
+    let query = MemoryQuery::new()
+        .text("zebra")
+        .search_mode(memory_engine::types::search::SearchMode::Fts)
+        .include_archives();
+    let got = engine
+        .execute_query_with_pending_embedding(&query, async { Some(vector) })
+        .await
+        .unwrap();
+    let want = engine.execute_query(&query).await.unwrap();
+    assert_eq!(archive_answer(&got), archive_answer(&want));
+    assert!(
+        got.results.is_empty(),
+        "no archived fact holds the word zebra"
+    );
+}

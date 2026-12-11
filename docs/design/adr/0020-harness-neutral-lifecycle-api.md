@@ -70,6 +70,13 @@ Applying the rule at selection time preserves §6's capture promise and keeps ev
 excluded from the block while the derived jobs in §8 are off. Retrieval weighting and dosing remain part of
 [#247](https://github.com/dutiona/memory-engine/issues/247).
 
+### The #1228 amendment
+
+Most session starts answered `context timed out`, and their rows could not say why: a read cut at the retrieval
+deadline and one whose row was decided after the handler's deadline both logged `timed out` and nothing more. Each
+injection now records when each stage of its read ended and how long each search channel took. §10's budgets are
+unchanged; the context build got faster instead ([#1228](https://github.com/dutiona/memory-engine/issues/1228)).
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -419,7 +426,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
-- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used and the IDs that contributed seed text. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
+- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
 - **Uptake**, written when a segment ends. One row per main-agent completed stop of the segment, naming the session's injection whose session start has the greatest order key below the stop's, among the injections the server holds then. A late completed stop gets its row when it is applied. A row is never rewritten, and it names no injection when none is held.
 

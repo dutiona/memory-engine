@@ -223,6 +223,11 @@ pub struct QueryDiagnostics {
     pub fts_candidates: usize,
     /// Number of vector candidates before merge.
     pub vector_candidates: usize,
+    /// Milliseconds the lexical channel took; `None` when it did not run.
+    pub lexical_ms: Option<u64>,
+    /// Milliseconds the vector channel took once it had the query embedding, never the wait
+    /// for it; `None` when it did not run.
+    pub vector_ms: Option<u64>,
     /// Number of archive `.pak` files scanned. `0` when archives not searched.
     #[cfg(feature = "archive")]
     pub archive_paks_scanned: usize,

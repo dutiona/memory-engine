@@ -43,6 +43,58 @@ impl MemoryEngine {
     ///
     /// Returns `MemoryError::Storage` on query failure.
     pub async fn execute_query(&self, query: &MemoryQuery) -> Result<QueryResponse> {
+        self.execute_query_with_pending_embedding(query, std::future::ready(None))
+            .await
+    }
+
+    /// [`execute_query`](Self::execute_query) for a query whose embedding is still being
+    /// computed: the full-text search runs while `embedding` is pending, and the vector search
+    /// starts once it yields.
+    ///
+    /// The answer is `execute_query`'s for `query` with its embedding set to `e` when
+    /// `embedding` yields `Some(e)`, and for `query` as given when it yields `None`, archives
+    /// included. Validation reads `query` as given, so an explicit
+    /// [`SearchMode`](crate::types::search::SearchMode) needs its inputs on the query, and an
+    /// explicit `SearchMode::Fts` ignores the pending embedding everywhere, archive scoring
+    /// included (as it ignores the query's own embedding for fact search).
+    ///
+    /// # Errors
+    ///
+    /// As [`execute_query`](Self::execute_query).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{MemoryEngine, MemoryQuery};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = MemoryEngine::builder(4).build()?;
+    /// // The embedder answers later; the full-text search does not wait for it.
+    /// let embedding = async { Some(vec![1.0, 0.0, 0.0, 0.0]) };
+    /// let response = engine
+    ///     .execute_query_with_pending_embedding(&MemoryQuery::new().text("lock file"), embedding)
+    ///     .await?;
+    /// assert!(response.results.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn execute_query_with_pending_embedding(
+        &self,
+        query: &MemoryQuery,
+        embedding: impl std::future::Future<Output = Option<Vec<f32>>> + Send,
+    ) -> Result<QueryResponse> {
+        // The archive fallback below needs the embedding that arrived: keep a copy when
+        // `me-query` polls the future, which this method never does itself.
+        #[cfg(feature = "archive")]
+        let arrived = std::sync::OnceLock::new();
+        #[cfg(feature = "archive")]
+        let embedding = async {
+            let embedding = embedding.await;
+            if let Some(e) = &embedding {
+                let _ = arrived.set(e.clone());
+            }
+            embedding
+        };
         // #117: a provided-but-missing scope yields no results — and the archive fallback
         // below (itself unscoped) MUST be skipped, or it would leak cross-scope archived
         // facts. In the pre-carve engine this was guaranteed structurally (the scope-miss
@@ -53,7 +105,9 @@ impl MemoryEngine {
         // a `backend-sqlite`-only (archive-off) build never mutates `response`.
         #[cfg_attr(not(feature = "archive"), allow(unused_mut))]
         let mut response =
-            match me_query::execute_query(self.mem_ctx(), &self.scope_tree, query).await? {
+            match me_query::execute_query(self.mem_ctx(), &self.scope_tree, query, embedding)
+                .await?
+            {
                 me_query::QueryExecution::ScopeMissing => {
                     return Ok(QueryResponse {
                         results: vec![],
@@ -71,6 +125,10 @@ impl MemoryEngine {
         // (text/embedding present) — re-guarded with `query.has_search()`; and (b) scope
         // resolution did not scope-miss (#117) — guaranteed above by only reaching this
         // point on the `Executed` arm.
+        #[cfg(feature = "archive")]
+        let resolved = arrived.get().map(|e| query.clone().embedding(e.clone()));
+        #[cfg(feature = "archive")]
+        let query = resolved.as_ref().unwrap_or(query);
         #[cfg(feature = "archive")]
         if query.has_search() && query.include_archives {
             let limit = query.effective_limit();

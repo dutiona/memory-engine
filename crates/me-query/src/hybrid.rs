@@ -11,10 +11,11 @@
 //! inline and never called it.
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use me_types::types::Timestamp;
 
-use me_storage::{FactFilter, StorageBackend, TemporalFilter};
+use me_storage::{FactFilter, SearchIndex, StorageBackend, TemporalFilter};
 use me_types::error::Result;
 use me_types::types::Fact;
 use me_types::types::search::{
@@ -129,12 +130,136 @@ fn assemble_results(
     (results, diagnostics)
 }
 
+/// The two channels' candidate lists of one search, before fusion.
+pub(crate) struct Channels {
+    pub(crate) fts: Vec<(i64, f64)>,
+    pub(crate) vector: Vec<(i64, f64)>,
+    /// The vector channel had an embedding to search with.
+    pub(crate) embedded: bool,
+    /// Milliseconds the lexical channel's own call took; `None` when it did not run.
+    pub(crate) lexical_ms: Option<u64>,
+    /// Milliseconds the vector channel's own call took after the embedding arrived,
+    /// never the wait for it; `None` when it did not run.
+    pub(crate) vector_ms: Option<u64>,
+}
+
+/// Whole milliseconds elapsed since `started`, saturating at `u64::MAX`.
+fn millis_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
+/// predicates) and the candidate count each fetches.
+pub(crate) fn channel_bounds(
+    query: &SearchQuery,
+    scope_ids: Option<&[i64]>,
+) -> (FactFilter, usize) {
+    let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
+    let overfetch = effective_target.saturating_mul(3).max(effective_target);
+    let filter = FactFilter {
+        fact_type: query.fact_type,
+        scope_ids: scope_ids.map(<[i64]>::to_vec),
+        temporal: TemporalFilter::Active,
+        ..FactFilter::default()
+    };
+    (filter, overfetch)
+}
+
+/// Run the lexical channel over `text` and, at once, the vector channel over the embedding
+/// `embedding` yields; a channel with no input answers no candidate.
+pub(crate) async fn search_channels<F>(
+    index: &dyn SearchIndex,
+    text: Option<&str>,
+    embedding: F,
+    filter: &FactFilter,
+    k: usize,
+) -> Result<Channels>
+where
+    F: Future<Output = Option<Vec<f32>>> + Send,
+{
+    // The channels are independent reads: neither waits for the other, and the lexical one
+    // never waits for the embedding. Each channel's clock covers only its own call — the
+    // vector clock starts after the embedding await returned `Some`.
+    let lexical = async {
+        match text {
+            Some(text) => {
+                let started = std::time::Instant::now();
+                let fts = index.lexical_search(text, filter, k).await?;
+                Ok((fts, Some(millis_since(started))))
+            }
+            None => Result::Ok((vec![], None)),
+        }
+    };
+    let vector = async {
+        match embedding.await {
+            Some(embedding) => {
+                let started = std::time::Instant::now();
+                let vector = index.vector_search(&embedding, filter, k).await?;
+                Ok((vector, Some(millis_since(started)), true))
+            }
+            None => Result::Ok((vec![], None, false)),
+        }
+    };
+    let ((fts, lexical_ms), (vector, vector_ms, embedded)) = tokio::try_join!(lexical, vector)?;
+    Ok(Channels {
+        fts,
+        vector,
+        embedded,
+        lexical_ms,
+        vector_ms,
+    })
+}
+
+/// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts and
+/// assemble the results.
+pub(crate) async fn fuse_and_fetch(
+    storage: &dyn StorageBackend,
+    query: &SearchQuery,
+    channels: Channels,
+) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
+    let Channels {
+        fts,
+        vector,
+        lexical_ms,
+        vector_ms,
+        ..
+    } = channels;
+    let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
+    let fts_scores = channel_scores(&fts);
+    let vec_scores = channel_scores(&vector);
+
+    let ranked: Vec<(i64, f64)> = match query.mode {
+        SearchMode::Fts => fts,
+        SearchMode::Vector => vector,
+        SearchMode::Hybrid => {
+            // `rrf_merge` fuses by rank position and ignores the vector score
+            // value, so the placeholder f32 is irrelevant — the vec rank order
+            // (the only thing that matters) is preserved.
+            let vec_pairs: Vec<(i64, f32)> = vector.iter().map(|&(id, _)| (id, 0.0)).collect();
+            rrf_merge(&fts, &vec_pairs, RRF_K)
+        }
+    };
+
+    let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
+    let facts_by_id = storage.get_facts(&ranked_ids).await?;
+    let (results, mut diagnostics) = assemble_results(
+        query,
+        ranked,
+        &fts_scores,
+        &vec_scores,
+        fts_candidate_count,
+        vec_candidate_count,
+        facts_by_id,
+    );
+    diagnostics.lexical_ms = lexical_ms;
+    diagnostics.vector_ms = vector_ms;
+    Ok((results, diagnostics))
+}
+
 /// Port-driven hybrid search: the engine's live retrieval path.
 ///
-/// FTS5/vector channels + fact-fetch driven through `&dyn StorageBackend`, then
-/// RRF-fused by the pure `assemble_results`. `engine/query.rs`'s `query`/
-/// `execute_query` call this exclusively (moved to `me-query` alongside it —
-/// Wave 2 #816 / S4).
+/// The lexical and vector channels, then RRF fusion by the pure `assemble_results`, all
+/// through `&dyn StorageBackend`. Called by `execute.rs`'s `query` and `execute_query`.
 ///
 /// # Errors
 /// Propagates backend errors (`MemoryError::Storage`/`Database`,
@@ -144,66 +269,22 @@ pub async fn port_hybrid_search(
     query: &SearchQuery,
     scope_ids: Option<&[i64]>,
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
-    let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
-    let overfetch = effective_target.saturating_mul(3).max(effective_target);
-
-    // The lexical/vector channels honor exactly `fact_type` + `scope_ids` +
-    // Active (the same SQL-level predicates the sync free functions used to push down).
-    let filter = FactFilter {
-        fact_type: query.fact_type,
-        scope_ids: scope_ids.map(<[i64]>::to_vec),
-        temporal: TemporalFilter::Active,
-        ..FactFilter::default()
-    };
-
-    let fts_results: Vec<(i64, f64)> = if matches!(query.mode, SearchMode::Fts | SearchMode::Hybrid)
-    {
-        match query.text.as_ref() {
-            Some(text) => storage.lexical_search(text, &filter, overfetch).await?,
-            None => vec![],
-        }
-    } else {
-        vec![]
-    };
-
-    let vec_results: Vec<(i64, f64)> =
-        if matches!(query.mode, SearchMode::Vector | SearchMode::Hybrid) {
-            match query.embedding.as_ref() {
-                Some(emb) => storage.vector_search(emb, &filter, overfetch).await?,
-                None => vec![],
-            }
-        } else {
-            vec![]
-        };
-
-    let fts_candidate_count = fts_results.len();
-    let vec_candidate_count = vec_results.len();
-    let fts_scores = channel_scores(&fts_results);
-    let vec_scores = channel_scores(&vec_results);
-
-    let ranked: Vec<(i64, f64)> = match query.mode {
-        SearchMode::Fts => fts_results,
-        SearchMode::Vector => vec_results,
-        SearchMode::Hybrid => {
-            // `rrf_merge` fuses by rank position and ignores the vector score
-            // value, so the placeholder f32 is irrelevant — the vec rank order
-            // (the only thing that matters) is preserved.
-            let vec_pairs: Vec<(i64, f32)> = vec_results.iter().map(|&(id, _)| (id, 0.0)).collect();
-            rrf_merge(&fts_results, &vec_pairs, RRF_K)
-        }
-    };
-
-    let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
-    let facts_by_id = storage.get_facts(&ranked_ids).await?;
-    Ok(assemble_results(
-        query,
-        ranked,
-        &fts_scores,
-        &vec_scores,
-        fts_candidate_count,
-        vec_candidate_count,
-        facts_by_id,
-    ))
+    let (filter, overfetch) = channel_bounds(query, scope_ids);
+    let text = matches!(query.mode, SearchMode::Fts | SearchMode::Hybrid)
+        .then_some(query.text.as_deref())
+        .flatten();
+    let embedding = matches!(query.mode, SearchMode::Vector | SearchMode::Hybrid)
+        .then(|| query.embedding.clone())
+        .flatten();
+    let channels = search_channels(
+        storage,
+        text,
+        std::future::ready(embedding),
+        &filter,
+        overfetch,
+    )
+    .await?;
+    fuse_and_fetch(storage, query, channels).await
 }
 
 #[cfg(test)]
@@ -814,6 +895,158 @@ mod tests {
                         "id {id} has non-positive RRF score {score}");
                 }
             }
+        }
+    }
+
+    // --- The channel stage: concurrency (#1228) ---
+
+    mod channels {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use me_storage::FactFilter;
+        use me_test_support::doubles::GatedIndex;
+        use tokio::sync::{Barrier, Notify, oneshot};
+
+        use super::super::search_channels;
+
+        const PATIENCE: Duration = Duration::from_secs(5);
+
+        #[tokio::test]
+        async fn both_channels_are_in_flight_at_once() {
+            // Each channel answers only once the other has started: run one after the other,
+            // the first waits forever.
+            let barrier = Arc::new(Barrier::new(2));
+            let (lexical, vector) = (Arc::clone(&barrier), barrier);
+            let index = GatedIndex::new(
+                move |_| {
+                    let barrier = Arc::clone(&lexical);
+                    async move {
+                        barrier.wait().await;
+                        Ok(vec![(1, -1.0)])
+                    }
+                },
+                move |_| {
+                    let barrier = Arc::clone(&vector);
+                    async move {
+                        barrier.wait().await;
+                        Ok(vec![(2, 0.9)])
+                    }
+                },
+            );
+            let filter = FactFilter::default();
+            let search = search_channels(
+                &index,
+                Some("kestrel"),
+                std::future::ready(Some(vec![1.0; 4])),
+                &filter,
+                3,
+            );
+            let channels = tokio::time::timeout(PATIENCE, search)
+                .await
+                .expect("one channel waited for the other")
+                .unwrap();
+            assert_eq!(channels.fts, vec![(1, -1.0)]);
+            assert_eq!(channels.vector, vec![(2, 0.9)]);
+        }
+
+        #[tokio::test]
+        async fn the_lexical_channel_never_waits_for_the_embedding() {
+            // The embedding arrives only after the lexical channel has started.
+            let started = Arc::new(Notify::new());
+            let fired = Arc::clone(&started);
+            let index = GatedIndex::new(
+                move |_| {
+                    let fired = Arc::clone(&fired);
+                    async move {
+                        fired.notify_one();
+                        Ok(vec![])
+                    }
+                },
+                |embedding| async move { Ok(vec![(7, f64::from(embedding[0]))]) },
+            );
+            let (tx, rx) = oneshot::channel();
+            let filter = FactFilter::default();
+            let search = search_channels(
+                &index,
+                Some("kestrel"),
+                async move { rx.await.ok() },
+                &filter,
+                3,
+            );
+            let driver = async move {
+                started.notified().await;
+                tx.send(vec![0.5; 4]).unwrap();
+            };
+            let (channels, ()) =
+                tokio::time::timeout(PATIENCE, async { tokio::join!(search, driver) })
+                    .await
+                    .expect("the lexical channel waited for the embedding");
+            assert_eq!(channels.unwrap().vector, vec![(7, 0.5)]);
+        }
+
+        #[tokio::test]
+        async fn channel_times_exclude_the_embedding_wait() {
+            // The vector channel's clock starts only once the embedding arrived: its reported
+            // time excludes the (slow) embedding wait, while the lexical channel — which never
+            // waits for the embedding — is timed around its own call.
+            let index = GatedIndex::new(
+                |_| async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(vec![(1, -1.0)])
+                },
+                |_| async move { Ok(vec![(2, 0.9)]) },
+            );
+            let filter = FactFilter::default();
+            let channels = search_channels(
+                &index,
+                Some("kestrel"),
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some(vec![1.0; 4])
+                },
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert!(
+                channels.lexical_ms >= Some(30),
+                "lexical channel timed: {:?}",
+                channels.lexical_ms
+            );
+            assert!(channels.vector_ms.is_some());
+            assert!(
+                channels.vector_ms < Some(200),
+                "vector time excluded the embedding wait: {:?}",
+                channels.vector_ms
+            );
+
+            // A channel that did not run reports no time at all.
+            let channels = search_channels(
+                &index,
+                None,
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some(vec![1.0; 4])
+                },
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(channels.lexical_ms, None);
+
+            let channels = search_channels(
+                &index,
+                Some("kestrel"),
+                std::future::ready(None),
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(channels.vector_ms, None);
         }
     }
 }
