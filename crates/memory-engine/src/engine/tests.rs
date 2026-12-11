@@ -7020,7 +7020,12 @@ mod pending_embedding {
                 )
             })
             .collect();
-        (rows, response.diagnostics.clone())
+        // The channel timings are wall-clock noise: the equivalence tests compare everything
+        // but timings.
+        let mut diagnostics = response.diagnostics.clone();
+        diagnostics.lexical_ms = None;
+        diagnostics.vector_ms = None;
+        (rows, diagnostics)
     }
 
     async fn engine() -> MemoryEngine {

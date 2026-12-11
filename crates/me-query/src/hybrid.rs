@@ -136,6 +136,16 @@ pub(crate) struct Channels {
     pub(crate) vector: Vec<(i64, f64)>,
     /// The vector channel had an embedding to search with.
     pub(crate) embedded: bool,
+    /// Milliseconds the lexical channel's own call took; `None` when it did not run.
+    pub(crate) lexical_ms: Option<u64>,
+    /// Milliseconds the vector channel's own call took after the embedding arrived,
+    /// never the wait for it; `None` when it did not run.
+    pub(crate) vector_ms: Option<u64>,
+}
+
+/// Whole milliseconds elapsed since `started`, saturating at `u64::MAX`.
+fn millis_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
@@ -168,24 +178,35 @@ where
     F: Future<Output = Option<Vec<f32>>> + Send,
 {
     // The channels are independent reads: neither waits for the other, and the lexical one
-    // never waits for the embedding.
+    // never waits for the embedding. Each channel's clock covers only its own call — the
+    // vector clock starts after the embedding await returned `Some`.
     let lexical = async {
         match text {
-            Some(text) => index.lexical_search(text, filter, k).await,
-            None => Ok(vec![]),
+            Some(text) => {
+                let started = std::time::Instant::now();
+                let fts = index.lexical_search(text, filter, k).await?;
+                Ok((fts, Some(millis_since(started))))
+            }
+            None => Result::Ok((vec![], None)),
         }
     };
     let vector = async {
         match embedding.await {
-            Some(embedding) => Ok((index.vector_search(&embedding, filter, k).await?, true)),
-            None => Ok((vec![], false)),
+            Some(embedding) => {
+                let started = std::time::Instant::now();
+                let vector = index.vector_search(&embedding, filter, k).await?;
+                Ok((vector, Some(millis_since(started)), true))
+            }
+            None => Result::Ok((vec![], None, false)),
         }
     };
-    let (fts, (vector, embedded)) = tokio::try_join!(lexical, vector)?;
+    let ((fts, lexical_ms), (vector, vector_ms, embedded)) = tokio::try_join!(lexical, vector)?;
     Ok(Channels {
         fts,
         vector,
         embedded,
+        lexical_ms,
+        vector_ms,
     })
 }
 
@@ -196,7 +217,13 @@ pub(crate) async fn fuse_and_fetch(
     query: &SearchQuery,
     channels: Channels,
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
-    let Channels { fts, vector, .. } = channels;
+    let Channels {
+        fts,
+        vector,
+        lexical_ms,
+        vector_ms,
+        ..
+    } = channels;
     let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
     let fts_scores = channel_scores(&fts);
     let vec_scores = channel_scores(&vector);
@@ -215,7 +242,7 @@ pub(crate) async fn fuse_and_fetch(
 
     let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
     let facts_by_id = storage.get_facts(&ranked_ids).await?;
-    Ok(assemble_results(
+    let (results, mut diagnostics) = assemble_results(
         query,
         ranked,
         &fts_scores,
@@ -223,7 +250,10 @@ pub(crate) async fn fuse_and_fetch(
         fts_candidate_count,
         vec_candidate_count,
         facts_by_id,
-    ))
+    );
+    diagnostics.lexical_ms = lexical_ms;
+    diagnostics.vector_ms = vector_ms;
+    Ok((results, diagnostics))
 }
 
 /// Port-driven hybrid search: the engine's live retrieval path.
@@ -953,6 +983,70 @@ mod tests {
                     .await
                     .expect("the lexical channel waited for the embedding");
             assert_eq!(channels.unwrap().vector, vec![(7, 0.5)]);
+        }
+
+        #[tokio::test]
+        async fn channel_times_exclude_the_embedding_wait() {
+            // The vector channel's clock starts only once the embedding arrived: its reported
+            // time excludes the (slow) embedding wait, while the lexical channel — which never
+            // waits for the embedding — is timed around its own call.
+            let index = GatedIndex::new(
+                |_| async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(vec![(1, -1.0)])
+                },
+                |_| async move { Ok(vec![(2, 0.9)]) },
+            );
+            let filter = FactFilter::default();
+            let channels = search_channels(
+                &index,
+                Some("kestrel"),
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some(vec![1.0; 4])
+                },
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert!(
+                channels.lexical_ms >= Some(30),
+                "lexical channel timed: {:?}",
+                channels.lexical_ms
+            );
+            assert!(channels.vector_ms.is_some());
+            assert!(
+                channels.vector_ms < Some(200),
+                "vector time excluded the embedding wait: {:?}",
+                channels.vector_ms
+            );
+
+            // A channel that did not run reports no time at all.
+            let channels = search_channels(
+                &index,
+                None,
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some(vec![1.0; 4])
+                },
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(channels.lexical_ms, None);
+
+            let channels = search_channels(
+                &index,
+                Some("kestrel"),
+                std::future::ready(None),
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(channels.vector_ms, None);
         }
     }
 }
