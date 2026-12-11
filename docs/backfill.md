@@ -133,6 +133,8 @@ end, and it commits whole or not at all. Never send it again blind. Wait for the
 stores nothing and its duplicates grew by what the earlier dry run stored, the write committed. If its preview is
 the earlier one's, nothing was written. Otherwise stop and look: the store changed meanwhile.
 
+After earlier writes of the machine, a dry run counts facts, redaction and tools only over the items it still stores.
+
 Uploads go one at a time; a second one meanwhile answers 503. Memories are queued for the embedding drain, never
 embedded by the upload, so an upload works with the embedder down: full-text `recall` finds the memories at once and
 `status` shows them waiting. While a large backlog drains, live memories wait behind it for their vectors; pace the
