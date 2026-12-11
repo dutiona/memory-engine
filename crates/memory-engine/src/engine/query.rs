@@ -78,14 +78,11 @@ impl MemoryEngine {
     /// # Ok::<(), memory_engine::MemoryError>(())
     /// # }).unwrap();
     /// ```
-    pub async fn execute_query_with_pending_embedding<F>(
+    pub async fn execute_query_with_pending_embedding(
         &self,
         query: &MemoryQuery,
-        embedding: F,
-    ) -> Result<QueryResponse>
-    where
-        F: std::future::Future<Output = Option<Vec<f32>>> + Send,
-    {
+        embedding: impl std::future::Future<Output = Option<Vec<f32>>> + Send,
+    ) -> Result<QueryResponse> {
         // The archive fallback below needs the embedding that arrived: keep a copy when
         // `me-query` polls the future, which this method never does itself.
         #[cfg(feature = "archive")]
