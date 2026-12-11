@@ -1138,7 +1138,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "me-archive"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "blake3",
  "me-index",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "me-backend-sqlite"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "me-cognitive"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "async-trait",
  "me-index",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "me-consolidate"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-index",
  "me-storage",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "me-index"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-storage",
  "me-types",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "me-ingest"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-index",
  "me-storage",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "me-prune"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-index",
  "me-storage",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "me-query"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-index",
  "me-storage",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "me-resolve"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "me-index",
  "me-storage",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "me-storage"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "async-trait",
  "me-traits",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "me-traits"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "async-trait",
  "me-types",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "me-types"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -1298,7 +1298,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memory-engine"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "memory-engine-embed"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "memory-engine",
  "reqwest",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "memory-engine-mcp"
-version = "0.2.0-rc.9"
+version = "0.2.0-rc.10"
 dependencies = [
  "axum",
  "clap",
