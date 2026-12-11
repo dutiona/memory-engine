@@ -3,7 +3,7 @@ use std::path::Path;
 use memory_engine::inspect_types::ReplayFilter;
 use tabled::{Table, Tabled};
 
-use crate::db::open_engine;
+use crate::db::open_engine_event_log;
 use crate::output::{self, OutputFormat, truncate_str};
 
 /// What to dump from the database.
@@ -60,7 +60,7 @@ struct EventRow {
 }
 
 pub async fn run(db: &Path, args: &DumpArgs, format: OutputFormat) -> anyhow::Result<()> {
-    let engine = open_engine(db)?;
+    let engine = open_engine_event_log(db)?;
 
     match args.target {
         DumpTarget::Facts => dump_facts(&engine, args.limit, format).await,

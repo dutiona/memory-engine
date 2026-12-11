@@ -26,8 +26,10 @@ pub fn peek_embed_dim_from_db(path: &Path) -> anyhow::Result<usize> {
         .dim()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "database has no embedding identity yet (nothing has been embedded) — \
-             add a fact first, or is this a memory-engine database?"
+                "database records no embedding dimension: it holds no fact, not even one waiting \
+                 for its vector (a store of captured events only), or it is not a memory-engine \
+                 database. This command needs a dimension; stats, dump, erase and relane work \
+                 without one on a store at this binary's schema, and a first fact gives the store one"
             )
         })
 }
@@ -75,6 +77,20 @@ pub fn open_engine(path: &Path) -> anyhow::Result<MemoryEngine> {
         .read_only(true)
         .build()?;
     Ok(engine)
+}
+
+/// [`open_engine`] for a command that reads no vector (`stats`, `dump`): a store that records no
+/// embedding dimension (events and no fact, #1229) opens at a runtime dimension of 1 that nothing
+/// is written at, as the engine is read-only.
+pub fn open_engine_event_log(path: &Path) -> anyhow::Result<MemoryEngine> {
+    ensure_store_exists(path)?;
+    let embed_dim = memory_engine::read_recorded_embedding(path)?
+        .dim()
+        .unwrap_or(1);
+    Ok(MemoryEngine::builder(embed_dim)
+        .path(path.to_path_buf())
+        .read_only(true)
+        .build()?)
 }
 
 /// A writable engine together with the store lock it holds (ADR-0020 §8).
@@ -138,37 +154,37 @@ pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     build_writable(path, embed_dim, None, lock)
 }
 
-/// Take the store lock, then refuse a store from an older schema (run `migrate`) instead of
-/// migrating it: for a command that promises to write nothing but its own record. The schema is
-/// read under the store lock, so no other process migrates it between the check and the open.
-fn lock_current_store(path: &Path) -> anyhow::Result<StoreLock> {
-    ensure_store_exists(path)?;
-    let lock = lock_store(path)?;
+/// Refuse a store from an older schema (run `migrate`) instead of migrating it. Call it under the
+/// store lock, so no other process migrates the store between the check and the open.
+fn ensure_current_schema(path: &Path) -> anyhow::Result<()> {
     let live = peek_schema_version_from_db(path)?;
     let current = memory_engine::CURRENT_SCHEMA_VERSION;
     anyhow::ensure!(
         live == current,
         "schema_version {live}, this binary needs {current}: run migrate first"
     );
-    Ok(lock)
+    Ok(())
 }
 
-/// [`open_engine_writable`], but a store from an older schema is refused (run `migrate`)
-/// instead of migrated: for a command that promises to write nothing.
-pub fn open_engine_writable_unmigrated(path: &Path) -> anyhow::Result<Writable> {
-    let lock = lock_current_store(path)?;
-    let embed_dim = peek_embed_dim_from_db(path)?;
-    build_writable(path, embed_dim, None, lock)
-}
-
-/// [`open_engine_writable_unmigrated`] for a command that only appends to the event log, so
-/// it needs no embedding dimension: the store's own when it records one, else a runtime
-/// dimension of 1 that nothing is written at. The flag is true for that fallback, and the
-/// caller must not flush a snapshot sidecar then, since the index it would write is not the
-/// store's.
-pub fn open_engine_writable_event_log(path: &Path) -> anyhow::Result<(Writable, bool)> {
-    let lock = lock_current_store(path)?;
+/// [`open_engine_writable`] for a command that embeds nothing, so it also opens a store that
+/// records no embedding dimension (events and no fact, #1229): at a runtime dimension of 1 that
+/// nothing is written at. The flag is true for that fallback, and the caller must not flush a
+/// snapshot sidecar then, since the index it would write is not the store's.
+///
+/// With `migrate` a store from an older schema is migrated as [`open_engine_writable`] does,
+/// unless it records no dimension; without it, or for such a store, an older schema is refused
+/// (run `migrate`) and nothing is written but the command's own change. The lock is taken before
+/// the store is read at all.
+pub fn open_engine_writable_or_event_log(
+    path: &Path,
+    migrate: bool,
+) -> anyhow::Result<(Writable, bool)> {
+    ensure_store_exists(path)?;
+    let lock = lock_store(path)?;
     let recorded = memory_engine::read_recorded_embedding(path)?.dim();
+    if !migrate || recorded.is_none() {
+        ensure_current_schema(path)?;
+    }
     let engine = build_writable(path, recorded.unwrap_or(1), None, lock)?;
     Ok((engine, recorded.is_none()))
 }
@@ -326,8 +342,8 @@ mod tests {
         let err = peek_embed_dim_from_db(&db_path).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("no embedding identity") || msg.contains("embed_dim"),
-            "expected 'no embedding identity' or 'embed_dim' in error, got: {msg}"
+            msg.contains("holds no fact") && msg.contains("stats, dump, erase and relane"),
+            "expected the cause and the commands that work in the error, got: {msg}"
         );
     }
 
@@ -352,6 +368,50 @@ mod tests {
         engine.close().await.unwrap();
 
         assert_eq!(peek_embed_dim_from_db(&db_path).unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_event_log_opens_fall_back_only_when_no_dimension_is_recorded() {
+        let dir = TempDir::new().unwrap();
+        let bare = dir.path().join("bare.db");
+        drop(
+            memory_engine::MemoryEngine::builder(4)
+                .path(bare.clone())
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(open_engine_event_log(&bare).unwrap().embed_dim(), 1);
+        let (engine, event_only) = open_engine_writable_or_event_log(&bare, true).unwrap();
+        assert_eq!((engine.embed_dim(), event_only), (1, true));
+        drop(engine);
+        assert_eq!(
+            memory_engine::read_recorded_embedding(&bare).unwrap(),
+            memory_engine::RecordedEmbedding::Nothing,
+            "the fallback is never recorded"
+        );
+
+        let waiting = dir.path().join("waiting.db");
+        let mut engine = memory_engine::MemoryEngine::builder(4)
+            .path(waiting.clone())
+            .build()
+            .unwrap();
+        engine
+            .add_fact_deferred(&memory_engine::AddFactRequest {
+                content: "waits for its vector".into(),
+                fact_type: memory_engine::FactType::Semantic,
+                source_event_id: None,
+                scope: None,
+                opts: None,
+            })
+            .await
+            .unwrap();
+        engine.close().await.unwrap();
+        assert_eq!(open_engine_event_log(&waiting).unwrap().embed_dim(), 4);
+        for migrate in [true, false] {
+            let (engine, event_only) =
+                open_engine_writable_or_event_log(&waiting, migrate).unwrap();
+            assert_eq!((engine.embed_dim(), event_only), (4, false));
+        }
     }
 
     // --- peek_schema_version_from_db ---

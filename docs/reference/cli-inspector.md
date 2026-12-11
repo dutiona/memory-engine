@@ -58,7 +58,8 @@ memory-engine-cli --format json stats
 memory-engine-cli --format plain stats   # scriptable: facts.active=42
 ```
 
-Shows fact counts (total, active, expired, pinned, due), edge counts, event count, scope depth, and storage size.
+Shows fact counts (total, active, expired, pinned, due), edge counts, event count, scope depth, and storage size. It also
+reads a store that holds events and no fact (see the dimension note below).
 
 #### `inspect <id>` — Fact Details
 
@@ -144,11 +145,17 @@ live server and a writer and changes nothing. A store below schema v18 has no li
 naming the migration it needs (a store newer than the binary is refused too), and the store stays as it was.
 
 A store whose facts all wait has no embedding identity yet; its first fact, or the `import` that restored it,
-recorded the store's dimension, so the commands that open the engine (`stats`, `query`, `dump`, `erase`, …) open it at
-that dimension. A store the engine created that has captured events but never had a fact, not even one waiting for its vector, records no
-dimension at all, and those commands refuse it (`database has no embedding identity yet`); `relane` opens it at a runtime
-dimension of 1, since it appends to the event log and embeds nothing, and records none. A store restored by `import`
-always records its snapshot's dimension.
+recorded the store's dimension, so the commands that open the engine open it at that dimension.
+
+A store the engine created that has captured events but never had a fact, not even one waiting for its vector, records no
+dimension at all (a store restored by `import` always records its snapshot's). Four commands need no vector and open it
+anyway, at a runtime dimension of 1 that is never recorded: `stats`, `dump`, `erase` (both targets, `--dry-run`
+included) and `relane`. None of them writes a snapshot sidecar there, and `erase` and `relane` refuse a store at an older schema with `run
+migrate first`; the `migrate` command needs a dimension too, so it cannot migrate such a store, while a command that
+supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) migrates it as it opens it. Every other command that opens the engine (`query`, `inspect`,
+`explain`, `outcome-counts`, `export`, …) refuses such a store and says why (`database records no embedding dimension:
+it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
+snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.
 
 #### `export -o <path>` — Export State
 
@@ -350,6 +357,9 @@ purge does not complete (a full disk, a reader holding the WAL), the rows are go
 nothing, records nothing and still purges. An `erase --fact` that finds nothing exits 1 with `fact N not found; purged`.
 An erasure whose record would exceed the event limit is refused whole; erase fewer facts, or by fact, then.
 
+On a store that holds events and no fact `erase --machine` deletes the machine's events and its `relane` records, and
+`erase --fact` answers `fact N not found`; the store stays without a recorded dimension.
+
 It does not reach backups (restic keeps older copies until its retention rotates them out), the `<db>.vN.bak`
 migration backups, `.pak` archives, or a `-wal` file left by a crash between the commit and the checkpoint. It writes
 the store, so it takes the store lock: stop the server first.
@@ -412,7 +422,8 @@ memory-engine-cli dump events --limit 50
 memory-engine-cli --format json dump all    # single JSON object: {"facts": [...], "events": [...]}
 ```
 
-Lists active facts and/or events to stdout. Useful for quick debugging. `--format json dump all` emits a single valid JSON document.
+Lists active facts and/or events to stdout. Useful for quick debugging; on a store that holds events and no fact the fact
+list is empty and the event list is what the store holds. `--format json dump all` emits a single valid JSON document.
 
 #### `consolidate --backend {dream-cycle|llm}` — Run a Dream Cycle
 
