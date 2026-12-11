@@ -44,23 +44,21 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   docs:
-    name: Docs (intra-doc links)
+    name: Docs (rustdoc warnings)
     runs-on: ubuntu-latest
-    # Deny broken AND public->private intra-doc links. `cargo test --doc` does not
-    # catch broken *links* (only failing doc examples), so this is a distinct gate.
-    # Scoped to the `memory-engine` core crate for now; the cli/mcp/embed crates
-    # still carry residual broken links (tracked separately) before the gate can
-    # widen to `--workspace`.
+    # `cargo test --doc` runs doc examples but never checks links; rustdoc's lints do (broken and
+    # public-to-private intra-doc links among them), and -D warnings makes each one fatal. Workspace-wide
+    # here only: the local gate keeps the core-crate rows (Michaël, 2026-12-10: "in CI yes, in local gates no").
     env:
-      RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
+      RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo doc (default features)
-        run: cargo doc --no-deps -p memory-engine
-      - name: cargo doc (all features)
-        run: cargo doc --no-deps -p memory-engine --all-features
+      - name: cargo doc (workspace, default features)
+        run: cargo doc --no-deps --workspace --locked
+      - name: cargo doc (workspace, all features)
+        run: cargo doc --no-deps --workspace --all-features --locked
 
   build:
     name: Build

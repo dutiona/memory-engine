@@ -31,7 +31,7 @@ cargo test  --workspace --all-features                                 # Test â€
 cargo check -p memory-engine                                           # Facade-alone, default features â€” the TRUE archive-OFF gate (#978)
 cargo check -p memory-engine --no-default-features --features backend-sqlite  # Facade-alone, no-default
 export RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
-cargo doc --no-deps -p memory-engine                                   # Docs, default features (core crate only)
+cargo doc --no-deps -p memory-engine                                   # Docs, default features (core crate; CI runs the workspace with -D warnings)
 cargo doc --no-deps -p memory-engine --all-features                    # Docs, all features
 cargo deny check                                                       # Supply-chain (advisories/licenses/bans/sources)
 uv run --locked sphinx-build -b html -W --keep-going -E docs docs/_build  # Sphinx site: a warning fails it (#1046); local only, no CI job runs Sphinx
