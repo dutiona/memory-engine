@@ -760,6 +760,7 @@ def check(name):
     elif name == "lane":
         # The lane was declared between the two runs: the resumed session's hooks carry it from its SessionStart on, the
         # first run's carry none, and no MCP call record has one (the plugin sends none on its MCP connection).
+        # Partitioned by the client's event ID (epoch-seq, fixed width: capture order), not by server row (arrival order).
         key = {
             r["event_row"]: r["event_id"]
             for r in load("export.json")["lifecycle_receipts"]

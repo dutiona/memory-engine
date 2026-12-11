@@ -1695,12 +1695,12 @@ t_hostile_git_config() {
 LANE_DIR=
 SID=11111111-2222-4333-8444-555555555555
 
-# lane_set [VALUE]: the session SID's lane file holds VALUE exactly (printf's escapes apply, no final line feed added),
-# and the hook runs under that session.
+# lane_set [VALUE]: the session SID's lane file holds VALUE exactly (printf %b's backslash escapes apply, a % is a %, no
+# final line feed is added), and the hook runs under that session.
 lane_set() {
 	LANE_DIR=$HOME/.local/state/agent-lane/claude-code
 	mkdir -p "$LANE_DIR"
-	printf "$1" >"$LANE_DIR/$SID"
+	printf %b "$1" >"$LANE_DIR/$SID"
 	CLAUDE_CODE_SESSION_ID=$SID
 	export CLAUDE_CODE_SESSION_ID
 }
@@ -1740,13 +1740,20 @@ t_lane() {
 	lane_none "a later line is no lane"
 	lane_set 'me-1209\n'
 	eq "$(lane_sent)" me-1209 "a slug"
+	# The path comes from $HOME alone (contract v2, A5): XDG_STATE_HOME is ignored.
+	mkdir -p "$C/xdg/agent-lane/claude-code"
+	printf 'wrong\n' >"$C/xdg/agent-lane/claude-code/$SID"
+	XDG_STATE_HOME=$C/xdg
+	export XDG_STATE_HOME
+	eq "$(lane_sent)" me-1209 "XDG_STATE_HOME is ignored"
+	unset XDG_STATE_HOME
 	lane_set 'me-1209'
 	eq "$(lane_sent)" me-1209 "a final line with no line feed"
 	lane_set 'me-1209\nsecond line\n'
 	eq "$(lane_sent)" me-1209 "only the first line"
 	lane_set '~ avatar stage\n'
 	eq "$(lane_sent)" '~%20avatar%20stage' "a provisional label"
-	lane_set '~é"\\%%\n'
+	lane_set '~é"\\%\n'
 	eq "$(lane_sent)" "$(pct_oracle '~é"\%')" "the encoding of ADR-0020 §3"
 	lane_set 'a\r\n'
 	eq "$(lane_sent)" 'a%0D' "a carriage return"
@@ -1838,7 +1845,7 @@ t_lane_queue_time() {
 	eq "$(header "$FAKE_CURL_DIR/calls/2" ME-Lane)" x-1 "delivered A"
 	eq "$(header "$FAKE_CURL_DIR/calls/3" ME-Lane)" y-2 "delivered B"
 	! grep -q '^ME-Lane' "$FAKE_CURL_DIR/calls/4/headers" || fail "delivered C carries a lane"
-	# The session-start context read carries the queued event's lane, and a later amendment does not change it.
+	# The session-start context read carries the queued event's lane.
 	printf 'ctx-1\n' >"$LANE_DIR/$SID"
 	ctx_set 200 application/json "$CTX_BODY"
 	session_start_out
@@ -1881,8 +1888,8 @@ t_lane_noop_keeps_the_event() {
 	lane_none "an invalid session ID"
 }
 
-# A file another user owns (A4). The owner is changed in a user namespace that maps the user's subordinate IDs, or as
-# root; where neither works the case says so and is skipped.
+# A file another user owns (A4). The owner is changed in a user namespace that maps the user's subordinate IDs (uidmap), or
+# as root; where neither works the case says so and is skipped, so on such a host the owner rule has no machine check.
 t_lane_foreign_owner() {
 	lane_set 'stolen\n'
 	chmod 644 "$LANE_DIR/$SID"
