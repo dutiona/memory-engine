@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::OnceCell;
+
 use axum::extract::{Extension, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
@@ -33,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
 use crate::auth::Machine;
-use crate::embedding;
+use crate::embedding::{self, Degraded};
 use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
@@ -636,16 +638,30 @@ impl Read {
         if let Some(terms) = &terms {
             query = query.text(terms.clone());
         }
-        let (mut vector, mut degraded) = (false, None);
-        if let (Some(provider), false) = (&self.server.embedder, seed.trim().is_empty()) {
-            match embedding::embed_query_bounded(provider, seed).await {
-                Ok(embedding) => {
-                    query = query.embedding(embedding);
-                    vector = true;
-                }
-                Err(cause) => degraded = Some(cause.as_str()),
-            }
-        }
+        // One embed serves both lanes; each lane's full-text channel runs while it is pending.
+        let embedder = self
+            .server
+            .embedder
+            .as_ref()
+            .filter(|_| !seed.trim().is_empty());
+        let query_vector: OnceCell<Result<Vec<f32>, Degraded>> = OnceCell::new();
+        let pending = || async {
+            let provider = embedder?;
+            let result = query_vector
+                .get_or_init(|| embedding::embed_query_bounded(provider, seed.clone()))
+                .await;
+            result.as_ref().ok().cloned()
+        };
+        let durable_query = query.clone().fact_type(FactType::Semantic);
+        let (durable, general) = tokio::try_join!(
+            engine.execute_query_with_pending_embedding(&durable_query, pending()),
+            engine.execute_query_with_pending_embedding(&query, pending()),
+        )?;
+        let (vector, degraded) = match query_vector.get() {
+            Some(Ok(_)) => (true, None),
+            Some(Err(cause)) => (false, Some(cause.as_str())),
+            None => (false, None),
+        };
         let mode = match (vector, terms.is_some()) {
             (true, true) => "hybrid",
             (true, false) => "vector only",
@@ -653,11 +669,6 @@ impl Read {
             // Neither text nor a vector: the engine answers a listing by importance.
             (false, false) => "listing",
         };
-        let durable_query = query.clone().fact_type(FactType::Semantic);
-        let (durable, general) = tokio::try_join!(
-            engine.execute_query(&durable_query),
-            engine.execute_query(&query),
-        )?;
         let mut results = durable.results;
         let durable_count = results.len();
         let durable_ids: HashSet<_> = results.iter().map(|r| r.fact.id).collect();

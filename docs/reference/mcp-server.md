@@ -593,12 +593,13 @@ case-folded alphanumeric words, using the same word splitter as full-text recall
 and available through `recall`.
 
 Two searches run concurrently over the own Home and the user level, each returning up to 20 candidates. The durable
-search restricts candidates to Semantic facts, the type written by `remember`. The general search accepts all fact types.
-Both use the same text and, if available within 500 ms, the same embedding. With neither text terms nor a vector, both
-list by importance. The combined candidates start with the durable results, followed by general results not already
-included. The block offers eligible remembered memories first, then eligible final messages. Each group keeps its order
-from the combined candidates, within the 9,000-byte block cap. The log records the retrieval settings, the IDs that
-contributed seed text, and the eligibility decision for each candidate.
+search restricts candidates to Semantic facts, the type written by `remember`. The general search accepts all fact
+types. Both use the same text and, if available within 500 ms, the same embedding. Each search's full-text channel runs
+while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both searches.
+With neither text terms nor a vector, both list by importance. The combined candidates start with the durable results,
+followed by general results not already included. The block offers eligible remembered memories first, then eligible
+final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. The log
+records the retrieval settings, the IDs that contributed seed text, and the eligibility decision for each candidate.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100 ms
 under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,

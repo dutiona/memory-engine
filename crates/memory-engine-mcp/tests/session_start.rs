@@ -1169,3 +1169,31 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
     );
     assert!(row.duration_ms < 800, "{} ms", row.duration_ms);
 }
+
+#[tokio::test]
+async fn a_read_embeds_its_seed_once() {
+    let server = TestServer::start().await;
+    for i in 0..3 {
+        server
+            .seed(
+                Some(PROJECT_HOME),
+                &format!("kestrel nest {i}"),
+                json!({ "machine": "laptop" }),
+            )
+            .await;
+    }
+    let posts = || async {
+        server
+            .embedder
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .count()
+    };
+    let before = posts().await;
+    server.read_context("laptop", &start(), None).await;
+    assert_eq!(posts().await, before + 1, "both lanes share one embed");
+    assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
+}
