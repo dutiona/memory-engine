@@ -27,7 +27,8 @@ path = "src/bin/plugin_export.rs"
 
 [dependencies]
 memory-engine = { path = "../memory-engine" }
-rmcp = { version = "3.9", features = ["server", "transport-streamable-http-server"] }
+# 3.12 makes Chrono optional (RUSTSEC-2026-0543).
+rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
