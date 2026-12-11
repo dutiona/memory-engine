@@ -192,11 +192,11 @@ fn lane(headers: &HeaderMap) -> Result<Option<Lane>, Flaw> {
     if values.next().is_some() {
         return Err(Flaw::Repeated);
     }
-    let text = decode(first.as_bytes())?;
-    if holds_machine_token(&text) {
+    let lane = Lane::new(decode(first.as_bytes())?).ok_or(Flaw::TooLong)?;
+    if holds_machine_token(lane.as_str()) {
         return Err(Flaw::MachineToken);
     }
-    Lane::new(text).map(Some).ok_or(Flaw::TooLong)
+    Ok(Some(lane))
 }
 
 fn holds_machine_token(text: &str) -> bool {
@@ -851,6 +851,7 @@ mod tests {
     fn a_bad_lane_is_dropped_with_its_flaw() {
         let token = format!("me_{}", "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay");
         let long = "a".repeat(Lane::MAX_BYTES + 1);
+        let long_with_token = format!("{long}.{token}");
         for (raw, flaw) in [
             (&b""[..], Flaw::Empty),
             (b"a b", Flaw::RawByte),
@@ -858,6 +859,7 @@ mod tests {
             (b"%FF", Flaw::NotUtf8),
             (b"a%0D", Flaw::Control),
             (long.as_bytes(), Flaw::TooLong),
+            (long_with_token.as_bytes(), Flaw::TooLong),
             (token.as_bytes(), Flaw::MachineToken),
         ] {
             let facts = ProjectFacts::from_headers(&headers(&[
