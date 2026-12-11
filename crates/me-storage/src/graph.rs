@@ -718,7 +718,7 @@ pub trait FactGraph: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::*;
 
@@ -754,12 +754,12 @@ mod tests {
 
     /// Walk `listing()` through the pager, returning the kept ids and the largest read.
     async fn walk(limit: usize) -> (Vec<i64>, usize) {
-        let largest_read = Cell::new(0);
+        let largest_read = AtomicUsize::new(0);
         let kept = page_filtered_by_importance(
             limit,
             |f| f.is_pinned,
             |n, seen| {
-                largest_read.set(largest_read.get().max(n));
+                largest_read.fetch_max(n, Relaxed);
                 std::future::ready(Ok(listing()
                     .into_iter()
                     .filter(|f| !seen.contains(&f.id))
@@ -769,7 +769,10 @@ mod tests {
         )
         .await
         .unwrap();
-        (kept.iter().map(|f| f.id).collect(), largest_read.get())
+        (
+            kept.iter().map(|f| f.id).collect(),
+            largest_read.load(Relaxed),
+        )
     }
 
     #[tokio::test]
