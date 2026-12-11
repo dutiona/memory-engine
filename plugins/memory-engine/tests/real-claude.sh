@@ -298,8 +298,9 @@ mcp_phase() {
 	run_claude plugin install memory-engine@memory-engine $_cfg >"$P/install.log" 2>&1
 }
 
-# mcp_run TURNS RESUME KB-QUERIES SERVERS (JSON each) [hook-events]: real_mcp.py over this phase; SERVERS maps each
-# plugin server to the status its init event must show; hook-events adds --include-hook-events to the streams.
+# mcp_run TURNS RESUME KB-QUERIES SERVERS (JSON each) [hook-events [lane=VALUE]]: real_mcp.py over this phase; SERVERS maps
+# each plugin server to the status its init event must show; hook-events adds --include-hook-events to the streams;
+# lane=VALUE declares that lane for the session between the first run and its --resume.
 mcp_run() {
 	python3 -I -c '
 import json, sys
@@ -310,13 +311,14 @@ cfg["me_port"] = int(cfg["me_port"])
 cfg["kb_port"] = int(cfg["kb_port"]) if cfg["kb_port"] else None
 cfg["add_dirs"] = [cfg.pop("add_dir")]
 cfg["turns"], cfg["resume"], cfg["kb_queries"], cfg["want_servers"] = (json.loads(a) for a in sys.argv[18:22])
-cfg["hook_events"] = sys.argv[22:] == ["hook-events"]
+cfg["hook_events"] = sys.argv[22:23] == ["hook-events"]
+cfg["lane"] = next((a[5:] for a in sys.argv[23:] if a.startswith("lane=")), "")
 tools = ["mcp__plugin_memory-engine_me__" + t for t in ("recall", "remember", "forget", "set_level")]
 tools += ["mcp__plugin_memory-engine_kb__" + t for t in ("search_index", "ingest_text", "ingest_url")]
 cfg["allowed_tools"] = tools + ["Bash(cd:*)", "Bash(pwd)"]
 json.dump(cfg, open(cfg["dir"] + "/config.json", "w"), ensure_ascii=False, indent=1)
 ' "$P" "$H" "$PROJ" "$H/dev/café 'x" "$R/bin/claude" "$TOKFILE" "$R/bin:/usr/bin:/bin" "$ME_BIN" "$CLI_BIN" \
-		"${KB_BIN-}" "$HERE/stub_embedder.py" "$MP" "$KP" realrun "$Q" "$DEVROOT" "$NONCE" "$1" "$2" "$3" "$4" ${5:+"$5"} || return 1
+		"${KB_BIN-}" "$HERE/stub_embedder.py" "$MP" "$KP" realrun "$Q" "$DEVROOT" "$NONCE" "$1" "$2" "$3" "$4" ${5:+"$5"} ${6:+"$6"} || return 1
 	timeout 1800 python3 -I "$HERE/real_mcp.py" "$P/config.json" >"$P/driver.log" 2>&1
 }
 
@@ -354,7 +356,8 @@ mcheck() {
 
 # Phase S (#1030): ME only. A session start gets ME's status line and block, shown in the stream of `claude -p`; the
 # events its hooks reserved all reached ME, SessionEnd included; a --resume gets its own context and goes on
-# capturing. Its first run files one fact; the resume only answers, so that the block is the hook's, not a tool's.
+# capturing. Its first run files one fact; the resume only answers, so that the block is the hook's, not a tool's. A lane
+# is declared between the two runs (#1209): the resumed session's events carry it.
 mcp_phase S physical no || {
 	printf 'not ok - phase S setup failed\n'
 	cat "$R/S/market.log" "$R/S/install.log" 2>/dev/null | sed 's/^/#   /'
@@ -365,12 +368,13 @@ import json, sys
 print(json.dumps({"label": "S1", "prompt": "Call mcp__plugin_memory-engine_me__remember with content \"echo-%s is a fact of this test\". Call nothing else, then reply with the single word: done" % sys.argv[1],
                   "expect": [["mcp__plugin_memory-engine_me__remember", "echo-" + sys.argv[1]]], "after": None}))' "$NONCE")]" \
 	'{"label": "S2", "prompt": "Reply with the single word: done", "expect": [], "after": null}' '[]' \
-	'{"plugin:memory-engine:me": "connected", "plugin:memory-engine:kb": "failed"}' hook-events
+	'{"plugin:memory-engine:me": "connected", "plugin:memory-engine:kb": "failed"}' hook-events lane=real-resume-lane
 [ -s "$P/out/export.json" ] || {
 	printf 'not ok - phase S did not complete: %s\n' "$(cat "$P/out/precondition" 2>/dev/null || tail -n 3 "$P/driver.log")"
 	exit 1
 }
 mcheck "real: the session start and its --resume show ME's status line and block; every reserved event has its receipt" context
+mcheck "real: a lane declared before the --resume is on every event of the resumed session and on none before, and on no call record" lane
 check "real: the outbox and rejected/ are empty after the flush" empty_outbox
 [ -n "$KB_BIN" ] || {
 	printf '# phases M and L skipped: ME_TEST_KB_DIR is not set\n# %d checks, %d not ok\n' "$N" "$BAD"

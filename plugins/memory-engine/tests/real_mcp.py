@@ -354,6 +354,17 @@ def session(argv, turns, stream_n):
     return ok
 
 
+def declare_lane(session_id, lane):
+    """What my-dotfiles' helper does (lane-file contract v2): the session's lane file, in a 0700 directory, mode 0600."""
+    d = os.path.join(H, ".local", "state", "agent-lane", "claude-code")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    fd = os.open(
+        os.path.join(d, session_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+    )
+    with os.fdopen(fd, "w") as f:
+        f.write(lane + "\n")
+
+
 def kb_search(query):
     token = open(TOKEN_FILE).read().strip()
     body = {
@@ -450,6 +461,8 @@ def main():
                 for l in open(os.path.join(OUT, "streams", "1.jsonl"))
                 if '"init"' in l
             )
+            if CFG.get("lane"):
+                declare_lane(init["session_id"], CFG["lane"])
             ok = session(
                 base
                 + ["--input-format", "stream-json", "--resume", init["session_id"]],
@@ -744,6 +757,36 @@ def check(name):
             for e in events()
         ), "no prompt captured after the resume"
         print("receipts for all", len(ids), "reserved events; session_end:", len(ends))
+    elif name == "lane":
+        # The lane was declared between the two runs: the resumed session's hooks carry it from its SessionStart on, the
+        # first run's carry none, and no MCP call record has one (the plugin sends none on its MCP connection).
+        key = {
+            r["event_row"]: r["event_id"]
+            for r in load("export.json")["lifecycle_receipts"]
+            if r["event_row"]
+        }
+
+        def lane(e):
+            return ((e["payload"].get("project") or {}).get("facts") or {}).get("lane")
+
+        resumed = [
+            e
+            for e in events()
+            if e["payload"].get("kind") == "session_start"
+            and e["payload"].get("source") == "resume"
+        ]
+        assert len(resumed) == 1, [e["payload"] for e in resumed]
+        cut = key[resumed[0]["id"]]
+        before = [e for e in events() if e["id"] in key and key[e["id"]] < cut]
+        after = [e for e in events() if e["id"] in key and key[e["id"]] >= cut]
+        assert before and after, (len(before), len(after))
+        assert all(lane(e) is None for e in before), [lane(e) for e in before]
+        assert all(lane(e) == CFG["lane"] for e in after), [lane(e) for e in after]
+        records = [e for e in events() if e["source"] == "mcp"]
+        assert records and all(lane(e) is None for e in records), [
+            lane(e) for e in records
+        ]
+        print("lane:", CFG["lane"], "on", len(after), "events of the resumed session")
     elif name == "leaks":
         assert not load("leaks.json")["files"], load("leaks.json")
     elif name == "unscoped":
