@@ -8,7 +8,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{DIM, FirstUrl, TestServer, an_embedding};
+use common::{DIM, FirstUrl, TestServer, an_embedding, one_at_a_time_embedder};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
@@ -88,6 +88,37 @@ async fn a_wordless_recall_with_the_embedder_down_lists_nothing() {
     assert_eq!(
         recall(&server, "?!").await,
         json!({ "search": "full-text only", "degraded": "embedder down", "results": [] })
+    );
+}
+
+/// The embedder serves one request at a time and takes 350 ms per request: one recall's 500 ms
+/// covers it, but the second recall in flight finds the slot taken and degrades at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_recalls_degrade_the_second_at_once() {
+    let (mock, requests) = one_at_a_time_embedder(Duration::from_millis(350)).await;
+    let server = TestServer::start_with_provider(format!("{}/v1/embeddings", mock.uri())).await;
+    let _mock = mock;
+    let (first, second) = tokio::join!(
+        server.tool("laptop", "recall", json!({ "query": "kestrel" })),
+        server.tool("laptop", "recall", json!({ "query": "falcon" })),
+    );
+    assert!(!first.is_error, "{first:?}");
+    assert!(!second.is_error, "{second:?}");
+    let (hybrid, slow): (Value, Value) = if first.body.contains("embedder slow") {
+        (second.body.parse().unwrap(), first.body.parse().unwrap())
+    } else {
+        (first.body.parse().unwrap(), second.body.parse().unwrap())
+    };
+    assert_eq!(hybrid["search"], "hybrid", "{hybrid}");
+    assert!(hybrid.get("degraded").is_none(), "{hybrid}");
+    assert_eq!(slow["search"], "full-text only", "{slow}");
+    assert_eq!(slow["degraded"], "embedder slow", "{slow}");
+    // The degraded recall made no request of its own: the busy call sent nothing.
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "{} requests served",
+        requests.load(std::sync::atomic::Ordering::SeqCst)
     );
 }
 

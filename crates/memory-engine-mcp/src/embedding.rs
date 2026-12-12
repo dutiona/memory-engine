@@ -2,10 +2,9 @@
 //! and the bounded query embed a read falls back from (ADR-0020 §10).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use memory_engine::error::{EmbedderError, MemoryError};
-use memory_engine::traits::EmbeddingProvider as _;
 pub use memory_engine_embed::HttpEmbeddingProvider;
 
 /// ADR-0020 §10: past this, `recall` (and #1027's context build) answers from full-text
@@ -48,60 +47,316 @@ impl Degraded {
     }
 }
 
-/// Embed the query `text`, giving the embedder [`RECALL_EMBED_LIMIT`] to answer.
-///
-/// The blocking call runs off the async executor. One still running at the limit is left
-/// behind: it ends when the provider's attempts end (an answer from any URL of its list, or the
-/// last URL's failure) and its result is dropped.
-///
-/// # Errors
-///
-/// The [`Degraded`] cause the read falls back with.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::sync::Arc;
-/// use memory_engine_mcp::embedding::{Degraded, HttpEmbeddingProvider, embed_query_bounded};
-///
-/// let provider = Arc::new(HttpEmbeddingProvider::new(
-///     "http://localhost:8080/v1/embeddings".to_string(),
-///     "Qwen/Qwen3-Embedding-0.6B".to_string(),
-///     "llama.cpp".to_string(),
-///     None,
-///     1024,
-///     30,
-/// )?);
-/// let runtime = tokio::runtime::Runtime::new()?;
-/// match runtime.block_on(embed_query_bounded(&provider, "the lock file".to_owned())) {
-///     Ok(vector) => assert_eq!(vector.len(), 1024),
-///     Err(cause) => println!("full-text only: {}", cause.as_str()),
-/// }
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub async fn embed_query_bounded(
-    provider: &Arc<HttpEmbeddingProvider>,
-    text: String,
-) -> Result<Vec<f32>, Degraded> {
-    let provider = Arc::clone(provider);
-    // Dropping the blocking client's internal runtime on an executor thread panics.
-    let call = tokio::task::spawn_blocking(move || provider.embed_query(&text));
-    let (cause, error) = match tokio::time::timeout(RECALL_EMBED_LIMIT, call).await {
-        Ok(Ok(Ok(vector))) => return Ok(vector),
-        Ok(Ok(Err(e @ MemoryError::Embedder(EmbedderError::KeyRejected(_))))) => {
-            (Degraded::EmbedderKeyRejected, e.to_string())
+/// What one query embed call gave, and how.
+#[derive(Debug)]
+pub struct Embedded {
+    /// The vector, or why the read falls back to full-text search.
+    pub vector: Result<Vec<f32>, Degraded>,
+    /// Whether a request was sent, or the slot was taken.
+    pub source: Source,
+}
+
+/// How a query embed call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A request was sent.
+    Sent,
+    /// Another query embed was outstanding: nothing was sent.
+    Busy,
+}
+
+impl Source {
+    /// The recall log's word for it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Busy => "busy",
         }
-        Ok(Ok(Err(e))) => (Degraded::EmbedderDown, e.to_string()),
-        Ok(Err(e)) => (Degraded::EmbedderDown, e.to_string()),
-        Err(_) => (
-            Degraded::EmbedderSlow,
-            format!("no answer within {RECALL_EMBED_LIMIT:?}"),
-        ),
-    };
-    tracing::warn!(
-        cause = cause.as_str(),
-        %error,
-        "the query embed failed; answering from full-text search"
-    );
-    Err(cause)
+    }
+}
+
+type EmbedFn = dyn Fn(&str, Instant) -> Result<Vec<f32>, MemoryError> + Send + Sync;
+
+/// The server's interactive query embeds (`recall`, the session-start read): one call outstanding
+/// at a time, held until its HTTP call returns.
+///
+/// One, because ADR-0020 §6 measured the embedder serving one input at a time (three in flight
+/// drained no faster and tripled a query's p95), and #1228 measured a query embed at about
+/// 350 ms: a second call queued behind the first cannot answer within 500 ms. The bound is on the
+/// client's calls: an embedder may still finish a request the client cut at its deadline, and
+/// the next call then meets its own deadline.
+pub struct QueryEmbedder {
+    provider: Arc<HttpEmbeddingProvider>,
+    embed: Arc<EmbedFn>,
+    slot: Arc<tokio::sync::Semaphore>,
+}
+
+impl QueryEmbedder {
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use memory_engine_mcp::embedding::{HttpEmbeddingProvider, QueryEmbedder};
+    ///
+    /// let provider = Arc::new(HttpEmbeddingProvider::new(
+    ///     "http://localhost:8080/v1/embeddings".to_string(),
+    ///     "Qwen/Qwen3-Embedding-0.6B".to_string(),
+    ///     "llama.cpp".to_string(),
+    ///     None,
+    ///     1024,
+    ///     30,
+    /// )?);
+    /// let embedder = QueryEmbedder::new(provider);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(provider: Arc<HttpEmbeddingProvider>) -> Self {
+        let embed = {
+            let p = Arc::clone(&provider);
+            move |text: &str, deadline| p.embed_query_until(text, deadline)
+        };
+        Self {
+            provider,
+            embed: Arc::new(embed),
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_embed(
+        provider: Arc<HttpEmbeddingProvider>,
+        embed: impl Fn(&str, Instant) -> Result<Vec<f32>, MemoryError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            provider,
+            embed: Arc::new(embed),
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    /// The provider the query embeds go to.
+    #[must_use]
+    pub const fn provider(&self) -> &Arc<HttpEmbeddingProvider> {
+        &self.provider
+    }
+
+    /// Embed `text`, holding the one slot until the HTTP call returns. A call that finds the
+    /// slot taken answers [`Source::Busy`] at once, with no wait and no request.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use std::time::{Duration, Instant};
+    /// use memory_engine_mcp::embedding::{
+    ///     HttpEmbeddingProvider, QueryEmbedder, Source,
+    /// };
+    ///
+    /// let provider = Arc::new(HttpEmbeddingProvider::new(
+    ///     "http://localhost:8080/v1/embeddings".to_string(),
+    ///     "Qwen/Qwen3-Embedding-0.6B".to_string(),
+    ///     "llama.cpp".to_string(),
+    ///     None,
+    ///     1024,
+    ///     30,
+    /// )?);
+    /// let embedder = QueryEmbedder::new(provider);
+    /// let runtime = tokio::runtime::Runtime::new()?;
+    /// let embedded = runtime.block_on(embedder.embed(
+    ///     "the lock file".to_owned(),
+    ///     Instant::now() + Duration::from_millis(500),
+    /// ));
+    /// assert_eq!(embedded.source, Source::Sent);
+    /// match embedded.vector {
+    ///     Ok(vector) => assert_eq!(vector.len(), 1024),
+    ///     Err(cause) => println!("full-text only: {}", cause.as_str()),
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub async fn embed(&self, text: String, deadline: Instant) -> Embedded {
+        let Ok(permit) = self.slot.clone().try_acquire_owned() else {
+            tracing::warn!("another query embed is outstanding; answering from full-text search");
+            return Embedded {
+                vector: Err(Degraded::EmbedderSlow),
+                source: Source::Busy,
+            };
+        };
+        let embed = Arc::clone(&self.embed);
+        // Dropping the blocking client's internal runtime on an executor thread panics.
+        let call = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            embed(&text, deadline)
+        });
+        let (cause, error) = match tokio::time::timeout_at(deadline.into(), call).await {
+            Ok(Ok(Ok(vector))) => {
+                return Embedded {
+                    vector: Ok(vector),
+                    source: Source::Sent,
+                };
+            }
+            Ok(Ok(Err(e @ MemoryError::Embedder(EmbedderError::KeyRejected(_))))) => {
+                (Degraded::EmbedderKeyRejected, e.to_string())
+            }
+            Ok(Ok(Err(e))) => {
+                if Instant::now() >= deadline {
+                    // The provider's own attempts ended at the deadline: no answer in time.
+                    (Degraded::EmbedderSlow, e.to_string())
+                } else {
+                    (Degraded::EmbedderDown, e.to_string())
+                }
+            }
+            Ok(Err(e)) => (Degraded::EmbedderDown, e.to_string()),
+            Err(_) => (Degraded::EmbedderSlow, format!("no answer by {deadline:?}")),
+        };
+        tracing::warn!(
+            cause = cause.as_str(),
+            %error,
+            "the query embed failed; answering from full-text search"
+        );
+        Embedded {
+            vector: Err(cause),
+            source: Source::Sent,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The provider, built off the executor: the blocking reqwest client inside it creates a
+    /// runtime of its own, which must not be created nor dropped inside an async context.
+    async fn provider() -> Arc<HttpEmbeddingProvider> {
+        // The client's internal runtime is created and dropped on the blocking pool.
+        tokio::task::spawn_blocking(|| {
+            Arc::new(
+                HttpEmbeddingProvider::new(
+                    "http://127.0.0.1:9/v1/embeddings".into(),
+                    "m".into(),
+                    "llama.cpp".into(),
+                    None,
+                    4,
+                    30,
+                )
+                .unwrap(),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A fake embed: it counts every call, then blocks on one message of the returned
+    /// `Sender`'s channel (one per call) before answering `vec![0.0; 4]`.
+    #[allow(clippy::type_complexity)]
+    fn blocking_embed() -> (
+        impl Fn(&str, Instant) -> Result<Vec<f32>, MemoryError> + Send + Sync + 'static,
+        mpsc::Sender<()>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::channel::<()>();
+        let rx = Mutex::new(rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let embed = move |_: &str, _: Instant| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            rx.lock().unwrap().recv().expect("the test ends the fake");
+            Ok(vec![0.0; 4])
+        };
+        (embed, tx, calls)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_embed_while_one_is_outstanding_is_busy_at_once() {
+        let (embed, tx, calls) = blocking_embed();
+        let embedder = Arc::new(QueryEmbedder::with_embed(provider().await, embed));
+        let first = {
+            let embedder = Arc::clone(&embedder);
+            tokio::spawn(async move {
+                embedder
+                    .embed("the lock file".to_owned(), Instant::now())
+                    .await
+            })
+        };
+        // Wait until the first call has reached the fake: the fake counts it, then blocks.
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let start = Instant::now();
+        let second = embedder
+            .embed("the falcon".to_owned(), Instant::now())
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(second.source, Source::Busy);
+        assert_eq!(second.vector, Err(Degraded::EmbedderSlow));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tx.send(()).unwrap();
+        let first = first.await.unwrap();
+        assert_eq!(first.source, Source::Sent);
+        assert_eq!(first.vector.unwrap(), vec![0.0; 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_slot_frees_only_when_the_client_call_returns() {
+        let (embed, tx, calls) = blocking_embed();
+        let embedder = Arc::new(QueryEmbedder::with_embed(provider().await, embed));
+        let first = {
+            let embedder = Arc::clone(&embedder);
+            tokio::spawn(async move {
+                embedder
+                    .embed(
+                        "the lock file".to_owned(),
+                        Instant::now() + Duration::from_millis(20),
+                    )
+                    .await
+            })
+        };
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The client's deadline passes while the fake still blocks: the future has returned
+        // EmbedderSlow, but the blocking call holds the slot, so a new call is still Busy.
+        let returned = first.await.unwrap();
+        assert_eq!(returned.vector, Err(Degraded::EmbedderSlow));
+        let second = embedder
+            .embed("the falcon".to_owned(), Instant::now())
+            .await;
+        assert_eq!(second.source, Source::Busy);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Release the fake and answer the new call at once: the blocking call returns, the
+        // slot frees, and the new call is Sent and vectored inside the 50 ms wait.
+        tx.send(()).unwrap();
+        let third = {
+            let embedder = Arc::clone(&embedder);
+            tokio::spawn(async move {
+                embedder
+                    .embed("the merlin".to_owned(), Instant::now())
+                    .await
+            })
+        };
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(()).unwrap();
+        let third = tokio::time::timeout(Duration::from_millis(50), third)
+            .await
+            .expect("the embed answers at once")
+            .unwrap();
+        assert_eq!(third.source, Source::Sent);
+        assert_eq!(third.vector.unwrap(), vec![0.0; 4]);
+    }
 }

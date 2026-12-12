@@ -1,5 +1,7 @@
 //! `recall(query, project?)` (ADR-0020 §8): search the memories this session can read.
 
+use std::time::Instant;
+
 use memory_engine::MemoryQuery;
 use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Fact;
@@ -159,8 +161,9 @@ async fn search(
     let mut vector = false;
     let mut degraded = None;
     let mut answer = json!({ "results": [] });
-    if let Some(provider) = ctx.embedder {
-        match embedding::embed_query_bounded(provider, query).await {
+    if let Some(embedder) = ctx.embedder {
+        let deadline = Instant::now() + embedding::RECALL_EMBED_LIMIT;
+        match embedder.embed(query, deadline).await.vector {
             Ok(embedding) => {
                 search_query = search_query.embedding(embedding);
                 vector = true;
@@ -190,7 +193,7 @@ async fn search(
         settings_log(
             mode,
             degraded,
-            ctx.embedder.map(|p| p.fingerprint()).as_ref(),
+            ctx.embedder.map(|p| p.provider().fingerprint()).as_ref(),
             json!({ "results": RESULTS, "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis() }),
         ),
     );

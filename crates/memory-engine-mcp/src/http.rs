@@ -54,10 +54,10 @@ pub async fn serve(
     let in_flight = Arc::clone(&server.in_flight);
     // A set, so the drain is aborted even when this future is dropped instead of finishing.
     let mut drain = tokio::task::JoinSet::new();
-    if let Some(provider) = &server.embedder {
+    if let Some(embedder) = &server.embedder {
         drain.spawn(crate::drain::run(
             Arc::clone(&engine),
-            Arc::clone(provider) as Arc<dyn EmbeddingProvider>,
+            Arc::clone(embedder.provider()) as Arc<dyn EmbeddingProvider>,
             Arc::clone(&in_flight),
             server.embed_backoff,
         ));

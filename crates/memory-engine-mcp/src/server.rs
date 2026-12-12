@@ -14,7 +14,7 @@ use rmcp::service::RequestContext;
 use serde_json::{Map, Value};
 
 use crate::auth::Machine;
-use crate::embedding::HttpEmbeddingProvider;
+use crate::embedding::{HttpEmbeddingProvider, QueryEmbedder};
 use crate::home::User;
 use crate::project::ProjectFacts;
 use crate::tools;
@@ -27,7 +27,7 @@ use crate::tools;
 #[derive(Clone)]
 pub struct MemoryMcpServer {
     pub(crate) engine: Arc<MemoryEngine>,
-    pub(crate) embedder: Option<Arc<HttpEmbeddingProvider>>,
+    pub(crate) embedder: Option<Arc<QueryEmbedder>>,
     pub(crate) user: User,
     /// Held for reading by every tool call and every drain settle; `http::serve` takes it
     /// for writing to stop them.
@@ -57,7 +57,7 @@ impl MemoryMcpServer {
     ) -> Self {
         Self {
             engine,
-            embedder,
+            embedder: embedder.map(|p| Arc::new(QueryEmbedder::new(p))),
             user,
             in_flight: Arc::new(tokio::sync::RwLock::new(())),
             embed_backoff: Backoff::DEFAULT,

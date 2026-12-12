@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use memory_engine::MemoryQuery;
 use memory_engine::error::MemoryError;
 use memory_engine::redact;
+use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::SearchResult;
@@ -647,7 +648,7 @@ impl Read {
             self.server
                 .embedder
                 .as_ref()
-                .map(|p| memory_engine::traits::EmbeddingProvider::fingerprint(&**p))
+                .map(|q| q.provider().fingerprint())
                 .as_ref(),
             json!({
                 "candidates": CANDIDATES,
@@ -708,10 +709,13 @@ impl Read {
             .filter(|_| !seed.trim().is_empty());
         let query_vector: OnceCell<Result<Vec<f32>, Degraded>> = OnceCell::new();
         let pending = || async {
-            let provider = embedder?;
+            let embedder = embedder?;
             let result = query_vector
                 .get_or_init(|| async {
-                    let result = embedding::embed_query_bounded(provider, seed.clone()).await;
+                    let result = embedder
+                        .embed(seed.clone(), Instant::now() + embedding::RECALL_EMBED_LIMIT)
+                        .await
+                        .vector;
                     self.marks.end("embed");
                     result
                 })
