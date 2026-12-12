@@ -645,7 +645,10 @@ rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row na
 `export`/`import` does not carry the two tables; the file backups and the restore drill do.
 
 There is no report command. The log is read-only through the running container, for instance the model-initiated recalls
-against main-agent prompts per session:
+against main-agent prompts per session. The query counts the live cohort only: prompts that arrived through
+`POST /lifecycle/events` (`events.source = 'lifecycle'`). An imported prompt (source `backfill`, or a plugin store's kind)
+can never have a model-initiated recall, so counting it would make the switch-on ratio move with the volume of history
+imported rather than with behaviour. The query has no window: it covers every live session the store holds.
 
 ```{literalinclude} recall-log.sql
 :language: sql

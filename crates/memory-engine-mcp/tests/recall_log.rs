@@ -164,18 +164,101 @@ async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
         assert!(sent.is(204, Some("stored")), "{}: {sent:?}", posted.id());
     }
 
-    let sql = include_str!("../../../docs/reference/recall-log.sql");
-    let conn = rusqlite::Connection::open(server.db()).unwrap();
-    let rows: Vec<(String, String, i64, i64)> = conn
-        .prepare(sql)
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
     let session = fixture("user-prompt-submit").json_value()["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(rows, [("laptop".to_owned(), session, 2, 1)]);
+    assert_eq!(
+        documented_rows(&server),
+        [("laptop".to_owned(), session, 2, 1)]
+    );
+}
+
+/// The documented query's rows: machine, session, main-agent prompts, model recalls.
+fn documented_rows(server: &common::TestServer) -> Vec<(String, String, i64, i64)> {
+    let sql = include_str!("../../../docs/reference/recall-log.sql");
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    conn.prepare(sql)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The switch-on ratio is over the live cohort (#1247): importing history, whose prompts can never
+/// have a model-initiated recall, must not move the documented query's result.
+#[tokio::test]
+async fn importing_a_backfilled_session_leaves_the_documented_query_unchanged() {
+    use common::{event, token};
+
+    let server = TestServer::start_with_denylist(&["never-present-literal"]).await;
+    let posted = server
+        .post_event("laptop", &event("user-prompt-submit", "p1", 0, 1))
+        .await;
+    assert!(posted.is(204, Some("stored")), "{posted:?}");
+    let before = documented_rows(&server);
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let session = "52c6c7b7-c890-43ec-81a5-a1cf99d3cc84";
+    let upload = |mode: &str, preview: Option<&str>| {
+        let mut request = server
+            .client
+            .post(format!("{}/backfill/uploads", server.url))
+            .bearer_auth(token("laptop"))
+            .header("ME-Harness", "claude-code")
+            .header("ME-Backfill-Kind", "transcript")
+            .header("ME-Backfill-Mode", mode)
+            .header(
+                "ME-Backfill-Source",
+                format!("projects/-work-fixture-p/{session}.jsonl"),
+            )
+            .header("ME-Client-Version", "0.1.0")
+            .header("ME-Project-Root", "/work/fixture/p")
+            .header("ME-Project-Dev-Root", "/work/fixture")
+            .header("ME-Project-Origin-Url", "https://example.com/example/p.git")
+            .body(
+                std::fs::read(format!(
+                    "{}/tests/fixtures/claude-code-transcripts/-work-fixture-p/{session}.jsonl",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            );
+        if let Some(preview) = preview {
+            request = request.header("ME-Backfill-Preview", preview);
+        }
+        request
+    };
+    let dry: serde_json::Value = upload("dry-run", None)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preview = dry["preview"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{dry}"))
+        .to_owned();
+    let write: serde_json::Value = upload("write", Some(&preview))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(write["committed"], true, "{write}");
+
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let imported: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE source = 'backfill' AND session_id = ?1
+                AND json_extract(payload, '$.kind') = 'prompt'
+                AND json_extract(payload, '$.actor') = 'main'",
+            [session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(imported > 0, "the import holds a main-agent prompt");
+    assert_eq!(documented_rows(&server), before);
 }
