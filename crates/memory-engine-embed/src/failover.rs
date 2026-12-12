@@ -228,27 +228,38 @@ impl Failover {
     /// # Errors
     ///
     /// The answer's own [`EmbedderError::InputRejected`], or, when every URL failed, the failure
-    /// that asks the most of a retry (see [`rank`]), unchanged.
+    /// that asks the most of a retry (see [`rank`]), unchanged. With a `deadline`, no URL is
+    /// claimed once it has passed, a failure that arrives at or after it blames no URL, and a call
+    /// no URL answered returns [`EmbedderError::NoAnswer`].
     pub fn run<T>(
         &self,
+        deadline: Option<Instant>,
         attempt: impl FnMut(&str) -> Result<T, MemoryError>,
     ) -> Result<T, MemoryError> {
-        self.run_at(Instant::now, attempt)
+        self.run_at(Instant::now, deadline, attempt)
     }
 
     fn run_at<T>(
         &self,
         now: impl Fn() -> Instant,
+        deadline: Option<Instant>,
         mut attempt: impl FnMut(&str) -> Result<T, MemoryError>,
     ) -> Result<T, MemoryError> {
         if let [only] = self.entries.as_slice() {
+            if deadline.is_some_and(|d| now() >= d) {
+                return Err(EmbedderError::NoAnswer("no answer by the deadline".into()).into());
+            }
             return attempt(&only.url);
         }
         let mut tried = vec![false; self.entries.len()];
         let mut worst: Option<(u8, MemoryError)> = None;
         loop {
             // A statement of its own: the lock is never held across the attempt.
-            let step = self.lock().next(&tried, now());
+            let at = now();
+            if deadline.is_some_and(|d| at >= d) {
+                break;
+            }
+            let step = self.lock().next(&tried, at);
             let Some((i, kind, epoch)) = step else { break };
             tried[i] = true;
             let result = attempt(&self.entries[i].url);
@@ -262,7 +273,16 @@ impl Failover {
                     return Err(e);
                 }
                 Err(e) => {
-                    let went_down = self.lock().failed(i, kind, epoch, now());
+                    let now = now(); // the instant the failure arrived
+                    if deadline.is_some_and(|d| now >= d) {
+                        // The caller's deadline cut it, not the URL: keep it as a worst candidate.
+                        let r = rank(&e);
+                        if worst.as_ref().is_none_or(|(best, _)| r > *best) {
+                            worst = Some((r, e));
+                        }
+                        break;
+                    }
+                    let went_down = self.lock().failed(i, kind, epoch, now);
                     if went_down {
                         tracing::warn!(
                             entry = i + 1,
@@ -281,6 +301,9 @@ impl Failover {
         }
         match worst {
             Some((_, e)) => Err(e),
+            None if deadline.is_some() => {
+                Err(EmbedderError::NoAnswer("no answer by the deadline".into()).into())
+            }
             None => Err(MemoryError::Internal("the embedder list is empty".into())),
         }
     }
@@ -489,6 +512,7 @@ mod tests {
         let run = |_: &str| -> Result<(), MemoryError> { Err(down("x")) };
         let _ = f.run_at(
             || clock.get(),
+            None,
             |u| {
                 asked.borrow_mut().push(u.to_owned());
                 run(u)
@@ -498,6 +522,7 @@ mod tests {
         // Both are cooling now (inside the first step): a call still asks both.
         let _ = f.run_at(
             || clock.get(),
+            None,
             |u| {
                 asked.borrow_mut().push(u.to_owned());
                 run(u)
@@ -524,15 +549,19 @@ mod tests {
                 Ok(())
             }
         };
-        f.run_at(|| clock.get(), |u| script(u, false)).unwrap();
+        f.run_at(|| clock.get(), None, |u| script(u, false))
+            .unwrap();
         clock.set(secs(t0, 1)); // a is due: the call's trial gets a 400, which is an answer
-        let err = f.run_at(|| clock.get(), |u| script(u, true)).unwrap_err();
+        let err = f
+            .run_at(|| clock.get(), None, |u| script(u, true))
+            .unwrap_err();
         assert!(matches!(
             err,
             MemoryError::Embedder(EmbedderError::InputRejected(_))
         ));
         asked.borrow_mut().clear();
-        f.run_at(|| clock.get(), |u| script(u, true)).unwrap_err();
+        f.run_at(|| clock.get(), None, |u| script(u, true))
+            .unwrap_err();
         assert_eq!(
             asked.borrow().first().map(String::as_str),
             Some("http://a.test/e"),
@@ -565,7 +594,7 @@ mod tests {
         ])
         .unwrap();
         let err = f
-            .run_at(Instant::now, |u| {
+            .run_at(Instant::now, None, |u| {
                 Err::<(), _>(if u.contains("b.test") {
                     EmbedderError::KeyRejected("b".into()).into()
                 } else if u.contains("a.test") {
@@ -577,7 +606,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MemoryError::Embedder(EmbedderError::KeyRejected(m)) if m == "b"));
         let err = f
-            .run_at(Instant::now, |u| {
+            .run_at(Instant::now, None, |u| {
                 Err::<(), _>(EmbedderError::Failed(u.to_owned()).into())
             })
             .unwrap_err();
@@ -585,6 +614,54 @@ mod tests {
         assert!(
             matches!(err, MemoryError::Embedder(EmbedderError::Failed(m)) if m.contains("a.test")),
         );
+    }
+
+    #[test]
+    fn a_deadline_stops_the_list_and_blames_no_url() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let f = Failover::new(vec!["http://a.test/e".into(), "http://b.test/e".into()]).unwrap();
+        let deadline = secs(t0, 1);
+        let asked = std::cell::RefCell::new(vec![]);
+        let err = f
+            .run_at(
+                || clock.get(),
+                Some(deadline),
+                |u| {
+                    asked.borrow_mut().push(u.to_owned());
+                    clock.set(secs(t0, 2)); // the attempt outlived the deadline and failed
+                    Err::<(), _>(EmbedderError::NoAnswer("slow".into()).into())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(asked.borrow().len(), 1, "exactly one attempt");
+        assert!(matches!(
+            err,
+            MemoryError::Embedder(EmbedderError::NoAnswer(_))
+        ));
+        // The failure was the caller's deadline's, not the URL's: a stays up and leads.
+        assert_eq!(f.lock().order(secs(t0, 2)), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_failure_before_the_deadline_still_fails_over() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let f = Failover::new(vec!["http://a.test/e".into(), "http://b.test/e".into()]).unwrap();
+        let deadline = secs(t0, 1);
+        f.run_at(
+            || clock.get(),
+            Some(deadline),
+            |u| {
+                if u.contains("a.test") {
+                    clock.set(t0 + Duration::from_millis(500)); // the deadline is not yet passed
+                    Err(down("a is down"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("the second URL answers before the deadline");
     }
 
     #[test]
