@@ -98,6 +98,7 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
     let (mock, requests) = one_at_a_time_embedder(Duration::from_millis(350)).await;
     let server = TestServer::start_with_provider(format!("{}/v1/embeddings", mock.uri())).await;
     let _mock = mock;
+    let start = Instant::now();
     let (first, second) = tokio::join!(
         server.tool("laptop", "recall", json!({ "query": "kestrel" })),
         server.tool("laptop", "recall", json!({ "query": "falcon" })),
@@ -113,6 +114,13 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
     assert!(hybrid.get("degraded").is_none(), "{hybrid}");
     assert_eq!(slow["search"], "full-text only", "{slow}");
     assert_eq!(slow["degraded"], "embedder slow", "{slow}");
+    // The pair answered together, the slow one's embed bound inside one request's time: the
+    // busy call made no request and waited for nothing.
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        start.elapsed()
+    );
     // The degraded recall made no request of its own: the busy call sent nothing.
     assert_eq!(
         requests.load(std::sync::atomic::Ordering::SeqCst),
