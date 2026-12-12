@@ -3,7 +3,7 @@
 -- tool result names its call ID and the call record names the same machine.
 -- Cohort: live sessions only, prompts delivered through POST /lifecycle/events (source
 -- 'lifecycle'); imported history (source 'backfill' or a plugin store's kind) is never counted.
--- Window: every live session the store holds; add a bound on events.timestamp to narrow it.
+-- Window: every live session the store holds; the query takes no window.
 SELECT p.machine,
        p.session_id,
        p.prompts,
