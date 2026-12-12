@@ -1933,7 +1933,7 @@ async fn an_otherwise_injection_is_redacted() {
     assert!(
         store
             .engine
-            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[], &[])
             .await
             .unwrap(),
         "the otherwise row is written"
@@ -2014,7 +2014,7 @@ async fn an_injection_counts_only_the_row_it_writes() {
     assert!(
         store
             .engine
-            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[], &[])
             .await
             .unwrap()
     );

@@ -577,6 +577,9 @@ impl Read {
             }
         };
 
+        // Checked again under the store's write lock: a memory that went stale during the read
+        // makes it abstain (#1237).
+        let facts: Vec<i64> = items.iter().filter_map(|i| i["fact"].as_i64()).collect();
         let (time, seq, event_id) = self.envelope_time.clone();
         let row = |settings, candidates, items, block: &str, status: &str| Injection {
             machine: self.machine.as_str().to_owned(),
@@ -614,7 +617,7 @@ impl Read {
                 .is_ok()
         });
         match engine
-            .record_injection_or(&served, &late, serve, denylist)
+            .record_injection_or(&served, &late, serve, &facts, denylist)
             .await
         {
             Ok(true) if self.decision.load(Ordering::SeqCst) == SERVED => Reply::Hook {

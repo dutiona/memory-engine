@@ -89,6 +89,7 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
                     super::lifecycle::key(0, 1, "e1")
                 ),
                 serve: Box::new(|| true),
+                facts: Vec::new(),
             },
         ),
         "Lifecycle::record_injection_or"
