@@ -11,7 +11,7 @@ use me_types::types::Timestamp;
 use me_types::types::FactType;
 
 /// A closed, declarative filter over the fact table, consumed by the
-/// `SearchIndex` retrieval methods.
+/// `SearchIndex` channels and by `FactGraph::get_facts`, which hydrates their candidates.
 ///
 /// `metadata` is an AND-list (every predicate must hold; empty = no metadata
 /// constraint). This is deliberately the *search* predicate set — list/scan knobs

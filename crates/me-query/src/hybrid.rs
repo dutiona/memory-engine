@@ -87,7 +87,10 @@ fn assemble_results(
             break;
         }
         let Some(fact) = facts_by_id.remove(&id) else {
-            tracing::warn!("failed to load fact id={id} during result collection, skipping");
+            tracing::debug!(
+                fact = id,
+                "candidate left the query's visible set before hydration; skipped"
+            );
             continue;
         };
 
@@ -141,6 +144,8 @@ pub(crate) struct Channels {
     /// Milliseconds the vector channel's own call took after the embedding arrived,
     /// never the wait for it; `None` when it did not run.
     pub(crate) vector_ms: Option<u64>,
+    /// The filter both channels ran under; hydration reads their candidates under it too.
+    pub(crate) filter: FactFilter,
 }
 
 /// Whole milliseconds elapsed since `started`, saturating at `u64::MAX`.
@@ -207,6 +212,7 @@ where
         embedded,
         lexical_ms,
         vector_ms,
+        filter: filter.clone(),
     })
 }
 
@@ -222,6 +228,7 @@ pub(crate) async fn fuse_and_fetch(
         vector,
         lexical_ms,
         vector_ms,
+        filter,
         ..
     } = channels;
     let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
@@ -241,7 +248,7 @@ pub(crate) async fn fuse_and_fetch(
     };
 
     let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
-    let facts_by_id = storage.get_facts(&ranked_ids).await?;
+    let facts_by_id = storage.get_facts(&ranked_ids, &filter).await?;
     let (results, mut diagnostics) = assemble_results(
         query,
         ranked,
@@ -260,6 +267,16 @@ pub(crate) async fn fuse_and_fetch(
 ///
 /// The lexical and vector channels, then RRF fusion by the pure `assemble_results`, all
 /// through `&dyn StorageBackend`. Called by `execute.rs`'s `query` and `execute_query`.
+///
+/// # Consistency
+///
+/// Candidates come from the channel reads; their facts from one later hydration read, after any
+/// embedding wait, under the channels' own filter (scope set, fact type, `t_expired IS NULL`),
+/// compiled by the backend. That read is the visibility consistency point: a fact moved out of the
+/// scope set, forgotten, expired or erased after a channel saw it is dropped. A later candidate
+/// takes its slot when the overfetch holds one; otherwise a raced search returns fewer than its
+/// limit. Valid time is judged at `query.valid_at`, else at assembly. A write committed after the
+/// hydration read is ordered after this search.
 ///
 /// # Errors
 /// Propagates backend errors (`MemoryError::Storage`/`Database`,
@@ -895,6 +912,118 @@ mod tests {
                         "id {id} has non-positive RRF score {score}");
                 }
             }
+        }
+    }
+
+    // --- Hydration: a write between the channel reads and the fact read (#1239) ---
+
+    mod hydration {
+        use me_types::test_util::new_event;
+        use me_types::types::search::{SearchMode, SearchQuery};
+        use me_types::types::{Duration, ForgetOutcome, Timestamp};
+
+        use super::super::{channel_bounds, fuse_and_fetch, search_channels};
+        use super::{new_fact, seeded_storage};
+        use me_storage::StorageBackend;
+
+        /// The store, its Home, the target and control ids, and the query pinned at `cutoff`,
+        /// whose channels already ranked both facts.
+        struct Raced {
+            storage: std::sync::Arc<dyn StorageBackend>,
+            home: i64,
+            target: i64,
+            control: i64,
+            query: SearchQuery,
+            channels: super::super::Channels,
+            cutoff: Timestamp,
+        }
+
+        async fn channels_read() -> Raced {
+            let storage = seeded_storage().await;
+            let home = storage.ensure_scope_path("home").await.unwrap();
+            let mut ids = Vec::new();
+            for (content, embedding) in [
+                ("kestrel nests", vec![1.0, 0.0, 0.0, 0.0]),
+                ("kestrel eggs", vec![0.0, 1.0, 0.0, 0.0]),
+            ] {
+                let mut fact = new_fact(content, embedding);
+                fact.scope_id = home;
+                ids.push(storage.insert_fact(&fact).await.unwrap());
+            }
+            // Pinned the way `execute_query` pins it: the cutoff is taken before the write
+            // that races the search.
+            let cutoff = Timestamp::now();
+            let query = SearchQuery::new(SearchMode::Fts, 10)
+                .text("kestrel")
+                .valid_at(cutoff);
+            let (filter, k) = channel_bounds(&query, Some(&[home]));
+            let channels = search_channels(
+                &*storage,
+                Some("kestrel"),
+                std::future::ready(None),
+                &filter,
+                k,
+            )
+            .await
+            .unwrap();
+            let mut ranked: Vec<i64> = channels.fts.iter().map(|&(id, _)| id).collect();
+            ranked.sort_unstable();
+            assert_eq!(ranked, ids, "both facts were ranked before the race");
+            Raced {
+                storage,
+                home,
+                target: ids[0],
+                control: ids[1],
+                query,
+                channels,
+                cutoff,
+            }
+        }
+
+        async fn served(raced: Raced) -> Vec<i64> {
+            let (results, _) = fuse_and_fetch(&*raced.storage, &raced.query, raced.channels)
+                .await
+                .unwrap();
+            results.iter().map(|r| r.fact.id).collect()
+        }
+
+        #[tokio::test]
+        async fn a_fact_moved_out_of_scope_after_its_channel_read_is_not_served() {
+            let raced = channels_read().await;
+            raced
+                .storage
+                .move_fact_atomic(
+                    raced.target,
+                    raced.home,
+                    "elsewhere",
+                    raced.cutoff + Duration::seconds(1),
+                    "home",
+                    &new_event("test", None),
+                )
+                .await
+                .unwrap();
+            let control = raced.control;
+            assert_eq!(served(raced).await, vec![control]);
+        }
+
+        #[tokio::test]
+        async fn a_fact_forgotten_after_its_channel_read_is_not_served() {
+            let raced = channels_read().await;
+            let (outcome, _) = raced
+                .storage
+                .forget_fact(
+                    raced.target,
+                    &[raced.home],
+                    "wrong",
+                    raced.cutoff + Duration::seconds(1),
+                    "home",
+                    &new_event("test", None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome, ForgetOutcome::Forgotten);
+            let control = raced.control;
+            assert_eq!(served(raced).await, vec![control]);
         }
     }
 

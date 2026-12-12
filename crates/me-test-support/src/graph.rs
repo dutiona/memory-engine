@@ -379,6 +379,89 @@ pub async fn filter_ids_some_empty_matches_nothing<F: ConformanceBackend>(f: &F)
     );
 }
 
+/// `get_facts` returns exactly the facts among `ids` that its `FactFilter` admits (#1239):
+/// search hydrates its candidates under its channels' filter, so a fact that left that filter
+/// after a channel read is never served.
+///
+/// Beyond the `Some(empty)` cases above, this owns the method's own contract: it routes
+/// through the backend's filter compiler (the `IncludeExpired` arm fails a hard-coded
+/// `Active`), narrows `ids` without ever widening them, and honours `fact_type`.
+/// `keep` is served in two arms, so a backend that returns nothing fails too.
+pub async fn get_facts_admits_only_what_its_filter_admits<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let a = be.ensure_scope_path("a").await.expect("scope a");
+    let b = be.ensure_scope_path("b").await.expect("scope b");
+    let fact = |content: &str, fact_type, scope_id| NewFact {
+        fact_type,
+        scope_id,
+        ..new_fact(content)
+    };
+    let ids = seed_facts(
+        &be,
+        &[
+            fact("keep", FactType::Semantic, a),
+            fact("elsewhere", FactType::Semantic, b),
+            fact("expired", FactType::Semantic, a),
+            fact("episodic", FactType::Episodic, a),
+        ],
+    )
+    .await;
+    let [keep, elsewhere, expired, episodic] = ids[..] else {
+        unreachable!("four facts seeded")
+    };
+    be.expire_fact(expired, Timestamp::now())
+        .await
+        .expect("expire");
+    let admitted = async |ids: &[i64], filter: FactFilter| {
+        let mut got: Vec<i64> = be
+            .get_facts(ids, &filter)
+            .await
+            .expect("get_facts")
+            .into_keys()
+            .collect();
+        got.sort_unstable();
+        got
+    };
+    let in_a = FactFilter::new()
+        .fact_type(FactType::Semantic)
+        .scope_ids([a]);
+
+    assert_eq!(
+        admitted(&[keep, elsewhere, expired, episodic, 999_999], in_a).await,
+        [keep],
+        "[{}] only the active Semantic fact in scope a is admitted",
+        f.name()
+    );
+    assert_eq!(
+        admitted(&[keep], FactFilter::new().scope_ids(Vec::new())).await,
+        Vec::<i64>::new(),
+        "[{}] scope_ids Some(empty) admits nothing",
+        f.name()
+    );
+    assert_eq!(
+        admitted(&[keep], FactFilter::new().ids([elsewhere])).await,
+        Vec::<i64>::new(),
+        "[{}] filter.ids intersects the requested ids, never widens them",
+        f.name()
+    );
+    assert_eq!(
+        admitted(
+            &[keep, expired],
+            FactFilter::new().temporal(TemporalFilter::IncludeExpired)
+        )
+        .await,
+        [keep, expired],
+        "[{}] the backend compiles the filter's temporal mode, not a fixed Active",
+        f.name()
+    );
+    assert_eq!(
+        admitted(&[], FactFilter::new()).await,
+        Vec::<i64>::new(),
+        "[{}] no ids, no facts",
+        f.name()
+    );
+}
+
 // -------------------------------------------------------------------------
 // Breadth: NotFound, injection guard, metadata predicates, pinned, edges, scopes
 // -------------------------------------------------------------------------

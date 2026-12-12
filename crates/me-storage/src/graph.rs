@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use me_types::types::Timestamp;
 
+use crate::FactFilter;
+
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
 use me_types::types::EmbeddingFingerprint;
@@ -143,6 +145,9 @@ pub struct ScopedWrite {
 /// - **Empty slice = NO scopes** (empty result): [`list_facts_by_scopes_importance`](Self::list_facts_by_scopes_importance),
 ///   [`list_facts_by_scopes_recent`](Self::list_facts_by_scopes_recent),
 ///   [`list_active_facts_by_metadata_key_recent`](Self::list_active_facts_by_metadata_key_recent).
+/// - [`get_facts`](Self::get_facts) takes a [`crate::FactFilter`], whose `Some(empty)` scope set
+///   matches nothing, not the `&[i64]` conventions above. A by-id read that must see expired or
+///   foreign rows uses [`get_fact`](Self::get_fact).
 ///
 /// [`list_dormant_facts`](Self::list_dormant_facts) makes the choice explicit in
 /// the type (`Option<&[i64]>`: `None` = all scopes). A future API-hardening pass
@@ -184,7 +189,13 @@ pub trait FactGraph: Send + Sync {
 
     // --- facts: read (single / batch / full scan) ---
     async fn get_fact(&self, id: i64) -> Result<Fact>;
-    async fn get_facts(&self, ids: &[i64]) -> Result<HashMap<i64, Fact>>;
+    /// The facts among `ids` that `filter` admits, read in one statement, keyed by id.
+    ///
+    /// An id that is missing or not admitted is absent. `filter` only narrows `ids`, never
+    /// widens them: a `filter.ids` intersects, and `Some(empty)` scope ids match nothing. Search
+    /// hydrates its candidates under its channels' filter (ADR-0021 §5), so a fact that left
+    /// that filter after a channel read is not served.
+    async fn get_facts(&self, ids: &[i64], filter: &FactFilter) -> Result<HashMap<i64, Fact>>;
     async fn list_all_facts(&self) -> Result<Vec<Fact>>;
     /// Stream every fact (including expired) to `f`, one row at a time — the
     /// O(1)-peak-memory primitive behind the JSON dump/export path. The callback

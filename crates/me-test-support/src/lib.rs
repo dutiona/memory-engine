@@ -90,6 +90,7 @@ macro_rules! all_behaviors_into {
             scope_ids_empty_slice_means_none => graph::scope_ids_empty_slice_means_none,
             filter_scope_ids_some_empty_matches_nothing => graph::filter_scope_ids_some_empty_matches_nothing,
             filter_ids_some_empty_matches_nothing => graph::filter_ids_some_empty_matches_nothing,
+            get_facts_admits_only_what_its_filter_admits => graph::get_facts_admits_only_what_its_filter_admits,
             get_missing_yields_not_found => graph::get_missing_yields_not_found,
             metadata_key_recent_rejects_injection => graph::metadata_key_recent_rejects_injection,
             metadata_predicate_present_and_absent => graph::metadata_predicate_present_and_absent,
