@@ -34,6 +34,7 @@
 //!   composes multi-store transactions *above* this seam, untouched by `#630`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use me_types::error::{MemoryError, Result};
 // `StorageError` lost its last non-test user when #926 removed `map_seam_err`;
@@ -401,8 +402,15 @@ impl SqliteBackend {
         let Some(hnsw) = self.hnsw.clone() else {
             return Ok(()); // no HNSW active → brute-force path needs no rebuild
         };
-        self.block_read(move |conn| hnsw.rebuild_from_db(conn))
-            .await
+        // Not `block_read`: the rebuild swaps the live index, so it runs to completion even when
+        // its caller stops waiting.
+        let pool = Arc::clone(&self.pool);
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.read()?;
+            hnsw.rebuild_from_db(&conn)
+        })
+        .await
+        .map_err(map_join)?
     }
 }
 
@@ -415,6 +423,22 @@ impl SqliteBackend {
 )]
 fn map_join(e: tokio::task::JoinError) -> MemoryError {
     MemoryError::Pool(format!("task join error: {e}"))
+}
+
+/// Whether a [`SqliteBackend::block_read`] caller still waits for its answer: cleared when the
+/// caller's future is dropped.
+struct Wanted(Arc<AtomicBool>);
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl SqliteBackend {
@@ -430,8 +454,20 @@ impl SqliteBackend {
         F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
     {
         let pool = Arc::clone(&self.pool);
+        // A caller that stops waiting drops this future and with it `caller`; a read still
+        // queued for a connection then gives its turn back instead of running its SQL. SQL
+        // already running is not interrupted.
+        let caller = Wanted::default();
+        let wanted = Arc::clone(&caller.0);
         tokio::task::spawn_blocking(move || {
+            let gone = || MemoryError::Pool("the reader is gone".into());
+            if !wanted.load(Ordering::Acquire) {
+                return Err(gone());
+            }
             let conn = pool.read()?;
+            if !wanted.load(Ordering::Acquire) {
+                return Err(gone());
+            }
             f(&conn)
         })
         .await
@@ -515,6 +551,57 @@ mod tests {
     pub(super) fn memory_backend() -> SqliteBackend {
         let pool = ConnectionPool::open_memory(4).unwrap();
         SqliteBackend::from_pool(Arc::new(pool), Arc::new(UpcasterRegistry::new()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_whose_caller_left_while_waiting_runs_no_sql() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionPool::open(&dir.path().join("w.db"), 4, 1, None).unwrap();
+        let be = Arc::new(SqliteBackend::from_pool(
+            Arc::new(pool),
+            Arc::new(UpcasterRegistry::new()),
+        ));
+        // The holder takes the only read connection and keeps it until released.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, holding) = tokio::sync::oneshot::channel();
+        let holder = {
+            let be = Arc::clone(&be);
+            tokio::spawn(async move {
+                be.block_read(move |_| {
+                    started.send(()).ok();
+                    held.recv().ok();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        holding.await.unwrap();
+        // A second read waits for that connection, and its caller leaves.
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let left = tokio::time::timeout(
+            Duration::from_millis(50),
+            be.block_read(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(left.is_err(), "the second read must still be waiting");
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        // A read left behind would take the connection within milliseconds of its release.
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "a read whose caller left ran its SQL"
+            );
+        }
+        be.block_read(|_| Ok(())).await.unwrap();
     }
 
     #[tokio::test]
