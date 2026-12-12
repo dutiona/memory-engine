@@ -611,6 +611,44 @@ async fn a_pending_embedding_reaches_the_archive_fallback() {
     }
 }
 
+/// #1237: the answer handed over first is the live store's alone; the archive fallback applies
+/// to the answer returned.
+#[tokio::test]
+async fn full_text_first_hands_over_the_live_answer_even_with_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, target) = archived_engine(dir.path()).await;
+    engine
+        .add_fact_deferred(&AddFactRequest {
+            content: "archival live note".into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: None,
+            opts: None,
+        })
+        .await
+        .unwrap();
+    let vector = TestEmbedder.embed(target).unwrap();
+    let query = MemoryQuery::new().text("archival").include_archives();
+    let handed = std::sync::Mutex::new(None);
+    let got = engine
+        .execute_query_with_full_text_first(&query, async { Some(vector) }, |answer| {
+            *handed.lock().unwrap() = Some(answer);
+        })
+        .await
+        .unwrap();
+    let handed = handed.into_inner().unwrap().expect("handed over");
+    let live = engine
+        .execute_query(&MemoryQuery::new().text("archival"))
+        .await
+        .unwrap();
+    assert_eq!(archive_answer(&handed), archive_answer(&live));
+    assert_eq!(archive_answer(&handed).0, ["archival live note"]);
+    assert!(
+        got.results.iter().any(|r| r.fact.content == target),
+        "the answer returned still carries the archived match"
+    );
+}
+
 /// #1228: an explicit full-text mode ignores a pending embedding everywhere, archive scoring
 /// included: the answer is the unembedded query's.
 #[tokio::test]

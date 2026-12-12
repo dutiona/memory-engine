@@ -174,6 +174,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("query", "read"),
     ("execute_query", "read"),
     ("execute_query_with_pending_embedding", "read"),
+    ("execute_query_with_full_text_first", "read"),
     ("impl:DreamCtx for EngineDreamCtx::query", "read"),
     ("get_fact", "read"),
     ("impl:DreamCtx for EngineDreamCtx::get_fact", "read"),

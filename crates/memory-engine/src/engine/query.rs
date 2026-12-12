@@ -84,6 +84,62 @@ impl MemoryEngine {
         query: &MemoryQuery,
         embedding: impl std::future::Future<Output = Option<Vec<f32>>> + Send,
     ) -> Result<QueryResponse> {
+        self.query_pending(query, embedding, None::<fn(QueryResponse)>)
+            .await
+    }
+
+    /// [`execute_query_with_pending_embedding`](Self::execute_query_with_pending_embedding),
+    /// handing over the full-text answer first: `full_text` is called at most once, as soon as
+    /// the full-text search and its fetch end, with the answer `embedding` yielding `None`
+    /// would give, while the vector search keeps running.
+    ///
+    /// The answer returned is `execute_query_with_pending_embedding`'s. When `embedding`
+    /// yields `None`, it is the one handed over, with no second fetch. `full_text` is never
+    /// called for a query without text, with an embedding of its own or an explicit
+    /// [`SearchMode::Vector`](crate::types::search::SearchMode::Vector), on a missing scope,
+    /// or on a store error. The answer handed over is the live store's alone: the archive
+    /// fallback (`MemoryQuery::include_archives`) applies to the answer returned, never to
+    /// the one handed over. `full_text` runs inside the query's future: it must not block.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute_query`](Self::execute_query).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{MemoryEngine, MemoryQuery};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = MemoryEngine::builder(4).build()?;
+    /// let early = std::sync::Mutex::new(None);
+    /// // The embedder never answers: the full-text answer is the answer.
+    /// let response = engine
+    ///     .execute_query_with_full_text_first(
+    ///         &MemoryQuery::new().text("lock file"),
+    ///         async { None },
+    ///         |answer| *early.lock().unwrap() = Some(answer),
+    ///     )
+    ///     .await?;
+    /// assert_eq!(early.lock().unwrap().as_ref().map(|a| a.results.len()), Some(response.results.len()));
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn execute_query_with_full_text_first(
+        &self,
+        query: &MemoryQuery,
+        embedding: impl std::future::Future<Output = Option<Vec<f32>>> + Send,
+        full_text: impl FnOnce(QueryResponse) + Send,
+    ) -> Result<QueryResponse> {
+        self.query_pending(query, embedding, Some(full_text)).await
+    }
+
+    async fn query_pending(
+        &self,
+        query: &MemoryQuery,
+        embedding: impl std::future::Future<Output = Option<Vec<f32>>> + Send,
+        full_text: Option<impl FnOnce(QueryResponse) + Send>,
+    ) -> Result<QueryResponse> {
         // The archive fallback below needs the embedding that arrived: keep a copy when
         // `me-query` polls the future, which this method never does itself.
         #[cfg(feature = "archive")]
@@ -105,18 +161,23 @@ impl MemoryEngine {
         // `mut` is only exercised by the `#[cfg(feature = "archive")]` block —
         // a `backend-sqlite`-only (archive-off) build never mutates `response`.
         #[cfg_attr(not(feature = "archive"), allow(unused_mut))]
-        let mut response =
-            match me_query::execute_query(self.mem_ctx(), &self.scope_tree, query, embedding)
-                .await?
-            {
-                me_query::QueryExecution::ScopeMissing => {
-                    return Ok(QueryResponse {
-                        results: vec![],
-                        diagnostics: QueryDiagnostics::default(),
-                    });
-                }
-                me_query::QueryExecution::Executed(response) => response,
-            };
+        let mut response = match me_query::execute_query(
+            self.mem_ctx(),
+            &self.scope_tree,
+            query,
+            embedding,
+            full_text,
+        )
+        .await?
+        {
+            me_query::QueryExecution::ScopeMissing => {
+                return Ok(QueryResponse {
+                    results: vec![],
+                    diagnostics: QueryDiagnostics::default(),
+                });
+            }
+            me_query::QueryExecution::Executed(response) => response,
+        };
 
         // Archive fallback (opt-in, best-effort) — kept in the facade (not moved to
         // `me-query`, #816 / S4 sub-PR 2): `search_archives_fallback` reaches
