@@ -50,7 +50,8 @@ const DEFAULT_LIMIT: usize = 50;
 pub struct MemoryQuery {
     /// Scope filter (exact, subtree, ancestors, or inherited).
     pub scope: Option<ScopeQuery>,
-    /// Period overlap start (inclusive). Must be set together with `period_end`.
+    /// Period overlap start (inclusive). Must be set together with `period_end`, and
+    /// before it: an empty or reversed period is a validation error.
     pub period_start: Option<Timestamp>,
     /// Period overlap end (exclusive). Must be set together with `period_start`.
     pub period_end: Option<Timestamp>,
@@ -159,7 +160,7 @@ impl MemoryQuery {
     }
 
     /// Period overlap filter: facts whose `[t_valid, t_invalid)` overlaps `[start, end)`.
-    /// Mutually exclusive with [`valid_at`](Self::valid_at).
+    /// Mutually exclusive with [`valid_at`](Self::valid_at). `start` must be before `end`.
     #[must_use]
     pub const fn period(mut self, start: Timestamp, end: Timestamp) -> Self {
         self.period_start = Some(start);

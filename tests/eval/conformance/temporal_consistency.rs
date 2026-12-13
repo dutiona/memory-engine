@@ -6,8 +6,8 @@
 
 use memory_engine::types::{Duration, Timestamp};
 
-use memory_engine::MemoryQuery;
 use memory_engine::types::{AddFactOptions, EventType, FactType, NewEvent};
+use memory_engine::{ConflictError, MemoryError, MemoryQuery};
 
 use crate::helpers::{add_fact_with_opts, days_ago, eval_engine};
 
@@ -245,4 +245,38 @@ async fn system_time_independent_of_real_world_time() {
         Some(real_world_past),
         "t_valid should reflect the real-world time we set"
     );
+}
+
+/// Assert `result` is the `QueryValidation` conflict carrying exactly `message`.
+fn assert_validation<T: std::fmt::Debug>(
+    result: memory_engine::error::Result<T>,
+    message: &str,
+    case: &str,
+) {
+    match result {
+        Err(MemoryError::Conflict(ConflictError::QueryValidation(m))) => {
+            assert_eq!(m, message, "{case}: wrong validation message");
+        }
+        other => panic!("{case}: expected QueryValidation({message:?}), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reversed_or_empty_period_is_a_validation_error() {
+    let engine = eval_engine();
+    let (start, end) = (days_ago(10), days_ago(5));
+    for (case, query) in [
+        ("reversed", MemoryQuery::new().period(end, start)),
+        ("empty", MemoryQuery::new().period(start, start)),
+        (
+            "reversed with text",
+            MemoryQuery::new().text("kestrel").period(end, start),
+        ),
+    ] {
+        assert_validation(
+            engine.execute_query(&query).await,
+            "period_start must be before period_end",
+            case,
+        );
+    }
 }

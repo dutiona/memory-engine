@@ -39,6 +39,7 @@ impl MemoryEngine {
     /// Returns `MemoryError::Conflict` if:
     /// - `period_start` is set without `period_end` (or vice versa)
     /// - `valid_at` and `period` are both set (mutually exclusive)
+    /// - `period_start` is not before `period_end` (an empty or reversed period)
     /// - `search_mode` conflicts with available text/embedding inputs
     ///
     /// Returns `MemoryError::Storage` on query failure.

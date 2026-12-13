@@ -251,6 +251,7 @@ pub enum QueryExecution {
 /// Returns `MemoryError::Conflict` if:
 /// - `period_start` is set without `period_end` (or vice versa)
 /// - `valid_at` and `period` are both set (mutually exclusive)
+/// - `period_start` is not before `period_end` (an empty or reversed period)
 /// - `search_mode` conflicts with available text/embedding inputs
 ///
 /// Returns `MemoryError::Storage` on query failure.
@@ -316,6 +317,14 @@ fn validate_memory_query(query: &MemoryQuery) -> Result<()> {
     if query.period_start.is_some() != query.period_end.is_some() {
         return Err(MemoryError::Conflict(ConflictError::QueryValidation(
             "period_start and period_end must both be set or both unset".into(),
+        )));
+    }
+
+    if let (Some(start), Some(end)) = (query.period_start, query.period_end)
+        && start >= end
+    {
+        return Err(MemoryError::Conflict(ConflictError::QueryValidation(
+            "period_start must be before period_end".into(),
         )));
     }
 
