@@ -71,16 +71,10 @@ let id = engine.add_fact(
 The `SearchQuery` struct has a `valid_at` filter. When set, results are restricted to facts whose valid-time window contains the query timestamp.
 
 ```rust
-let query = SearchQuery {
-    text: Some("deployment".into()),
-    embedding: None,
-    mode: SearchMode::Fts,
-    limit: 10,
-    valid_at: Some(Timestamp::now()), // only facts valid right now
-    fact_type: None,
-    scope: None,
-};
-let results = engine.query(&query)?;
+let query = SearchQuery::new(SearchMode::Fts, 10)
+    .text("deployment")
+    .valid_at(Timestamp::now()); // only facts valid right now
+let results = engine.query(&query).await?;
 ```
 
 The temporal filter logic is applied as a post-filter after FTS/vector retrieval:
