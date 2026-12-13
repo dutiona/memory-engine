@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use memory_engine::MatchType;
 use memory_engine::MemoryQuery;
+use memory_engine::redact::scrub;
 use memory_engine::traits::EmbeddingProvider;
 
 use crate::corpus::{CorpusQuery, golden_corpus};
@@ -79,6 +80,10 @@ async fn golden_corpus_retrieval_quality_gates() {
     let mut floor_failures: Vec<String> = Vec::new();
 
     for (qi, query) in corpus.queries.iter().enumerate() {
+        // No-answer queries have nothing to score here; the honest gate replacing this one judges them.
+        if query.min_evidence == 0 {
+            continue;
+        }
         let (retrieved, diagnostics) = run_fts_query(&engine, query).await;
         let (relevant, grades) = build_relevance_data(query, &fact_ids);
 
@@ -172,4 +177,47 @@ async fn hybrid_queries_produce_vector_match_types() {
 
     // Suppress unused-variable warning when fact_ids is only used for population
     let _ = fact_ids;
+}
+
+/// The judgments the gate relies on hold for every query: indices exist, the texts are what recall would search
+/// (`scrub` leaves them unchanged), an answerable query asks for evidence it can find, and a no-answer query names the
+/// expired or future fact it must not return.
+#[test]
+fn golden_judgments_are_well_formed() {
+    let corpus = golden_corpus();
+    let texts = corpus
+        .facts
+        .iter()
+        .map(|f| f.content)
+        .chain(corpus.queries.iter().map(|q| q.text));
+    for text in texts {
+        assert_eq!(scrub(text).unwrap(), text, "scrub rewrites {text:?}");
+    }
+    for (qi, query) in corpus.queries.iter().enumerate() {
+        let current: Vec<_> = query
+            .relevance
+            .iter()
+            .filter(|&&(idx, _)| {
+                assert!(idx < corpus.facts.len(), "Q{qi} judges missing fact {idx}");
+                corpus.is_current(query, idx)
+            })
+            .collect();
+        let evidence = current.iter().filter(|&&&(_, grade)| grade >= 2).count();
+        assert!(
+            query.min_evidence <= evidence,
+            "Q{qi} asks for {} pieces of evidence, has {evidence}",
+            query.min_evidence
+        );
+        assert_eq!(
+            query.min_evidence == 0,
+            current.is_empty(),
+            "Q{qi}: min_evidence is 0 exactly when nothing judged is current"
+        );
+        if current.is_empty() {
+            assert!(
+                !query.relevance.is_empty(),
+                "Q{qi} is a no-answer query that forbids nothing"
+            );
+        }
+    }
 }
