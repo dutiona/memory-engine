@@ -192,6 +192,9 @@ pub(crate) fn search_archives(
             {
                 continue;
             }
+            if !query.metadata.iter().all(|p| p.holds(&fact.metadata)) {
+                continue;
+            }
 
             let mut score = 0.0_f64;
             // `matched` is set from three independent conditions below (text, vector,
@@ -500,6 +503,27 @@ mod tests {
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].fact.id, 2);
         assert_eq!(out.results[0].fact.fact_type, FactType::Semantic);
+    }
+
+    #[test]
+    fn metadata_predicates_filter_archived_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut summary = fact(1, "kestrel summary", FactType::Episodic, vec![]);
+        summary.metadata = serde_json::json!({ "capture": "compaction_summary" });
+        let message = fact(2, "kestrel message", FactType::Episodic, vec![]);
+        let pak = pak_with(vec![summary, message]);
+        let entry = write_entry(dir.path(), "kinds.pak", &pak);
+
+        let mut query = MemoryQuery::new().text("kestrel");
+        query.metadata = vec![me_types::types::MetadataPredicate::KeyNotEquals(
+            "capture".to_owned(),
+            serde_json::json!("compaction_summary"),
+        )];
+        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
+            .expect("search");
+
+        let ids: Vec<i64> = out.results.iter().map(|r| r.fact.id).collect();
+        assert_eq!(ids, [2]);
     }
 
     // --- Path-traversal guard ---
