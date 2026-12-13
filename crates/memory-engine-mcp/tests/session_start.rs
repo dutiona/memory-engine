@@ -87,14 +87,30 @@ async fn the_answer_is_the_hook_output_with_the_outbox_counts() {
     assert_eq!(answer.content_type.as_deref(), Some("application/json"));
     let body = answer.body.as_ref().unwrap();
     assert_eq!(
-        body["systemMessage"],
-        "memory: OK; outbox 2 queued, 1 parked"
+        body["systemMessage"], "memory: OK, nothing relevant; outbox 2 queued, 1 parked",
+        "an empty store offers nothing"
     );
     assert_eq!(body["hookSpecificOutput"]["hookEventName"], "SessionStart");
     assert_eq!(
         first_line(answer.block().unwrap()),
         answer.status_line(),
         "the block repeats the status line first, so the model is told too"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_store_says_nothing_relevant() {
+    let server = TestServer::start().await;
+    let answer = server.read_context("laptop", &start(), None).await;
+    let body = answer.body.as_ref().unwrap();
+    assert_eq!(body["systemMessage"], "memory: OK, nothing relevant");
+    assert_eq!(
+        answer.block().map(str::trim_end),
+        Some("memory: OK, nothing relevant")
+    );
+    assert_eq!(
+        injections(&server)[0].status,
+        "memory: OK, nothing relevant"
     );
 }
 
