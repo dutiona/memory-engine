@@ -8,7 +8,7 @@
 //!
 //! Each mode is judged per query and on its means:
 //! - `Forbidden`: a judged fact that is not valid at the query's instant (history) is among the results.
-//! - `MissingEvidence`: fewer current facts than required are among the results. Full-text needs one: a single
+//! - `MissingEvidence`: fewer current facts of grade 2 or more (evidence) than required are among the results. Full-text needs one: a single
 //!   channel cannot close every vocabulary gap (fact 13 shares no stem with Q12).
 //! - `BelowGate`: a mean over the answerable queries (those with a current fact) is below its gate.
 //!
@@ -233,7 +233,10 @@ fn verdict(corpus: &CorpusDefinition, fact_ids: &[i64], mode: Mode, runs: &[Run]
             Mode::Hybrid => query.min_evidence,
             Mode::FullText | Mode::VectorOnly => query.min_evidence.min(1),
         };
-        let found = top.iter().filter(|id| current.contains(id)).count();
+        let found = top
+            .iter()
+            .filter(|id| grades.get(id).is_some_and(|&grade| grade >= 2))
+            .count();
         if found < required {
             failures.push(Failure::MissingEvidence {
                 query: qi,
@@ -458,4 +461,46 @@ async fn gate_fails_when_vector_order_is_reversed() {
         "Hybrid under reversed vectors:\n{}",
         explain(&corpus, &hybrid)
     );
+}
+
+/// Evidence is a current fact of grade 2 or more: a marginal fact answers nothing. Engine-free: each query gets its
+/// current facts in grade order, ids equal to corpus indices, except Q5, which returns only its marginal fact 27.
+#[test]
+fn marginal_facts_are_not_evidence() {
+    let corpus = golden_corpus();
+    let fact_ids: Vec<i64> = (0..corpus.facts.len())
+        .map(|i| i64::try_from(i).unwrap())
+        .collect();
+    let runs: Vec<Run> = corpus
+        .queries
+        .iter()
+        .enumerate()
+        .map(|(qi, query)| {
+            let mut judged: Vec<_> = query
+                .relevance
+                .iter()
+                .filter(|&&(idx, _)| corpus.is_current(query, idx))
+                .collect();
+            judged.sort_by_key(|&&(_, grade)| std::cmp::Reverse(grade));
+            let ids = if qi == 5 {
+                vec![27]
+            } else {
+                judged.iter().map(|&&(idx, _)| fact_ids[idx]).collect()
+            };
+            Run {
+                ids,
+                vector_candidates: 1,
+            }
+        })
+        .collect();
+    for mode in Mode::ALL {
+        let failures = verdict(&corpus, &fact_ids, mode, &runs);
+        assert!(
+            failures
+                .iter()
+                .any(|f| matches!(f, Failure::MissingEvidence { query: 5, .. })),
+            "{mode:?}: Q5 surfaced only a marginal fact:\n{}",
+            explain(&corpus, &failures)
+        );
+    }
 }
