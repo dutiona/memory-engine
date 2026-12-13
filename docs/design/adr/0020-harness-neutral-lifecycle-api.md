@@ -77,6 +77,29 @@ deadline and one whose row was decided after the handler's deadline both logged 
 injection now records when each stage of its read ended and how long each search channel took. §10's budgets are
 unchanged; the context build got faster instead ([#1228](https://github.com/dutiona/memory-engine/issues/1228)).
 
+### The #1237 amendment
+
+Session starts still timed out when the embed, a busy read pool or a burst of starts made the fused answer late, though
+the seed and the full-text answers were usually ready. §10's budget values are unchanged; what a read does inside them
+changes ([#1237](https://github.com/dutiona/memory-engine/issues/1237)):
+
+- **What is ready is served.** At the 800 ms build deadline a read serves the fused answer, else both searches'
+  full-text answers, else the seed's memories, else nothing. The two middle steps carry the cause
+  `context lexical fallback` and keep every validity, supersession and scope filter of a full read.
+- **The commit is the linearization point.** Every served memory is checked again inside the transaction that records
+  the row, under the lock the forget and supersede writers take: one memory gone stale makes the read abstain
+  (`context timed out`). A forget committed after that check, before the hook output reaches the harness, is the
+  delivery window every read already has; it is not closed.
+- **One query embed is outstanding.** The 500 ms embed limit is an absolute deadline that ends every HTTP attempt and
+  failover step. At most one query embed call is outstanding (§6 measured a serial embedder); a read that finds the
+  slot taken answers `embedder slow` at once and sends nothing. A serial embedder may still finish a request the client
+  cut; the next one then meets its own deadline.
+- **Repeated work is shared.** A start reuses its Home's last query vector while the seed text and the embedding space
+  are unchanged (`embed: cached`). Concurrent starts of one Home share one retrieval; each still writes its own row
+  through the commit check (`coalesced: true`).
+- **Ineligible memories take no slot.** Compaction summaries are excluded in the store, before ranking, from both
+  searches and the seed; sub-floor final messages are dropped before the 20-candidate cut of the general search.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -426,7 +449,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
-- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
+- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion; a candidate served from the seed at the deadline has no score and the search membership `seed`. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
 - **Uptake**, written when a segment ends. One row per main-agent completed stop of the segment, naming the session's injection whose session start has the greatest order key below the stop's, among the injections the server holds then. A late completed stop gets its row when it is applied. A row is never rewritten, and it names no injection when none is held.
 
@@ -440,11 +463,11 @@ An injection records what the server served, not what the session saw. Normally 
 
 | Budget | Value | Past it |
 |---|---|---|
-| Recall embed time limit | 500 ms, for `recall` and for the context build | Full-text search, flagged as degraded |
+| Recall embed time limit | 500 ms, an absolute deadline that ends every HTTP attempt and failover step, for `recall` and for the context build | Full-text search, flagged as degraded |
 | SessionStart server budget | 1,000 ms from request to response | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
 | Client timeout on the context read | 2.5 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 2.5` | The client's fallback line |
 
-500 ms is about four times the embedder's measured 95th percentile under load. 1,000 ms leaves the full-text fallback room. 2.5 s adds connection setup over a slow link, and a machine that cannot reach the server gives up after one second.
+500 ms is about four times the embedder's measured 95th percentile under load. 1,000 ms leaves the full-text fallback room. 2.5 s adds connection setup over a slow link, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 800 ms; at that deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
 
 #### Output
 

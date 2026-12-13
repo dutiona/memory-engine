@@ -592,9 +592,15 @@ cut to 1,024 bytes. Eligibility admits remembered memories of any length and fin
 case-folded alphanumeric words, using the same word splitter as full-text recall. Compaction summaries remain stored
 and available through `recall`.
 
-Two searches run concurrently over the own Home and the user level, each returning up to 20 candidates. The durable
-search restricts candidates to Semantic facts, the type written by `remember`. The general search accepts all fact
-types. Both use the same text and, if available within 500 ms, the same embedding. Each search's full-text channel runs
+Two searches run concurrently over the own Home and the user level. The durable search restricts candidates to
+Semantic facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types except
+compaction summaries, which the store excludes before ranking (from the seed too); it reads 60 deep and offers its
+first 20 eligible, so sub-floor messages take no slot (`caps.retrieved` is `[20, 60]`). Both use the same text and, if
+available within 500 ms (an absolute deadline that ends every HTTP attempt and failover step), the same embedding. At
+most one query embed call is outstanding on the server: a read or a `recall` that finds it taken answers
+`embedder slow` at once and sends nothing. A start whose seed text and embedding space match its Home's last ones
+reuses that vector (`settings.embed` `cached`). Concurrent starts of one Home share one retrieval; each writes its own
+row (a joiner's says `coalesced: true`). Each search's full-text channel runs
 while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both searches.
 With neither text terms nor a vector, both list by importance. The combined candidates start with the durable results,
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
@@ -606,13 +612,24 @@ ms under ADR-0020's 1,000 ms for the answer's own transport. A retrieval that re
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
 scores and the lane `seed`). With nothing ready, or past the handler's 900 ms, the block is the status line alone,
-`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. `settings.embed` says whether the
-query embed was `sent` or found the one embed slot `busy`. At its deadline the handler answers that line
+`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. Every served memory is checked again
+when the row commits: one gone stale makes the read abstain with `context timed out`. `settings.embed` says whether the
+query embed was `sent`, found the one embed slot `busy`, or reused the Home's vector (`cached`). At its deadline the handler answers that line
 whatever the read task is doing, so no answer outlives the budget; the task keeps the shutdown fence and its claim and
 goes on. If the task had not yet decided to serve under the store's write lock, the handler's decision makes it write
 the timed-out row that matches the answer. If it had claimed `SERVED` but not yet committed, the answer is still the
 status line, and the row it later holds carries a block the session never saw (ADR-0020 §9), which the plan's Risk 4
 accepts. A block is answered only after its row commits, so no session receives a block the log does not hold.
+
+The row classification:
+
+| Row | `mode` | `degraded` |
+|---|---|---|
+| answered hybrid | `hybrid` | null |
+| embed failed, slow or busy | `full-text only` | `embedder …` |
+| full-text answers at the deadline | `full-text only` | `context lexical fallback` |
+| seed at the deadline | `seed only` | `context lexical fallback` |
+| nothing ready, or a memory gone stale | `timed out` | `context timed out` |
 
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
 first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with
@@ -631,7 +648,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   text; `seed.scanned`, the rows its newest-first read scanned; `seed.capped`, true when that read stopped at its
   1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
-  `seed`, `embed` (when an embed was tried) and `build` (retrieval). A stage that did not end is absent: a timed-out row
+  `seed`, `embed` (when an embed was tried), `full_text` (both searches' full-text answers handed over) and `build`
+  (retrieval); `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
+  keys: `caps.retrieved`, `embed` (`sent`, `busy` or `cached`) and `coalesced`. A stage that did not end is absent: a timed-out row
   without `build` ran out of retrieval time; one with `build` finished retrieval but answered after the handler's
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in
   `lanes` order), `null` for a channel that did not run; the vector time excludes the wait for the embedding. Each entry
