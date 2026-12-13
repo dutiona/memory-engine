@@ -21,30 +21,39 @@
 
 use std::collections::{HashMap, HashSet};
 
-use memory_engine::MatchType;
 use memory_engine::MemoryQuery;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::redact::scrub;
 use memory_engine::traits::EmbeddingProvider;
 
 use crate::corpus::{CorpusDefinition, golden_corpus};
-use crate::helpers::{CorpusBuilder, FIXTURE, TestEmbedder, eval_engine};
+use crate::helpers::{CorpusBuilder, FIXTURE};
 use crate::metrics::{mrr, ndcg_at_k, precision_at_k, recall_at_k};
 use crate::recall_terms::fts_terms;
 
 /// Results per query, as recall returns them (`recall.rs:17`).
 const RESULTS: usize = 10;
 
-/// How the gate queries: recall's mode labels.
+/// How the gate queries, after recall's modes (`recall.rs:174-178`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Recall without an embedder: the named full-text baseline.
     FullText,
+    /// Recall's normal mode: the terms and the query vector.
+    Hybrid,
+    /// The query vector alone. Recall runs it only for a query without a word; the gate drops the terms on purpose to
+    /// measure the vector channel by itself, which hybrid's fusion can hide.
+    VectorOnly,
 }
 
-/// One query's ranked fact ids.
+impl Mode {
+    const ALL: [Self; 3] = [Self::FullText, Self::Hybrid, Self::VectorOnly];
+}
+
+/// One query's ranked fact ids, and how many candidates its vector channel returned.
 struct Run {
     ids: Vec<i64>,
+    vector_candidates: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +74,9 @@ enum Failure {
         query: usize,
         found: usize,
         required: usize,
+    },
+    NoVectorCandidates {
+        query: usize,
     },
     BelowGate {
         metric: Metric,
@@ -90,6 +102,32 @@ const FULL_TEXT_GATES: Means = Means {
     mrr: 0.96,
     ndcg10: 0.93,
 };
+
+/// Measured on main 03360a4 by the commit that set them: M = { p5: 0.2692, r10: 1.0000, mrr: 1.0000, ndcg10: 0.9858 },
+/// N = 26.
+const HYBRID_GATES: Means = Means {
+    p5: 0.23,
+    r10: 0.96,
+    mrr: 0.96,
+    ndcg10: 0.94,
+};
+
+/// Measured on main 03360a4 by the commit that set them: M = { p5: 0.2769, r10: 1.0000, mrr: 1.0000, ndcg10: 0.9874 },
+/// N = 26.
+const VECTOR_ONLY_GATES: Means = Means {
+    p5: 0.23,
+    r10: 0.96,
+    mrr: 0.96,
+    ndcg10: 0.94,
+};
+
+const fn gates(mode: Mode) -> &'static Means {
+    match mode {
+        Mode::FullText => &FULL_TEXT_GATES,
+        Mode::Hybrid => &HYBRID_GATES,
+        Mode::VectorOnly => &VECTOR_ONLY_GATES,
+    }
+}
 
 /// An in-memory engine holding `corpus` embedded with the frozen vectors, and the engine id of each corpus fact.
 async fn populated(corpus: &CorpusDefinition) -> (MemoryEngine, Vec<i64>) {
@@ -128,10 +166,15 @@ async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) 
     let mut runs = Vec::with_capacity(corpus.queries.len());
     for query in &corpus.queries {
         let mut mq = MemoryQuery::new().limit(RESULTS);
-        match mode {
-            Mode::FullText => {
-                mq = mq.text(fts_terms(query.text).expect("every golden query has a word"));
-            }
+        if mode != Mode::VectorOnly {
+            mq = mq.text(fts_terms(query.text).expect("every golden query has a word"));
+        }
+        if mode != Mode::FullText {
+            mq = mq.embedding(
+                FIXTURE
+                    .embed_query(query.text)
+                    .expect("frozen query vector"),
+            );
         }
         if let Some(scope) = query.scope {
             mq = mq.scope_exact_set([scope]);
@@ -142,19 +185,16 @@ async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) 
         let response = engine.execute_query(&mq).await.expect("query failed");
         runs.push(Run {
             ids: response.results.iter().map(|r| r.fact.id).collect(),
+            vector_candidates: response.diagnostics.vector_candidates,
         });
     }
     runs
 }
 
-/// Judge `runs` (one per corpus query, from engine ids `fact_ids`) against the corpus and `gates`. Prints the means.
-fn verdict(
-    corpus: &CorpusDefinition,
-    fact_ids: &[i64],
-    mode: Mode,
-    runs: &[Run],
-    gates: &Means,
-) -> Vec<Failure> {
+/// Judge `runs` (one per corpus query, from engine ids `fact_ids`) against the corpus and `mode`'s gates. Prints the
+/// means.
+fn verdict(corpus: &CorpusDefinition, fact_ids: &[i64], mode: Mode, runs: &[Run]) -> Vec<Failure> {
+    let gates = gates(mode);
     let mut failures = Vec::new();
     let mut sums = Means {
         p5: 0.0,
@@ -179,7 +219,8 @@ fn verdict(
             }
         }
         let required = match mode {
-            Mode::FullText => query.min_evidence.min(1),
+            Mode::Hybrid => query.min_evidence,
+            Mode::FullText | Mode::VectorOnly => query.min_evidence.min(1),
         };
         let found = top.iter().filter(|id| current.contains(id)).count();
         if found < required {
@@ -191,6 +232,9 @@ fn verdict(
         }
         if current.is_empty() {
             continue;
+        }
+        if mode != Mode::FullText && run.vector_candidates == 0 {
+            failures.push(Failure::NoVectorCandidates { query: qi });
         }
         answerable += 1;
         sums.p5 += precision_at_k(top, &current, 5);
@@ -219,13 +263,38 @@ fn verdict(
     failures
 }
 
+/// `failures`, one per line, each per-query failure with its query's description.
+fn explain(corpus: &CorpusDefinition, failures: &[Failure]) -> String {
+    failures
+        .iter()
+        .map(|failure| match failure {
+            Failure::Forbidden { query, .. }
+            | Failure::MissingEvidence { query, .. }
+            | Failure::NoVectorCandidates { query } => {
+                format!(
+                    "Q{query} ({}): {failure:?}",
+                    corpus.queries[*query].description
+                )
+            }
+            Failure::BelowGate { .. } => format!("{failure:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
 async fn golden_corpus_retrieval_gate() {
     let corpus = golden_corpus();
     let (engine, fact_ids) = populated(&corpus).await;
-    let runs = retrieve(&engine, &corpus, Mode::FullText).await;
-    let failures = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
-    assert!(failures.is_empty(), "{failures:#?}");
+    for mode in Mode::ALL {
+        let runs = retrieve(&engine, &corpus, mode).await;
+        let failures = verdict(&corpus, &fact_ids, mode, &runs);
+        assert!(
+            failures.is_empty(),
+            "{mode:?}:\n{}",
+            explain(&corpus, &failures)
+        );
+    }
 }
 
 /// A retriever that ignores validity returns what the engine returns for the corpus stripped of its validity
@@ -233,65 +302,29 @@ async fn golden_corpus_retrieval_gate() {
 #[tokio::test]
 async fn gate_fails_when_the_temporal_filter_is_disabled() {
     let corpus = golden_corpus();
-    let (engine, fact_ids) = populated(&corpus).await;
-    let runs = retrieve(&engine, &corpus, Mode::FullText).await;
-    let honest = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
-    assert!(honest.is_empty(), "the honest run must pass: {honest:#?}");
-
     let blind = strip_validity(&corpus);
-    let (engine, fact_ids) = populated(&blind).await;
-    let runs = retrieve(&engine, &blind, Mode::FullText).await;
-    let failures = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
-    for query in [2, 25, 26, 27, 28] {
+    let (engine, fact_ids) = populated(&corpus).await;
+    let (blind_engine, blind_ids) = populated(&blind).await;
+    for mode in Mode::ALL {
+        let runs = retrieve(&engine, &corpus, mode).await;
+        let honest = verdict(&corpus, &fact_ids, mode, &runs);
         assert!(
-            failures
-                .iter()
-                .any(|f| matches!(f, Failure::Forbidden { query: q, .. } if *q == query)),
-            "Q{query} must return its historical fact when validity is ignored: {failures:#?}"
+            honest.is_empty(),
+            "{mode:?}: the honest run must pass:\n{}",
+            explain(&corpus, &honest)
         );
-    }
-}
 
-#[tokio::test]
-async fn hybrid_queries_produce_vector_match_types() {
-    let engine = eval_engine();
-    let corpus = golden_corpus();
-    let fact_ids = CorpusBuilder::populate(&engine, &corpus, std::sync::Arc::new(TestEmbedder))
-        .await
-        .expect("populate failed");
-
-    let embedder = TestEmbedder;
-
-    for (qi, query) in corpus.queries.iter().enumerate() {
-        if !query.assert_hybrid {
-            continue;
+        let runs = retrieve(&blind_engine, &blind, mode).await;
+        let failures = verdict(&corpus, &blind_ids, mode, &runs);
+        for query in [2, 25, 26, 27, 28] {
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| matches!(f, Failure::Forbidden { query: q, .. } if *q == query)),
+                "{mode:?}: Q{query} must return its historical fact when validity is ignored: {failures:#?}"
+            );
         }
-
-        let embedding = embedder.embed(query.text).expect("embedding failed");
-        let mut mq = MemoryQuery::new()
-            .text(query.text)
-            .embedding(embedding)
-            .limit(20);
-
-        if let Some(scope) = query.scope {
-            mq = mq.scope_subtree(scope);
-        }
-
-        let response = engine.execute_query(&mq).await.expect("query failed");
-        let has_vector_match = response
-            .results
-            .iter()
-            .any(|r| matches!(r.match_type, MatchType::Vector | MatchType::Both));
-
-        assert!(
-            has_vector_match,
-            "Q{qi} ({desc}) flagged assert_hybrid but no result has Vector/Both match type",
-            desc = query.description,
-        );
     }
-
-    // Suppress unused-variable warning when fact_ids is only used for population
-    let _ = fact_ids;
 }
 
 /// The judgments the gate relies on hold for every query: indices exist, the texts are what recall would search
