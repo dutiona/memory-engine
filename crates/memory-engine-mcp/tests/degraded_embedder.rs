@@ -91,43 +91,35 @@ async fn a_wordless_recall_with_the_embedder_down_lists_nothing() {
     );
 }
 
-/// The embedder serves one request at a time and takes 350 ms per request: one recall's 500 ms
-/// covers it, but the second recall in flight finds the slot taken and degrades at once.
+/// The embedder serves one request at a time at #1228's 350 ms: one recall's 500 ms covers it,
+/// and the second recall in flight finds the slot taken and degrades at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_recalls_degrade_the_second_at_once() {
-    let (mock, requests) = one_at_a_time_embedder(Duration::from_millis(350)).await;
-    let server = TestServer::start_with_provider(format!("{}/v1/embeddings", mock.uri())).await;
-    let _mock = mock;
-    let start = Instant::now();
-    let (first, second) = tokio::join!(
-        server.tool("laptop", "recall", json!({ "query": "kestrel" })),
-        server.tool("laptop", "recall", json!({ "query": "falcon" })),
-    );
-    assert!(!first.is_error, "{first:?}");
-    assert!(!second.is_error, "{second:?}");
-    let (hybrid, slow): (Value, Value) = if first.body.contains("embedder slow") {
-        (second.body.parse().unwrap(), first.body.parse().unwrap())
+    let latency = Duration::from_millis(350);
+    let server = TestServer::start().await;
+    let (query, requests) = one_at_a_time_embedder(latency);
+    server.mount_embedder(query, an_embedding()).await;
+    let timed = |query: &'static str| async {
+        let start = Instant::now();
+        let reply = server
+            .tool("laptop", "recall", json!({ "query": query }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        (reply.json(), start.elapsed())
+    };
+    let (first, second) = tokio::join!(timed("kestrel"), timed("falcon"));
+    let ((hybrid, _), (slow, slow_took)) = if first.0["search"] == "hybrid" {
+        (first, second)
     } else {
-        (first.body.parse().unwrap(), second.body.parse().unwrap())
+        (second, first)
     };
     assert_eq!(hybrid["search"], "hybrid", "{hybrid}");
     assert!(hybrid.get("degraded").is_none(), "{hybrid}");
     assert_eq!(slow["search"], "full-text only", "{slow}");
     assert_eq!(slow["degraded"], "embedder slow", "{slow}");
-    // The pair answered together, the slow one's embed bound inside one request's time: the
-    // busy call made no request and waited for nothing.
-    assert!(
-        start.elapsed() < Duration::from_millis(700),
-        "{:?}",
-        start.elapsed()
-    );
-    // The degraded recall made no request of its own: the busy call sent nothing.
-    assert_eq!(
-        requests.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "{} requests served",
-        requests.load(std::sync::atomic::Ordering::SeqCst)
-    );
+    assert!(slow_took < latency, "{slow_took:?}");
+    // The busy call sent nothing.
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

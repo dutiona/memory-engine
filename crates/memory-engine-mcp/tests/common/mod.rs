@@ -100,8 +100,6 @@ struct Setup {
     input_limit: Option<usize>,
     /// The provider's list leads with this URL, the mock embedder being its fallback.
     first_url: Option<FirstUrl>,
-    /// The provider's only URL; the caller mounts the mock there.
-    endpoint: Option<String>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
     restore_snapshot: Option<PathBuf>,
@@ -176,23 +174,16 @@ async fn first_url_endpoint(first: Option<FirstUrl>) -> (Option<String>, Option<
     }
 }
 
-/// A wiremock embedder answering every `POST` with a [`DIM`]-wide vector after `latency`, and
-/// serving at most one request at a time: the responder holds a mutex across `latency`, so a
-/// second request waits for the first. Counts every request. The URL comes from `server.uri()`;
-/// [`TestServer::start_with_provider`] serves it and the caller keeps `server` for the test's
-/// life.
-pub async fn one_at_a_time_embedder(latency: Duration) -> (MockServer, Arc<AtomicUsize>) {
-    let server = MockServer::start().await;
+/// A query-embed responder for [`TestServer::mount_embedder`]: it answers after `latency` and
+/// serves one request at a time, as ADR-0020 §6 measured the embedder doing. Counts every request.
+pub fn one_at_a_time_embedder(latency: Duration) -> (impl Respond, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
-    Mock::given(method("POST"))
-        .respond_with(OneAtATime {
-            gate: std::sync::Mutex::new(()),
-            latency,
-            count: Arc::clone(&count),
-        })
-        .mount(&server)
-        .await;
-    (server, count)
+    let responder = OneAtATime {
+        gate: std::sync::Mutex::new(()),
+        latency,
+        count: Arc::clone(&count),
+    };
+    (responder, count)
 }
 
 /// Answers with an embedding after `latency`, holding `gate` until the answer is sent: no
@@ -205,8 +196,6 @@ struct OneAtATime {
 
 impl Respond for OneAtATime {
     fn respond(&self, _: &Request) -> ResponseTemplate {
-        // The mutex the caller never sees: wiremock calls one responder per request on its own
-        // threads, and the guard below is what makes the second request wait for the first.
         let _guard = self
             .gate
             .lock()
@@ -478,18 +467,6 @@ impl TestServer {
         .await
     }
 
-    /// A server over a provider whose one URL is `endpoint`. The URL is served by the test's own
-    /// [`MockServer`] answering every `POST` at once (reset it and re-mount to shape the
-    /// answers); the server's own `embedder` field points at the same URL, so the drain is
-    /// served too.
-    pub async fn start_with_provider(endpoint: String) -> Self {
-        Self::start_with(Setup {
-            endpoint: Some(endpoint),
-            ..Setup::default()
-        })
-        .await
-    }
-
     /// A server with no embedder: recall is full-text only and nothing is embedded.
     pub async fn start_without_embedder() -> Self {
         Self::start_with(Setup {
@@ -620,7 +597,7 @@ impl TestServer {
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             socket
         });
-        let default_endpoint = closed.as_ref().map_or_else(
+        let endpoint = closed.as_ref().map_or_else(
             || format!("{}/v1/embeddings", embedder.uri()),
             |socket| {
                 format!(
@@ -629,18 +606,6 @@ impl TestServer {
                 )
             },
         );
-        // The custom endpoint's mock replaces the default on the test's own server, which the
-        // returned `TestServer` holds; the provider points at that server's URL.
-        let endpoint = match &setup.endpoint {
-            Some(custom) => {
-                Mock::given(method("POST"))
-                    .respond_with(an_embedding())
-                    .mount(&embedder)
-                    .await;
-                custom.clone()
-            }
-            None => default_endpoint,
-        };
         let (first_endpoint, first) = first_url_endpoint(setup.first_url).await;
         let db = dir.path().join("memory.db");
         let Setup {

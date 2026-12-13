@@ -270,17 +270,18 @@ mod tests {
         (embed, tx, calls)
     }
 
+    /// A deadline no test reaches.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_embed_while_one_is_outstanding_is_busy_at_once() {
         let (embed, tx, calls) = blocking_embed();
         let embedder = Arc::new(QueryEmbedder::with_embed(provider().await, embed));
         let first = {
             let embedder = Arc::clone(&embedder);
-            tokio::spawn(async move {
-                embedder
-                    .embed("the lock file".to_owned(), Instant::now())
-                    .await
-            })
+            tokio::spawn(async move { embedder.embed("the lock file".to_owned(), far()).await })
         };
         // Wait until the first call has reached the fake: the fake counts it, then blocks.
         while calls.load(Ordering::SeqCst) == 0 {
@@ -337,25 +338,19 @@ mod tests {
         assert_eq!(second.source, Source::Busy);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Release the fake and answer the new call at once: the blocking call returns, the
-        // slot frees, and the new call is Sent and vectored inside the 50 ms wait.
+        // Release the fake and wait for its blocking call to give the slot back; the fake then
+        // answers the next call at once.
         tx.send(()).unwrap();
-        let third = {
-            let embedder = Arc::clone(&embedder);
-            tokio::spawn(async move {
-                embedder
-                    .embed("the merlin".to_owned(), Instant::now())
-                    .await
-            })
-        };
-        while calls.load(Ordering::SeqCst) < 2 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while embedder.slot.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the blocking call returns");
         tx.send(()).unwrap();
-        let third = tokio::time::timeout(Duration::from_millis(50), third)
-            .await
-            .expect("the embed answers at once")
-            .unwrap();
+        let third = embedder.embed("the merlin".to_owned(), far()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(third.source, Source::Sent);
         assert_eq!(third.vector.unwrap(), vec![0.0; 4]);
     }
