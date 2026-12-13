@@ -236,9 +236,36 @@ fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
     Tool::new(name, description, Arc::new(schema))
 }
 
+// The eval harness's copy of recall's query terms; the facade's eval binary cannot import this crate.
+#[cfg(test)]
+#[path = "../../../../tests/eval/recall_terms.rs"]
+mod eval_recall_terms;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eval_copy_of_fts_terms_matches_recall() {
+        for query in [
+            "Ok, OK ok! store_lock",
+            "what's the lock file?",
+            "?!",
+            "  — ",
+            r#"a" OR b* NEAR(c) -d ^e col:f"#,
+            "été",
+            "store_lock",
+            "lock\u{a0}file\u{2014}lock",
+            "The the THE",
+            "inter service communication REST gRPC",
+        ] {
+            assert_eq!(
+                eval_recall_terms::fts_terms(query),
+                recall::fts_terms(query),
+                "{query:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_call_line_is_call_and_sixteen_lowercase_hex_digits() {
