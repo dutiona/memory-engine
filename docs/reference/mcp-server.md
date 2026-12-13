@@ -655,9 +655,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in
   `lanes` order), `null` for a channel that did not run; the vector time excludes the wait for the embedding. Each entry
   in `candidates` has the fact ID, rank, fused score and each channel's rank and raw score, plus `lanes`, `kind`,
-  `words` and `left_out`. The exclusion reason is `compaction summary`, `below floor` or null. The row also holds the
-  injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an
-  empty candidate array.
+  `words` and `left_out`. The exclusion reason is `compaction summary`, `below floor`, `outside the two Homes` or null.
+  The row also holds the injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out
+  row has no seed and an empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection names none.
