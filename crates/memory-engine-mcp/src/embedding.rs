@@ -63,6 +63,8 @@ pub enum Source {
     Sent,
     /// Another query embed was outstanding: nothing was sent.
     Busy,
+    /// The caller reused a vector it kept for the same text and space: nothing was sent.
+    Cached,
 }
 
 impl Source {
@@ -72,6 +74,7 @@ impl Source {
         match self {
             Self::Sent => "sent",
             Self::Busy => "busy",
+            Self::Cached => "cached",
         }
     }
 }

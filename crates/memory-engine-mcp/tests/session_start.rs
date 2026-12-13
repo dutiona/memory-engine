@@ -1425,3 +1425,68 @@ async fn a_read_embeds_its_seed_once() {
     assert_eq!(posts().await, before + 1, "both lanes share one embed");
     assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
 }
+
+/// The embed POSTs the mock embedder has received.
+async fn embed_posts(server: &TestServer) -> usize {
+    server
+        .embedder
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .count()
+}
+
+/// The acceptance case of the vector reuse: a second start of the Home, its seed unchanged,
+/// sends no embed and still searches hybrid.
+#[tokio::test]
+async fn a_repeat_start_embeds_zero_times() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let before = embed_posts(&server).await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-1"), None)
+        .await;
+    assert_eq!(embed_posts(&server).await, before + 1);
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-2"), None)
+        .await;
+    assert_eq!(
+        embed_posts(&server).await,
+        before + 1,
+        "the vector was reused"
+    );
+    let rows = injections(&server);
+    let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(second.settings["embed"], "cached", "{}", second.settings);
+    assert_eq!(second.settings["mode"], "hybrid", "{}", second.settings);
+}
+
+#[tokio::test]
+async fn a_new_memory_changes_the_seed_and_embeds_again() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let before = embed_posts(&server).await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-1"), None)
+        .await;
+    server
+        .seed(Some(PROJECT_HOME), "the falcon hunts at dawn", json!({}))
+        .await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-2"), None)
+        .await;
+    assert_eq!(
+        embed_posts(&server).await,
+        before + 2,
+        "the new seed was embedded"
+    );
+    let rows = injections(&server);
+    let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(second.settings["embed"], "sent", "{}", second.settings);
+}

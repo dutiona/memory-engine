@@ -10,7 +10,10 @@
 //! facts of any type. The log records the retrieval settings, the seed's fact IDs and candidate
 //! membership in each search.
 
+mod flight;
 mod select;
+
+pub use flight::Shared;
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -36,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
 use crate::auth::Machine;
-use crate::embedding::{self, Degraded, Source};
+use crate::embedding::{self, Degraded, Embedded, QueryEmbedder, Source};
 use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
@@ -280,18 +283,19 @@ impl IntoResponse for Reply {
 
 /// The claim on one `(machine, event ID)` while its read runs.
 struct Claim {
-    reads: Arc<Mutex<HashSet<(String, String)>>>,
+    shared: Arc<Shared>,
     key: (String, String),
 }
 
 impl Claim {
-    fn take(reads: &Arc<Mutex<HashSet<(String, String)>>>, key: (String, String)) -> Option<Self> {
-        let fresh = reads
+    fn take(shared: &Arc<Shared>, key: (String, String)) -> Option<Self> {
+        let fresh = shared
+            .reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone());
         fresh.then(|| Self {
-            reads: Arc::clone(reads),
+            shared: Arc::clone(shared),
             key,
         })
     }
@@ -299,7 +303,8 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.reads
+        self.shared
+            .reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.key);
@@ -347,7 +352,7 @@ pub async fn context(
     }
     let counts = Counts::from_headers(&headers);
     let key = (machine.as_str().to_owned(), envelope.event_id.clone());
-    let Some(claim) = Claim::take(&server.context_reads, key) else {
+    let Some(claim) = Claim::take(&server.context, key) else {
         return repeated(&server, counts).await.into_response();
     };
     let marks = Marks::new(start);
@@ -845,6 +850,33 @@ impl Read {
         Ok((seed, seed_ids))
     }
 
+    /// The seed's vector: the one `home` kept for the same seed in the same space, which takes no
+    /// embed slot, else a fresh embed, kept when it succeeds.
+    async fn embed_seed(&self, embedder: &QueryEmbedder, home: &str, seed: &str) -> Embedded {
+        let space = embedder.provider().fingerprint();
+        if let Some(vector) = self.server.context.vector(home, &space, seed) {
+            return Embedded {
+                vector: Ok(vector.to_vec()),
+                source: Source::Cached,
+            };
+        }
+        let answer = embedder
+            .embed(
+                seed.to_owned(),
+                Instant::now() + embedding::RECALL_EMBED_LIMIT,
+            )
+            .await;
+        if let Ok(vector) = &answer.vector {
+            self.server.context.keep_vector(
+                home.to_owned(),
+                space,
+                seed.to_owned(),
+                Arc::from(vector.as_slice()),
+            );
+        }
+        answer
+    }
+
     /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
     ///
     /// What is ready on the way is published into `progress`: the seed's memories, the embed's
@@ -880,9 +912,7 @@ impl Read {
             let embedder = embedder?;
             let result = query_vector
                 .get_or_init(|| async {
-                    let answer = embedder
-                        .embed(seed.clone(), Instant::now() + embedding::RECALL_EMBED_LIMIT)
-                        .await;
+                    let answer = self.embed_seed(embedder, own_path, &seed).await;
                     self.marks.end("embed");
                     progress().embed = Some(answer.source);
                     answer.vector
