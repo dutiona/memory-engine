@@ -1085,6 +1085,69 @@ impl TestServer {
             .unwrap();
     }
 
+    /// Make a full-text search for the words of fact `template` take at least `floor` on this
+    /// machine, and return what one took. Copies of the fact, longer (so they rank below it) and
+    /// older (so no newest-first read returns them), double until a query shaped like the lexical
+    /// channel's lasts `floor`: measured, never a fixed count. Each copy matches every word, so a
+    /// many-word fact makes the lexical channel slow and leaves the vector channel's scan cheap.
+    pub fn slow_scans(&self, template: i64, floor: Duration) -> Duration {
+        let conn = rusqlite::Connection::open(self.db()).unwrap();
+        let content: String = conn
+            .query_row("SELECT content FROM facts WHERE id = ?1", [template], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut words: Vec<String> = content
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"", w.to_lowercase()))
+            .collect();
+        words.dedup();
+        let query = words.join(" OR ");
+        let mut rows = 25_000_u64;
+        loop {
+            conn.execute(
+                &format!(
+                    "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, \
+                     t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+                     last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
+                     WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
+                     SELECT content || ' copied to make full-text search slow', content_hash, \
+                     embedding, fact_type, '2001-01-01T00:00:00Z', t_expired, t_valid, t_invalid, \
+                     source_event_id, importance, access_count, last_accessed, metadata, scope_id, \
+                     is_pinned, importance_score, surfaced_at FROM facts, c WHERE id = ?1"
+                ),
+                [template],
+            )
+            .unwrap();
+            let scope: i64 = conn
+                .query_row(
+                    "SELECT scope_id FROM facts WHERE id = ?1",
+                    [template],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let began = Instant::now();
+            let found = conn
+                .prepare(
+                    "SELECT f.id, bm25(facts_fts) AS s FROM facts_fts \
+                     JOIN facts AS f ON f.id = facts_fts.rowid \
+                     WHERE facts_fts MATCH ?1 AND f.scope_id = ?2 AND f.t_expired IS NULL \
+                     ORDER BY s LIMIT 60",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![query, scope], |_| Ok(()))
+                .unwrap()
+                .count();
+            let took = began.elapsed();
+            assert_eq!(found, 60);
+            if took >= floor {
+                return took;
+            }
+            rows *= 2;
+        }
+    }
+
     /// Answer query embeds (their body holds the query instruction) with `query`, and every
     /// other embed with `document`, in place of the default mock.
     pub async fn mount_embedder(

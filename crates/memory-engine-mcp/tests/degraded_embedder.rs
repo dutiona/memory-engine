@@ -99,7 +99,8 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
     let server = TestServer::start().await;
     let (query, requests) = one_at_a_time_embedder(latency);
     server.mount_embedder(query, an_embedding()).await;
-    let timed = |query: &'static str| async {
+    let server = &server;
+    let timed = |query: &'static str| async move {
         let start = Instant::now();
         let reply = server
             .tool("laptop", "recall", json!({ "query": query }))
@@ -120,6 +121,31 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
     assert!(slow_took < latency, "{slow_took:?}");
     // The busy call sent nothing.
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The words of a fact whose full-text search [`TestServer::slow_scans`] can make slow.
+const BIRDS: &str = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook \
+                     crow jay magpie swift swallow martin wren robin";
+
+/// The full-text search runs while the query embed is pending: the recall takes about the
+/// longer of the two, never their sum.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recall_searches_full_text_while_its_embed_is_pending() {
+    let embed = Duration::from_millis(350);
+    let server = TestServer::start().await;
+    let id = server.seed(Some("unscoped:laptop"), BIRDS, json!({})).await;
+    let scan = server.slow_scans(id, Duration::from_millis(300));
+    let (query, _) = one_at_a_time_embedder(embed);
+    server.mount_embedder(query, an_embedding()).await;
+    let began = Instant::now();
+    let answer = recall(&server, BIRDS).await;
+    let took = began.elapsed();
+    assert_eq!(answer["search"], "hybrid", "{answer}");
+    assert!(!ids(&answer).is_empty(), "{answer}");
+    assert!(
+        took < embed + scan,
+        "took {took:?}, embed {embed:?}, scan {scan:?}"
+    );
 }
 
 #[tokio::test]
