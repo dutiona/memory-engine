@@ -670,7 +670,7 @@ pub fn golden_corpus() -> CorpusDefinition {
             scope: None,
             as_of_day: None,
             min_evidence: 1,
-            description: "hybrid: embedding models (assert vector participation)",
+            description: "hybrid: embedding models",
         },
         // Q8: Forgetting and decay
         CorpusQuery {
@@ -742,7 +742,7 @@ pub fn golden_corpus() -> CorpusDefinition {
             scope: None,
             as_of_day: None,
             min_evidence: 3,
-            description: "hybrid: search fusion (assert vector participation)",
+            description: "hybrid: search fusion",
         },
         // Q16: Cognitive architecture
         CorpusQuery {
@@ -823,7 +823,7 @@ pub fn golden_corpus() -> CorpusDefinition {
             scope: None,
             as_of_day: None,
             min_evidence: 1,
-            description: "hybrid: reranker (assert vector participation)",
+            description: "hybrid: reranker",
         },
         // Q25: History — Q2 asked before the switch to gRPC
         CorpusQuery {
