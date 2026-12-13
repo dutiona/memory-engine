@@ -280,11 +280,14 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
-    async fn get_facts(&self, ids: &[i64]) -> Result<HashMap<i64, Fact>> {
-        let ids = ids.to_vec();
+    async fn get_facts(&self, ids: &[i64], filter: &FactFilter) -> Result<HashMap<i64, Fact>> {
+        let (ids, filter) = (ids.to_vec(), filter.clone());
         let dim = self.embed_dim;
-        self.block_read(move |c| FactStore::new(c, dim).get_many(&ids))
-            .await
+        self.block_read(move |c| {
+            let filter = build_filter_sql(&filter, "")?;
+            FactStore::new(c, dim).get_many(&ids, &filter)
+        })
+        .await
     }
 
     // READ

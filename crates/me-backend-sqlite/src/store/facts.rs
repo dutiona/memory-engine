@@ -448,13 +448,14 @@ impl<'a> FactStore<'a> {
         }
     }
 
-    /// Get multiple facts by id in a single round-trip.
+    /// Get the facts among `ids` that `filter` admits, in a single round-trip.
     ///
-    /// Materializes all requested ids with one `WHERE id IN (...)` query
+    /// Materializes them with one `WHERE (filter) AND id IN (...)` query
     /// (via `json_each`, so `SQLite`'s bound-variable limit is never hit
-    /// regardless of `ids` length) and returns them keyed by id. Missing
-    /// ids are simply absent from the map — callers reconcile against the
-    /// requested set (e.g. to preserve a ranked order and skip dropped rows).
+    /// regardless of `ids` length) and returns them keyed by id. `filter` never
+    /// widens `ids`. Missing or filtered-out ids are simply absent from the map —
+    /// callers reconcile against the requested set (e.g. to preserve a ranked
+    /// order and skip dropped rows).
     ///
     /// Returns an empty map for an empty `ids` slice (no query issued).
     /// Order of the returned map is unspecified; callers that need a
@@ -463,7 +464,11 @@ impl<'a> FactStore<'a> {
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on query failure.
-    pub fn get_many(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, Fact>> {
+    pub fn get_many(
+        &self,
+        ids: &[i64],
+        filter: &FilterSql,
+    ) -> Result<std::collections::HashMap<i64, Fact>> {
         if ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -471,12 +476,17 @@ impl<'a> FactStore<'a> {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {FACT_COLUMNS} FROM facts WHERE id IN (SELECT value FROM json_each(?1))"
+                "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) AND id IN (SELECT value FROM json_each(?))",
+                filter.where_clause,
             ))
             .map_err(StorageError::backend)?;
         let dim = self.embed_dim;
+        let tail: [&dyn rusqlite::ToSql; 1] = [&ids_json];
         let rows = stmt
-            .query_map(params![ids_json], |row| row_to_fact(row, dim))
+            .query_map(
+                rusqlite::params_from_iter(filter.bind_refs().chain(tail)),
+                |row| row_to_fact(row, dim),
+            )
             .map_err(StorageError::backend)?;
         let mut out = std::collections::HashMap::with_capacity(ids.len());
         for row in rows {
@@ -2180,7 +2190,13 @@ mod tests {
 
         let none = Vec::<f32>::new();
         assert_eq!(store.get(id).unwrap().embedding, none);
-        assert_eq!(store.get_many(&[id]).unwrap()[&id].embedding, none);
+        assert_eq!(
+            store
+                .get_many(&[id], &FilterSql::active("", None, None).unwrap())
+                .unwrap()[&id]
+                .embedding,
+            none
+        );
         let active = store.list_active(None).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].embedding, none);
@@ -2767,13 +2783,14 @@ mod tests {
         let store = FactStore::new(&conn, DIM);
         let id1 = store.insert(&make_fact("alpha", vec![0.1; DIM])).unwrap();
         let id2 = store.insert(&make_fact("beta", vec![0.2; DIM])).unwrap();
+        let active = FilterSql::active("", None, None).unwrap();
 
         // Empty slice issues no query and returns an empty map.
-        assert!(store.get_many(&[]).unwrap().is_empty());
+        assert!(store.get_many(&[], &active).unwrap().is_empty());
 
         // A nonexistent id is simply absent — no error, no placeholder.
         let missing = id2 + 9999;
-        let fetched = store.get_many(&[id1, missing, id2]).unwrap();
+        let fetched = store.get_many(&[id1, missing, id2], &active).unwrap();
         assert_eq!(fetched.len(), 2);
         assert_eq!(fetched[&id1].content, "alpha");
         assert_eq!(fetched[&id2].content, "beta");
