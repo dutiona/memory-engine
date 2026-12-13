@@ -1231,6 +1231,13 @@ impl FactGraph for SqliteBackend {
         .await
     }
 
+    // READ
+    async fn embeddings_waiting(&self, ids: &[i64]) -> Result<HashSet<i64>> {
+        let ids = ids.to_vec();
+        self.block_read(move |c| crate::store::embed_queue::waiting_among(c, &ids))
+            .await
+    }
+
     // ATOMIC WRITE — fill the vector, drop the queue row, then index it post-commit.
     async fn complete_embedding(
         &self,

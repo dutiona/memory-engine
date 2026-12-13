@@ -12,6 +12,7 @@
 
 mod flight;
 mod select;
+use select::{Evidence, ReadKind};
 
 use flight::Boarded;
 pub use flight::Shared;
@@ -591,6 +592,7 @@ fn settle(
                     general,
                     "full-text only",
                     Some(LEXICAL_FALLBACK),
+                    ReadKind::FullText,
                     seed,
                 );
                 (
@@ -643,6 +645,10 @@ enum Served {
 struct Found {
     mode: &'static str,
     degraded: Option<&'static str>,
+    /// What the read ran, which decides what counts as evidence (#1241).
+    read: ReadKind,
+    /// The candidates whose embedding still waits in the queue: set by a vector read only.
+    waiting: HashSet<i64>,
     results: Vec<SearchResult>,
     durable_count: usize,
     general_ids: HashSet<i64>,
@@ -658,6 +664,7 @@ impl Found {
         general: QueryResponse,
         mode: &'static str,
         degraded: Option<&'static str>,
+        read: ReadKind,
         seed: Vec<i64>,
     ) -> Self {
         let channels = json!({
@@ -677,11 +684,21 @@ impl Found {
         Self {
             mode,
             degraded,
+            read,
+            waiting: HashSet::new(),
             results,
             durable_count,
             general_ids,
             seed,
             channels,
+        }
+    }
+
+    fn evidence(&self) -> Evidence<'_> {
+        Evidence {
+            read: self.read,
+            seed: &self.seed,
+            waiting: &self.waiting,
         }
     }
 
@@ -783,7 +800,12 @@ impl Read {
                 self.settings("timed out", Some(TIMED_OUT)),
             ),
             Some(Served::Search(found)) => {
-                let mut selection = select::select(&found.results, found.durable_count, CANDIDATES);
+                let mut selection = select::select(
+                    &found.results,
+                    found.durable_count,
+                    CANDIDATES,
+                    &found.evidence(),
+                );
                 found.log_lanes(&mut selection.candidates);
                 let (block, items, outside) =
                     match block(&status, selection.offer, scope_of, denylist) {
@@ -911,6 +933,10 @@ impl Read {
             }),
         );
         settings["lanes"] = json!(["semantic", "any"]);
+        settings["evidence"] = json!({
+            "policy": select::EVIDENCE_POLICY,
+            "vector_floor": select::VECTOR_FLOOR,
+        });
         settings["ended_ms"] = self.marks.ended();
         settings
     }
@@ -1069,14 +1095,26 @@ impl Retrieval {
             Some(Err(cause)) => (false, Some(cause.as_str())),
             None => (false, None),
         };
-        let mode = match (vector, terms.is_some()) {
-            (true, true) => "hybrid",
-            (true, false) => "vector only",
-            (false, true) => "full-text only",
+        let (mode, read) = match (vector, terms.is_some()) {
+            (true, true) => ("hybrid", ReadKind::Vector),
+            (true, false) => ("vector only", ReadKind::Vector),
+            (false, true) => ("full-text only", ReadKind::FullText),
             // Neither text nor a vector: the engine answers a listing by importance.
-            (false, false) => "listing",
+            (false, false) => ("listing", ReadKind::Listing),
         };
-        Ok(Found::of(durable, general, mode, degraded, seed_ids))
+        let mut found = Found::of(durable, general, mode, degraded, read, seed_ids);
+        if read == ReadKind::Vector {
+            let unembedded: Vec<i64> = found
+                .results
+                .iter()
+                .filter(|r| r.fact.embedding.is_empty())
+                .map(|r| r.fact.id)
+                .collect();
+            if !unembedded.is_empty() {
+                found.waiting = engine.embeddings_waiting(&unembedded).await?;
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -1114,6 +1152,8 @@ mod tests {
         let found = || Found {
             mode: "listing",
             degraded: None,
+            read: ReadKind::Listing,
+            waiting: HashSet::new(),
             results: Vec::new(),
             durable_count: 0,
             general_ids: HashSet::new(),
@@ -1429,7 +1469,14 @@ mod tests {
         assert_eq!(ids, [1, 2]);
         assert_eq!(found.seed, [9]);
 
-        let found = Found::of(response(&[]), response(&[]), "hybrid", None, vec![]);
+        let found = Found::of(
+            response(&[]),
+            response(&[]),
+            "hybrid",
+            None,
+            ReadKind::Vector,
+            vec![],
+        );
         let done = Progress {
             done: Some(Done::Found(Arc::new(found))),
             ..Progress::default()

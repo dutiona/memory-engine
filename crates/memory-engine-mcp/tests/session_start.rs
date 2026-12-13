@@ -161,6 +161,12 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     assert_eq!(row.settings["channels_ms"]["vector"], json!([null, null]));
     for candidate in row.candidates.as_array().unwrap() {
         assert!(candidate["vector"].is_null(), "{candidate}");
+        if candidate["left_out"].is_null() {
+            assert!(
+                candidate["evidence"] == "full text" || candidate["evidence"] == "seed",
+                "{candidate}"
+            );
+        }
         assert!(
             candidate["fts"]["rank"].as_u64().unwrap() >= 1,
             "{candidate}"
@@ -427,6 +433,9 @@ async fn the_injection_holds_the_recall_log() {
     assert_eq!(settings["embedding_space"]["dim"], common::DIM);
     assert_eq!(settings["fusion"]["rrf_k"], 60);
     assert_eq!(settings["seed"]["facts"].as_array().unwrap().len(), 3);
+    assert_eq!(settings["evidence"]["policy"], 1);
+    let floor = settings["evidence"]["vector_floor"].as_f64().unwrap();
+    assert!(floor > -1.0 && floor <= 1.0, "{floor}");
     // When each stage ended, in order, inside the read's duration (#1228).
     let ended = &settings["ended_ms"];
     let marks: Vec<u64> = ["held", "queue", "seed", "embed", "build"]
@@ -931,6 +940,7 @@ async fn an_empty_home_lists_the_user_level_by_importance() {
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert_eq!(row.candidates.as_array().unwrap().len(), 1);
+    assert_eq!(row.candidates[0]["evidence"], "listing");
     assert!(
         row.settings["ended_ms"].get("embed").is_none(),
         "no embed was tried: {}",
@@ -967,6 +977,163 @@ fn candidate(row: &Row, id: i64) -> &Value {
         .iter()
         .find(|c| c["id"] == id)
         .unwrap_or_else(|| panic!("fact {id} is not among the candidates"))
+}
+
+/// The query vector of the evidence tests: every memory seeded with the mock embedder's
+/// `[0.25; DIM]` is at cosine -1 from it, below any floor the evidence rule allows.
+fn opposite() -> Vec<f32> {
+    vec![-0.25; common::DIM]
+}
+
+fn offered(row: &Row) -> Vec<i64> {
+    let mut ids: Vec<i64> = row
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fact"].as_i64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Three own-Home seed memories, an older own-Home memory that shares their words and a
+/// user-level one that shares none, every one at cosine -1 from the query: (seed, older, user).
+async fn neighbours(server: &TestServer) -> (Vec<i64>, i64, i64) {
+    server
+        .mount_embedder(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "embedding": opposite() }] })),
+            an_embedding(),
+        )
+        .await;
+    let laptop = json!({ "machine": "laptop" });
+    let mut seed = Vec::new();
+    for (i, age) in [10, 20, 30].into_iter().enumerate() {
+        let content = format!("kestrel nest {i} on the cliff");
+        let id = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &content,
+                laptop.clone(),
+                FactType::Semantic,
+                Some(ago(age)),
+            )
+            .await;
+        seed.push(id);
+    }
+    let older = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            "kestrel nest on the cliff, last year",
+            laptop.clone(),
+            FactType::Semantic,
+            Some(ago(1_000)),
+        )
+        .await;
+    let user = server
+        .seed_as(
+            Some("user:alice"),
+            "osprey migrates south",
+            laptop,
+            FactType::Semantic,
+            Some(ago(1_000)),
+        )
+        .await;
+    seed.sort_unstable();
+    (seed, older, user)
+}
+
+#[tokio::test]
+async fn an_unrelated_neighbour_is_left_out() {
+    let server = TestServer::start().await;
+    let (seed, older, user) = neighbours(&server).await;
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["mode"], "hybrid");
+    assert_eq!(offered(row), seed, "the seed's memories alone");
+    for id in &seed {
+        assert_eq!(candidate(row, *id)["evidence"], "seed");
+    }
+    for id in [older, user] {
+        let entry = candidate(row, id);
+        assert_eq!(entry["left_out"], "below vector floor", "{entry}");
+        assert!(entry["evidence"].is_null(), "{entry}");
+    }
+}
+
+#[tokio::test]
+async fn a_neighbour_above_the_floor_is_offered() {
+    let server = TestServer::start().await;
+    let (seed, ..) = neighbours(&server).await;
+    let close = server
+        .seed_vector(
+            Some(PROJECT_HOME),
+            "the falcon hunts at dawn",
+            json!({ "machine": "laptop" }),
+            FactType::Semantic,
+            Some(ago(2_000)),
+            opposite(),
+        )
+        .await;
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    let mut expected = seed;
+    expected.push(close);
+    expected.sort_unstable();
+    assert_eq!(offered(row), expected);
+    assert_eq!(candidate(row, close)["evidence"], "vector");
+}
+
+/// An own-Home seed memory and a user-level memory sharing its words, stored without a vector
+/// while the document embeds answer `document`: (server, the user-level memory).
+async fn unembedded(document: ResponseTemplate) -> (TestServer, i64) {
+    let server = TestServer::start().await;
+    server.mount_embedder(an_embedding(), document).await;
+    server
+        .seed_as(
+            Some(PROJECT_HOME),
+            "kestrel nests on the cliff",
+            json!({ "machine": "laptop" }),
+            FactType::Semantic,
+            Some(ago(10)),
+        )
+        .await;
+    let id = server
+        .engine
+        .add_fact_deferred(&memory_engine::types::AddFactRequest {
+            content: "kestrel waits for its vector".into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some("user:alice".into()),
+            opts: None,
+        })
+        .await
+        .unwrap();
+    (server, id)
+}
+
+#[tokio::test]
+async fn a_waiting_memory_with_a_full_text_match_is_offered_and_a_refused_one_is_not() {
+    let (server, waiting) = unembedded(ResponseTemplate::new(503)).await;
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["mode"], "hybrid");
+    assert_eq!(candidate(row, waiting)["evidence"], "pending");
+    assert!(offered(row).contains(&waiting));
+
+    let (server, refused) = unembedded(ResponseTemplate::new(413)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.engine.embed_queue_status().await.unwrap().failed != 1 {
+        assert!(Instant::now() < deadline, "the drain never failed the item");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    let entry = candidate(row, refused);
+    assert_eq!(entry["left_out"], "no evidence", "{entry}");
+    assert!(entry["evidence"].is_null(), "{entry}");
+    assert!(!offered(row).contains(&refused));
 }
 
 const ACKNOWLEDGEMENTS: [&str; 8] = [

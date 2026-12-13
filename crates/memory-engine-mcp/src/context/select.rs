@@ -5,6 +5,14 @@
 //! section 6). A session start has no prompt and a 9,000-byte budget, so it injects only memories
 //! that plausibly carry a fact: every remembered memory, a final message of at least [`MIN_WORDS`]
 //! distinct words, never a compaction summary. The floor is a heuristic, not a fact detector.
+//!
+//! A retrieved memory is offered only on evidence of relevance to the seed (#1241): in a read
+//! that ran its vector search, a cosine at or above [`VECTOR_FLOOR`], or a full-text match for a
+//! memory whose embedding still waits; in a read without a vector, a full-text match. The
+//! full-text query ORs every word of the seed, so in a vector read a lexical match alone is no
+//! evidence. The seed's own memories and a listing are exempt.
+
+use std::collections::HashSet;
 
 use memory_engine::types::search::SearchResult;
 use memory_engine::types::{Fact, MetadataPredicate};
@@ -14,6 +22,36 @@ use crate::tools::recall::{MemoryKind, results_log, words};
 
 /// The distinct words below which a final message carries no fact ("ok", "Done.", "All tests pass.").
 pub(super) const MIN_WORDS: usize = 4;
+
+/// The cosine at or above which a vector read counts a memory as relevant to the seed: policy
+/// [`EVIDENCE_POLICY`], judged on a sample of the live store's recall log and provisional until
+/// the gate is repaired (#1238). It belongs to one embedding model and query instruction.
+pub(super) const VECTOR_FLOOR: f64 = 0.50;
+// -1 would be no floor at all; the tests rely on a cosine of -1 being below it.
+const _: () = assert!(VECTOR_FLOOR > -1.0 && VECTOR_FLOOR <= 1.0);
+
+/// The version of the evidence rule and its floor, recorded in each injection's settings.
+pub(super) const EVIDENCE_POLICY: u32 = 1;
+
+/// What a read ran, which decides what counts as evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadKind {
+    /// The vector search ran and was fused.
+    Vector,
+    /// Full text alone: no vector, or the deadline cut it.
+    FullText,
+    /// Neither text nor a vector: a listing by importance.
+    Listing,
+}
+
+/// What a candidate's evidence is judged against.
+pub(super) struct Evidence<'e> {
+    pub read: ReadKind,
+    /// The seed's memories: exempt, as the recency lane.
+    pub seed: &'e [i64],
+    /// The candidates whose embedding still waits in the queue (not failed).
+    pub waiting: &'e HashSet<i64>,
+}
 
 /// Why the block may not show this memory, or `None` when it may.
 pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
@@ -43,26 +81,58 @@ pub(super) struct Selection<'a> {
 }
 
 /// Apply the rule to the retrieved `results`: the durable lane's `durable` first, then the
-/// general lane's, of which the offer takes the first `general_slots` the block may show. Every
-/// result stays a logged candidate with its verdict.
-pub(super) fn select(
-    results: &[SearchResult],
+/// general lane's, of which the offer takes the first `general_slots` the block may show. A
+/// candidate is offered only on its evidence. Every result stays a logged candidate with its
+/// verdict.
+pub(super) fn select<'a>(
+    results: &'a [SearchResult],
     durable: usize,
     general_slots: usize,
-) -> Selection<'_> {
+    evidence: &Evidence<'_>,
+) -> Selection<'a> {
     let mut candidates = results_log(results);
-    for (entry, result) in candidates.as_array_mut().into_iter().flatten().zip(results) {
+    let proofs: Vec<_> = results.iter().map(|r| proof(r, evidence)).collect();
+    let entries = candidates.as_array_mut().into_iter().flatten();
+    for ((entry, result), proof) in entries.zip(results).zip(&proofs) {
         annotate(entry, &result.fact);
+        entry["evidence"] = json!(proof.ok());
+        if entry["left_out"].is_null() {
+            entry["left_out"] = json!(proof.err());
+        }
     }
     let (durable, general) = results.split_at(durable.min(results.len()));
+    let (durable_proofs, general_proofs) = proofs.split_at(durable.len());
+    let evidenced = |(r, p): (&'a SearchResult, &Proof)| p.is_ok().then_some(&r.fact);
     let general = general
         .iter()
-        .map(|r| &r.fact)
+        .zip(general_proofs)
+        .filter_map(evidenced)
         .filter(|f| left_out(f).is_none())
         .take(general_slots);
+    let durable = durable.iter().zip(durable_proofs).filter_map(evidenced);
     Selection {
-        offer: offer_facts(durable.iter().map(|r| &r.fact).chain(general)),
+        offer: offer_facts(durable.chain(general)),
         candidates,
+    }
+}
+
+/// A candidate's evidence of relevance, or why it has none.
+type Proof = Result<&'static str, &'static str>;
+
+/// The first evidence that holds for `result`, in this order: the seed, a listing, a cosine at or
+/// above the floor in a vector read, a full-text match for a memory still waiting for its
+/// embedding in a vector read, a full-text match in a read without a vector.
+fn proof(result: &SearchResult, e: &Evidence<'_>) -> Proof {
+    let id = result.fact.id;
+    let fts = result.fts.is_some();
+    match (e.read, result.vector) {
+        _ if e.seed.contains(&id) => Ok("seed"),
+        (ReadKind::Listing, _) => Ok("listing"),
+        (ReadKind::Vector, Some(v)) if v.score >= VECTOR_FLOOR => Ok("vector"),
+        (ReadKind::Vector, _) if fts && e.waiting.contains(&id) => Ok("pending"),
+        (ReadKind::FullText, _) if fts => Ok("full text"),
+        (_, Some(_)) => Err("below vector floor"),
+        (_, None) => Err("no evidence"),
     }
 }
 
@@ -82,6 +152,7 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
                 "lanes": ["seed"],
             });
             annotate(&mut entry, fact);
+            entry["evidence"] = json!("seed");
             entry
         })
         .collect();
@@ -113,6 +184,7 @@ fn annotate(entry: &mut Value, fact: &Fact) {
 #[cfg(test)]
 mod tests {
     use memory_engine::MatchType;
+    use memory_engine::types::search::ChannelScore;
     use memory_engine::types::{FactType, NewFact};
 
     use super::*;
@@ -132,6 +204,28 @@ mod tests {
             match_type: MatchType::Fts,
             fts: None,
             vector: None,
+        }
+    }
+
+    fn scored(mut result: SearchResult, fts: bool, vector: Option<f64>) -> SearchResult {
+        result.fts = fts.then_some(ChannelScore {
+            rank: 1,
+            score: 1.0,
+        });
+        result.vector = vector.map(|score| ChannelScore { rank: 1, score });
+        result
+    }
+
+    /// A vector read whose seed is every result: the rule as the tests before #1241 ran it.
+    fn seeded(results: &[SearchResult]) -> Vec<i64> {
+        results.iter().map(|r| r.fact.id).collect()
+    }
+
+    fn evidence<'e>(read: ReadKind, seed: &'e [i64], waiting: &'e HashSet<i64>) -> Evidence<'e> {
+        Evidence {
+            read,
+            seed,
+            waiting,
         }
     }
 
@@ -200,7 +294,12 @@ mod tests {
             result(3, "summary", Some("compaction_summary"), FactType::Episodic),
             final_message(4, "ok"),
         ];
-        let selection = select(&results, 0, usize::MAX);
+        let selection = select(
+            &results,
+            0,
+            usize::MAX,
+            &evidence(ReadKind::Vector, &seeded(&results), &HashSet::new()),
+        );
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 1], "remembered first");
 
@@ -224,7 +323,12 @@ mod tests {
             final_message(3, long),
             remembered(4, "never tag on a Friday"),
         ];
-        let selection = select(&results, 0, usize::MAX);
+        let selection = select(
+            &results,
+            0,
+            usize::MAX,
+            &evidence(ReadKind::Vector, &seeded(&results), &HashSet::new()),
+        );
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 4, 1, 3]);
         let ids: Vec<i64> = selection
@@ -287,7 +391,13 @@ mod tests {
             .chain((2..=5).map(|i| final_message(i, "ok")))
             .chain((6..=9).map(|i| final_message(i, &format!("Fixed the stale lock number {i}."))))
             .collect();
-        let selection = select(&results, 1, 2);
+        let seed = seeded(&results);
+        let selection = select(
+            &results,
+            1,
+            2,
+            &evidence(ReadKind::Vector, &seed, &HashSet::new()),
+        );
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [1, 6, 7]);
         assert_eq!(
@@ -295,5 +405,97 @@ mod tests {
             9,
             "every verdict is logged"
         );
+    }
+
+    /// One candidate's verdict: its `evidence` and `left_out` log keys, and whether it is offered.
+    fn verdict(result: SearchResult, e: &Evidence<'_>) -> (Value, Value, bool) {
+        let results = [result];
+        let selection = select(&results, 0, usize::MAX, e);
+        let entry = &selection.candidates[0];
+        (
+            entry["evidence"].clone(),
+            entry["left_out"].clone(),
+            !selection.offer.is_empty(),
+        )
+    }
+
+    #[test]
+    fn a_candidate_is_offered_only_on_evidence_of_relevance() {
+        use ReadKind::{FullText, Listing, Vector};
+        let fact = || remembered(7, "the kestrel nests on the cliff");
+        let (seed, none) = ([7], HashSet::new());
+        let waiting = HashSet::from([7]);
+        let below = VECTOR_FLOOR - 0.01;
+        let offered = |label: &str| (json!(label), Value::Null, true);
+        let refused = |reason: &str| (Value::Null, json!(reason), false);
+        for (read, seed, waiting, fts, vector, expected) in [
+            (Vector, &seed[..], &none, false, Some(-1.0), offered("seed")),
+            (Listing, &[][..], &none, false, None, offered("listing")),
+            (
+                Vector,
+                &[],
+                &none,
+                false,
+                Some(VECTOR_FLOOR),
+                offered("vector"),
+            ),
+            (Vector, &[], &waiting, true, None, offered("pending")),
+            (FullText, &[], &none, true, None, offered("full text")),
+            (
+                Vector,
+                &[],
+                &none,
+                true,
+                Some(below),
+                refused("below vector floor"),
+            ),
+            (Vector, &[], &none, true, None, refused("no evidence")),
+            (Vector, &[], &waiting, false, None, refused("no evidence")),
+            (FullText, &[], &none, false, None, refused("no evidence")),
+        ] {
+            let e = evidence(read, seed, waiting);
+            let result = scored(fact(), fts, vector);
+            assert_eq!(
+                verdict(result, &e),
+                expected,
+                "{read:?} seed {seed:?} waiting {waiting:?} fts {fts} vector {vector:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_reason_wins_over_evidence() {
+        let summary = result(1, "summary", Some("compaction_summary"), FactType::Episodic);
+        let (evidence_key, left_out_key, offered) =
+            verdict(summary, &evidence(ReadKind::Vector, &[1], &HashSet::new()));
+        assert_eq!(evidence_key, "seed");
+        assert_eq!(left_out_key, "compaction summary");
+        assert!(!offered);
+    }
+
+    #[test]
+    fn an_unevidenced_candidate_takes_no_general_slot() {
+        let long = |i| final_message(i, &format!("Fixed the stale lock number {i}."));
+        let results = [
+            scored(long(1), true, Some(-0.5)),
+            scored(long(2), true, Some(0.9)),
+            scored(long(3), true, Some(0.8)),
+        ];
+        let selection = select(
+            &results,
+            0,
+            1,
+            &evidence(ReadKind::Vector, &[], &HashSet::new()),
+        );
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
+        assert_eq!(offered, [2]);
+    }
+
+    #[test]
+    fn a_seed_fallback_logs_its_memories_as_seed_evidence() {
+        let seed = [remembered(2, "the kestrel nests on the cliff").fact];
+        let selection = select_seed(&seed);
+        assert_eq!(selection.candidates[0]["evidence"], "seed");
+        assert_eq!(selection.candidates[0]["left_out"], Value::Null);
     }
 }
