@@ -3,6 +3,9 @@
 //! Self-contained — does NOT deduplicate helpers in other test files
 //! (e.g., `ann_recall_test.rs` uses intentionally different embedder variants).
 
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock};
+
 use memory_engine::EmbeddingFingerprint;
 use memory_engine::PrunePolicy;
 use memory_engine::engine::MemoryEngine;
@@ -14,7 +17,7 @@ use memory_engine::traits::{
 use memory_engine::types::{AddFactOptions, AddFactRequest, ClassifierInput, Fact, FactType};
 use memory_engine::types::{Duration, Timestamp};
 
-use crate::corpus::CorpusDefinition;
+use crate::corpus::{CorpusDefinition, golden_corpus};
 
 /// Embedding dimension used across all eval tests.
 pub const DIM: usize = 128;
@@ -50,6 +53,144 @@ impl EmbeddingProvider for TestEmbedder {
     }
     fn fingerprint(&self) -> EmbeddingFingerprint {
         EmbeddingFingerprint::new("mock", "test", DIM)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FixtureEmbedder — frozen real-model vectors for the golden corpus
+// ---------------------------------------------------------------------------
+
+/// The golden corpus's frozen Qwen3-Embedding-0.6B vectors, written by
+/// `crates/memory-engine-embed/tests/golden_vectors.rs` (its module doc has the command).
+/// Loaded once; the load refuses a file whose shape or texts differ from the committed corpus,
+/// so the fixture can hold nothing but the fingerprint, the instruction and the corpus texts.
+pub static FIXTURE: LazyLock<Arc<FixtureEmbedder>> = LazyLock::new(|| {
+    Arc::new(FixtureEmbedder::load(
+        include_str!("fixtures/golden_vectors.jsonl"),
+        &golden_corpus(),
+    ))
+});
+
+/// Looks each text up in the frozen fixture: a fact through `embed`, a query through `embed_query`.
+pub struct FixtureEmbedder {
+    model: String,
+    dim: usize,
+    facts: HashMap<String, Vec<f32>>,
+    queries: HashMap<String, Vec<f32>>,
+}
+
+const REGENERATE: &str = "cargo test -p memory-engine-embed --test golden_vectors -- --ignored regenerate_golden_vectors \
+     (see crates/memory-engine-embed/tests/golden_vectors.rs)";
+
+/// Panics unless `value` is an object with exactly `keys`.
+fn assert_keys(value: &serde_json::Value, keys: &[&str], what: &str) {
+    let found: BTreeSet<&str> = value
+        .as_object()
+        .unwrap_or_else(|| panic!("{what} is not an object"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(found, keys.iter().copied().collect(), "{what} keys");
+}
+
+impl FixtureEmbedder {
+    fn load(jsonl: &str, corpus: &CorpusDefinition) -> Self {
+        let mut lines = jsonl.lines();
+        let header: serde_json::Value =
+            serde_json::from_str(lines.next().expect("fixture header")).expect("header is JSON");
+        assert_keys(
+            &header,
+            &["fingerprint", "query_instruction"],
+            "fixture header",
+        );
+        let fingerprint = &header["fingerprint"];
+        assert_keys(
+            fingerprint,
+            &[
+                "dim",
+                "element_type",
+                "matryoshka_base_dim",
+                "model",
+                "provider",
+                "served",
+            ],
+            "fixture fingerprint",
+        );
+        assert_keys(
+            &fingerprint["served"],
+            &[
+                "artifact_sha256",
+                "max_input_tokens",
+                "normalization",
+                "pooling",
+            ],
+            "fixture served artifact",
+        );
+        assert_eq!(fingerprint["model"], "Qwen/Qwen3-Embedding-0.6B");
+        let dim = usize::try_from(fingerprint["dim"].as_u64().expect("dim")).expect("dim fits");
+        assert_eq!(dim, 1024, "the deployed dimension");
+
+        let (mut facts, mut queries) = (HashMap::new(), HashMap::new());
+        for line in lines {
+            let record: serde_json::Value = serde_json::from_str(line).expect("record is JSON");
+            assert_keys(&record, &["kind", "text", "vector"], "fixture record");
+            let text = record["text"].as_str().expect("text").to_owned();
+            let vector: Vec<f32> =
+                serde_json::from_value(record["vector"].clone()).expect("vector");
+            assert_eq!(vector.len(), dim, "vector of {text:?}");
+            let map = match record["kind"].as_str() {
+                Some("fact") => &mut facts,
+                Some("query") => &mut queries,
+                other => panic!("record kind {other:?}"),
+            };
+            assert!(map.insert(text.clone(), vector).is_none(), "{text:?} twice");
+        }
+        let expected = |texts: Vec<&str>| {
+            texts
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        };
+        let fact_texts = expected(corpus.facts.iter().map(|f| f.content).collect());
+        let query_texts = expected(corpus.queries.iter().map(|q| q.text).collect());
+        assert_eq!(
+            facts.keys().cloned().collect::<BTreeSet<_>>(),
+            fact_texts,
+            "fixture facts differ from the corpus: regenerate with {REGENERATE}"
+        );
+        assert_eq!(
+            queries.keys().cloned().collect::<BTreeSet<_>>(),
+            query_texts,
+            "fixture queries differ from the corpus: regenerate with {REGENERATE}"
+        );
+        Self {
+            model: fingerprint["model"].as_str().expect("model").to_owned(),
+            dim,
+            facts,
+            queries,
+        }
+    }
+
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn lookup<'a>(map: &'a HashMap<String, Vec<f32>>, text: &str) -> &'a Vec<f32> {
+        map.get(text).unwrap_or_else(|| {
+            panic!("{text:?} is not in the fixture: regenerate with {REGENERATE}")
+        })
+    }
+}
+
+impl EmbeddingProvider for FixtureEmbedder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(Self::lookup(&self.facts, text).clone())
+    }
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(Self::lookup(&self.queries, text).clone())
+    }
+    fn fingerprint(&self) -> EmbeddingFingerprint {
+        EmbeddingFingerprint::new(self.model.clone(), "fixture", self.dim)
     }
 }
 
@@ -108,8 +249,11 @@ pub struct CorpusBuilder;
 impl CorpusBuilder {
     /// Insert all facts from `corpus` into `engine`. Returns a vec where
     /// `result[i]` is the fact ID for `corpus.facts[i]`.
-    pub async fn populate(engine: &MemoryEngine, corpus: &CorpusDefinition) -> Result<Vec<i64>> {
-        let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(TestEmbedder);
+    pub async fn populate(
+        engine: &MemoryEngine,
+        corpus: &CorpusDefinition,
+        embedder: Arc<dyn EmbeddingProvider>,
+    ) -> Result<Vec<i64>> {
         let mut ids = Vec::with_capacity(corpus.facts.len());
         for fact in &corpus.facts {
             let opts = fact.opts.as_ref().map(|o| AddFactOptions {

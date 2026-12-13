@@ -1,9 +1,8 @@
 //! Golden corpus for the evaluation harness.
 //!
 //! ~50 facts across 3 domains + cross-cutting concerns, with 29 queries
-//! and graded relevance judgments. Designed for blake3 deterministic
-//! embeddings where FTS5 carries retrieval — queries share keywords
-//! with relevant facts.
+//! and graded relevance judgments. Queries share keywords with their relevant facts, and the vector modes use
+//! the frozen Qwen3-Embedding-0.6B vectors of `fixtures/golden_vectors.jsonl`.
 //!
 //! A judged fact is current truth at a query's instant when it is valid then, and history otherwise: the
 //! validity bounds on the fact are the one home of that distinction. The present sits `PRESENT_DAY` days after

@@ -130,3 +130,18 @@ fn regenerate_golden_vectors() {
     .expect("create fixtures dir");
     std::fs::write(FIXTURE_PATH, out).expect("write golden_vectors.jsonl");
 }
+
+/// The committed fixture was embedded with the query instruction every provider applies by default. The
+/// embedding fingerprint leaves the instruction out, so only this check notices when the two part ways.
+#[test]
+fn golden_vectors_use_the_default_query_instruction() {
+    let fixture = include_str!("../../../tests/eval/fixtures/golden_vectors.jsonl");
+    let header: serde_json::Value =
+        serde_json::from_str(fixture.lines().next().expect("a header line"))
+            .expect("header is JSON");
+    assert_eq!(
+        header["query_instruction"],
+        HttpEmbeddingProvider::DEFAULT_QUERY_INSTRUCTION,
+        "re-run regenerate_golden_vectors: the default query instruction changed"
+    );
+}

@@ -28,7 +28,7 @@ use memory_engine::redact::scrub;
 use memory_engine::traits::EmbeddingProvider;
 
 use crate::corpus::{CorpusDefinition, golden_corpus};
-use crate::helpers::{CorpusBuilder, TestEmbedder, eval_engine};
+use crate::helpers::{CorpusBuilder, FIXTURE, TestEmbedder, eval_engine};
 use crate::metrics::{mrr, ndcg_at_k, precision_at_k, recall_at_k};
 use crate::recall_terms::fts_terms;
 
@@ -91,10 +91,12 @@ const FULL_TEXT_GATES: Means = Means {
     ndcg10: 0.93,
 };
 
-/// An in-memory engine holding `corpus`, and the engine id of each corpus fact.
+/// An in-memory engine holding `corpus` embedded with the frozen vectors, and the engine id of each corpus fact.
 async fn populated(corpus: &CorpusDefinition) -> (MemoryEngine, Vec<i64>) {
-    let engine = eval_engine();
-    let fact_ids = CorpusBuilder::populate(&engine, corpus)
+    let engine = MemoryEngine::builder(FIXTURE.dim())
+        .build()
+        .expect("failed to create in-memory engine");
+    let fact_ids = CorpusBuilder::populate(&engine, corpus, FIXTURE.clone())
         .await
         .expect("populate failed");
     (engine, fact_ids)
@@ -254,7 +256,7 @@ async fn gate_fails_when_the_temporal_filter_is_disabled() {
 async fn hybrid_queries_produce_vector_match_types() {
     let engine = eval_engine();
     let corpus = golden_corpus();
-    let fact_ids = CorpusBuilder::populate(&engine, &corpus)
+    let fact_ids = CorpusBuilder::populate(&engine, &corpus, std::sync::Arc::new(TestEmbedder))
         .await
         .expect("populate failed");
 
