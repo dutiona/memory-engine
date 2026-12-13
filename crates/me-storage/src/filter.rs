@@ -88,11 +88,20 @@ impl FactFilter {
 
 /// Bi-temporal visibility constraint for [`FactFilter`].
 ///
-/// Grounds the four `t_expired`/`t_valid`/`t_invalid` query shapes the store uses
+/// Grounds the five `t_expired`/`t_valid`/`t_invalid` query shapes the store uses
 /// today. The SQL each maps to (`SQLite` dialect; Postgres uses native
 /// `timestamptz` comparisons) is documented per variant so a backend author can
 /// verify parity against the existing `facts.rs` queries.
+///
+/// The enum is `#[non_exhaustive]`: a backend compiles it with a wildcard arm that
+/// returns an error, never one that omits the predicate, so a constraint it does not
+/// know fails the read instead of widening it.
+///
+/// Instants in `AsOf`, `ValidDue` and `InPeriod` must lie in years 0000-9999, the
+/// range the stores' RFC3339 text encoding orders; a backend refuses any other with
+/// `ConflictError::QueryValidation` rather than answer from a misordered comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TemporalFilter {
     /// System-time live rows: `t_expired IS NULL`. The common case — default.
     #[default]
@@ -106,6 +115,16 @@ pub enum TemporalFilter {
     /// t_valid <= now AND (t_invalid IS NULL OR t_invalid > now)`. Mirrors the
     /// store's `list_due`.
     ValidDue(Timestamp),
+    /// Active *and* valid at some instant of the half-open period `[start, end)`:
+    /// `t_expired IS NULL AND (t_valid IS NULL OR t_valid < end) AND (t_invalid IS
+    /// NULL OR t_invalid > start)`. Mirrors the store's `list_active_in_period`. An
+    /// empty or reversed period (`start >= end`) admits nothing.
+    InPeriod {
+        /// First instant of the period (inclusive).
+        start: Timestamp,
+        /// End of the period (exclusive).
+        end: Timestamp,
+    },
     /// No system-time filter — include expired (soft-deleted) rows.
     IncludeExpired,
 }
