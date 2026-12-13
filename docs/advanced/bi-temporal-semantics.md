@@ -77,14 +77,14 @@ let query = SearchQuery::new(SearchMode::Fts, 10)
 let results = engine.query(&query).await?;
 ```
 
-The temporal filter logic is applied as a post-filter after FTS/vector retrieval:
+The FTS/vector channels run under `t_expired IS NULL` only; the fused candidates are then read back ("hydration") in one backend query whose channel filter is narrowed to the query's valid time. The backend compiles the predicate (SQLite: SQL), never Rust code:
 
-- If `t_valid` is set on the fact and `t_valid > valid_at`, the fact is excluded (not yet valid).
-- If `t_invalid` is set on the fact and `t_invalid <= valid_at`, the fact is excluded (no longer valid).
+- A point query -- `valid_at`, else the instant the read is built, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant.
+- A period query admits facts overlapping the half-open period `[start, end)`: `(t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)`.
 - Facts with no valid-time bounds pass through unconditionally.
-- `t_expired` filtering happens at the SQL level -- expired facts never reach the post-filter.
+- Expired facts are excluded at the SQL level, in both the channels and hydration.
 
-The 3x overfetch in hybrid search compensates for attrition from this post-filter step.
+Because valid time still applies after the channels' top-k, the 3x overfetch in hybrid search compensates for candidates dropped at hydration (scope, expiry, valid time) and by the remaining post-filters (importance, pinned); a period query widens further (`rerank_depth` = 3x limit), but a matching fact ranked beyond that candidate pool can still be missed.
 
 ## Conflict Resolution and Bi-Temporal Expiry
 

@@ -95,14 +95,14 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `mode: SearchMode` -- `Fts`, `Vector`, or `Hybrid`.
 - `limit: usize` -- max results.
 - `rerank_depth: Option<usize>` -- how many candidates to pass to the reranker before truncating to `limit`; clamped to at least `limit`, and `None` falls back to `limit`.
-- `valid_at: Option<Timestamp>` -- temporal filter on valid time.
+- `valid_at: Option<Timestamp>` -- temporal filter on valid time; instants outside years 0000-9999 are refused.
 - `fact_type: Option<FactType>` -- filter by fact type.
 - `scope: Option<ScopeQuery>` -- scope resolution strategy.
 
 `MemoryQuery` fields (all optional, AND semantics):
 
 - `scope: Option<ScopeQuery>` -- scope filter.
-- `period_start: Option<Timestamp>`, `period_end: Option<Timestamp>` -- temporal period overlap `[start, end)`.
+- `period_start: Option<Timestamp>`, `period_end: Option<Timestamp>` -- temporal period overlap `[start, end)`; `start` must be before `end`, else a validation error, and bounds outside years 0000-9999 are refused.
 - `text: Option<String>` -- FTS query (triggers search path).
 - `embedding: Option<Vec<f32>>` -- vector query (triggers search path).
 - `search_mode: Option<SearchMode>` -- override inferred mode (default: infer from text/embedding).
@@ -110,7 +110,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `min_importance_score: Option<f64>` -- minimum materialized importance score.
 - `pinned_only: bool` -- return only pinned facts.
 - `limit: Option<usize>` -- max results (default: 50).
-- `valid_at: Option<Timestamp>` -- point-in-time filter (mutually exclusive with period).
+- `valid_at: Option<Timestamp>` -- point-in-time filter (mutually exclusive with period); instants outside years 0000-9999 are refused.
 - `include_expired_probe: bool` -- also count expired facts matching the FTS query (one extra SQL count; needs `text`).
 - `include_archives: bool` -- also brute-force search the archived `.pak` files, merged and re-ranked by score; a slow
   fallback (`archive` feature).
