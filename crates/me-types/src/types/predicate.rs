@@ -35,8 +35,8 @@ pub enum MetadataPredicate {
 impl MetadataPredicate {
     /// Whether a fact whose metadata is `metadata` passes, with the store's SQL semantics:
     /// `KeyPresent` refuses a JSON null, an absent key passes `KeyNotEquals`, and numbers and
-    /// booleans compare as SQL numbers (`true` equals `1`, `1` equals `1.0`), so an archived or
-    /// listed fact gets the answer a search gives it.
+    /// booleans compare as SQL numbers (`true` equals `1`, `1` equals `1.0`), so an archived fact gets
+    /// the answer a search gives it.
     ///
     /// # Examples
     ///

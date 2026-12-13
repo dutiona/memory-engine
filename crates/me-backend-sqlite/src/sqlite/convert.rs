@@ -473,7 +473,7 @@ mod tests {
         assert!(!matches(&f, r#"{"k":null}"#));
     }
 
-    /// `MetadataPredicate::holds`, which filters where no SQL runs (the archive, the listings),
+    /// `MetadataPredicate::holds`, which filters where no SQL runs (the archive search),
     /// agrees with the SQL the store compiles, over every shape and the scalars SQL coerces.
     #[test]
     fn holds_agrees_with_the_sql() {
