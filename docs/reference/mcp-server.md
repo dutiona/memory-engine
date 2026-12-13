@@ -579,7 +579,7 @@ The 200 answer is `application/json`:
 the model sees, and its first line repeats the status line. The status line is `memory: ` and `OK`, or `degraded (cause)`
 with `, N waiting, oldest A` when the embedding queue is not empty, then `; outbox Q queued, P parked` when either client
 count is not zero. A degraded cause is this read's own (`embedder down`, `embedder slow`, `embedder key rejected`,
-`context timed out`), else a paused queue (`embedder key rejected`). `A` is the oldest item's age in the largest whole unit,
+`context timed out`, `context lexical fallback`), else a paused queue (`embedder key rejected`). `A` is the oldest item's age in the largest whole unit,
 `m`, `h` or `d`.
 
 The block is at most 9,000 bytes. It holds the session's own Home (its project, or its machine's bucket when it has no
@@ -602,8 +602,12 @@ final messages. Each group keeps its order from the combined candidates, within 
 records the retrieval settings, the IDs that contributed seed text, and the eligibility decision for each candidate.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100
-ms under ADR-0020's 1,000 ms for the answer's own transport. Past either, the block is the status line alone,
-`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. At its deadline the handler answers that line
+ms under ADR-0020's 1,000 ms for the answer's own transport. A retrieval that reaches 800 ms before its fused answer serves
+what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
+`full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
+scores and the lane `seed`). With nothing ready, or past the handler's 900 ms, the block is the status line alone,
+`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. `settings.embed` says whether the
+query embed was `sent` or found the one embed slot `busy`. At its deadline the handler answers that line
 whatever the read task is doing, so no answer outlives the budget; the task keeps the shutdown fence and its claim and
 goes on. If the task had not yet decided to serve under the store's write lock, the handler's decision makes it write
 the timed-out row that matches the answer. If it had claimed `SERVED` but not yet committed, the answer is still the

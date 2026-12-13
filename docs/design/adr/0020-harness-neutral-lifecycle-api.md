@@ -486,12 +486,14 @@ line  = "memory: " state [ "; outbox " N " queued, " N " parked" ]
 state = "OK" / "degraded (" cause [ ", " N " waiting, oldest " age ] ")"
       / "unreachable" / "token rejected" / "no token file" / "error " status
 cause = "embedder down" / "embedder slow" / "embedder key rejected" / "context timed out"
+      / "context lexical fallback"
 age   = N ( "m" / "h" / "d" )
 ```
 
 - The outbox part appears when either count is not zero. The server folds in the counts the client sent.
 - The waiting part appears when the embedding queue is not empty. `OK` never takes it.
-- Degraded means that this read fell back to full-text search, or that the embedding queue is paused. It never means merely that items wait.
+- Degraded means that this read fell back to full-text search, that the embedding queue is paused, or that a context read served what was ready at its build deadline. It never means merely that items wait.
+- `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again when the row commits. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
 - `age` uses the largest whole unit.
 - **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client prints a JSON object with `systemMessage` only. It picks one of four fixed templates and substitutes integers only (the status, the counts), so it never has to escape a string.
 
