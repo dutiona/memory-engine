@@ -161,8 +161,23 @@ fn strip_validity(corpus: &CorpusDefinition) -> CorpusDefinition {
     }
 }
 
-/// Ask every corpus query the way recall asks it, in `mode`.
-async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) -> Vec<Run> {
+/// A query's frozen vector.
+fn frozen(text: &str) -> Vec<f32> {
+    FIXTURE.embed_query(text).expect("frozen query vector")
+}
+
+/// A query's frozen vector, negated: cos(-q, d) = -cos(q, d) reverses the vector channel's order.
+fn negated(text: &str) -> Vec<f32> {
+    frozen(text).into_iter().map(|x| -x).collect()
+}
+
+/// Ask every corpus query the way recall asks it, in `mode`, with `query_vector` for the vector modes.
+async fn retrieve(
+    engine: &MemoryEngine,
+    corpus: &CorpusDefinition,
+    mode: Mode,
+    query_vector: fn(&str) -> Vec<f32>,
+) -> Vec<Run> {
     let mut runs = Vec::with_capacity(corpus.queries.len());
     for query in &corpus.queries {
         let mut mq = MemoryQuery::new().limit(RESULTS);
@@ -170,11 +185,7 @@ async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) 
             mq = mq.text(fts_terms(query.text).expect("every golden query has a word"));
         }
         if mode != Mode::FullText {
-            mq = mq.embedding(
-                FIXTURE
-                    .embed_query(query.text)
-                    .expect("frozen query vector"),
-            );
+            mq = mq.embedding(query_vector(query.text));
         }
         if let Some(scope) = query.scope {
             mq = mq.scope_exact_set([scope]);
@@ -287,7 +298,7 @@ async fn golden_corpus_retrieval_gate() {
     let corpus = golden_corpus();
     let (engine, fact_ids) = populated(&corpus).await;
     for mode in Mode::ALL {
-        let runs = retrieve(&engine, &corpus, mode).await;
+        let runs = retrieve(&engine, &corpus, mode, frozen).await;
         let failures = verdict(&corpus, &fact_ids, mode, &runs);
         assert!(
             failures.is_empty(),
@@ -306,7 +317,7 @@ async fn gate_fails_when_the_temporal_filter_is_disabled() {
     let (engine, fact_ids) = populated(&corpus).await;
     let (blind_engine, blind_ids) = populated(&blind).await;
     for mode in Mode::ALL {
-        let runs = retrieve(&engine, &corpus, mode).await;
+        let runs = retrieve(&engine, &corpus, mode, frozen).await;
         let honest = verdict(&corpus, &fact_ids, mode, &runs);
         assert!(
             honest.is_empty(),
@@ -314,7 +325,7 @@ async fn gate_fails_when_the_temporal_filter_is_disabled() {
             explain(&corpus, &honest)
         );
 
-        let runs = retrieve(&blind_engine, &blind, mode).await;
+        let runs = retrieve(&blind_engine, &blind, mode, frozen).await;
         let failures = verdict(&corpus, &blind_ids, mode, &runs);
         for query in [2, 25, 26, 27, 28] {
             assert!(
@@ -368,4 +379,83 @@ fn golden_judgments_are_well_formed() {
             );
         }
     }
+}
+
+/// A retriever that returns only its first result: the strongest such retriever keeps the honest rank 1.
+#[tokio::test]
+async fn gate_fails_when_results_are_truncated_to_rank_one() {
+    let corpus = golden_corpus();
+    let (engine, fact_ids) = populated(&corpus).await;
+    let mut runs = retrieve(&engine, &corpus, Mode::Hybrid, frozen).await;
+    let honest = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
+    assert!(
+        honest.is_empty(),
+        "the honest run must pass:\n{}",
+        explain(&corpus, &honest)
+    );
+
+    for run in &mut runs {
+        run.ids.truncate(1);
+    }
+    let failures = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
+    for query in [4, 8, 12, 15] {
+        assert!(
+            failures
+                .iter()
+                .any(|f| matches!(f, Failure::MissingEvidence { query: q, .. } if *q == query)),
+            "Q{query} needs two or more facts and must miss evidence at rank 1:\n{}",
+            explain(&corpus, &failures)
+        );
+    }
+    assert!(
+        !failures
+            .iter()
+            .any(|f| matches!(f, Failure::Forbidden { .. })),
+        "truncation returns nothing the honest run did not:\n{}",
+        explain(&corpus, &failures)
+    );
+}
+
+/// Negating the query vector reverses the brute-force cosine order exactly: the in-memory engine has no search
+/// configuration, so it never builds an approximate index.
+#[tokio::test]
+async fn gate_fails_when_vector_order_is_reversed() {
+    let corpus = golden_corpus();
+    let (engine, fact_ids) = populated(&corpus).await;
+    let runs = retrieve(&engine, &corpus, Mode::VectorOnly, frozen).await;
+    let honest = verdict(&corpus, &fact_ids, Mode::VectorOnly, &runs);
+    assert!(
+        honest.is_empty(),
+        "the honest run must pass:\n{}",
+        explain(&corpus, &honest)
+    );
+
+    let runs = retrieve(&engine, &corpus, Mode::VectorOnly, negated).await;
+    let failures = verdict(&corpus, &fact_ids, Mode::VectorOnly, &runs);
+    assert!(
+        failures.iter().any(|f| matches!(
+            f,
+            Failure::BelowGate {
+                metric: Metric::Mrr,
+                ..
+            }
+        )),
+        "reversed vector order must fail the MRR gate:\n{}",
+        explain(&corpus, &failures)
+    );
+    assert!(
+        !failures
+            .iter()
+            .any(|f| matches!(f, Failure::NoVectorCandidates { .. })),
+        "the reversed channel must still answer, or this mutation no longer tests ranking (a vector floor, \
+         #1241, would empty it: re-express the mutation):\n{}",
+        explain(&corpus, &failures)
+    );
+
+    let runs = retrieve(&engine, &corpus, Mode::Hybrid, negated).await;
+    let hybrid = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
+    eprintln!(
+        "Hybrid under reversed vectors:\n{}",
+        explain(&corpus, &hybrid)
+    );
 }
