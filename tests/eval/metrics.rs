@@ -8,14 +8,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Precision@K: fraction of top-K retrieved that are relevant.
+/// Precision@K: relevant results among the top K, divided by K. A short result list is penalized, so a
+/// retriever that returns only its first result cannot score 1.0.
 pub fn precision_at_k(retrieved: &[i64], relevant: &HashSet<i64>, k: usize) -> f64 {
-    let top_k = &retrieved[..k.min(retrieved.len())];
-    if top_k.is_empty() {
-        return 0.0;
-    }
-    let hits = top_k.iter().filter(|id| relevant.contains(id)).count();
-    hits as f64 / top_k.len() as f64
+    let hits = retrieved
+        .iter()
+        .take(k)
+        .filter(|id| relevant.contains(id))
+        .count();
+    hits as f64 / k as f64
 }
 
 /// Recall@K: fraction of relevant docs found in top-K.
@@ -110,11 +111,16 @@ mod tests {
     }
 
     #[test]
-    fn precision_k_larger_than_retrieved() {
+    fn precision_divides_by_k() {
         assert!(
-            (precision_at_k(&[1, 2], &set(&[1, 2, 3]), 10) - 1.0).abs() < f64::EPSILON,
-            "k > len should use actual length"
+            (precision_at_k(&[1, 2], &set(&[1, 2, 3]), 10) - 0.2).abs() < f64::EPSILON,
+            "a short result list is penalized: k is the denominator"
         );
+    }
+
+    #[test]
+    fn precision_rank_one_only() {
+        assert!((precision_at_k(&[1], &set(&[1]), 5) - 0.2).abs() < f64::EPSILON);
     }
 
     #[test]

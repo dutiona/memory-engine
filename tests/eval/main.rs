@@ -13,4 +13,5 @@ mod corpus;
 mod helpers;
 mod metrics;
 mod quality;
+mod recall_terms;
 mod skeletons;

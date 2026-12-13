@@ -1,140 +1,208 @@
-//! C1: Retrieval quality benchmarks against the golden corpus.
+//! C1: the retrieval quality gate over the golden corpus.
 //!
-//! Loads all 50 facts, runs all 25 queries, computes IR metrics,
-//! and asserts quality gates.
+//! Every golden query is asked the way the MCP recall tool asks it (`crates/memory-engine-mcp/src/tools/recall.rs`,
+//! lines 17 and 152-178): its words quoted and OR-ed (`recall_terms::fts_terms`, a copy pinned to recall's), at most
+//! `RESULTS` results, and the engine's default "now" cutoff. Two deviations, both recorded here: scoped queries use
+//! recall's `scope_exact_set` with the corpus scope while unscoped ones carry no Home set (exact-set isolation is gated
+//! in `conformance/scope_isolation.rs`), and a query with `as_of_day` sets `valid_at` to its instant.
+//!
+//! Each mode is judged per query and on its means:
+//! - `Forbidden`: a judged fact that is not valid at the query's instant (history) is among the results.
+//! - `MissingEvidence`: fewer current facts than required are among the results. Full-text needs one: a single
+//!   channel cannot close every vocabulary gap (fact 13 shares no stem with Q12).
+//! - `BelowGate`: a mean over the answerable queries (those with a current fact) is below its gate.
+//!
+//! Gates are T = floor((M - 1/N) * 100) / 100 per mode and metric, with M the mean of the honest run and N the number of
+//! answerable queries: the gate tolerates one query losing its whole score, and runs are deterministic, so the margin
+//! is only for intentional ranking changes. Re-derive with `cargo test -p memory-engine --all-features --test eval --
+//! quality::retrieval::golden_corpus_retrieval_gate --nocapture`, which prints the means. A gate is never lowered by
+//! re-derivation: a mean below its recorded M is a regression to report, and only the maintainer approves a lower gate.
+//! Precision divides by k, so the best mean P@5 any retriever can reach on this corpus is 37/130 = 0.285.
 
 use std::collections::{HashMap, HashSet};
 
 use memory_engine::MatchType;
 use memory_engine::MemoryQuery;
+use memory_engine::engine::MemoryEngine;
 use memory_engine::redact::scrub;
 use memory_engine::traits::EmbeddingProvider;
 
-use crate::corpus::{CorpusQuery, golden_corpus};
+use crate::corpus::{CorpusDefinition, golden_corpus};
 use crate::helpers::{CorpusBuilder, TestEmbedder, eval_engine};
 use crate::metrics::{mrr, ndcg_at_k, precision_at_k, recall_at_k};
+use crate::recall_terms::fts_terms;
 
-/// Per-query metrics collected during evaluation.
-struct QueryMetrics {
-    precision_5: f64,
-    recall_10: f64,
-    mrr_val: f64,
-    ndcg_10: f64,
+/// Results per query, as recall returns them (`recall.rs:17`).
+const RESULTS: usize = 10;
+
+/// How the gate queries: recall's mode labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Recall without an embedder: the named full-text baseline.
+    FullText,
 }
 
-/// Run a corpus query in FTS-only mode (avoids blake3 vector noise).
-async fn run_fts_query(
-    engine: &memory_engine::engine::MemoryEngine,
-    query: &CorpusQuery,
-) -> (Vec<i64>, memory_engine::QueryDiagnostics) {
-    let mut mq = MemoryQuery::new().text(query.text).limit(20);
+/// One query's ranked fact ids.
+struct Run {
+    ids: Vec<i64>,
+}
 
-    if let Some(scope) = query.scope {
-        mq = mq.scope_subtree(scope);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metric {
+    P5,
+    R10,
+    Mrr,
+    Ndcg10,
+}
+
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Forbidden {
+        query: usize,
+        fact: usize,
+    },
+    MissingEvidence {
+        query: usize,
+        found: usize,
+        required: usize,
+    },
+    BelowGate {
+        metric: Metric,
+        mean: f64,
+        gate: f64,
+    },
+}
+
+/// Means over the answerable queries, or the gates they must reach.
+#[derive(Debug)]
+struct Means {
+    p5: f64,
+    r10: f64,
+    mrr: f64,
+    ndcg10: f64,
+}
+
+/// Measured on main 03360a4 by the commit that set them: M = { p5: 0.2538, r10: 0.9615, mrr: 1.0000, ndcg10: 0.9740 },
+/// N = 26.
+const FULL_TEXT_GATES: Means = Means {
+    p5: 0.21,
+    r10: 0.92,
+    mrr: 0.96,
+    ndcg10: 0.93,
+};
+
+/// An in-memory engine holding `corpus`, and the engine id of each corpus fact.
+async fn populated(corpus: &CorpusDefinition) -> (MemoryEngine, Vec<i64>) {
+    let engine = eval_engine();
+    let fact_ids = CorpusBuilder::populate(&engine, corpus)
+        .await
+        .expect("populate failed");
+    (engine, fact_ids)
+}
+
+/// Ask every corpus query the way recall asks it, in `mode`.
+async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) -> Vec<Run> {
+    let mut runs = Vec::with_capacity(corpus.queries.len());
+    for query in &corpus.queries {
+        let mut mq = MemoryQuery::new().limit(RESULTS);
+        match mode {
+            Mode::FullText => {
+                mq = mq.text(fts_terms(query.text).expect("every golden query has a word"));
+            }
+        }
+        if let Some(scope) = query.scope {
+            mq = mq.scope_exact_set([scope]);
+        }
+        if query.as_of_day.is_some() {
+            mq = mq.valid_at(corpus.instant(query));
+        }
+        let response = engine.execute_query(&mq).await.expect("query failed");
+        runs.push(Run {
+            ids: response.results.iter().map(|r| r.fact.id).collect(),
+        });
     }
-
-    let response = engine.execute_query(&mq).await.expect("query failed");
-    let ids: Vec<i64> = response.results.iter().map(|r| r.fact.id).collect();
-    (ids, response.diagnostics)
+    runs
 }
 
-/// Build the relevant-ID set and grade map for a query given the corpus-to-engine ID mapping.
-fn build_relevance_data(
-    query: &CorpusQuery,
+/// Judge `runs` (one per corpus query, from engine ids `fact_ids`) against the corpus and `gates`. Prints the means.
+fn verdict(
+    corpus: &CorpusDefinition,
     fact_ids: &[i64],
-) -> (HashSet<i64>, HashMap<i64, u32>) {
-    let relevant: HashSet<i64> = query
-        .relevance
-        .iter()
-        .map(|&(idx, _)| fact_ids[idx])
-        .collect();
-
-    let grades: HashMap<i64, u32> = query
-        .relevance
-        .iter()
-        .map(|&(idx, grade)| (fact_ids[idx], grade))
-        .collect();
-
-    (relevant, grades)
+    mode: Mode,
+    runs: &[Run],
+    gates: &Means,
+) -> Vec<Failure> {
+    let mut failures = Vec::new();
+    let mut sums = Means {
+        p5: 0.0,
+        r10: 0.0,
+        mrr: 0.0,
+        ndcg10: 0.0,
+    };
+    let mut answerable = 0_u32;
+    for (qi, (query, run)) in corpus.queries.iter().zip(runs).enumerate() {
+        let top = &run.ids[..run.ids.len().min(RESULTS)];
+        let mut current = HashSet::new();
+        let mut grades = HashMap::new();
+        for &(idx, grade) in query.relevance {
+            if corpus.is_current(query, idx) {
+                current.insert(fact_ids[idx]);
+                grades.insert(fact_ids[idx], grade);
+            } else if top.contains(&fact_ids[idx]) {
+                failures.push(Failure::Forbidden {
+                    query: qi,
+                    fact: idx,
+                });
+            }
+        }
+        let required = match mode {
+            Mode::FullText => query.min_evidence.min(1),
+        };
+        let found = top.iter().filter(|id| current.contains(id)).count();
+        if found < required {
+            failures.push(Failure::MissingEvidence {
+                query: qi,
+                found,
+                required,
+            });
+        }
+        if current.is_empty() {
+            continue;
+        }
+        answerable += 1;
+        sums.p5 += precision_at_k(top, &current, 5);
+        sums.r10 += recall_at_k(top, &current, 10);
+        sums.mrr += mrr(top, &current);
+        sums.ndcg10 += ndcg_at_k(top, &grades, 10);
+    }
+    let n = f64::from(answerable);
+    let means = Means {
+        p5: sums.p5 / n,
+        r10: sums.r10 / n,
+        mrr: sums.mrr / n,
+        ndcg10: sums.ndcg10 / n,
+    };
+    eprintln!("{mode:?}: N = {answerable}, {means:?}");
+    for (metric, mean, gate) in [
+        (Metric::P5, means.p5, gates.p5),
+        (Metric::R10, means.r10, gates.r10),
+        (Metric::Mrr, means.mrr, gates.mrr),
+        (Metric::Ndcg10, means.ndcg10, gates.ndcg10),
+    ] {
+        if mean < gate {
+            failures.push(Failure::BelowGate { metric, mean, gate });
+        }
+    }
+    failures
 }
 
 #[tokio::test]
-async fn golden_corpus_retrieval_quality_gates() {
-    let engine = eval_engine();
+async fn golden_corpus_retrieval_gate() {
     let corpus = golden_corpus();
-    let fact_ids = CorpusBuilder::populate(&engine, &corpus)
-        .await
-        .expect("populate failed");
-
-    assert_eq!(
-        fact_ids.len(),
-        corpus.facts.len(),
-        "all corpus facts should be inserted"
-    );
-
-    // Use FTS-only mode: blake3 deterministic embeddings produce pseudo-random
-    // vectors with no semantic signal, so vector search adds noise rather than
-    // recall. FTS-only isolates keyword retrieval quality, which is the
-    // meaningful signal for this embedder.
-    let mut all_metrics: Vec<QueryMetrics> = Vec::with_capacity(corpus.queries.len());
-    let mut floor_failures: Vec<String> = Vec::new();
-
-    for (qi, query) in corpus.queries.iter().enumerate() {
-        // No-answer queries have nothing to score here; the honest gate replacing this one judges them.
-        if query.min_evidence == 0 {
-            continue;
-        }
-        let (retrieved, diagnostics) = run_fts_query(&engine, query).await;
-        let (relevant, grades) = build_relevance_data(query, &fact_ids);
-
-        let p5 = precision_at_k(&retrieved, &relevant, 5);
-        let r10 = recall_at_k(&retrieved, &relevant, 10);
-        let mrr_val = mrr(&retrieved, &relevant);
-        let ndcg_10 = ndcg_at_k(&retrieved, &grades, 10);
-
-        // Per-query floor: collect failures for batch assertion
-        if p5 < 0.20 {
-            floor_failures.push(format!(
-                "Q{qi} ({}) p@5={p5:.3} (fts={}, vec={})",
-                query.description, diagnostics.fts_candidates, diagnostics.vector_candidates,
-            ));
-        }
-
-        all_metrics.push(QueryMetrics {
-            precision_5: p5,
-            recall_10: r10,
-            mrr_val,
-            ndcg_10,
-        });
-    }
-
-    // Per-query floor: no total failures
-    assert!(
-        floor_failures.is_empty(),
-        "queries below precision@5 >= 0.20 floor:\n{}",
-        floor_failures.join("\n"),
-    );
-
-    // Mean quality gates across all 25 queries
-    let n = f64::from(u32::try_from(all_metrics.len()).unwrap());
-    let mean_p5 = all_metrics.iter().map(|m| m.precision_5).sum::<f64>() / n;
-    let mean_r10 = all_metrics.iter().map(|m| m.recall_10).sum::<f64>() / n;
-    let mean_mrr = all_metrics.iter().map(|m| m.mrr_val).sum::<f64>() / n;
-    let mean_ndcg = all_metrics.iter().map(|m| m.ndcg_10).sum::<f64>() / n;
-
-    assert!(
-        mean_p5 >= 0.60,
-        "mean precision@5 = {mean_p5:.3} < 0.60 gate"
-    );
-    assert!(
-        mean_r10 >= 0.70,
-        "mean recall@10 = {mean_r10:.3} < 0.70 gate"
-    );
-    assert!(mean_mrr >= 0.50, "mean MRR = {mean_mrr:.3} < 0.50 gate");
-    assert!(
-        mean_ndcg >= 0.55,
-        "mean nDCG@10 = {mean_ndcg:.3} < 0.55 gate"
-    );
+    let (engine, fact_ids) = populated(&corpus).await;
+    let runs = retrieve(&engine, &corpus, Mode::FullText).await;
+    let failures = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
