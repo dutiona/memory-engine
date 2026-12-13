@@ -473,34 +473,41 @@ mod tests {
         assert!(!matches(&f, r#"{"k":null}"#));
     }
 
-    /// `MetadataPredicate::holds`, which filters where no SQL runs, agrees with the SQL the
-    /// store compiles, case by case.
+    /// `MetadataPredicate::holds`, which filters where no SQL runs (the archive, the listings),
+    /// agrees with the SQL the store compiles, over every shape and the scalars SQL coerces.
     #[test]
     fn holds_agrees_with_the_sql() {
-        use serde_json::{Value, json};
-        let key = || "k".to_owned();
-        let mut predicates = vec![
-            MetadataPredicate::KeyAbsent(key()),
-            MetadataPredicate::KeyPresent(key()),
+        use serde_json::json;
+        let values = [
+            json!(true),
+            json!(false),
+            json!(1),
+            json!(0),
+            json!(1.0),
+            json!(1.5),
+            json!("1"),
+            json!("true"),
+            json!("x"),
+            json!(null),
         ];
-        for value in [json!(1), json!("a"), Value::Null] {
-            predicates.push(MetadataPredicate::KeyEquals(key(), value.clone()));
-            predicates.push(MetadataPredicate::KeyNotEquals(key(), value));
-        }
-        for predicate in predicates {
-            let filter = FactFilter::new().with_metadata(predicate.clone());
-            for metadata in [
-                "{}",
-                r#"{"k":null}"#,
-                r#"{"k":1}"#,
-                r#"{"k":"a"}"#,
-                r#"{"k":"b"}"#,
-            ] {
-                let parsed: Value = serde_json::from_str(metadata).unwrap();
+        let metadata = std::iter::once("{}".to_owned())
+            .chain(values.iter().map(|v| json!({ "k": v }).to_string()));
+        for metadata in metadata {
+            let parsed: Value = serde_json::from_str(&metadata).unwrap();
+            let mut predicates = vec![
+                MetadataPredicate::KeyAbsent("k".into()),
+                MetadataPredicate::KeyPresent("k".into()),
+            ];
+            for v in &values {
+                predicates.push(MetadataPredicate::KeyEquals("k".into(), v.clone()));
+                predicates.push(MetadataPredicate::KeyNotEquals("k".into(), v.clone()));
+            }
+            for p in predicates {
+                let f = FactFilter::new().with_metadata(p.clone());
                 assert_eq!(
-                    predicate.holds(&parsed),
-                    matches(&filter, metadata),
-                    "{predicate:?} over {metadata}"
+                    p.holds(&parsed),
+                    matches(&f, &metadata),
+                    "{p:?} over {metadata}"
                 );
             }
         }

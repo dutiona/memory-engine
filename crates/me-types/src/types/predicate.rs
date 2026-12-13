@@ -34,7 +34,9 @@ pub enum MetadataPredicate {
 
 impl MetadataPredicate {
     /// Whether a fact whose metadata is `metadata` passes, with the store's SQL semantics:
-    /// `KeyPresent` refuses a JSON null, and an absent key passes `KeyNotEquals`.
+    /// `KeyPresent` refuses a JSON null, an absent key passes `KeyNotEquals`, and numbers and
+    /// booleans compare as SQL numbers (`true` equals `1`, `1` equals `1.0`), so an archived or
+    /// listed fact gets the answer a search gives it.
     ///
     /// # Examples
     ///
@@ -53,8 +55,32 @@ impl MetadataPredicate {
         match self {
             Self::KeyAbsent(key) => value(key).is_none(),
             Self::KeyPresent(key) => value(key).is_some_and(|v| !v.is_null()),
-            Self::KeyEquals(key, expected) => value(key) == Some(expected),
-            Self::KeyNotEquals(key, expected) => value(key) != Some(expected),
+            Self::KeyEquals(key, expected) => value(key).is_some_and(|v| same(v, expected)),
+            Self::KeyNotEquals(key, expected) => !value(key).is_some_and(|v| same(v, expected)),
         }
+    }
+}
+
+/// JSON equality as `SQLite` compares extracted scalars: a boolean is the integer `0` or `1`,
+/// and an integer equals the real of the same value.
+fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let integer = |v: &Value| match v {
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    };
+    let real = |v: &Value| match v {
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    };
+    match (integer(a), integer(b)) {
+        (Some(x), Some(y)) => x == y,
+        #[expect(clippy::float_cmp, reason = "SQL compares a JSON real exactly")]
+        _ => match (real(a), real(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
     }
 }
