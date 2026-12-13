@@ -54,7 +54,10 @@ impl Shared {
     )]
     pub(super) fn board(&self, homes: (String, String)) -> Boarded {
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(flight) = flights.get(&homes) {
+        // A flight whose sender is gone (its task panicked before landing) is replaced.
+        if let Some(flight) = flights.get(&homes)
+            && flight.progress.has_changed().is_ok()
+        {
             return Boarded::Joined(flight.progress.clone());
         }
         let (tx, rx) = watch::channel(Progress::default());
@@ -134,6 +137,27 @@ mod tests {
         assert!(
             shared.vector("elsewhere", &space, "seed").is_none(),
             "another Home"
+        );
+    }
+
+    #[test]
+    fn a_flight_whose_task_died_is_led_again() {
+        let shared = Shared::default();
+        let homes = ("home".to_owned(), "user".to_owned());
+        let Boarded::Leads(flight, tx) = shared.board(homes.clone()) else {
+            panic!("the first read leads")
+        };
+        assert!(matches!(shared.board(homes.clone()), Boarded::Joined(_)));
+        // A task that panics drops its sender without landing.
+        drop(tx);
+        let Boarded::Leads(next, _tx) = shared.board(homes.clone()) else {
+            panic!("a dead flight is never joined")
+        };
+        assert!(!Arc::ptr_eq(&flight, &next));
+        shared.land(&homes, &flight);
+        assert!(
+            matches!(shared.board(homes), Boarded::Joined(_)),
+            "the dead flight's landing leaves its successor"
         );
     }
 }
