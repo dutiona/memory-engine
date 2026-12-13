@@ -1479,7 +1479,17 @@ mod tests {
             .into_iter()
             .map(result)
             .collect();
-        let mut candidates = select::select(&results, results.len(), CANDIDATES).candidates;
+        let mut candidates = select::select(
+            &results,
+            results.len(),
+            CANDIDATES,
+            &Evidence {
+                read: ReadKind::Listing,
+                seed: &[],
+                waiting: &HashSet::new(),
+            },
+        )
+        .candidates;
         let before = candidates.clone();
         mark_outside_two_homes(&mut candidates, &[2]);
         assert_eq!(candidates[1]["id"], 2);
