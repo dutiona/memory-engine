@@ -424,14 +424,8 @@ impl MemoryEngine {
         if written {
             let found = match chosen.load(Ordering::SeqCst) {
                 CHOSE_FIRST => found,
-                CHOSE_OTHERWISE => other_found,
-                _ => {
-                    tracing::warn!(
-                        "a memory of the context block went stale before its row committed; \
-                         the read abstains"
-                    );
-                    other_found
-                }
+                // Neither chosen: a served memory went stale, which the store logged.
+                _ => other_found,
             };
             self.tally(found, 0).await;
         }

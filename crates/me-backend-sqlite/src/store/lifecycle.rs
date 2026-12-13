@@ -528,7 +528,14 @@ pub(crate) fn record_injection_or(
         facts,
     } = otherwise;
     // `serve` is asked only once every served fact is known to hold.
-    let row = if facts_hold(&tx, &facts)? && serve() {
+    let stale = stale_facts(&tx, &facts)?;
+    if stale > 0 {
+        tracing::warn!(
+            stale,
+            "memories of a context block went stale before its row committed; the read abstains"
+        );
+    }
+    let row = if stale == 0 && serve() {
         injection
     } else {
         &other
@@ -538,11 +545,11 @@ pub(crate) fn record_injection_or(
     Ok(written)
 }
 
-/// Whether every fact of `ids` is unexpired and valid now.
-fn facts_hold(tx: &Transaction<'_>, ids: &[i64]) -> Result<bool> {
+/// How many facts of `ids` are expired or not valid now.
+fn stale_facts(tx: &Transaction<'_>, ids: &[i64]) -> Result<usize> {
     let ids: BTreeSet<i64> = ids.iter().copied().collect();
     if ids.is_empty() {
-        return Ok(true);
+        return Ok(0);
     }
     let list = format!(
         "[{}]",
@@ -560,7 +567,9 @@ fn facts_hold(tx: &Transaction<'_>, ids: &[i64]) -> Result<bool> {
             |r| r.get(0),
         )
         .map_err(classify)?;
-    Ok(usize::try_from(holding).is_ok_and(|n| n == ids.len()))
+    Ok(ids
+        .len()
+        .saturating_sub(usize::try_from(holding).unwrap_or(0)))
 }
 
 /// Whether `(machine, event_id)` has an injection row.
