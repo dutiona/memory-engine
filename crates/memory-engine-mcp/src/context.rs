@@ -57,7 +57,7 @@ const SEED_BYTES: usize = 1_024;
 const ITEM_BYTES: usize = 1_500;
 /// The block's cap: ADR-0020 section 10's 9,000 bytes, under Claude Code's 10,000 characters.
 const BLOCK_BYTES: usize = 9_000;
-/// Retrieval's own deadline: past it the block is the status line alone.
+/// Retrieval's own deadline: past it the read serves what is ready (see [`settle`]).
 const BUILD_DEADLINE: Duration = Duration::from_millis(800);
 /// The handler's deadline after admission, 100 ms under ADR-0020 section 10's 1,000 ms for the
 /// answer's own transport: past it the block is the status line alone and the task that holds
@@ -780,7 +780,10 @@ impl Read {
             if let Some(embed) = embed {
                 settings["embed"] = embed.as_str().into();
             }
-            if let Some((scanned, capped)) = seed_scan {
+            // A timed-out row has no seed (ADR-0020 section 9), so the scan goes with a seed only.
+            if let Some((scanned, capped)) = seed_scan
+                && settings["seed"].is_object()
+            {
                 settings["seed"]["scanned"] = scanned.into();
                 settings["seed"]["capped"] = capped.into();
             }
