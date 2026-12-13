@@ -161,8 +161,8 @@ impl ValidTime {
     }
 }
 
-/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
-/// predicates) and the candidate count each fetches.
+/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active + the query's
+/// metadata predicates, the SQL-level predicates) and the candidate count each fetches.
 pub(crate) fn channel_bounds(
     query: &SearchQuery,
     scope_ids: Option<&[i64]>,
@@ -173,6 +173,7 @@ pub(crate) fn channel_bounds(
         fact_type: query.fact_type,
         scope_ids: scope_ids.map(<[i64]>::to_vec),
         temporal: TemporalFilter::Active,
+        metadata: query.metadata.clone(),
         ..FactFilter::default()
     };
     (filter, overfetch)
@@ -190,6 +191,31 @@ pub(crate) async fn search_channels<F>(
 where
     F: Future<Output = Option<Vec<f32>>> + Send,
 {
+    let (channels, ()) = search_channels_then(index, text, embedding, filter, k, |_, _| {
+        std::future::ready(Ok(()))
+    })
+    .await?;
+    Ok(channels)
+}
+
+/// [`search_channels`], running `then` over the lexical candidates and their time as soon as the
+/// lexical channel ends, while the vector channel keeps running: fusion waits for both, and
+/// `then`'s output comes back beside the channels. `then` runs only when the lexical channel
+/// did, and an error from it fails the search.
+pub(crate) async fn search_channels_then<F, H, HF, T>(
+    index: &dyn SearchIndex,
+    text: Option<&str>,
+    embedding: F,
+    filter: &FactFilter,
+    k: usize,
+    then: H,
+) -> Result<(Channels, T)>
+where
+    F: Future<Output = Option<Vec<f32>>> + Send,
+    H: FnOnce(Vec<(i64, f64)>, Option<u64>) -> HF + Send,
+    HF: Future<Output = Result<T>> + Send,
+    T: Default + Send,
+{
     // The channels are independent reads: neither waits for the other, and the lexical one
     // never waits for the embedding. Each channel's clock covers only its own call — the
     // vector clock starts after the embedding await returned `Some`.
@@ -198,9 +224,11 @@ where
             Some(text) => {
                 let started = std::time::Instant::now();
                 let fts = index.lexical_search(text, filter, k).await?;
-                Ok((fts, Some(millis_since(started))))
+                let lexical_ms = Some(millis_since(started));
+                let handed = then(fts.clone(), lexical_ms).await?;
+                Ok((fts, lexical_ms, handed))
             }
-            None => Result::Ok((vec![], None)),
+            None => Result::Ok((vec![], None, T::default())),
         }
     };
     let vector = async {
@@ -213,15 +241,17 @@ where
             None => Result::Ok((vec![], None, false)),
         }
     };
-    let ((fts, lexical_ms), (vector, vector_ms, embedded)) = tokio::try_join!(lexical, vector)?;
-    Ok(Channels {
+    let ((fts, lexical_ms, handed), (vector, vector_ms, embedded)) =
+        tokio::try_join!(lexical, vector)?;
+    let channels = Channels {
         fts,
         vector,
         embedded,
         lexical_ms,
         vector_ms,
         filter: filter.clone(),
-    })
+    };
+    Ok((channels, handed))
 }
 
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
@@ -1054,7 +1084,7 @@ mod tests {
         use me_test_support::doubles::GatedIndex;
         use tokio::sync::{Barrier, Notify, oneshot};
 
-        use super::super::search_channels;
+        use super::super::{search_channels, search_channels_then};
 
         const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -1129,6 +1159,68 @@ mod tests {
                     .await
                     .expect("the lexical channel waited for the embedding");
             assert_eq!(channels.unwrap().vector, vec![(7, 0.5)]);
+        }
+
+        #[tokio::test]
+        async fn the_vector_channel_keeps_running_during_the_handover() {
+            // The embedding arrives only once the handover has begun, and the handover ends only
+            // once the vector search has started: a handover that held the vector channel back
+            // waits forever.
+            let (began, gate) = oneshot::channel::<()>();
+            let vector_started = Arc::new(Notify::new());
+            let fired = Arc::clone(&vector_started);
+            let index = GatedIndex::new(
+                |_| async move { Ok(vec![(1, -1.0)]) },
+                move |_| {
+                    let fired = Arc::clone(&fired);
+                    async move {
+                        fired.notify_one();
+                        Ok(vec![(2, 0.9)])
+                    }
+                },
+            );
+            let filter = FactFilter::default();
+            let search = search_channels_then(
+                &index,
+                Some("kestrel"),
+                async move { gate.await.ok().map(|()| vec![1.0; 4]) },
+                &filter,
+                3,
+                |fts, lexical_ms| async move {
+                    began.send(()).unwrap();
+                    vector_started.notified().await;
+                    Ok(Some((fts, lexical_ms.is_some())))
+                },
+            );
+            let (channels, handed) = tokio::time::timeout(PATIENCE, search)
+                .await
+                .expect("the handover held the vector channel back")
+                .unwrap();
+            assert_eq!(handed, Some((vec![(1, -1.0)], true)));
+            assert_eq!(channels.fts, vec![(1, -1.0)]);
+            assert_eq!(channels.vector, vec![(2, 0.9)]);
+            assert!(channels.vector_ms.is_some());
+        }
+
+        #[tokio::test]
+        async fn a_search_without_text_runs_no_handover() {
+            let index = GatedIndex::new(
+                |_| async move { Ok(vec![(1, -1.0)]) },
+                |_| async move { Ok(vec![(2, 0.9)]) },
+            );
+            let filter = FactFilter::default();
+            let (channels, handed) = search_channels_then(
+                &index,
+                None,
+                std::future::ready(Some(vec![1.0; 4])),
+                &filter,
+                3,
+                |_, _| async { Ok(true) },
+            )
+            .await
+            .unwrap();
+            assert!(!handed);
+            assert_eq!(channels.vector, vec![(2, 0.9)]);
         }
 
         #[tokio::test]

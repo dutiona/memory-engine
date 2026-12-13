@@ -197,7 +197,7 @@ pub use engine::lane_corrections::Relaned;
 pub use engine::lifecycle::{check_injection_identifiers, read_capture_skips, read_quarantined};
 pub use engine::read_recorded_embedding;
 pub use engine::redaction_counts::read_redaction_counts;
-pub use engine::{EngineConfig, MemoryEngine};
+pub use engine::{EngineConfig, MemoryEngine, NewestFacts};
 pub use me_types::limits::{BACKFILL_BODY_BYTES, LIFECYCLE_BODY_BYTES};
 pub use store_lock::{StoreLock, StoreLockError};
 // Explicit re-export of the full `error` public surface (the umbrella

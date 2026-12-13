@@ -43,7 +43,7 @@ use me_types::types::search::{
 };
 
 use crate::hybrid::{
-    ValidTime, channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels,
+    Channels, ValidTime, channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels_then,
 };
 
 /// Resolve a query's optional scope into concrete scope IDs.
@@ -242,14 +242,25 @@ pub enum QueryExecution {
 /// an embedding of its own waits for it first (`None`: the store path). Validation reads the
 /// query as given, so an explicit [`SearchMode`] needs its inputs on the query; an explicit
 /// [`SearchMode::Fts`] never polls `embedding`.
-pub async fn execute_query<F>(
+///
+/// # A full-text answer first
+///
+/// `full_text`, when given, is called at most once, as soon as the lexical channel and its
+/// fetch end, with the answer `embedding` yielding `None` would give; the vector channel keeps
+/// running meanwhile. It is never called for a query without text, with an embedding of its
+/// own or an explicit [`SearchMode::Vector`], on a missing scope, or on a store error. When
+/// `embedding` then yields `None`, the answer returned is the one handed over, with no second
+/// fetch. It runs inside the query's future: it must not block.
+pub async fn execute_query<F, H>(
     ctx: MemoryCtx<'_>,
     scope_tree: &RwLock<ScopeTree>,
     query: &MemoryQuery,
     embedding: F,
+    full_text: Option<H>,
 ) -> Result<QueryExecution>
 where
     F: Future<Output = Option<Vec<f32>>> + Send,
+    H: FnOnce(QueryResponse) + Send,
 {
     ctx.ensure_open()?;
     // --- Validation ---
@@ -269,11 +280,21 @@ where
 
     let scope_ids = scope_ids.as_deref();
     let response = if query.has_search() {
-        execute_search_path(ctx, query, scope_ids, valid_time, limit, embedding).await?
+        let bounds = Bounds {
+            scope_ids,
+            valid_time,
+            limit,
+        };
+        execute_search_path(ctx, query, bounds, embedding, full_text).await?
     } else if let Some(embedding) = embedding.await {
         let query = query.clone().embedding(embedding);
         let none = std::future::ready(None);
-        execute_search_path(ctx, &query, scope_ids, valid_time, limit, none).await?
+        let bounds = Bounds {
+            scope_ids,
+            valid_time,
+            limit,
+        };
+        execute_search_path(ctx, &query, bounds, none, full_text).await?
     } else {
         execute_store_path(ctx, query, scope_ids, valid_time, limit).await?
     };
@@ -359,26 +380,40 @@ fn infer_search_mode(explicit: Option<SearchMode>, text: bool, embedding: bool) 
     }
 }
 
+/// What a search answers within: the resolved scopes, the temporal cutoff and the limit.
+#[derive(Clone, Copy)]
+struct Bounds<'a> {
+    scope_ids: Option<&'a [i64]>,
+    valid_time: ValidTime,
+    limit: usize,
+}
+
 /// Search path: the hybrid search's channels and fusion, then post-filter.
 ///
 /// When a post-filter is active, widen the returned candidate pool. Hybrid
 /// search's internal overfetch serves its own temporal filter. The vector channel takes
-/// the embedding `embedding` yields, else the query's own (see [`execute_query`]).
+/// the embedding `embedding` yields, else the query's own (see [`execute_query`]), and
+/// `full_text` gets the full-text answer first under the same function's rule.
 ///
 /// Ends where the facade's original archive-fallback block began — see the module
 /// docs.
-async fn execute_search_path<F>(
+async fn execute_search_path<F, H>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
-    scope_ids: Option<&[i64]>,
-    valid_time: ValidTime,
-    limit: usize,
+    bounds: Bounds<'_>,
     embedding: F,
+    full_text: Option<H>,
 ) -> Result<QueryResponse>
 where
     F: Future<Output = Option<Vec<f32>>> + Send,
+    H: FnOnce(QueryResponse) + Send,
 {
     let explicit = query.search_mode;
+    let Bounds {
+        scope_ids,
+        valid_time,
+        limit,
+    } = bounds;
 
     // The mode is known once the embedding is: provisional until then.
     let mut search_query = SearchQuery::new(SearchMode::Fts, limit);
@@ -390,6 +425,7 @@ where
     search_query.text = query.text.clone();
     search_query.fact_type = query.fact_type;
     search_query.scope = query.scope.clone();
+    search_query.metadata = query.metadata.clone();
 
     // Each channel runs unless an explicit mode leaves it out; an explicit full-text mode
     // never polls the pending embedding.
@@ -397,6 +433,9 @@ where
         .then_some(query.text.as_deref())
         .flatten();
     let own = query.embedding.clone();
+    // The answer a missing embedding gives is a full-text one only without an embedding of
+    // the query's own.
+    let full_text = full_text.filter(|_| own.is_none());
     let embedding = async move {
         if explicit == Some(SearchMode::Fts) {
             None
@@ -406,11 +445,48 @@ where
     };
     let (filter, overfetch) = channel_bounds(&search_query, scope_ids);
     let storage = &**ctx.storage;
-    let channels = search_channels(storage, text, embedding, &filter, overfetch).await?;
+    let mut text_query = search_query.clone();
+    text_query.mode = infer_search_mode(explicit, true, false);
+    let text_filter = filter.clone();
+    let handover = move |fts, lexical_ms| async move {
+        let Some(full_text) = full_text else {
+            return Ok(None);
+        };
+        let channels = Channels {
+            fts,
+            vector: vec![],
+            embedded: false,
+            lexical_ms,
+            vector_ms: None,
+            filter: text_filter,
+        };
+        let (results, diagnostics) =
+            fuse_and_fetch(storage, &text_query, channels, valid_time).await?;
+        let answer = post_filter(ctx, query, scope_ids, limit, results, diagnostics).await?;
+        full_text(answer.clone());
+        Ok(Some(answer))
+    };
+    let (channels, handed) =
+        search_channels_then(storage, text, embedding, &filter, overfetch, handover).await?;
+    if let Some(answer) = handed.filter(|_| !channels.embedded) {
+        return Ok(answer);
+    }
     search_query.mode = infer_search_mode(explicit, query.text.is_some(), channels.embedded);
-    let (mut results, mut diagnostics) =
+    let (results, diagnostics) =
         fuse_and_fetch(storage, &search_query, channels, valid_time).await?;
+    post_filter(ctx, query, scope_ids, limit, results, diagnostics).await
+}
 
+/// The search path's post-filters, limit and expired-facts probe, one function for the
+/// full-text answer handed over first and for the final one, so the two cannot drift.
+async fn post_filter(
+    ctx: MemoryCtx<'_>,
+    query: &MemoryQuery,
+    scope_ids: Option<&[i64]>,
+    limit: usize,
+    mut results: Vec<SearchResult>,
+    mut diagnostics: QueryDiagnostics,
+) -> Result<QueryResponse> {
     // Post-filter by importance score
     if let Some(min_score) = query.min_importance_score {
         results.retain(|r| r.fact.importance_score >= min_score);
@@ -459,6 +535,7 @@ async fn execute_store_path(
         scope_ids: scope_ids.map(<[i64]>::to_vec),
         pinned: query.pinned_only.then_some(true),
         temporal: valid_time.temporal(),
+        metadata: query.metadata.clone(),
         ..FactFilter::default()
     };
     let facts = ctx

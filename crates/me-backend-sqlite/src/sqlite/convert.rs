@@ -226,6 +226,19 @@ fn push_metadata(
             params.push(Box::new(json_path(key)));
             params.push(value_to_sql(value)?);
         }
+        // The negations: an absent key has no type, and `IS NOT` is null-safe, so it passes.
+        MetadataPredicate::KeyNotEquals(key, Value::Null) => {
+            preds.push(format!("json_type({prefix}metadata, ?) IS NOT 'null'"));
+            params.push(Box::new(json_path(key)));
+        }
+        MetadataPredicate::KeyNotEquals(key, value) => {
+            preds.push(format!(
+                "(json_type({prefix}metadata, ?) IS NULL OR json_extract({prefix}metadata, ?) IS NOT ?)"
+            ));
+            params.push(Box::new(json_path(key)));
+            params.push(Box::new(json_path(key)));
+            params.push(value_to_sql(value)?);
+        }
     }
     Ok(())
 }
@@ -416,6 +429,115 @@ mod tests {
         );
         // Only the path param — the 'null' literal is inline, not bound.
         assert_eq!(sql.params.len(), 1);
+    }
+
+    #[test]
+    fn key_not_equals_keeps_an_absent_key_and_drops_the_value() {
+        let f = FactFilter::new().with_metadata(MetadataPredicate::KeyNotEquals(
+            "capture".into(),
+            serde_json::json!("compaction_summary"),
+        ));
+        let sql = build_filter_sql(&f, "f.").unwrap();
+        assert!(
+            sql.where_clause.contains(
+                "(json_type(f.metadata, ?) IS NULL OR json_extract(f.metadata, ?) IS NOT ?)"
+            ),
+            "got: {}",
+            sql.where_clause
+        );
+        // Both paths and the value are bound.
+        assert_eq!(sql.params.len(), 3);
+        let kept = |metadata: &str| matches(&f, metadata);
+        assert!(kept("{}"), "an absent key passes");
+        assert!(kept(r#"{"capture":"final_message"}"#));
+        assert!(kept(r#"{"capture":null}"#), "a JSON null is not the value");
+        assert!(!kept(r#"{"capture":"compaction_summary"}"#));
+    }
+
+    #[test]
+    fn key_not_equals_null_keeps_absent_drops_explicit_null() {
+        let f = FactFilter::new().with_metadata(MetadataPredicate::KeyNotEquals(
+            "k".into(),
+            serde_json::Value::Null,
+        ));
+        let sql = build_filter_sql(&f, "").unwrap();
+        assert!(
+            sql.where_clause
+                .contains("json_type(metadata, ?) IS NOT 'null'"),
+            "got: {}",
+            sql.where_clause
+        );
+        assert_eq!(sql.params.len(), 1);
+        assert!(matches(&f, "{}"), "an absent key passes");
+        assert!(matches(&f, r#"{"k":1}"#));
+        assert!(!matches(&f, r#"{"k":null}"#));
+    }
+
+    /// `MetadataPredicate::holds`, which filters where no SQL runs (the archive search),
+    /// agrees with the SQL the store compiles, over every shape and the scalars SQL coerces.
+    #[test]
+    fn holds_agrees_with_the_sql() {
+        use serde_json::json;
+        let values = [
+            json!(true),
+            json!(false),
+            json!(1),
+            json!(0),
+            json!(1.0),
+            json!(1.5),
+            json!(9_007_199_254_740_993_i64),
+            json!(9_007_199_254_740_992.0),
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(u64::MAX),
+            json!(9_223_372_036_854_775_808.0),
+            json!(-0.0),
+            json!(1e300),
+            json!("1"),
+            json!("true"),
+            json!("x"),
+            json!(null),
+        ];
+        let metadata = std::iter::once("{}".to_owned())
+            .chain(values.iter().map(|v| json!({ "k": v }).to_string()));
+        for metadata in metadata {
+            let parsed: Value = serde_json::from_str(&metadata).unwrap();
+            let mut predicates = vec![
+                MetadataPredicate::KeyAbsent("k".into()),
+                MetadataPredicate::KeyPresent("k".into()),
+            ];
+            for v in &values {
+                predicates.push(MetadataPredicate::KeyEquals("k".into(), v.clone()));
+                predicates.push(MetadataPredicate::KeyNotEquals("k".into(), v.clone()));
+            }
+            for p in predicates {
+                let f = FactFilter::new().with_metadata(p.clone());
+                assert_eq!(
+                    p.holds(&parsed),
+                    matches(&f, &metadata),
+                    "{p:?} over {metadata}"
+                );
+            }
+        }
+    }
+
+    /// Whether a row holding `metadata` passes `filter`'s metadata predicates, evaluated by
+    /// `SQLite` itself.
+    fn matches(filter: &FactFilter, metadata: &str) -> bool {
+        let mut preds = Vec::new();
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(metadata.to_owned())];
+        for p in &filter.metadata {
+            push_metadata(p, "", &mut preds, &mut params).unwrap();
+        }
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT ? AS metadata) WHERE {}",
+            preds.join(" AND ")
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
+        conn.query_row(&sql, refs.as_slice(), |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 1
     }
 
     #[test]

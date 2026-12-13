@@ -14,7 +14,7 @@ use rmcp::service::RequestContext;
 use serde_json::{Map, Value};
 
 use crate::auth::Machine;
-use crate::embedding::HttpEmbeddingProvider;
+use crate::embedding::{HttpEmbeddingProvider, QueryEmbedder};
 use crate::home::User;
 use crate::project::ProjectFacts;
 use crate::tools;
@@ -27,7 +27,7 @@ use crate::tools;
 #[derive(Clone)]
 pub struct MemoryMcpServer {
     pub(crate) engine: Arc<MemoryEngine>,
-    pub(crate) embedder: Option<Arc<HttpEmbeddingProvider>>,
+    pub(crate) embedder: Option<Arc<QueryEmbedder>>,
     pub(crate) user: User,
     /// Held for reading by every tool call and every drain settle; `http::serve` takes it
     /// for writing to stop them.
@@ -41,10 +41,10 @@ pub struct MemoryMcpServer {
     pub(crate) denylist: Option<Arc<[String]>>,
     /// The one backfill upload slot: an upload holds it from before its body is read.
     pub(crate) uploads: Arc<tokio::sync::Semaphore>,
-    /// The `(machine, event ID)` of every session-start read still running: a second read of
-    /// one is a repeated read and gets the status line alone, so that overlapping reads of one
-    /// event cannot both be served a block (ADR-0020 section 3).
-    pub(crate) context_reads: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// What session-start reads share: the claims on the events being read (overlapping reads
+    /// of one event cannot both be served a block, ADR-0020 section 3) and each Home's last
+    /// query vector.
+    pub(crate) context: Arc<crate::context::Shared>,
 }
 
 impl MemoryMcpServer {
@@ -57,13 +57,13 @@ impl MemoryMcpServer {
     ) -> Self {
         Self {
             engine,
-            embedder,
+            embedder: embedder.map(|p| Arc::new(QueryEmbedder::new(p))),
             user,
             in_flight: Arc::new(tokio::sync::RwLock::new(())),
             embed_backoff: Backoff::DEFAULT,
             denylist: None,
             uploads: Arc::new(tokio::sync::Semaphore::new(1)),
-            context_reads: Arc::default(),
+            context: Arc::default(),
         }
     }
 

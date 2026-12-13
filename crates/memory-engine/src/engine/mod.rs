@@ -260,6 +260,18 @@ impl std::fmt::Debug for MemoryEngine {
     }
 }
 
+/// What [`MemoryEngine::newest_facts_where`] found, and whether its cap cut the search short.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewestFacts {
+    /// The facts, newest first.
+    pub facts: Vec<Fact>,
+    /// The rows the last read scanned, before the filters.
+    pub scanned: usize,
+    /// The read stopped at its 1,024-row cap with fewer than `n` facts kept and rows left unread:
+    /// older eligible facts may exist.
+    pub capped: bool,
+}
+
 impl MemoryEngine {
     /// Shared file-backed open path: select the pool per `read_only`, then
     /// initialize. This is the single `EngineConfig -> pool -> init_from_pool`
@@ -928,14 +940,20 @@ impl MemoryEngine {
     /// # }).unwrap();
     /// ```
     pub async fn newest_facts(&self, scope_path: &str, n: usize) -> Result<Vec<Fact>> {
-        self.newest_facts_where(scope_path, n, |_| true).await
+        self.newest_facts_where(scope_path, n, &[], |_| true)
+            .await
+            .map(|found| found.facts)
     }
 
-    /// [`newest_facts`](Self::newest_facts) that also leaves out every fact `keep` refuses.
+    /// [`newest_facts`](Self::newest_facts) that also leaves out every fact `keep` refuses. The
+    /// facts `metadata` refuses are left out in the store, before any row is read, so they never
+    /// take a place under the cap.
     ///
     /// A refused fact is skipped before the limit applies, like one that is not valid now: the read
     /// widens past it, so fewer than `n` come back only when the Home (or the 1,024 newest of it)
-    /// holds fewer facts that `keep` accepts.
+    /// holds fewer facts that `keep` accepts. The [`NewestFacts`] it returns says so: when
+    /// `capped` is true, the read stopped at its 1,024-row cap with older eligible facts
+    /// possibly still unread.
     ///
     /// # Errors
     ///
@@ -947,9 +965,9 @@ impl MemoryEngine {
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
     /// let kept = engine
-    ///     .newest_facts_where("user:a/project:p", 3, |f| f.content.starts_with("keep"))
+    ///     .newest_facts_where("user:a/project:p", 3, &[], |f| f.content.starts_with("keep"))
     ///     .await?;
-    /// assert!(kept.is_empty());
+    /// assert!(kept.facts.is_empty());
     /// # Ok::<(), memory_engine::MemoryError>(())
     /// # }).unwrap();
     /// ```
@@ -957,11 +975,17 @@ impl MemoryEngine {
         &self,
         scope_path: &str,
         n: usize,
+        metadata: &[crate::types::MetadataPredicate],
         keep: impl Fn(&Fact) -> bool,
-    ) -> Result<Vec<Fact>> {
+    ) -> Result<NewestFacts> {
+        const CAP: usize = 1_024;
         self.ensure_open()?;
         let Some(scope_id) = self.resolve_scope_path(scope_path) else {
-            return Ok(Vec::new());
+            return Ok(NewestFacts {
+                facts: vec![],
+                scanned: 0,
+                capped: false,
+            });
         };
         let now = crate::types::Timestamp::now();
         // The store limits before the filters can run, so a limit full of facts that are not valid
@@ -971,9 +995,15 @@ impl MemoryEngine {
         loop {
             let rows = self
                 .storage
-                .list_facts_by_scopes_recent(&[scope_id], limit, &std::collections::HashSet::new())
+                .list_facts_by_scopes_recent(
+                    &[scope_id],
+                    limit,
+                    &std::collections::HashSet::new(),
+                    metadata,
+                )
                 .await?;
             let read_out = rows.len() < limit;
+            let scanned = rows.len();
             let facts: Vec<Fact> = rows
                 .into_iter()
                 .filter(|f| {
@@ -982,10 +1012,15 @@ impl MemoryEngine {
                 .filter(|f| keep(f))
                 .take(n)
                 .collect();
-            if facts.len() >= n || read_out || limit >= 1_024 {
-                return Ok(facts);
+            let capped = limit >= CAP && !read_out && facts.len() < n;
+            if facts.len() >= n || read_out || limit >= CAP {
+                return Ok(NewestFacts {
+                    facts,
+                    scanned,
+                    capped,
+                });
             }
-            limit = limit.saturating_mul(4).min(1_024);
+            limit = limit.saturating_mul(4).min(CAP);
         }
     }
 

@@ -174,6 +174,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("query", "read"),
     ("execute_query", "read"),
     ("execute_query_with_pending_embedding", "read"),
+    ("execute_query_with_full_text_first", "read"),
     ("impl:DreamCtx for EngineDreamCtx::query", "read"),
     ("get_fact", "read"),
     ("impl:DreamCtx for EngineDreamCtx::get_fact", "read"),
@@ -1933,7 +1934,7 @@ async fn an_otherwise_injection_is_redacted() {
     assert!(
         store
             .engine
-            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[], &[])
             .await
             .unwrap(),
         "the otherwise row is written"
@@ -2014,7 +2015,7 @@ async fn an_injection_counts_only_the_row_it_writes() {
     assert!(
         store
             .engine
-            .record_injection_or(&served, &otherwise, Box::new(|| false), &[])
+            .record_injection_or(&served, &otherwise, Box::new(|| false), &[], &[])
             .await
             .unwrap()
     );

@@ -1,0 +1,163 @@
+//! What session-start reads share across requests (#1237): the claims on the events being read,
+//! each own Home's last query vector, and the retrieval each Home has in flight.
+//!
+//! Starts of one Home coalesce: the first boards a flight that runs the seed, the embed and both
+//! searches once, under its own deadline and its own fence, writing nothing; every read of that
+//! Home waits on the flight's progress under its own deadline, holds its own claim, and writes
+//! its own row through the commit-time check. A finished flight is never boarded again.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use memory_engine::EmbeddingFingerprint;
+use tokio::sync::watch;
+
+use super::Progress;
+
+/// The state every session-start read of one server shares.
+#[derive(Default)]
+pub struct Shared {
+    /// The `(machine, event ID)` of every read still running: a second read of one is a
+    /// repeated read (ADR-0020 section 3).
+    pub(super) reads: Mutex<HashSet<(String, String)>>,
+    /// One slot per own Home: the vector of its last seed. Replacement is the eviction, so the
+    /// Home count bounds it; it lives in memory only.
+    vectors: Mutex<HashMap<String, Vector>>,
+    /// The flight of each `(own Home, user level)` while it runs.
+    flights: Mutex<HashMap<(String, String), Arc<Flight>>>,
+}
+
+/// A retrieval in flight: whom a joining read waits on.
+pub struct Flight {
+    progress: watch::Receiver<Progress>,
+}
+
+/// How a read boarded its Home's flight.
+pub(super) enum Boarded {
+    /// A flight ran: wait on its progress.
+    Joined(watch::Receiver<Progress>),
+    /// No flight ran: this read leads the new one, which it starts with the sender.
+    Leads(Arc<Flight>, watch::Sender<Progress>),
+}
+
+struct Vector {
+    space: EmbeddingFingerprint,
+    seed: String,
+    values: Arc<[f32]>,
+}
+
+impl Shared {
+    /// Join the flight of `homes`, or lead a new one.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lookup and the insert hold one lock, so two reads never both lead"
+    )]
+    pub(super) fn board(&self, homes: (String, String)) -> Boarded {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        // A flight whose sender is gone (its task panicked before landing) is replaced.
+        if let Some(flight) = flights.get(&homes)
+            && flight.progress.has_changed().is_ok()
+        {
+            return Boarded::Joined(flight.progress.clone());
+        }
+        let (tx, rx) = watch::channel(Progress::default());
+        let flight = Arc::new(Flight { progress: rx });
+        flights.insert(homes, Arc::clone(&flight));
+        Boarded::Leads(flight, tx)
+    }
+
+    /// Take `flight` off the board, unless another took its place.
+    pub(super) fn land(&self, homes: &(String, String), flight: &Arc<Flight>) {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if flights.get(homes).is_some_and(|f| Arc::ptr_eq(f, flight)) {
+            flights.remove(homes);
+        }
+    }
+
+    /// The vector `home` last kept for exactly `seed`, embedded in exactly `space`.
+    pub(super) fn vector(
+        &self,
+        home: &str,
+        space: &EmbeddingFingerprint,
+        seed: &str,
+    ) -> Option<Arc<[f32]>> {
+        let vectors = self.vectors.lock().unwrap_or_else(PoisonError::into_inner);
+        vectors
+            .get(home)
+            .filter(|v| v.space == *space && v.seed == seed)
+            .map(|v| Arc::clone(&v.values))
+    }
+
+    /// Keep `vector`, the embedding of `seed` in `space`, as `home`'s, in place of any other.
+    pub(super) fn keep_vector(
+        &self,
+        home: String,
+        space: EmbeddingFingerprint,
+        seed: String,
+        vector: Arc<[f32]>,
+    ) {
+        self.vectors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                home,
+                Vector {
+                    space,
+                    seed,
+                    values: vector,
+                },
+            );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vector_of_another_space_is_never_reused() {
+        let shared = Shared::default();
+        let space = EmbeddingFingerprint::new("tei", "m", 4);
+        shared.keep_vector(
+            "home".into(),
+            space.clone(),
+            "seed".into(),
+            Arc::from([1.0_f32; 4]),
+        );
+        assert!(shared.vector("home", &space, "seed").is_some());
+        let other = EmbeddingFingerprint::new("tei", "other", 4);
+        assert!(
+            shared.vector("home", &other, "seed").is_none(),
+            "another space"
+        );
+        assert!(
+            shared.vector("home", &space, "another seed").is_none(),
+            "another seed"
+        );
+        assert!(
+            shared.vector("elsewhere", &space, "seed").is_none(),
+            "another Home"
+        );
+    }
+
+    #[test]
+    fn a_flight_whose_task_died_is_led_again() {
+        let shared = Shared::default();
+        let homes = ("home".to_owned(), "user".to_owned());
+        let Boarded::Leads(flight, tx) = shared.board(homes.clone()) else {
+            panic!("the first read leads")
+        };
+        assert!(matches!(shared.board(homes.clone()), Boarded::Joined(_)));
+        // A task that panics drops its sender without landing.
+        drop(tx);
+        let Boarded::Leads(next, _tx) = shared.board(homes.clone()) else {
+            panic!("a dead flight is never joined")
+        };
+        assert!(!Arc::ptr_eq(&flight, &next));
+        shared.land(&homes, &flight);
+        assert!(
+            matches!(shared.board(homes), Boarded::Joined(_)),
+            "the dead flight's landing leaves its successor"
+        );
+    }
+}

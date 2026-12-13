@@ -30,7 +30,8 @@ use super::{MemoryEngine, spawn_join_err};
 const MAX_SESSION_ID_BYTES: usize = 256;
 
 /// Which row [`MemoryEngine::record_injection_or`] chose under the store's write lock: unknown
-/// before `serve` runs, then the first row or the otherwise row.
+/// until `serve` runs, then the first row or the otherwise row. Still unknown after a write means
+/// `serve` was never asked because a served fact no longer held: the otherwise row was written.
 const CHOSE_UNKNOWN: u8 = 0;
 const CHOSE_FIRST: u8 = 1;
 const CHOSE_OTHERWISE: u8 = 2;
@@ -309,10 +310,13 @@ impl MemoryEngine {
     }
 
     /// [`record_injection`](Self::record_injection) with the row decided under the store's write
-    /// lock: once it is held, `serve` is called, and `true` writes `injection`, `false`
-    /// `otherwise`. Both rows are checked and redacted first. The session-start route uses it so
-    /// that the row matches what it answered when its deadline passed while it waited for the
-    /// lock.
+    /// lock: once it is held, every fact of `facts` must still be unexpired and valid; then
+    /// `serve` is called, and `true` writes `injection`, `false` `otherwise`. A fact that no longer
+    /// holds writes `otherwise` without asking `serve`: that check, under the lock the forget and
+    /// supersede writers also take, is the read's linearization point (#1237). Both rows are
+    /// checked and redacted first. The session-start route uses it so that the row matches what
+    /// it answered when its deadline passed while it waited for the lock, and so that it never
+    /// serves a memory that went stale during the read.
     ///
     /// # Errors
     ///
@@ -361,7 +365,7 @@ impl MemoryEngine {
     ///
     /// // The read was served: `served` is written, and the declined row's finding is not counted.
     /// assert!(engine
-    ///     .record_injection_or(&served, &late, Box::new(|| true), &denylist)
+    ///     .record_injection_or(&served, &late, Box::new(|| true), &[], &denylist)
     ///     .await?);
     /// // A second read gave up at its deadline: `late2` is written, its finding counted.
     /// let served2 = row("e2", "memory: OK", serde_json::json!([]));
@@ -371,11 +375,11 @@ impl MemoryEngine {
     ///     serde_json::json!(["acme-host"]),
     /// );
     /// assert!(engine
-    ///     .record_injection_or(&served2, &late2, Box::new(|| false), &denylist)
+    ///     .record_injection_or(&served2, &late2, Box::new(|| false), &[], &denylist)
     ///     .await?);
     /// // A held key writes nothing, whichever row `serve` picks.
     /// assert!(!engine
-    ///     .record_injection_or(&served, &late, Box::new(|| false), &denylist)
+    ///     .record_injection_or(&served, &late, Box::new(|| false), &[], &denylist)
     ///     .await?);
     /// engine.close().await?;
     /// assert_eq!(memory_engine::read_redaction_counts(&db)?.redacted, 1);
@@ -387,6 +391,7 @@ impl MemoryEngine {
         injection: &Injection,
         otherwise: &Injection,
         serve: Box<dyn FnOnce() -> bool + Send>,
+        facts: &[i64],
         denylist: &[String],
     ) -> Result<bool> {
         self.ensure_open()?;
@@ -407,12 +412,20 @@ impl MemoryEngine {
         });
         let written = self
             .storage
-            .record_injection_or(&row, me_storage::lifecycle::Otherwise { row: other, serve })
+            .record_injection_or(
+                &row,
+                me_storage::lifecycle::Otherwise {
+                    row: other,
+                    serve,
+                    facts: facts.to_vec(),
+                },
+            )
             .await?;
         if written {
             let found = match chosen.load(Ordering::SeqCst) {
-                CHOSE_OTHERWISE => other_found,
-                _ => found,
+                CHOSE_FIRST => found,
+                // Neither chosen: a served memory went stale, which the store logged.
+                _ => other_found,
             };
             self.tally(found, 0).await;
         }

@@ -87,6 +87,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | `query`         | `async (&self, query: &SearchQuery) -> Result<Vec<SearchResult>>` | Hybrid search combining FTS5, vector similarity, and RRF merge. Respects scope filtering. Returns empty results for nonexistent scopes. |
 | `execute_query` | `async (&self, query: &MemoryQuery) -> Result<QueryResponse>` | Fluent query builder API composing scope, temporal, search, and filter dimensions; answers a `QueryResponse` (`results: Vec<SearchResult>`, `diagnostics: QueryDiagnostics`). See `MemoryQuery` below.                             |
 | `execute_query_with_pending_embedding` | `async (&self, query: &MemoryQuery, embedding: impl Future<Output = Option<Vec<f32>>> + Send) -> Result<QueryResponse>` | `execute_query` whose embedding is still being computed: the full-text search runs while `embedding` is pending and the vector search starts when it yields. The answer is `execute_query`'s for `query` with that embedding, or for `query` as given when it yields `None`; an explicit `SearchMode::Fts` ignores it. |
+| `execute_query_with_full_text_first` | `async (&self, query: &MemoryQuery, embedding: impl Future<Output = Option<Vec<f32>>> + Send, full_text: impl FnOnce(QueryResponse) + Send) -> Result<QueryResponse>` | `execute_query_with_pending_embedding`, calling `full_text` at most once, as soon as the full-text search and its fetch end, with the answer a missing embedding would give, while the vector search keeps running. Never called for a query without text, with an embedding of its own or an explicit `SearchMode::Vector`, on a missing scope or a store error. The answer handed over is the live store's alone (no archive fallback); when `embedding` yields `None`, the answer returned is the one handed over. `full_text` must not block. |
 
 `SearchQuery` fields:
 
@@ -98,6 +99,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `valid_at: Option<Timestamp>` -- temporal filter on valid time; instants outside years 0000-9999 are refused.
 - `fact_type: Option<FactType>` -- filter by fact type.
 - `scope: Option<ScopeQuery>` -- scope resolution strategy.
+- `metadata: Vec<MetadataPredicate>` -- metadata predicates both channels apply (an AND-list).
 
 `MemoryQuery` fields (all optional, AND semantics):
 
@@ -111,6 +113,8 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `pinned_only: bool` -- return only pinned facts.
 - `limit: Option<usize>` -- max results (default: 50).
 - `valid_at: Option<Timestamp>` -- point-in-time filter (mutually exclusive with period); instants outside years 0000-9999 are refused.
+- `metadata: Vec<MetadataPredicate>` -- metadata predicates every result passes (an AND-list; `metadata(p)` appends
+  one), applied by both search channels and the store-path listings.
 - `include_expired_probe: bool` -- also count expired facts matching the FTS query (one extra SQL count; needs `text`).
 - `include_archives: bool` -- also brute-force search the archived `.pak` files, merged and re-ranked by score; a slow
   fallback (`archive` feature).

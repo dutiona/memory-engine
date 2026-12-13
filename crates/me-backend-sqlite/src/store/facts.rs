@@ -1592,6 +1592,29 @@ impl<'a> FactStore<'a> {
         limit: usize,
         exclude_ids: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Fact>> {
+        let everything = FilterSql {
+            where_clause: "1".to_owned(),
+            params: Vec::new(),
+        };
+        self.list_by_scopes_recent_where(scope_ids, limit, exclude_ids, &everything)
+    }
+
+    /// [`Self::list_by_scopes_recent`], keeping only the facts `filter` accepts before the limit.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::list_by_scopes_recent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    pub(crate) fn list_by_scopes_recent_where(
+        &self,
+        scope_ids: &[i64],
+        limit: usize,
+        exclude_ids: &std::collections::HashSet<i64>,
+        filter: &FilterSql,
+    ) -> Result<Vec<Fact>> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let scope_json = serde_json::to_string(scope_ids).expect("serialize scope_ids");
         let exclude_json = serde_json::to_string(&exclude_ids.iter().copied().collect::<Vec<_>>())
@@ -1602,16 +1625,24 @@ impl<'a> FactStore<'a> {
             .prepare(&format!(
                 "SELECT {FACT_COLUMNS} FROM facts
              WHERE t_expired IS NULL
-               AND scope_id IN (SELECT value FROM json_each(?1))
-               AND id NOT IN (SELECT value FROM json_each(?2))
+               AND scope_id IN (SELECT value FROM json_each(?))
+               AND id NOT IN (SELECT value FROM json_each(?))
+               AND ({})
              ORDER BY t_created DESC
-             LIMIT ?3"
+             LIMIT ?",
+                filter.where_clause
             ))
             .map_err(StorageError::backend)?;
+        let head: [&dyn rusqlite::ToSql; 2] = [&scope_json, &exclude_json];
         let rows = stmt
-            .query_map(params![scope_json, exclude_json, limit_i64], |row| {
-                row_to_fact(row, dim)
-            })
+            .query_map(
+                rusqlite::params_from_iter(
+                    head.into_iter()
+                        .chain(filter.bind_refs())
+                        .chain(std::iter::once(&limit_i64 as &dyn rusqlite::ToSql)),
+                ),
+                |row| row_to_fact(row, dim),
+            )
             .map_err(StorageError::backend)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| StorageError::backend(e).into())

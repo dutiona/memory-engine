@@ -522,14 +522,54 @@ pub(crate) fn record_injection_or(
     otherwise: me_storage::lifecycle::Otherwise,
 ) -> Result<bool> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
-    let row = if (otherwise.serve)() {
+    let me_storage::lifecycle::Otherwise {
+        row: other,
+        serve,
+        facts,
+    } = otherwise;
+    // `serve` is asked only once every served fact is known to hold.
+    let stale = stale_facts(&tx, &facts)?;
+    if stale > 0 {
+        tracing::warn!(
+            stale,
+            "memories of a context block went stale before its row committed; the read abstains"
+        );
+    }
+    let row = if stale == 0 && serve() {
         injection
     } else {
-        &otherwise.row
+        &other
     };
     let written = insert_injection(&tx, row)?;
     tx.commit().map_err(classify)?;
     Ok(written)
+}
+
+/// How many facts of `ids` are expired or not valid now.
+fn stale_facts(tx: &Transaction<'_>, ids: &[i64]) -> Result<usize> {
+    let ids: BTreeSet<i64> = ids.iter().copied().collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let list = format!(
+        "[{}]",
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    );
+    let now = Timestamp::now().to_rfc3339();
+    let holding: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM facts
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND t_expired IS NULL
+               AND (t_valid IS NULL OR t_valid <= ?2)
+               AND (t_invalid IS NULL OR t_invalid > ?2)",
+            params![list, now],
+            |r| r.get(0),
+        )
+        .map_err(classify)?;
+    Ok(ids
+        .len()
+        .saturating_sub(usize::try_from(holding).unwrap_or(0)))
 }
 
 /// Whether `(machine, event_id)` has an injection row.
@@ -1664,6 +1704,94 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    fn injection_row(id: &str, status: &str) -> Injection {
+        Injection {
+            machine: "laptop".into(),
+            event_id: id.into(),
+            session_id: "s".into(),
+            source: None,
+            project_key: None,
+            start: key(0, id),
+            read_at: t0(),
+            duration_ms: 1,
+            settings: json!({}),
+            candidates: json!([]),
+            items: json!([]),
+            block_bytes: 0,
+            status: status.into(),
+        }
+    }
+
+    /// Record `e1` served over `facts`, with a timed-out row as the other; returns whether `serve`
+    /// was called and the status written.
+    fn record_over(h: &Harness, facts: Vec<i64>) -> (bool, String) {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&called);
+        let written = record_injection_or(
+            &h.conn,
+            &injection_row("e1", "memory: OK"),
+            me_storage::lifecycle::Otherwise {
+                row: injection_row("e1", "memory: degraded (context timed out)"),
+                serve: Box::new(move || {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
+                }),
+                facts,
+            },
+        )
+        .unwrap();
+        assert!(written);
+        let status = h
+            .conn
+            .query_row(
+                "SELECT status FROM recall_injections WHERE event_id = 'e1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (called.load(std::sync::atomic::Ordering::SeqCst), status)
+    }
+
+    #[test]
+    fn an_injection_whose_facts_hold_is_served() {
+        let h = Harness::new();
+        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
+        assert_eq!(record_over(&h, vec![fact]), (true, "memory: OK".to_owned()));
+    }
+
+    #[test]
+    fn an_injection_whose_fact_was_forgotten_writes_the_other_row() {
+        let h = Harness::new();
+        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("gone")));
+        h.conn
+            .execute(
+                "UPDATE facts SET t_expired = ?1 WHERE id = ?2",
+                params![Timestamp::now().to_rfc3339(), fact],
+            )
+            .unwrap();
+        assert_eq!(
+            record_over(&h, vec![fact]),
+            (false, "memory: degraded (context timed out)".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_injection_whose_fact_turned_invalid_writes_the_other_row() {
+        let h = Harness::new();
+        let kept = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
+        let ended = fact_of(&h.deliver("b", "s", 10, Kind::Stop, final_message("ended")));
+        h.conn
+            .execute(
+                "UPDATE facts SET t_invalid = ?1 WHERE id = ?2",
+                params![t0().to_rfc3339(), ended],
+            )
+            .unwrap();
+        assert_eq!(
+            record_over(&h, vec![kept, ended]),
+            (false, "memory: degraded (context timed out)".to_owned())
+        );
     }
 
     /// `(stop event ID, injection event ID)` of every uptake row, in stop order.

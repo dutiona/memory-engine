@@ -1,5 +1,7 @@
 //! `recall(query, project?)` (ADR-0020 §8): search the memories this session can read.
 
+use std::time::Instant;
+
 use memory_engine::MemoryQuery;
 use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Fact;
@@ -156,27 +158,17 @@ async fn search(
     if let Some(terms) = &terms {
         search_query = search_query.text(terms.clone());
     }
-    let mut vector = false;
-    let mut degraded = None;
-    let mut answer = json!({ "results": [] });
-    if let Some(provider) = ctx.embedder {
-        match embedding::embed_query_bounded(provider, query).await {
-            Ok(embedding) => {
-                search_query = search_query.embedding(embedding);
-                vector = true;
-            }
-            Err(cause) => {
-                degraded = Some(cause.as_str());
-                answer["degraded"] = cause.as_str().into();
-            }
-        }
-    }
+    let (response, vector, degraded) =
+        embed_and_search(ctx, query, search_query, terms.is_some()).await;
     let mode = match (vector, terms.is_some()) {
         (true, true) => "hybrid",
         (true, false) => "vector only",
         (false, _) => "full-text only",
     };
-    answer["search"] = mode.into();
+    let mut answer = json!({ "results": [], "search": mode });
+    if let Some(cause) = degraded {
+        answer["degraded"] = cause.into();
+    }
     // What the call record keeps beyond the fact IDs (ADR-0020 section 9): the query as it was
     // searched (already scrubbed), the project argument, the two Homes read, the settings as run
     // and the results with their scores.
@@ -190,22 +182,16 @@ async fn search(
         settings_log(
             mode,
             degraded,
-            ctx.embedder.map(|p| p.fingerprint()).as_ref(),
+            ctx.embedder.map(|p| p.provider().fingerprint()).as_ref(),
             json!({ "results": RESULTS, "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis() }),
         ),
     );
-    if !vector && terms.is_none() {
-        // Neither text nor a vector: the engine would read that as a non-search listing.
+    let Some(response) = response else {
         detail.insert("results".to_owned(), json!([]));
         detail.insert("results_ids".to_owned(), json!([]));
         return Ok((answer.to_string(), detail));
-    }
-
-    let response = ctx
-        .engine
-        .execute_query(&search_query)
-        .await
-        .map_err(|e| e.to_string())?;
+    };
+    let response = response.map_err(|e| e.to_string())?;
     let homes = Homes {
         context_id: ctx.engine.resolve_scope_path(&context),
         context_label,
@@ -221,6 +207,60 @@ async fn search(
     detail.insert("results_ids".to_owned(), json!(fact_ids));
     answer["results"] = results.into();
     Ok((answer.to_string(), detail))
+}
+
+/// Run `search_query`, with the embedding of `query` when the embedder gives one in time:
+/// the answer (`None` when there is neither text nor a vector to search with), whether a vector
+/// was searched with, and the embed's degraded cause. The embed always runs. With words, the
+/// full-text channel runs beside it; a wordless query has only the vector, so it waits for it.
+async fn embed_and_search(
+    ctx: &CallContext<'_>,
+    query: String,
+    search_query: MemoryQuery,
+    has_terms: bool,
+) -> (
+    Option<memory_engine::Result<memory_engine::QueryResponse>>,
+    bool,
+    Option<&'static str>,
+) {
+    let deadline = Instant::now() + embedding::RECALL_EMBED_LIMIT;
+    let embed = async {
+        match ctx.embedder {
+            Some(embedder) => Some(embedder.embed(query, deadline).await.vector),
+            None => None,
+        }
+    };
+    let (embedded, response) = if has_terms {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let embed = async {
+            let embedded = embed.await;
+            let _ = tx.send(embedded.as_ref().and_then(|v| v.as_ref().ok().cloned()));
+            embedded
+        };
+        let pending = async { rx.await.ok().flatten() };
+        let (embedded, response) = tokio::join!(
+            embed,
+            ctx.engine
+                .execute_query_with_pending_embedding(&search_query, pending)
+        );
+        (embedded, Some(response))
+    } else {
+        let embedded = embed.await;
+        let response = match &embedded {
+            Some(Ok(vector)) => Some(
+                ctx.engine
+                    .execute_query(&search_query.embedding(vector.clone()))
+                    .await,
+            ),
+            _ => None,
+        };
+        (embedded, response)
+    };
+    match embedded {
+        Some(Ok(_)) => (response, true, None),
+        Some(Err(cause)) => (response, false, Some(cause.as_str())),
+        None => (response, false, None),
+    }
 }
 
 /// The distinct words of a text, lowercased: each maximal run of alphanumerics, repeats dropped.

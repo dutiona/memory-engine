@@ -8,7 +8,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{DIM, FirstUrl, TestServer, an_embedding};
+use common::{DIM, FirstUrl, TestServer, an_embedding, one_at_a_time_embedder};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
@@ -88,6 +88,63 @@ async fn a_wordless_recall_with_the_embedder_down_lists_nothing() {
     assert_eq!(
         recall(&server, "?!").await,
         json!({ "search": "full-text only", "degraded": "embedder down", "results": [] })
+    );
+}
+
+/// The embedder serves one request at a time at #1228's 350 ms: one recall's 500 ms covers it,
+/// and the second recall in flight finds the slot taken and degrades at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_recalls_degrade_the_second_at_once() {
+    let latency = Duration::from_millis(350);
+    let server = TestServer::start().await;
+    let (query, requests) = one_at_a_time_embedder(latency);
+    server.mount_embedder(query, an_embedding()).await;
+    let server = &server;
+    let timed = |query: &'static str| async move {
+        let start = Instant::now();
+        let reply = server
+            .tool("laptop", "recall", json!({ "query": query }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        (reply.json(), start.elapsed())
+    };
+    let (first, second) = tokio::join!(timed("kestrel"), timed("falcon"));
+    let ((hybrid, _), (slow, slow_took)) = if first.0["search"] == "hybrid" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(hybrid["search"], "hybrid", "{hybrid}");
+    assert!(hybrid.get("degraded").is_none(), "{hybrid}");
+    assert_eq!(slow["search"], "full-text only", "{slow}");
+    assert_eq!(slow["degraded"], "embedder slow", "{slow}");
+    assert!(slow_took < latency, "{slow_took:?}");
+    // The busy call sent nothing.
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The words of a fact whose full-text search [`TestServer::slow_scans`] can make slow.
+const BIRDS: &str = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook \
+                     crow jay magpie swift swallow martin wren robin";
+
+/// The full-text search runs while the query embed is pending: the recall takes about the
+/// longer of the two, never their sum.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recall_searches_full_text_while_its_embed_is_pending() {
+    let embed = Duration::from_millis(350);
+    let server = TestServer::start().await;
+    let id = server.seed(Some("unscoped:laptop"), BIRDS, json!({})).await;
+    let scan = server.slow_scans(id, Duration::from_millis(300));
+    let (query, _) = one_at_a_time_embedder(embed);
+    server.mount_embedder(query, an_embedding()).await;
+    let began = Instant::now();
+    let answer = recall(&server, BIRDS).await;
+    let took = began.elapsed();
+    assert_eq!(answer["search"], "hybrid", "{answer}");
+    assert!(!ids(&answer).is_empty(), "{answer}");
+    assert!(
+        took < embed + scan,
+        "took {took:?}, embed {embed:?}, scan {scan:?}"
     );
 }
 

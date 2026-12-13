@@ -6933,9 +6933,12 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
     }
 
     let kept: Vec<String> = engine
-        .newest_facts_where("user:a/project:p", 2, |f| f.content.starts_with("keep"))
+        .newest_facts_where("user:a/project:p", 2, &[], |f| {
+            f.content.starts_with("keep")
+        })
         .await
         .unwrap()
+        .facts
         .into_iter()
         .map(|f| f.content)
         .collect();
@@ -6944,6 +6947,70 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
         ["keep two", "keep one"],
         "the limit widens past the refused"
     );
+}
+
+#[tokio::test]
+async fn newest_facts_where_says_when_its_cap_cut_the_search() {
+    use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};
+
+    async fn add(engine: &MemoryEngine, content: String, offset: i64) {
+        engine
+            .add_fact_deferred(&AddFactRequest {
+                content,
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some("user:a/project:p".into()),
+                opts: Some(AddFactOptions {
+                    t_created: Some(Timestamp::now() + Duration::seconds(offset)),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+    }
+
+    // A kept fact buried past the cap: the read stops at 1,024 refused rows and says so.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    add(&engine, "keep".into(), 0).await;
+    for i in 1..1_031 {
+        add(&engine, format!("skip {i}"), i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, &[], |f| {
+            f.content.starts_with("keep")
+        })
+        .await
+        .unwrap();
+    assert!(found.facts.is_empty(), "the cap cut before the kept fact");
+    assert!(found.capped, "rows were left unread");
+    assert_eq!(found.scanned, 1_024, "the read stopped at its cap");
+
+    // A Home read out below the cap: fewer than `n` come back, but nothing was left unread.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    for i in 0..1_000 {
+        add(&engine, format!("skip {i}"), i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, &[], |f| {
+            f.content.starts_with("keep")
+        })
+        .await
+        .unwrap();
+    assert!(found.facts.is_empty(), "nothing eligible is in the Home");
+    assert!(!found.capped, "the Home was read out");
+
+    // Read out below `n`: two facts, three asked for, nothing capped.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    add(&engine, "keep a".into(), 0).await;
+    add(&engine, "keep b".into(), 1).await;
+    let found = engine
+        .newest_facts_where("user:a/project:p", 3, &[], |f| {
+            f.content.starts_with("keep")
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.facts.len(), 2, "both facts are kept");
+    assert!(!found.capped, "read out below n is not a cap");
 }
 
 #[tokio::test]
@@ -7144,4 +7211,368 @@ mod pending_embedding {
             }
         }
     }
+    // --- The full-text answer handed over first (#1237) ---
+
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn axis(keyword: &str) -> Vec<f32> {
+        DeterministicEmbedder { dim: DIM }.axis(keyword)
+    }
+
+    /// The answer handed over, if any, and the answer returned.
+    async fn first(
+        engine: &MemoryEngine,
+        query: &MemoryQuery,
+        e: Option<Vec<f32>>,
+    ) -> (Option<QueryResponse>, QueryResponse) {
+        let handed = std::sync::Mutex::new(None);
+        let got = engine
+            .execute_query_with_full_text_first(query, later(e), |answer| {
+                *handed.lock().unwrap() = Some(answer);
+            })
+            .await
+            .unwrap();
+        (handed.into_inner().unwrap(), got)
+    }
+
+    #[tokio::test]
+    async fn full_text_first_hands_over_before_the_embedding_arrives() {
+        // The embedding arrives only once the answer was handed over: a handover that waited
+        // for it waits forever.
+        let engine = engine().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dogs = axis("dogs");
+        let handed = std::sync::Mutex::new(None);
+        let got = tokio::time::timeout(
+            PATIENCE,
+            engine.execute_query_with_full_text_first(
+                &MemoryQuery::new().text("cats"),
+                async move { rx.await.ok().map(|()| dogs) },
+                |answer| {
+                    *handed.lock().unwrap() = Some(answer);
+                    tx.send(()).unwrap();
+                },
+            ),
+        )
+        .await
+        .expect("the handover waited for the embedding")
+        .unwrap();
+        let handed = handed.into_inner().unwrap().expect("handed over");
+        assert!(!handed.results.is_empty());
+        assert!(
+            got.results.iter().any(|r| r.vector.is_some()),
+            "the vector channel ran after the handover"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_text_first_without_a_vector_returns_the_answer_it_handed_over() {
+        let engine = engine().await;
+        let (handed, got) = first(&engine, &MemoryQuery::new().text("cats"), None).await;
+        let handed = handed.expect("handed over");
+        assert_eq!(answer(&handed), answer(&got));
+        assert_eq!(
+            handed.diagnostics.lexical_ms, got.diagnostics.lexical_ms,
+            "one fetch: the same answer, timings included"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_text_first_never_calls_back_without_text() {
+        let engine = engine().await;
+        let cases = [
+            (MemoryQuery::new(), Some(axis("fish"))),
+            (MemoryQuery::new(), None),
+            (
+                MemoryQuery::new()
+                    .text("cats")
+                    .embedding(axis("cats"))
+                    .search_mode(SearchMode::Vector),
+                None,
+            ),
+            // An embedding of the query's own: a missing one gives no full-text answer.
+            (
+                MemoryQuery::new().text("cats").embedding(axis("cats")),
+                None,
+            ),
+            // A missing scope.
+            (
+                MemoryQuery::new().text("cats").scope_exact("user:nobody"),
+                Some(axis("cats")),
+            ),
+        ];
+        for (query, e) in cases {
+            let (handed, _) = first(&engine, &query, e).await;
+            assert!(handed.is_none(), "{query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_text_first_returns_the_pending_embedding_answer() {
+        let engine = engine().await;
+        let queries = [
+            MemoryQuery::new().text("cats"),
+            MemoryQuery::new()
+                .text("cats")
+                .fact_type(FactType::Semantic),
+            MemoryQuery::new().text("dogs").min_importance_score(0.0),
+        ];
+        for query in queries {
+            for e in [Some(axis("dogs")), None] {
+                let (_, got) = first(&engine, &query, e.clone()).await;
+                let want = pending(&engine, &query, e).await;
+                assert_eq!(answer(&got), answer(&want), "{query:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_text_first_hands_over_the_text_only_answer() {
+        let engine = engine().await;
+        let queries = [
+            MemoryQuery::new().text("cats"),
+            MemoryQuery::new()
+                .text("cats")
+                .fact_type(FactType::Semantic),
+            MemoryQuery::new().text("dogs").min_importance_score(0.0),
+            MemoryQuery::new().text("cats").search_mode(SearchMode::Fts),
+        ];
+        for query in queries {
+            let (handed, _) = first(&engine, &query, Some(axis("dogs"))).await;
+            let want = engine.execute_query(&query).await.unwrap();
+            assert_eq!(
+                answer(&handed.expect("handed over")),
+                answer(&want),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_text_first_never_hands_over_a_superseded_forgotten_invalid_future_or_foreign_fact()
+     {
+        use crate::types::{AddFactOptions, Duration, Timestamp};
+
+        let engine = MemoryEngine::builder(DIM).build().unwrap();
+        let add = |content: &'static str, scope: &'static str, opts: Option<AddFactOptions>| {
+            let engine = &engine;
+            async move {
+                engine
+                    .add_fact_deferred(&AddFactRequest {
+                        content: content.into(),
+                        fact_type: FactType::Semantic,
+                        source_event_id: None,
+                        scope: Some(scope.into()),
+                        opts,
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let now = Timestamp::now();
+        let valid = add("cats valid", "user:a", None).await;
+        let superseded = add("cats superseded", "user:a", None).await;
+        engine
+            .resolve_conflict(
+                &FixedArbiter {
+                    decision: CrudDecision::Update,
+                },
+                superseded,
+                &make_new_fact("cats superseding", axis("cats")),
+            )
+            .await
+            .unwrap();
+        let forgotten = add("cats forgotten", "user:a", None).await;
+        let record = NewEvent {
+            timestamp: now,
+            event_type: EventType::MemoryOp,
+            payload: serde_json::json!({ "tool": "forget" }),
+            source: "test".into(),
+            session_id: None,
+            scope_id: 1,
+            origin_node_id: "test".into(),
+            sequence_id: 0,
+            created_at: None,
+        };
+        engine
+            .forget_fact(
+                forgotten,
+                &["user:a".into()],
+                "wrong",
+                "unscoped:laptop",
+                &record,
+            )
+            .await
+            .unwrap();
+        let invalid = add(
+            "cats invalid",
+            "user:a",
+            Some(AddFactOptions {
+                t_valid: Some(now - Duration::days(2)),
+                t_invalid: Some(now - Duration::days(1)),
+                ..AddFactOptions::default()
+            }),
+        )
+        .await;
+        let future = add(
+            "cats future",
+            "user:a",
+            Some(AddFactOptions {
+                t_valid: Some(now + Duration::days(1)),
+                ..AddFactOptions::default()
+            }),
+        )
+        .await;
+        let foreign = add("cats foreign", "user:b", None).await;
+
+        let query = MemoryQuery::new().text("cats").scope_exact("user:a");
+        let (handed, _) = first(&engine, &query, Some(axis("cats"))).await;
+        let handed = handed.expect("handed over");
+        let ids: Vec<i64> = handed.results.iter().map(|r| r.fact.id).collect();
+        assert!(ids.contains(&valid), "{ids:?}");
+        for refused in [superseded, forgotten, invalid, future, foreign] {
+            assert!(!ids.contains(&refused), "{refused} in {ids:?}");
+        }
+        let want = engine.execute_query(&query).await.unwrap();
+        assert_eq!(answer(&handed), answer(&want));
+    }
+}
+
+/// The three captures a metadata predicate tells apart, filed in one Home with one vector.
+async fn three_captures() -> MemoryEngine {
+    use crate::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let fingerprint = crate::EmbeddingFingerprint::new("tei", "m", 4);
+    for (content, metadata) in [
+        (
+            "kestrel summary",
+            serde_json::json!({ "capture": "compaction_summary" }),
+        ),
+        (
+            "kestrel message",
+            serde_json::json!({ "capture": "final_message" }),
+        ),
+        ("kestrel remembered", serde_json::json!({})),
+    ] {
+        engine
+            .add_fact_precomputed(
+                &AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Episodic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        metadata: Some(metadata),
+                        ..Default::default()
+                    }),
+                },
+                vec![1.0, 0.0, 0.0, 0.0],
+                &fingerprint,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    engine
+}
+
+fn not_a_summary() -> crate::types::MetadataPredicate {
+    crate::types::MetadataPredicate::KeyNotEquals(
+        "capture".into(),
+        serde_json::json!("compaction_summary"),
+    )
+}
+
+fn sorted_contents(response: &crate::types::search::QueryResponse) -> Vec<&str> {
+    let mut contents: Vec<&str> = response
+        .results
+        .iter()
+        .map(|r| r.fact.content.as_str())
+        .collect();
+    contents.sort_unstable();
+    contents
+}
+
+#[tokio::test]
+async fn a_metadata_predicate_filters_both_channels() {
+    let engine = three_captures().await;
+    let home = || MemoryQuery::new().scope_exact_set(["user:a/project:p".to_owned()]);
+    for query in [
+        home().text("kestrel"),
+        home().embedding(vec![1.0, 0.0, 0.0, 0.0]),
+        home().text("kestrel").embedding(vec![1.0, 0.0, 0.0, 0.0]),
+    ] {
+        let response = engine
+            .execute_query(&query.metadata(not_a_summary()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted_contents(&response),
+            ["kestrel message", "kestrel remembered"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_metadata_predicate_filters_the_store_path_listings() {
+    let engine = three_captures().await;
+    let home = || {
+        MemoryQuery::new()
+            .scope_exact_set(["user:a/project:p".to_owned()])
+            .metadata(not_a_summary())
+    };
+    let listed = engine.execute_query(&home()).await.unwrap();
+    assert_eq!(
+        sorted_contents(&listed),
+        ["kestrel message", "kestrel remembered"]
+    );
+    let now = crate::types::Timestamp::now();
+    let day = crate::types::Duration::days(1);
+    let in_period = engine
+        .execute_query(&home().period(now - day, now + day))
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_contents(&in_period),
+        ["kestrel message", "kestrel remembered"]
+    );
+}
+
+/// A refused kind the store filters never takes a place under the newest-first read's cap.
+#[tokio::test]
+async fn newest_facts_where_drops_refused_kinds_before_the_limit() {
+    use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let add = |content: String, metadata: serde_json::Value, offset: i64| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content,
+                    fact_type: FactType::Episodic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        metadata: Some(metadata),
+                        t_created: Some(Timestamp::now() + Duration::seconds(offset)),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let kept = add("the remembered decision".into(), serde_json::json!({}), 0).await;
+    for i in 1..=1_100 {
+        let summary = serde_json::json!({ "capture": "compaction_summary" });
+        add(format!("summary {i}"), summary, i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, &[not_a_summary()], |_| true)
+        .await
+        .unwrap();
+    assert_eq!(found.facts.iter().map(|f| f.id).collect::<Vec<_>>(), [kept]);
+    assert!(!found.capped);
 }

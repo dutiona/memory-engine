@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::auth::Machine;
-use crate::embedding::HttpEmbeddingProvider;
+use crate::embedding::QueryEmbedder;
 use crate::home::{Home, User};
 use crate::project::{ProjectFacts, ProjectKey};
 
@@ -37,7 +37,7 @@ pub fn definitions() -> Vec<Tool> {
 /// What one model-tool call runs against.
 pub(crate) struct CallContext<'a> {
     pub(crate) engine: &'a MemoryEngine,
-    pub(crate) embedder: Option<&'a Arc<HttpEmbeddingProvider>>,
+    pub(crate) embedder: Option<&'a Arc<QueryEmbedder>>,
     pub(crate) user: &'a User,
     pub(crate) machine: &'a Machine,
     pub(crate) facts: &'a ProjectFacts,

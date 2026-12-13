@@ -6,8 +6,8 @@
 //! that plausibly carry a fact: every remembered memory, a final message of at least [`MIN_WORDS`]
 //! distinct words, never a compaction summary. The floor is a heuristic, not a fact detector.
 
-use memory_engine::types::Fact;
 use memory_engine::types::search::SearchResult;
+use memory_engine::types::{Fact, MetadataPredicate};
 use serde_json::{Value, json};
 
 use crate::tools::recall::{MemoryKind, results_log, words};
@@ -26,31 +26,88 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
     }
 }
 
+/// The part of [`left_out`] the store applies before ranking: every memory but a compaction
+/// summary. It never refuses a memory `left_out` keeps.
+pub(super) fn candidate_filter() -> MetadataPredicate {
+    MetadataPredicate::KeyNotEquals("capture".into(), json!("compaction_summary"))
+}
+
 /// What the block is offered, and the retrieved candidates as the recall log keeps them.
 pub(super) struct Selection<'a> {
     /// The memories the block may show: remembered ones first, then final messages, each in the
-    /// search's rank order.
-    pub offer: Vec<&'a SearchResult>,
+    /// order retrieved.
+    pub offer: Vec<&'a Fact>,
     /// Every candidate as retrieved, in rank order, with its kind, its word count and why the
     /// block may not show it.
     pub candidates: Value,
 }
 
-/// Apply the rule to the retrieved `results`.
-pub(super) fn select(results: &[SearchResult]) -> Selection<'_> {
+/// Apply the rule to the retrieved `results`: the durable lane's `durable` first, then the
+/// general lane's, of which the offer takes the first `general_slots` the block may show. Every
+/// result stays a logged candidate with its verdict.
+pub(super) fn select(
+    results: &[SearchResult],
+    durable: usize,
+    general_slots: usize,
+) -> Selection<'_> {
     let mut candidates = results_log(results);
     for (entry, result) in candidates.as_array_mut().into_iter().flatten().zip(results) {
-        entry["kind"] = json!(MemoryKind::of(&result.fact).label());
-        entry["words"] = json!(words(&result.fact.content).count());
-        entry["left_out"] = json!(left_out(&result.fact));
+        annotate(entry, &result.fact);
     }
-    let mut offer: Vec<&SearchResult> = results
+    let (durable, general) = results.split_at(durable.min(results.len()));
+    let general = general
         .iter()
-        .filter(|r| left_out(&r.fact).is_none())
+        .map(|r| &r.fact)
+        .filter(|f| left_out(f).is_none())
+        .take(general_slots);
+    Selection {
+        offer: offer_facts(durable.iter().map(|r| &r.fact).chain(general)),
+        candidates,
+    }
+}
+
+/// Apply the rule to the seed's memories, served when the searches missed the build deadline.
+/// Their candidates keep [`results_log`]'s keys, with no score, in the lane `seed`.
+pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
+    let candidates = facts
+        .iter()
+        .enumerate()
+        .map(|(i, fact)| {
+            let mut entry = json!({
+                "id": fact.id,
+                "rank": i + 1,
+                "fused": null,
+                "fts": null,
+                "vector": null,
+                "lanes": ["seed"],
+            });
+            annotate(&mut entry, fact);
+            entry
+        })
         .collect();
-    // Stable: rank order holds within each kind.
-    offer.sort_by_key(|r| MemoryKind::of(&r.fact) != MemoryKind::Remembered);
-    Selection { offer, candidates }
+    Selection {
+        offer: offer_facts(facts),
+        candidates,
+    }
+}
+
+/// The memories of `facts` the block may show, remembered ones first, each kind in the order
+/// given.
+pub(super) fn offer_facts<'a>(facts: impl IntoIterator<Item = &'a Fact>) -> Vec<&'a Fact> {
+    let mut offer: Vec<&Fact> = facts
+        .into_iter()
+        .filter(|f| left_out(f).is_none())
+        .collect();
+    // Stable: the given order holds within each kind.
+    offer.sort_by_key(|f| MemoryKind::of(f) != MemoryKind::Remembered);
+    offer
+}
+
+/// A candidate's kind, word count and why the block may not show it.
+fn annotate(entry: &mut Value, fact: &Fact) {
+    entry["kind"] = json!(MemoryKind::of(fact).label());
+    entry["words"] = json!(words(&fact.content).count());
+    entry["left_out"] = json!(left_out(fact));
 }
 
 #[cfg(test)]
@@ -143,8 +200,8 @@ mod tests {
             result(3, "summary", Some("compaction_summary"), FactType::Episodic),
             final_message(4, "ok"),
         ];
-        let selection = select(&results);
-        let offered: Vec<i64> = selection.offer.iter().map(|r| r.fact.id).collect();
+        let selection = select(&results, 0, usize::MAX);
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 1], "remembered first");
 
         let logged = selection.candidates.as_array().unwrap();
@@ -167,8 +224,8 @@ mod tests {
             final_message(3, long),
             remembered(4, "never tag on a Friday"),
         ];
-        let selection = select(&results);
-        let offered: Vec<i64> = selection.offer.iter().map(|r| r.fact.id).collect();
+        let selection = select(&results, 0, usize::MAX);
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 4, 1, 3]);
         let ids: Vec<i64> = selection
             .candidates
@@ -178,5 +235,65 @@ mod tests {
             .map(|c| c["id"].as_i64().unwrap())
             .collect();
         assert_eq!(ids, [1, 2, 3, 4], "the log stays in the retrieved order");
+    }
+
+    #[test]
+    fn a_seed_is_offered_remembered_first_and_logged_without_scores() {
+        let seed = [
+            final_message(1, "Fixed the stale lock file today.").fact,
+            remembered(2, "the kestrel nests on the cliff").fact,
+        ];
+        let selection = select_seed(&seed);
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
+        assert_eq!(offered, [2, 1], "remembered first");
+        let candidates = selection.candidates.as_array().unwrap();
+        assert_eq!(candidates[0]["id"], 1);
+        assert_eq!(candidates[0]["rank"], 1);
+        assert_eq!(candidates[0]["lanes"], json!(["seed"]));
+        assert!(candidates[0]["fused"].is_null() && candidates[0]["fts"].is_null());
+        assert_eq!(candidates[1]["kind"], "remembered");
+    }
+
+    #[test]
+    fn the_candidate_filter_never_refuses_an_eligible_memory() {
+        let facts = [
+            result(
+                1,
+                "continue the task",
+                Some("compaction_summary"),
+                FactType::Episodic,
+            ),
+            final_message(2, "ok"),
+            final_message(3, "Fixed the stale lock file today."),
+            remembered(4, "the kestrel nests on the cliff"),
+            result(
+                5,
+                "a capture of another kind",
+                Some("tool_use"),
+                FactType::Episodic,
+            ),
+        ];
+        for result in &facts {
+            if !candidate_filter().holds(&result.fact.metadata) {
+                assert!(left_out(&result.fact).is_some(), "{}", result.fact.content);
+            }
+        }
+        assert!(!candidate_filter().holds(&facts[0].fact.metadata));
+    }
+
+    #[test]
+    fn the_general_lane_offers_only_its_first_eligible_slots() {
+        let results: Vec<SearchResult> = std::iter::once(remembered(1, "the durable decision"))
+            .chain((2..=5).map(|i| final_message(i, "ok")))
+            .chain((6..=9).map(|i| final_message(i, &format!("Fixed the stale lock number {i}."))))
+            .collect();
+        let selection = select(&results, 1, 2);
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
+        assert_eq!(offered, [1, 6, 7]);
+        assert_eq!(
+            selection.candidates.as_array().unwrap().len(),
+            9,
+            "every verdict is logged"
+        );
     }
 }

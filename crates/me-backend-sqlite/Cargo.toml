@@ -68,7 +68,7 @@ insta = { version = "1", features = ["yaml", "redactions"] }
 # `#[tokio::test]` across this crate's own async unit tests (storage/sqlite, moved in
 # sub-PR 2b) needs the macro + a runtime; feature-unifies with the `[dependencies]`
 # `tokio` entry above into one crate-wide feature set.
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # `trace`: additive, zero-runtime-cost rusqlite feature (compiles in `Connection::trace_v2`);
 # used ONLY by the ANN batched-fetch round-trip count test (#288/#362, search::ann). Cargo
 # feature-unifies this dev entry into the test build only, so the shipped library never

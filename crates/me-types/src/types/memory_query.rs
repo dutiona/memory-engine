@@ -15,7 +15,7 @@
 use crate::types::Timestamp;
 
 use crate::types::search::SearchMode;
-use crate::types::{FactType, ScopeQuery};
+use crate::types::{FactType, MetadataPredicate, ScopeQuery};
 
 /// Default limit for queries when not explicitly set.
 const DEFAULT_LIMIT: usize = 50;
@@ -71,6 +71,9 @@ pub struct MemoryQuery {
     pub limit: Option<usize>,
     /// Point-in-time temporal filter (mutually exclusive with `period`).
     pub valid_at: Option<Timestamp>,
+    /// Metadata predicates every result must pass (an AND-list), applied on every query path:
+    /// both search channels and the store-path listings.
+    pub metadata: Vec<MetadataPredicate>,
     /// Run a secondary probe for expired facts matching the FTS5 query.
     /// Adds one SQL COUNT query per execute. Only effective when `text` is set
     /// (vector-only queries have no FTS5 terms to probe — `expired_matches`
@@ -198,6 +201,27 @@ impl MemoryQuery {
     #[must_use]
     pub const fn fact_type(mut self, ft: FactType) -> Self {
         self.fact_type = Some(ft);
+        self
+    }
+
+    /// Require every result to pass `predicate`, beside any added before.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use me_types::types::MetadataPredicate;
+    /// use me_types::types::search::MemoryQuery;
+    /// use serde_json::json;
+    ///
+    /// let query = MemoryQuery::new().text("lock file").metadata(MetadataPredicate::KeyNotEquals(
+    ///     "capture".into(),
+    ///     json!("compaction_summary"),
+    /// ));
+    /// assert_eq!(query.metadata.len(), 1);
+    /// ```
+    #[must_use]
+    pub fn metadata(mut self, predicate: MetadataPredicate) -> Self {
+        self.metadata.push(predicate);
         self
     }
 

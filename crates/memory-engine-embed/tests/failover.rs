@@ -427,6 +427,45 @@ async fn one_url_behaves_as_before() {
 }
 
 #[tokio::test]
+async fn a_query_embed_ends_at_its_deadline_on_every_url() {
+    // Both servers answer after 3 s, well past the 300 ms deadline, and the client timeout is
+    // 30 s: only the deadline can end the call, and a call that ends before 3 s did.
+    let slow = |v: [f32; 4]| async move {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(vector_body(v))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .mount(&server)
+            .await;
+        server
+    };
+    let (a, b) = (slow(A).await, slow(B).await);
+    let uris = [a.uri(), b.uri()];
+    let start = std::time::Instant::now();
+    let err = blocking(move || {
+        let provider = list(&uris, 30);
+        provider
+            .embed_query_until("q", std::time::Instant::now() + Duration::from_millis(300))
+            .unwrap_err()
+    })
+    .await;
+    assert!(
+        matches!(err, MemoryError::Embedder(EmbedderError::NoAnswer(_))),
+        "{err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(hits(&b).await, 0, "the deadline stopped the list");
+}
+
+#[tokio::test]
 async fn a_bad_url_list_is_refused_by_position() {
     let sentinel = format!("url-secret-{}", std::process::id());
     let keyed = format!("http://gateway.example/v1/embeddings?key={sentinel}");

@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{TestServer, event, fixture};
+use common::{TestServer, an_embedding, event, fixture, one_at_a_time_embedder};
 use memory_engine::types::FactType;
 use serde_json::{Value, json};
 use wiremock::matchers::any;
@@ -31,6 +31,7 @@ fn first_line(text: &str) -> &str {
 }
 
 /// One row of the recall log's injections, its JSON columns parsed.
+#[derive(Debug)]
 struct Row {
     machine: String,
     event_id: String,
@@ -815,6 +816,56 @@ async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() 
     assert!(row.block_bytes > expected.len());
 }
 
+/// One read connection, held by start A's slow searches: start B, of another Home, still
+/// answers by its deadline, because its queue status is read beside its retrieval and inside
+/// the deadline. Both `held` reads answer on time, so the wait is the pool's, not a stalled
+/// runtime's (#1237 U1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_behind_busy_reads_answers_by_the_deadline() {
+    let server = TestServer::start_with_read_pool(1).await;
+    let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
+                 jay magpie swift swallow martin wren robin";
+    server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+    let template = server
+        .seed(
+            Some("user:alice"),
+            &format!("{birds} at the user level"),
+            json!({}),
+        )
+        .await;
+    server.slow_scans(template, Duration::from_millis(300));
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "the bucket's own memory",
+            json!({}),
+        )
+        .await;
+
+    let a = start().header("ME-Event-Id", "start-a");
+    let b = keyless(start()).header("ME-Event-Id", "start-b");
+    let (_, b_answer) = tokio::join!(server.read_context("laptop", &a, None), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.read_context("laptop", &b, None).await
+    });
+    assert_eq!(b_answer.status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while injections(&server).len() < 2 {
+        assert!(Instant::now() < deadline, "both rows are written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = injections(&server);
+    for row in &rows {
+        let held = row.settings["ended_ms"]["held"].as_u64().unwrap();
+        assert!(held <= 350, "held {held} in {}", row.settings);
+    }
+    let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
+    assert!(b_row.duration_ms <= 950, "{}", b_row.duration_ms);
+    let queue = b_row.settings["ended_ms"]["queue"].as_u64();
+    assert!(queue.is_none_or(|q| q <= 800), "{}", b_row.settings);
+}
+
 #[tokio::test]
 async fn an_overlapping_retry_gets_the_status_line_alone() {
     let server = TestServer::start().await;
@@ -899,6 +950,14 @@ fn captured(kind: &str) -> Value {
 /// The newest-first reads order by `t_created`: `age` seconds ago, so a larger age is older.
 fn ago(age: i64) -> memory_engine::types::Timestamp {
     memory_engine::types::Timestamp::now() - memory_engine::types::Duration::seconds(age)
+}
+
+fn is_candidate(row: &Row, id: i64) -> bool {
+    row.candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == id)
 }
 
 fn candidate(row: &Row, id: i64) -> &Value {
@@ -993,12 +1052,15 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
         json!([final_message, remembered])
     );
     assert_eq!(row.settings["caps"]["min_words"], 4);
-    // Precondition: the search did return the chatter and the summary, so the rule is what keeps
-    // them out.
+    // Precondition: the search did return the chatter, so the rule is what keeps it out. The
+    // summary never reached ranking (#1237).
     for id in &acknowledgements {
         assert_eq!(candidate(row, *id)["left_out"], "below floor", "{id}");
     }
-    assert_eq!(candidate(row, summary)["left_out"], "compaction summary");
+    assert!(
+        !is_candidate(row, summary),
+        "a summary is never a candidate"
+    );
     assert_eq!(candidate(row, remembered)["left_out"], Value::Null);
     assert_eq!(candidate(row, final_message)["left_out"], Value::Null);
     // The block shows the two, and nothing else.
@@ -1028,6 +1090,93 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             .all(|id| [remembered, final_message].contains(id)),
         "{shown:?}"
     );
+}
+
+/// Final messages the block may show, all matching the seed's words.
+async fn eligible_messages(server: &TestServer) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for i in 0..5_i64 {
+        ids.push(
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel moved the lock file under the state directory {i}"),
+                    captured("final_message"),
+                    FactType::Episodic,
+                    Some(ago(100_000 - i)),
+                )
+                .await,
+        );
+    }
+    ids
+}
+
+/// More matching summaries than the general lane's 60-deep pool, each shorter (so ranked above)
+/// than the eligible messages: none reaches ranking, and every eligible message is offered.
+#[tokio::test]
+async fn compaction_summaries_never_reach_ranking() {
+    let server = TestServer::start().await;
+    let eligible = eligible_messages(&server).await;
+    for i in 0..70_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &format!("kestrel lock {i}"),
+                captured("compaction_summary"),
+                FactType::Episodic,
+                Some(ago(90_000 - i)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    let candidates = row.candidates.as_array().unwrap();
+    assert!(
+        candidates.iter().all(|c| c["kind"] != "compaction summary"),
+        "{candidates:?}"
+    );
+    let shown: Vec<i64> = row
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fact"].as_i64().unwrap())
+        .collect();
+    for id in &eligible {
+        assert!(is_candidate(row, *id), "{id} is a candidate");
+        assert!(shown.contains(id), "{id} is shown");
+    }
+    assert_eq!(row.settings["caps"]["retrieved"], json!([20, 60]));
+}
+
+/// Sub-floor messages ranked above the eligible ones fill no general slot: all five eligible
+/// are candidates, and the 25 are logged with their verdict.
+#[tokio::test]
+async fn sub_floor_messages_take_no_general_slot() {
+    let server = TestServer::start().await;
+    let eligible = eligible_messages(&server).await;
+    let mut chatter = Vec::new();
+    for i in 0..25_i64 {
+        chatter.push(
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel ok {i}"),
+                    captured("final_message"),
+                    FactType::Episodic,
+                    Some(ago(90_000 - i)),
+                )
+                .await,
+        );
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    for id in &eligible {
+        assert_eq!(candidate(row, *id)["left_out"], Value::Null, "{id}");
+    }
+    for id in &chatter {
+        assert_eq!(candidate(row, *id)["left_out"], "below floor", "{id}");
+    }
 }
 
 #[tokio::test]
@@ -1076,8 +1225,14 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
     let answer = server.read_context("laptop", &start(), None).await;
     assert!(answer.block().is_some(), "{answer:?}");
     let row = &injections(&server)[0];
+    // The durable lane holds every note; since summaries never reach ranking and the general
+    // lane reads 60 deep, the general lane may hold them too (#1237).
     for id in &notes {
-        assert_eq!(candidate(row, *id)["lanes"], json!(["durable"]), "{id}");
+        let lanes = candidate(row, *id)["lanes"].clone();
+        assert!(
+            lanes.as_array().unwrap().contains(&json!("durable")),
+            "{id}: {lanes}"
+        );
     }
     let items = row.items.as_array().unwrap();
     assert!(items.len() >= notes.len(), "{items:?}");
@@ -1209,6 +1364,39 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
         answer.status_line()
     );
     assert!(row.duration_ms < 800, "{} ms", row.duration_ms);
+    assert_eq!(row.settings["seed"]["capped"], false, "{}", row.settings);
+}
+
+/// More refused memories than the seed read's 1,024-row cap stand above the one it would keep:
+/// the row says the read stopped short.
+#[tokio::test]
+async fn a_seed_cut_by_the_cap_is_logged() {
+    let server = TestServer::start().await;
+    server
+        .seed_as(
+            Some(PROJECT_HOME),
+            "kestrel moved the lock file under the state directory",
+            json!({}),
+            FactType::Semantic,
+            Some(ago(100_000)),
+        )
+        .await;
+    for i in 0..1_030_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                "ok",
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(90_000 - i)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["seed"]["capped"], true, "{}", row.settings);
+    assert_eq!(row.settings["seed"]["scanned"], 1_024, "{}", row.settings);
+    assert_eq!(row.settings["seed"]["facts"], json!([]), "{}", row.settings);
 }
 
 #[tokio::test]
@@ -1237,4 +1425,252 @@ async fn a_read_embeds_its_seed_once() {
     server.read_context("laptop", &start(), None).await;
     assert_eq!(posts().await, before + 1, "both lanes share one embed");
     assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
+}
+
+/// The embed POSTs the mock embedder has received.
+async fn embed_posts(server: &TestServer) -> usize {
+    server
+        .embedder
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .count()
+}
+
+/// The acceptance case of the vector reuse: a second start of the Home, its seed unchanged,
+/// sends no embed and still searches hybrid.
+#[tokio::test]
+async fn a_repeat_start_embeds_zero_times() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let before = embed_posts(&server).await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-1"), None)
+        .await;
+    assert_eq!(embed_posts(&server).await, before + 1);
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-2"), None)
+        .await;
+    assert_eq!(
+        embed_posts(&server).await,
+        before + 1,
+        "the vector was reused"
+    );
+    let rows = injections(&server);
+    let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(second.settings["embed"], "cached", "{}", second.settings);
+    assert_eq!(second.settings["mode"], "hybrid", "{}", second.settings);
+}
+
+#[tokio::test]
+async fn a_new_memory_changes_the_seed_and_embeds_again() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let before = embed_posts(&server).await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-1"), None)
+        .await;
+    server
+        .seed(Some(PROJECT_HOME), "the falcon hunts at dawn", json!({}))
+        .await;
+    server
+        .read_context("laptop", &start().header("ME-Event-Id", "start-2"), None)
+        .await;
+    assert_eq!(
+        embed_posts(&server).await,
+        before + 2,
+        "the new seed was embedded"
+    );
+    let rows = injections(&server);
+    let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(second.settings["embed"], "sent", "{}", second.settings);
+}
+
+/// The starts `fixtures`, all at once, each in its own task: every answer with what it took.
+async fn concurrent_starts(
+    server: &std::sync::Arc<TestServer>,
+    fixtures: Vec<common::Fixture>,
+) -> Vec<(common::Context, Duration)> {
+    let mut reads = tokio::task::JoinSet::new();
+    for fixture in fixtures {
+        let server = std::sync::Arc::clone(server);
+        reads.spawn(async move {
+            let began = Instant::now();
+            let answer = server.read_context("laptop", &fixture, None).await;
+            (answer, began.elapsed())
+        });
+    }
+    reads.join_all().await
+}
+
+/// The acceptance case of coalescing: eight starts of one Home share one retrieval and one
+/// embed, and every one answers hybrid inside the budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_of_one_home_share_one_retrieval_inside_the_deadline() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let (query, posts) = one_at_a_time_embedder(Duration::from_millis(350));
+    server.mount_embedder(query, an_embedding()).await;
+    let fixtures = (0..8)
+        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
+        .collect();
+    for (answer, took) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+    }
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one embed"
+    );
+    let rows = injections(&server);
+    assert_eq!(rows.len(), 8);
+    assert!(
+        rows.iter().all(|r| r.settings["mode"] == "hybrid"),
+        "{rows:?}"
+    );
+    let joined = rows
+        .iter()
+        .filter(|r| r.settings["coalesced"] == true)
+        .count();
+    assert_eq!(joined, 7, "{rows:?}");
+}
+
+/// Four Homes start at once: each runs its own retrieval; the embed slot serves one and the
+/// other three degrade at once instead of queueing past the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_of_distinct_homes_answer_inside_the_deadline() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    let mut fixtures = Vec::new();
+    for i in 0..4 {
+        let home = format!("user:alice/project:example.com%2Fexample%2Fproj{i}");
+        server
+            .seed(
+                Some(&home),
+                &format!("kestrel nests on cliff {i}"),
+                json!({}),
+            )
+            .await;
+        fixtures.push(
+            keyless(start())
+                .header(
+                    "ME-Project-Upstream-Url",
+                    &format!("https://example.com/example/proj{i}.git"),
+                )
+                .header("ME-Event-Id", &format!("start-{i}")),
+        );
+    }
+    server.mount_embedder(query, an_embedding()).await;
+    for (answer, _) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+    }
+    let rows = injections(&server);
+    assert_eq!(rows.len(), 4);
+    let sent = rows
+        .iter()
+        .filter(|r| r.settings["embed"] == "sent")
+        .count();
+    let busy: Vec<_> = rows
+        .iter()
+        .filter(|r| r.settings["embed"] == "busy")
+        .collect();
+    assert_eq!(sent, 1, "{rows:?}");
+    assert_eq!(busy.len(), 3, "{rows:?}");
+    assert!(
+        busy.iter()
+            .all(|r| r.settings["degraded"] == "embedder slow"),
+        "{busy:?}"
+    );
+}
+
+/// Sixteen starts of one Home over a single read connection that slow searches hold: every one
+/// answers, none `timed out`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_on_a_saturated_read_pool_answers_every_start() {
+    let server = std::sync::Arc::new(TestServer::start_with_read_pool(1).await);
+    let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
+                 jay magpie swift swallow martin wren robin";
+    server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+    let template = server
+        .seed(
+            Some("user:alice"),
+            &format!("{birds} at the user level"),
+            json!({}),
+        )
+        .await;
+    server.slow_scans(template, Duration::from_millis(50));
+    let fixtures = (0..16)
+        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
+        .collect();
+    for (answer, _) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+    }
+}
+
+/// A fact forgotten while a flight runs, after it was read, is never served to a read that
+/// joined the flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
+    let server = TestServer::start().await;
+    let forgotten = server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    server.mount_embedder(query, an_embedding()).await;
+    let leader = start().header("ME-Event-Id", "leader");
+    let joiner = start().header("ME-Event-Id", "joiner");
+    tokio::join!(
+        server.read_context("laptop", &leader, None),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.read_context("laptop", &joiner, None).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server.sql(&format!(
+                "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
+                memory_engine::types::Timestamp::now().to_rfc3339()
+            ));
+        },
+    );
+    let rows = injections(&server);
+    let joiner_row = rows.iter().find(|r| r.event_id == "joiner").unwrap();
+    assert_eq!(
+        joiner_row.settings["coalesced"], true,
+        "{}",
+        joiner_row.settings
+    );
+    for row in &rows {
+        assert!(
+            row.items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["fact"] != forgotten),
+            "{}: {}",
+            row.event_id,
+            row.items
+        );
+    }
 }

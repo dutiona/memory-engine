@@ -492,6 +492,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lexical_metadata_key_not_equals_keeps_absent_and_other_values() {
+        use me_storage::MetadataPredicate;
+        let pool = seeded(&[
+            fact_meta(
+                "Rust summary",
+                serde_json::json!({"capture": "compaction_summary"}),
+                false,
+            ),
+            fact_meta(
+                "Rust message",
+                serde_json::json!({"capture": "final_message"}),
+                false,
+            ),
+            fact_meta("Rust remembered", serde_json::json!({}), false),
+        ]);
+        let got = lexical_ids(
+            &pool,
+            &FactFilter::new().with_metadata(MetadataPredicate::KeyNotEquals(
+                "capture".into(),
+                serde_json::json!("compaction_summary"),
+            )),
+        )
+        .await;
+        assert_eq!(got.len(), 2, "every fact but the summary: {got:?}");
+        let all = lexical_ids(&pool, &FactFilter::new()).await;
+        assert_eq!(
+            all.iter().filter(|id| !got.contains(id)).count(),
+            1,
+            "the summary alone is dropped"
+        );
+    }
+
+    #[tokio::test]
     #[allow(
         clippy::significant_drop_tightening,
         reason = "oracle read guard intentionally spans prepare + query_map"

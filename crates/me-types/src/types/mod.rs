@@ -25,6 +25,7 @@ pub mod lifecycle;
 /// rather than flat/duplicated here (this module itself is private, so it cannot carry a
 /// resolvable public intra-doc link back to its own contents).
 mod memory_query;
+mod predicate;
 mod provenance;
 /// Prune policy (`PrunePolicy`) and output (`PruneStats`).
 pub mod pruning;
@@ -47,6 +48,7 @@ pub use embed_queue::*;
 pub use events::*;
 pub use facts::*;
 pub use lane::*;
+pub use predicate::MetadataPredicate;
 pub use provenance::*;
 pub use redaction::*;
 pub use relation::*;

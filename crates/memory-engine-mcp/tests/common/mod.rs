@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use memory_engine::{Backoff, MemoryEngine, NextEmbedding, ServedArtifact};
@@ -101,6 +102,8 @@ struct Setup {
     first_url: Option<FirstUrl>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
+    /// The store's read connections; the engine's default when `None`.
+    read_pool_size: Option<usize>,
     restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
@@ -170,6 +173,40 @@ async fn first_url_endpoint(first: Option<FirstUrl>) -> (Option<String>, Option<
                 Some(FirstHold::Gateway(gateway)),
             )
         }
+    }
+}
+
+/// A query-embed responder for [`TestServer::mount_embedder`]: it answers after `latency` and
+/// serves one request at a time, as ADR-0020 §6 measured the embedder doing. Counts every request.
+pub fn one_at_a_time_embedder(latency: Duration) -> (impl Respond, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let responder = OneAtATime {
+        gate: std::sync::Mutex::new(()),
+        latency,
+        count: Arc::clone(&count),
+    };
+    (responder, count)
+}
+
+/// Answers with an embedding after `latency`, holding `gate` until the answer is sent: no
+/// second request is served beside one.
+struct OneAtATime {
+    gate: std::sync::Mutex<()>,
+    latency: Duration,
+    count: Arc<AtomicUsize>,
+}
+
+impl Respond for OneAtATime {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.count.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.latency);
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "index": 0, "embedding": vec![0.0_f32; DIM] }]
+        }))
     }
 }
 
@@ -432,6 +469,15 @@ impl TestServer {
         .await
     }
 
+    /// A server whose store has `size` read connections.
+    pub async fn start_with_read_pool(size: usize) -> Self {
+        Self::start_with(Setup {
+            read_pool_size: Some(size),
+            ..Setup::default()
+        })
+        .await
+    }
+
     /// A server with no embedder: recall is full-text only and nothing is embedded.
     pub async fn start_without_embedder() -> Self {
         Self::start_with(Setup {
@@ -581,6 +627,7 @@ impl TestServer {
             input_limit,
             denylist,
             restore_snapshot,
+            read_pool_size,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -620,12 +667,17 @@ impl TestServer {
                 }
                 Arc::new(provider)
             });
-            let engine = match restore_snapshot {
-                Some(snapshot) => MemoryEngine::restore_json(
+            let engine = if let Some(snapshot) = restore_snapshot {
+                MemoryEngine::restore_json(
                     &snapshot,
                     &memory_engine::engine::EngineConfig::new(db, DIM),
-                ),
-                None => MemoryEngine::builder(DIM).path(db).build(),
+                )
+            } else {
+                let mut builder = MemoryEngine::builder(DIM).path(db);
+                if let Some(size) = read_pool_size {
+                    builder = builder.read_pool_size(size);
+                }
+                builder.build()
             }
             .unwrap();
             (Arc::new(engine), provider)
@@ -1048,6 +1100,69 @@ impl TestServer {
             .unwrap()
             .execute_batch(sql)
             .unwrap();
+    }
+
+    /// Make a full-text search for the words of fact `template` take at least `floor` on this
+    /// machine, and return what one took. Copies of the fact, longer (so they rank below it) and
+    /// older (so no newest-first read returns them), double until a query shaped like the lexical
+    /// channel's lasts `floor`: measured, never a fixed count. Each copy matches every word, so a
+    /// many-word fact makes the lexical channel slow and leaves the vector channel's scan cheap.
+    pub fn slow_scans(&self, template: i64, floor: Duration) -> Duration {
+        let conn = rusqlite::Connection::open(self.db()).unwrap();
+        let content: String = conn
+            .query_row("SELECT content FROM facts WHERE id = ?1", [template], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut words: Vec<String> = content
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"", w.to_lowercase()))
+            .collect();
+        words.dedup();
+        let query = words.join(" OR ");
+        let mut rows = 25_000_u64;
+        loop {
+            conn.execute(
+                &format!(
+                    "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, \
+                     t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+                     last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
+                     WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
+                     SELECT content || ' copied to make full-text search slow', content_hash, \
+                     embedding, fact_type, '2001-01-01T00:00:00Z', t_expired, t_valid, t_invalid, \
+                     source_event_id, importance, access_count, last_accessed, metadata, scope_id, \
+                     is_pinned, importance_score, surfaced_at FROM facts, c WHERE id = ?1"
+                ),
+                [template],
+            )
+            .unwrap();
+            let scope: i64 = conn
+                .query_row(
+                    "SELECT scope_id FROM facts WHERE id = ?1",
+                    [template],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let began = Instant::now();
+            let found = conn
+                .prepare(
+                    "SELECT f.id, bm25(facts_fts) AS s FROM facts_fts \
+                     JOIN facts AS f ON f.id = facts_fts.rowid \
+                     WHERE facts_fts MATCH ?1 AND f.scope_id = ?2 AND f.t_expired IS NULL \
+                     ORDER BY s LIMIT 60",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![query, scope], |_| Ok(()))
+                .unwrap()
+                .count();
+            let took = began.elapsed();
+            assert_eq!(found, 60);
+            if took >= floor {
+                return took;
+            }
+            rows *= 2;
+        }
     }
 
     /// Answer query embeds (their body holds the query instruction) with `query`, and every

@@ -24,8 +24,8 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::edges::EdgeStore;
 use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
-use me_storage::FactFilter;
 use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
+use me_storage::{FactFilter, MetadataPredicate};
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
 use me_types::types::{
@@ -472,12 +472,23 @@ impl FactGraph for SqliteBackend {
         scope_ids: &[i64],
         limit: usize,
         exclude_ids: &HashSet<i64>,
+        metadata: &[MetadataPredicate],
     ) -> Result<Vec<Fact>> {
         let scope_ids = scope_ids.to_vec();
         let exclude_ids = exclude_ids.clone();
+        let filter = FactFilter {
+            metadata: metadata.to_vec(),
+            ..FactFilter::default()
+        };
         let dim = self.embed_dim;
         self.block_read(move |c| {
-            FactStore::new(c, dim).list_by_scopes_recent(&scope_ids, limit, &exclude_ids)
+            let filter = build_filter_sql(&filter, "")?;
+            FactStore::new(c, dim).list_by_scopes_recent_where(
+                &scope_ids,
+                limit,
+                &exclude_ids,
+                &filter,
+            )
         })
         .await
     }
@@ -1503,7 +1514,7 @@ mod tests {
         };
         let be = backend(Arc::clone(&pool));
         let got = be
-            .list_facts_by_scopes_recent(&[], 10, &HashSet::new())
+            .list_facts_by_scopes_recent(&[], 10, &HashSet::new(), &[])
             .await
             .unwrap();
         // Both oracle and backend should return 0 (empty = NO scopes).
