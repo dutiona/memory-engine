@@ -769,3 +769,196 @@ pub async fn move_fact_atomic_moves_a_fact_invalid_only_later<F: ConformanceBack
         .await
         .expect("a future t_invalid is live");
 }
+
+/// `TemporalFilter::InPeriod` admits exactly the active facts whose `[t_valid, t_invalid)` overlaps the half-open
+/// period (#1242), as the store's `list_active_in_period` does; an empty or reversed period admits nothing.
+pub async fn get_facts_admits_a_period_as_a_half_open_overlap<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let (start, end) = (
+        instant("2026-02-01T00:00:00Z"),
+        instant("2026-04-01T00:00:00Z"),
+    );
+    let ms = me_types::types::Duration::milliseconds(1);
+    let valid = |content: &str, t_valid: Option<Timestamp>, t_invalid: Option<Timestamp>| NewFact {
+        t_valid,
+        t_invalid,
+        ..new_fact(content)
+    };
+    let ids = seed_facts(
+        &be,
+        &[
+            valid(
+                "finite",
+                Some(instant("2026-01-01T00:00:00Z")),
+                Some(instant("2026-03-01T00:00:00Z")),
+            ),
+            valid("ends_at_start", None, Some(start)),
+            valid("starts_at_end", Some(end), None),
+            valid("unbounded", None, None),
+            valid(
+                "expired_inside",
+                Some(instant("2026-02-10T00:00:00Z")),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let [
+        finite,
+        ends_at_start,
+        starts_at_end,
+        unbounded,
+        expired_inside,
+    ] = ids[..]
+    else {
+        unreachable!("five facts seeded")
+    };
+    be.expire_fact(expired_inside, Timestamp::now())
+        .await
+        .expect("expire");
+    let admitted = async |temporal: TemporalFilter| {
+        let mut got: Vec<i64> = be
+            .get_facts(&ids, &FactFilter::new().temporal(temporal))
+            .await
+            .expect("get_facts")
+            .into_keys()
+            .collect();
+        got.sort_unstable();
+        got
+    };
+    let period = |start, end| TemporalFilter::InPeriod { start, end };
+
+    assert_eq!(
+        admitted(period(start, end)).await,
+        [finite, unbounded],
+        "[{}] the half-open overlap admits the finite and the unbounded fact, never a boundary or expired one",
+        f.name()
+    );
+    assert_eq!(
+        admitted(period(start - ms, end)).await,
+        [finite, ends_at_start, unbounded],
+        "[{}] a fact whose t_invalid is just after the start overlaps",
+        f.name()
+    );
+    assert_eq!(
+        admitted(period(start, end + ms)).await,
+        [finite, starts_at_end, unbounded],
+        "[{}] a fact whose t_valid is just before the end overlaps",
+        f.name()
+    );
+    for (s, e) in [(end, start), (start, start)] {
+        assert_eq!(
+            admitted(period(s, e)).await,
+            Vec::<i64>::new(),
+            "[{}] an empty or reversed period admits nothing, not even an unbounded fact",
+            f.name()
+        );
+    }
+    assert_eq!(
+        admitted(TemporalFilter::AsOf(instant("2026-03-01T00:00:00Z"))).await,
+        [unbounded],
+        "[{}] AsOf excludes a fact at its t_invalid instant",
+        f.name()
+    );
+}
+
+/// `get_facts` refuses a valid-time instant the stores' text encoding cannot order (past year 9999) with
+/// `QueryValidation`, rather than answering from a misordered comparison (#1242).
+pub async fn get_facts_refuses_an_instant_it_cannot_order<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let ids = seed_facts(&be, &[new_fact("unbounded")]).await;
+    let start = instant("2026-02-01T00:00:00Z");
+    for temporal in [
+        TemporalFilter::AsOf(Timestamp::MAX),
+        TemporalFilter::InPeriod {
+            start,
+            end: Timestamp::MAX,
+        },
+    ] {
+        let refused = be
+            .get_facts(&ids, &FactFilter::new().temporal(temporal))
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(MemoryError::Conflict(ConflictError::QueryValidation(_)))
+            ),
+            "[{}] {temporal:?} is refused, not misordered: {refused:?}",
+            f.name()
+        );
+    }
+}
+
+/// `list_filtered_facts_by_importance` applies its whole filter, valid time included, before
+/// its limit, and a floor only when one is given (#1242).
+pub async fn filtered_by_importance_applies_its_filter_before_the_limit<F: ConformanceBackend>(
+    f: &F,
+) {
+    let be = f.make().await;
+    let t = instant("2026-03-01T00:00:00Z");
+    let fact = |content: &str, base_importance: f64, t_valid, t_invalid| NewFact {
+        base_importance,
+        t_valid,
+        t_invalid,
+        ..new_fact(content)
+    };
+    let ids = seed_facts(
+        &be,
+        &[
+            fact("starts_at_t", 0.4, Some(t), None),
+            fact("ends_at_t", 0.9, None, Some(t)),
+            fact("negative", -0.5, None, None),
+        ],
+    )
+    .await;
+    let [starts_at_t, ends_at_t, negative] = ids[..] else {
+        unreachable!("three facts seeded")
+    };
+    let listed = async |temporal: TemporalFilter, min_score: Option<f64>, limit: usize| {
+        be.list_filtered_facts_by_importance(
+            &FactFilter::new().temporal(temporal),
+            min_score,
+            limit,
+        )
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|fact| fact.id)
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), None, 1).await,
+        [starts_at_t],
+        "[{}] the inadmissible top fact (t_invalid == t) yields the next admissible one at limit 1",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), None, 10).await,
+        [starts_at_t, negative],
+        "[{}] no floor without a minimum: a negative score is listed",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), Some(0.0), 10).await,
+        [starts_at_t],
+        "[{}] a given minimum is a floor",
+        f.name()
+    );
+    let period = TemporalFilter::InPeriod {
+        start: t,
+        end: instant("2026-04-01T00:00:00Z"),
+    };
+    assert_eq!(
+        listed(period, None, 10).await,
+        [starts_at_t, negative],
+        "[{}] a period starting at a fact's t_invalid excludes it",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::Active, None, 10).await,
+        [ends_at_t, starts_at_t, negative],
+        "[{}] Active lists every live fact by descending importance, with no valid time",
+        f.name()
+    );
+}

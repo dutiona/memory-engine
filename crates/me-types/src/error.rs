@@ -12,10 +12,10 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConflictError {
-    /// A `MemoryQuery` combined options that are
-    /// mutually exclusive or incomplete (e.g. a half-open period, `valid_at`
-    /// together with a period, or a `SearchMode`
-    /// missing its required input). The string names the specific rule violated.
+    /// A query combined options that are mutually exclusive, incomplete or out of
+    /// range (e.g. a half-set or reversed period, `valid_at` together with a period,
+    /// a `SearchMode` missing its required input, or a valid-time instant outside
+    /// years 0000-9999). The string names the specific rule violated.
     #[error("{0}")]
     QueryValidation(String),
 

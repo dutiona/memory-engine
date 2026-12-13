@@ -21,20 +21,19 @@
 //! which is itself unscoped (it never filters on `query.scope`) — would leak
 //! cross-scope archived facts on a scope-miss, silently breaking the #117 contract.
 //!
-//! The four bi-temporal/reranker helper functions (`validate_reranker_output`,
-//! `passes_temporal_cutoff`, `fact_overlaps_period`, `fact_to_search_result`) lived in
+//! The reranker/result helper functions (`validate_reranker_output`,
+//! `fact_to_search_result`) lived in
 //! the facade's `engine/mod.rs` rather than `engine/query.rs`, but are consumed
 //! exclusively by the query bodies above (verified: no other call site in the
-//! workspace) — they move here too, along with their `proptest_temporal` coverage.
+//! workspace) — they move here too.
 
 use std::future::Future;
 use std::sync::Arc;
 
-use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::ScopeTree;
-use me_storage::{MemoryCtx, spawn_join_err};
+use me_storage::{FactFilter, MemoryCtx, spawn_join_err};
 use me_traits::Reranker;
 use me_types::error::{ConflictError, MemoryError, RerankerError, Result};
 use me_types::types::Fact;
@@ -43,7 +42,9 @@ use me_types::types::search::{
     MatchType, MemoryQuery, QueryDiagnostics, QueryResponse, SearchMode, SearchQuery, SearchResult,
 };
 
-use crate::hybrid::{channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels};
+use crate::hybrid::{
+    ValidTime, channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels,
+};
 
 /// Resolve a query's optional scope into concrete scope IDs.
 ///
@@ -108,29 +109,6 @@ fn validate_reranker_output(num_candidates: usize, output: &[(usize, f64)]) -> R
     }
 
     Ok(())
-}
-
-/// Check if a fact's validity window passes the temporal cutoff.
-/// A fact passes if it's valid at the cutoff instant:
-/// `(t_valid IS NULL OR t_valid <= cutoff) AND (t_invalid IS NULL OR t_invalid > cutoff)`
-fn passes_temporal_cutoff(fact: &Fact, cutoff: Timestamp) -> bool {
-    if let Some(t_valid) = fact.t_valid
-        && t_valid > cutoff
-    {
-        return false;
-    }
-    if let Some(t_invalid) = fact.t_invalid
-        && t_invalid <= cutoff
-    {
-        return false;
-    }
-    true
-}
-
-/// Check if a fact's `[t_valid, t_invalid)` interval overlaps `[start, end)`.
-fn fact_overlaps_period(fact: &Fact, start: Timestamp, end: Timestamp) -> bool {
-    // (t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)
-    fact.t_valid.is_none_or(|tv| tv < end) && fact.t_invalid.is_none_or(|ti| ti > start)
 }
 
 /// Wrap a `Fact` into a `SearchResult` with `MatchType::ImportanceRank`.
@@ -251,6 +229,7 @@ pub enum QueryExecution {
 /// Returns `MemoryError::Conflict` if:
 /// - `period_start` is set without `period_end` (or vice versa)
 /// - `valid_at` and `period` are both set (mutually exclusive)
+/// - `period_start` is not before `period_end` (an empty or reversed period)
 /// - `search_mode` conflicts with available text/embedding inputs
 ///
 /// Returns `MemoryError::Storage` on query failure.
@@ -284,30 +263,31 @@ where
         return Ok(QueryExecution::ScopeMissing);
     };
 
-    // --- Compute effective temporal cutoff ---
-    // Default: Timestamp::now() to hide future-dated facts (scheduling model invariant).
-    // Overridden by explicit valid_at. Disabled when period is set (period handles its own semantics).
-    let effective_cutoff = if query.valid_at.is_some() {
-        query.valid_at
-    } else if query.has_period() {
-        None // period handles temporal semantics itself
-    } else {
-        Some(Timestamp::now()) // default: hide future-dated facts
-    };
+    let valid_time = valid_time(query);
 
     let limit = query.effective_limit();
 
     let scope_ids = scope_ids.as_deref();
     let response = if query.has_search() {
-        execute_search_path(ctx, query, scope_ids, effective_cutoff, limit, embedding).await?
+        execute_search_path(ctx, query, scope_ids, valid_time, limit, embedding).await?
     } else if let Some(embedding) = embedding.await {
         let query = query.clone().embedding(embedding);
         let none = std::future::ready(None);
-        execute_search_path(ctx, &query, scope_ids, effective_cutoff, limit, none).await?
+        execute_search_path(ctx, &query, scope_ids, valid_time, limit, none).await?
     } else {
-        execute_store_path(ctx, query, scope_ids, effective_cutoff, limit).await?
+        execute_store_path(ctx, query, scope_ids, valid_time, limit).await?
     };
     Ok(QueryExecution::Executed(response))
+}
+
+/// The valid time `query` selects (validation already ran): its period, else its `valid_at`,
+/// else the instant each read is built, which hides future-dated facts.
+const fn valid_time(query: &MemoryQuery) -> ValidTime {
+    match (query.period_start, query.period_end, query.valid_at) {
+        (Some(start), Some(end), _) => ValidTime::InPeriod { start, end },
+        (_, _, Some(at)) => ValidTime::At(at),
+        _ => ValidTime::Now,
+    }
 }
 
 /// Validate a `MemoryQuery` for conflicting or incomplete options.
@@ -316,6 +296,14 @@ fn validate_memory_query(query: &MemoryQuery) -> Result<()> {
     if query.period_start.is_some() != query.period_end.is_some() {
         return Err(MemoryError::Conflict(ConflictError::QueryValidation(
             "period_start and period_end must both be set or both unset".into(),
+        )));
+    }
+
+    if let (Some(start), Some(end)) = (query.period_start, query.period_end)
+        && start >= end
+    {
+        return Err(MemoryError::Conflict(ConflictError::QueryValidation(
+            "period_start must be before period_end".into(),
         )));
     }
 
@@ -383,7 +371,7 @@ async fn execute_search_path<F>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
-    effective_cutoff: Option<Timestamp>,
+    valid_time: ValidTime,
     limit: usize,
     embedding: F,
 ) -> Result<QueryResponse>
@@ -392,25 +380,14 @@ where
 {
     let explicit = query.search_mode;
 
-    // When period is set, effective_cutoff is None — but port_hybrid_search defaults
-    // valid_at=None to Timestamp::now(), which would hide facts outside the current
-    // instant. We need port_hybrid_search to return ALL temporally-viable candidates
-    // so our period post-filter can apply exact interval overlap semantics.
-    // Fix: pass MAX as the cutoff to effectively disable port_hybrid_search's
-    // built-in temporal filter. The period post-filter handles the real semantics.
-    let search_cutoff = if effective_cutoff.is_none() && query.has_period() {
-        Some(Timestamp::MAX)
-    } else {
-        effective_cutoff
-    };
-
     // The mode is known once the embedding is: provisional until then.
     let mut search_query = SearchQuery::new(SearchMode::Fts, limit);
+    // Widen the pool for what is filtered after the channels' top-k: the hydration filter's
+    // period (the channels stay on `t_expired IS NULL`) and the post-filters below.
     if query.has_period() || query.min_importance_score.is_some() || query.pinned_only {
         search_query.rerank_depth = Some(limit.saturating_mul(3));
     }
     search_query.text = query.text.clone();
-    search_query.valid_at = search_cutoff;
     search_query.fact_type = query.fact_type;
     search_query.scope = query.scope.clone();
 
@@ -431,12 +408,8 @@ where
     let storage = &**ctx.storage;
     let channels = search_channels(storage, text, embedding, &filter, overfetch).await?;
     search_query.mode = infer_search_mode(explicit, query.text.is_some(), channels.embedded);
-    let (mut results, mut diagnostics) = fuse_and_fetch(storage, &search_query, channels).await?;
-
-    // Post-filter by period overlap
-    if let (Some(start), Some(end)) = (query.period_start, query.period_end) {
-        results.retain(|r| fact_overlaps_period(&r.fact, start, end));
-    }
+    let (mut results, mut diagnostics) =
+        fuse_and_fetch(storage, &search_query, channels, valid_time).await?;
 
     // Post-filter by importance score
     if let Some(min_score) = query.min_importance_score {
@@ -471,58 +444,28 @@ where
 
 /// Store path: no text/vector search, use the storage port directly.
 ///
-/// Strategy: fetch a broad candidate set from the most selective SQL query,
-/// then apply ALL remaining filters as post-filters to guarantee AND semantics.
+/// One importance-ordered listing under a `FactFilter` the backend compiles: scope, type,
+/// pinned and valid time all apply before the limit (ADR-0021 §5).
 async fn execute_store_path(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
-    effective_cutoff: Option<Timestamp>,
+    valid_time: ValidTime,
     limit: usize,
 ) -> Result<QueryResponse> {
-    let scope_slice = scope_ids.unwrap_or(&[]);
-
-    let mut facts: Vec<Fact> =
-        if let (Some(start), Some(end)) = (query.period_start, query.period_end) {
-            ctx.storage
-                .list_active_facts_in_period(start, end, scope_slice, query.fact_type.as_ref())
-                .await?
-        } else {
-            // Overfetch for the temporal filter, which compares parsed timestamps.
-            ctx.storage
-                .list_filtered_facts_by_importance(
-                    scope_slice,
-                    query.min_importance_score.unwrap_or(0.0),
-                    limit.saturating_mul(3),
-                    query.fact_type,
-                    query.pinned_only,
-                )
-                .await?
-        };
-
+    // One backend read applies every predicate, valid time included, before the limit.
+    let filter = FactFilter {
+        fact_type: query.fact_type,
+        scope_ids: scope_ids.map(<[i64]>::to_vec),
+        pinned: query.pinned_only.then_some(true),
+        temporal: valid_time.temporal(),
+        ..FactFilter::default()
+    };
+    let facts = ctx
+        .storage
+        .list_filtered_facts_by_importance(&filter, query.min_importance_score, limit)
+        .await?;
     let candidates_before_filter = facts.len();
-
-    // Temporal safety: exclude future-dated facts
-    if let Some(cutoff) = effective_cutoff {
-        facts.retain(|f| passes_temporal_cutoff(f, cutoff));
-    }
-
-    if query.has_period() {
-        if let Some(min_score) = query.min_importance_score {
-            facts.retain(|f| f.importance_score >= min_score);
-        }
-        if query.pinned_only {
-            facts.retain(|f| f.is_pinned);
-        }
-    }
-
-    // Sort by importance_score DESC and truncate
-    facts.sort_by(|a, b| {
-        b.importance_score
-            .partial_cmp(&a.importance_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    facts.truncate(limit);
 
     let results: Vec<SearchResult> = facts.into_iter().map(fact_to_search_result).collect();
     let diagnostics = QueryDiagnostics {
@@ -535,172 +478,4 @@ async fn execute_store_path(
         results,
         diagnostics,
     })
-}
-
-/// Property-based coverage for the pure bi-temporal filter helpers (#450).
-///
-/// `passes_temporal_cutoff` and `fact_overlaps_period` encode interval
-/// containment / overlap algebra — exactly the place `<` vs `<=` off-by-one
-/// errors hide and example tests routinely miss. These proptests pin the
-/// helpers to their algebraic spec and to monotonicity laws.
-#[cfg(test)]
-mod proptest_temporal {
-    use me_types::types::Timestamp;
-    use proptest::prelude::*;
-
-    use super::{fact_overlaps_period, passes_temporal_cutoff};
-    use me_types::types::{Fact, FactType};
-
-    // kept: returns `Fact` (not `NewFact`), takes t_valid/t_invalid — bi-temporal
-    // test fixture; semantics differ entirely from the me_types::test_util factories.
-    /// Build a `Fact` carrying only the valid-time fields the helpers read;
-    /// every other field is an inert placeholder.
-    fn make_fact(t_valid: Option<Timestamp>, t_invalid: Option<Timestamp>) -> Fact {
-        Fact {
-            id: 1,
-            content: String::new(),
-            content_hash: String::new(),
-            embedding: vec![],
-            fact_type: FactType::Semantic,
-            t_created: Timestamp::from_timestamp(0, 0).unwrap(),
-            t_expired: None,
-            t_valid,
-            t_invalid,
-            source_event_id: None,
-            base_importance: 0.5,
-            access_count: 0,
-            last_accessed: Timestamp::from_timestamp(0, 0).unwrap(),
-            metadata: serde_json::Value::Null,
-            scope_id: 1,
-            is_pinned: false,
-            importance_score: 0.0,
-            surfaced_at: None,
-        }
-    }
-
-    prop_compose! {
-        /// Timestamps as whole seconds in a wide but always-valid range, so
-        /// `from_timestamp` never returns `None`.
-        fn arb_ts()(s in 0i64..=4_000_000_000) -> Timestamp {
-            Timestamp::from_timestamp(s, 0).unwrap()
-        }
-    }
-
-    /// Reference spec for `passes_temporal_cutoff`, written independently of the
-    /// implementation so the proptest is a genuine cross-check, not a tautology.
-    fn spec_passes(
-        t_valid: Option<Timestamp>,
-        t_invalid: Option<Timestamp>,
-        cutoff: Timestamp,
-    ) -> bool {
-        let valid_ok = t_valid.is_none_or(|tv| tv <= cutoff);
-        let invalid_ok = t_invalid.is_none_or(|ti| ti > cutoff);
-        valid_ok && invalid_ok
-    }
-
-    /// Reference spec for `fact_overlaps_period`.
-    fn spec_overlaps(
-        t_valid: Option<Timestamp>,
-        t_invalid: Option<Timestamp>,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> bool {
-        t_valid.is_none_or(|tv| tv < end) && t_invalid.is_none_or(|ti| ti > start)
-    }
-
-    proptest! {
-        /// The helper agrees with its independent spec for all inputs (catches
-        /// any `<`/`<=`/`>`/`>=` off-by-one regression).
-        #[test]
-        fn cutoff_matches_spec(
-            t_valid in proptest::option::of(arb_ts()),
-            t_invalid in proptest::option::of(arb_ts()),
-            cutoff in arb_ts(),
-        ) {
-            let fact = make_fact(t_valid, t_invalid);
-            prop_assert_eq!(
-                passes_temporal_cutoff(&fact, cutoff),
-                spec_passes(t_valid, t_invalid, cutoff)
-            );
-        }
-
-        /// With `t_invalid` unbounded, passing is monotone in `cutoff`: once a
-        /// fact is valid at `cutoff` it stays valid at every later instant.
-        #[test]
-        fn cutoff_monotone_when_open_ended(
-            t_valid in proptest::option::of(arb_ts()),
-            cutoff in arb_ts(),
-            delta in 0i64..=1_000_000,
-        ) {
-            let fact = make_fact(t_valid, None);
-            let later = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
-            if passes_temporal_cutoff(&fact, cutoff) {
-                prop_assert!(passes_temporal_cutoff(&fact, later));
-            }
-        }
-
-        /// A fact whose validity starts strictly after `cutoff` never passes.
-        #[test]
-        fn cutoff_rejects_future_t_valid(
-            cutoff in arb_ts(),
-            delta in 1i64..=1_000_000,
-            t_invalid in proptest::option::of(arb_ts()),
-        ) {
-            let t_valid = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
-            let fact = make_fact(Some(t_valid), t_invalid);
-            prop_assert!(!passes_temporal_cutoff(&fact, cutoff));
-        }
-
-        /// The helper agrees with its independent spec for all inputs.
-        #[test]
-        fn overlap_matches_spec(
-            t_valid in proptest::option::of(arb_ts()),
-            t_invalid in proptest::option::of(arb_ts()),
-            a in arb_ts(),
-            b in arb_ts(),
-        ) {
-            // Normalize to a non-empty half-open window [start, end).
-            let (start, end) = if a < b { (a, b) } else { (b, a) };
-            prop_assume!(start < end);
-            let fact = make_fact(t_valid, t_invalid);
-            prop_assert_eq!(
-                fact_overlaps_period(&fact, start, end),
-                spec_overlaps(t_valid, t_invalid, start, end)
-            );
-        }
-
-        /// Overlap is monotone under window widening: if a fact overlaps
-        /// `[start, end)` it overlaps any superset window `[start', end')` with
-        /// `start' <= start` and `end' >= end`.
-        #[test]
-        fn overlap_monotone_under_widening(
-            t_valid in proptest::option::of(arb_ts()),
-            t_invalid in proptest::option::of(arb_ts()),
-            a in arb_ts(),
-            b in arb_ts(),
-            grow_left in 0i64..=1_000_000,
-            grow_right in 0i64..=1_000_000,
-        ) {
-            let (start, end) = if a < b { (a, b) } else { (b, a) };
-            prop_assume!(start < end);
-            let fact = make_fact(t_valid, t_invalid);
-            if fact_overlaps_period(&fact, start, end) {
-                let wider_start =
-                    Timestamp::from_timestamp(start.timestamp() - grow_left, 0).unwrap();
-                let wider_end =
-                    Timestamp::from_timestamp(end.timestamp() + grow_right, 0).unwrap();
-                prop_assert!(fact_overlaps_period(&fact, wider_start, wider_end));
-            }
-        }
-
-        /// A fact unbounded on both valid-time ends overlaps every non-empty
-        /// window.
-        #[test]
-        fn unbounded_fact_overlaps_everything(a in arb_ts(), b in arb_ts()) {
-            let (start, end) = if a < b { (a, b) } else { (b, a) };
-            prop_assume!(start < end);
-            let fact = make_fact(None, None);
-            prop_assert!(fact_overlaps_period(&fact, start, end));
-        }
-    }
 }

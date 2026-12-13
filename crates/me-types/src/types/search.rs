@@ -207,7 +207,8 @@ pub struct SearchResult {
 /// cross-reference with `ExpiredReason` via `explain_fact()`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct QueryDiagnostics {
-    /// Total candidates found before post-filters (temporal, importance, pinned).
+    /// Total candidates ranked before hydration (scope, expiry, valid time) and the
+    /// post-filters (importance, pinned).
     pub candidates_before_filter: usize,
     /// Total results returned after all filters and truncation.
     pub results_returned: usize,

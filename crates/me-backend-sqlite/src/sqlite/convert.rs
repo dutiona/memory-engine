@@ -13,6 +13,7 @@
 //! | `IncludeExpired`       | *(no system-time predicate)*                              |
 //! | `AsOf(t)`              | `t_expired IS NULL AND (t_valid IS NULL OR t_valid <= ?) AND (t_invalid IS NULL OR t_invalid > ?)` |
 //! | `ValidDue(t)`          | `t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ? AND (t_invalid IS NULL OR t_invalid > ?)` |
+//! | `InPeriod{start,end}`  | `t_expired IS NULL AND (t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)`; `0` when `start >= end` |
 //! | `fact_type`            | `fact_type = ?`                                           |
 //! | `scope_ids` / `ids`    | `<col> IN (SELECT value FROM json_each(?))`              |
 //! | `pinned`               | `is_pinned = ?` (`1`/`0`)                                 |
@@ -21,7 +22,9 @@
 //! | `KeyEquals(k, v)`      | `json_extract(metadata, ?) = ?`                          |
 //!
 //! Timestamps bind as RFC3339 strings — the on-disk encoding (`facts.rs` writes
-//! `to_rfc3339()`), so lexicographic `<=`/`>` ordering is correct. The JSON path
+//! `to_rfc3339()`), so lexicographic `<=`/`>` ordering is correct for years
+//! 0000-9999. Past 9999 the year gains a `+` sign and sorts before every stored
+//! instant, so a valid-time instant outside that range is refused, never bound. The JSON path
 //! (`$.k`) binds as a **parameter**, not interpolated, closing the injection seam
 //! the store left open for its trusted-literal callers.
 
@@ -31,7 +34,8 @@ use serde_json::Value;
 use crate::search::{FilterSql, serialize_scope_ids};
 use crate::store::facts::fact_type_to_str;
 use me_storage::{FactFilter, MetadataPredicate, TemporalFilter};
-use me_types::error::{MemoryError, Result};
+use me_types::error::{ConflictError, MemoryError, Result};
+use me_types::types::Timestamp;
 
 /// Translate a [`FactFilter`] into a [`FilterSql`] fragment for the search cores.
 ///
@@ -45,12 +49,15 @@ use me_types::error::{MemoryError, Result};
 ///   (unreachable for `&[i64]`).
 /// - [`MemoryError::Internal`] if a `KeyEquals` carries a null, a non-scalar JSON
 ///   value (array/object), or an unrepresentable number — `json_extract` equality
-///   is defined only for non-null scalars (`= NULL` never matches).
+///   is defined only for non-null scalars (`= NULL` never matches) — or if the
+///   `temporal` variant has no `SQLite` rendering.
+/// - [`MemoryError::Conflict`] (`QueryValidation`) if a valid-time instant lies
+///   outside years 0000-9999.
 pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<FilterSql> {
     let mut preds: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn ToSql>> = Vec::new();
 
-    push_temporal(filter.temporal, prefix, &mut preds, &mut params);
+    push_temporal(filter.temporal, prefix, &mut preds, &mut params)?;
 
     if let Some(ft) = filter.fact_type {
         preds.push(format!("{prefix}fact_type = ?"));
@@ -88,15 +95,28 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
 
 /// Append the bi-temporal visibility predicate (and its params) for `temporal`.
 ///
-/// Transcribes the four shapes documented on [`TemporalFilter`]; `IncludeExpired`
+/// Transcribes the five shapes documented on [`TemporalFilter`]; `IncludeExpired`
 /// contributes no predicate (all rows visible). `AsOf`/`ValidDue` bind their
-/// instant twice (once per `t_valid`/`t_invalid` comparison) as an RFC3339 string.
+/// instant twice (once per `t_valid`/`t_invalid` comparison) as an RFC3339 string;
+/// `InPeriod` binds `end`, then `start`, and renders `0` for an empty period.
+///
+/// # Errors
+/// [`MemoryError::Conflict`] (`QueryValidation`) for an instant outside years
+/// 0000-9999; [`MemoryError::Internal`] for a variant this backend cannot render.
 fn push_temporal(
     temporal: TemporalFilter,
     prefix: &str,
     preds: &mut Vec<String>,
     params: &mut Vec<Box<dyn ToSql>>,
-) {
+) -> Result<()> {
+    match temporal {
+        TemporalFilter::AsOf(t) | TemporalFilter::ValidDue(t) => orderable(t)?,
+        TemporalFilter::InPeriod { start, end } => {
+            orderable(start)?;
+            orderable(end)?;
+        }
+        _ => {}
+    }
     match temporal {
         TemporalFilter::Active => preds.push(format!("{prefix}t_expired IS NULL")),
         TemporalFilter::IncludeExpired => {}
@@ -122,6 +142,34 @@ fn push_temporal(
             params.push(Box::new(t.to_rfc3339()));
             params.push(Box::new(t.to_rfc3339()));
         }
+        TemporalFilter::InPeriod { start, end } if start >= end => preds.push("0".to_string()),
+        TemporalFilter::InPeriod { start, end } => {
+            // Same system-time guard, matching the store oracle `list_active_in_period`.
+            preds.push(format!(
+                "{prefix}t_expired IS NULL \
+                 AND ({prefix}t_valid IS NULL OR {prefix}t_valid < ?) \
+                 AND ({prefix}t_invalid IS NULL OR {prefix}t_invalid > ?)"
+            ));
+            params.push(Box::new(end.to_rfc3339()));
+            params.push(Box::new(start.to_rfc3339()));
+        }
+        _ => {
+            return Err(MemoryError::Internal(format!(
+                "{temporal:?} has no SQLite rendering"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a valid-time instant the RFC3339 text encoding cannot order (years outside 0000-9999).
+fn orderable(t: Timestamp) -> Result<()> {
+    if (0..=9999).contains(&t.year()) {
+        Ok(())
+    } else {
+        Err(MemoryError::Conflict(ConflictError::QueryValidation(
+            "valid-time instant outside years 0000-9999".into(),
+        )))
     }
 }
 
@@ -255,6 +303,65 @@ mod tests {
         assert!(sql.where_clause.contains("t_valid <= ?"));
         assert!(sql.where_clause.contains("t_invalid > ?"));
         assert_eq!(sql.params.len(), 2, "AsOf binds its instant twice");
+    }
+
+    fn period(start: &str, end: &str) -> TemporalFilter {
+        TemporalFilter::InPeriod {
+            start: start.parse().expect("start"),
+            end: end.parse().expect("end"),
+        }
+    }
+
+    #[test]
+    fn in_period_renders_overlap_and_binds_its_bounds() {
+        let f = FactFilter::new().temporal(period("2026-02-01T00:00:00Z", "2026-04-01T00:00:00Z"));
+        let sql = build_filter_sql(&f, "f.").unwrap();
+        assert_eq!(
+            sql.where_clause,
+            "f.t_expired IS NULL AND (f.t_valid IS NULL OR f.t_valid < ?) \
+             AND (f.t_invalid IS NULL OR f.t_invalid > ?)"
+        );
+        let binds: Vec<_> = sql.params.iter().map(|p| p.to_sql().unwrap()).collect();
+        assert_eq!(
+            binds,
+            [
+                rusqlite::types::ToSqlOutput::from("2026-04-01T00:00:00+00:00"),
+                rusqlite::types::ToSqlOutput::from("2026-02-01T00:00:00+00:00"),
+            ],
+            "t_valid compares with the end, t_invalid with the start"
+        );
+    }
+
+    #[test]
+    fn empty_period_renders_a_predicate_that_admits_nothing() {
+        for f in [
+            period("2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+            period("2026-04-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+        ] {
+            let sql = build_filter_sql(&FactFilter::new().temporal(f), "").unwrap();
+            assert_eq!(sql.where_clause, "0");
+            assert!(sql.params.is_empty());
+        }
+    }
+
+    #[test]
+    fn instant_past_year_9999_is_refused() {
+        let start = me_types::types::Timestamp::now();
+        let max = me_types::types::Timestamp::MAX;
+        for temporal in [
+            TemporalFilter::AsOf(max),
+            TemporalFilter::ValidDue(max),
+            TemporalFilter::InPeriod { start, end: max },
+        ] {
+            let refused = build_filter_sql(&FactFilter::new().temporal(temporal), "");
+            assert!(
+                matches!(
+                    refused,
+                    Err(MemoryError::Conflict(ConflictError::QueryValidation(_)))
+                ),
+                "{temporal:?} must be refused"
+            );
+        }
     }
 
     #[test]

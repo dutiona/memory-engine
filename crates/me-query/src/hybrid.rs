@@ -60,8 +60,8 @@ fn channel_scores(list: &[(i64, f64)]) -> HashMap<i64, ChannelScore> {
     scores
 }
 
-/// Pure fusion stage of [`port_hybrid_search`]: re-order `ranked` to its rank order,
-/// apply the `valid_at`/`t_invalid` temporal post-filter, assign `match_type`,
+/// Pure fusion stage of [`port_hybrid_search`]: re-order `ranked` to its rank order, keep the
+/// candidates hydration admitted (scope, expiry and valid time), assign `match_type`,
 /// truncate to the effective limit, and build the diagnostics. The only inputs
 /// are the ranked `(id, score)` list, the per-source id sets, the candidate
 /// counts, and the materialized facts — no I/O.
@@ -77,10 +77,6 @@ fn assemble_results(
     // Clamped to at least `limit` so rerank_depth can only widen, never shrink.
     let effective_limit = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
     let ranked_count = ranked.len();
-    // Temporal cutoff is loop-invariant — compute once. Explicit `valid_at` if
-    // provided, otherwise now, so future-dated facts (t_valid > now) stay
-    // invisible to regular queries (they surface only via list_due()/resume).
-    let cutoff = query.valid_at.unwrap_or_else(Timestamp::now);
     let mut results = Vec::new();
     for (id, score) in ranked {
         if results.len() >= effective_limit {
@@ -89,22 +85,10 @@ fn assemble_results(
         let Some(fact) = facts_by_id.remove(&id) else {
             tracing::debug!(
                 fact = id,
-                "candidate left the query's visible set before hydration; skipped"
+                "candidate not admitted at hydration (scope, expiry or valid time); skipped"
             );
             continue;
         };
-
-        // Apply temporal filter (post-filter — complex temporal semantics).
-        if let Some(t_valid) = fact.t_valid
-            && t_valid > cutoff
-        {
-            continue;
-        }
-        if let Some(t_invalid) = fact.t_invalid
-            && t_invalid <= cutoff
-        {
-            continue;
-        }
 
         let (fts, vector) = (fts.get(&id).copied(), vector.get(&id).copied());
         let match_type = match (fts.is_some(), vector.is_some()) {
@@ -144,13 +128,37 @@ pub(crate) struct Channels {
     /// Milliseconds the vector channel's own call took after the embedding arrived,
     /// never the wait for it; `None` when it did not run.
     pub(crate) vector_ms: Option<u64>,
-    /// The filter both channels ran under; hydration reads their candidates under it too.
+    /// The filter both channels ran under; hydration reads their candidates under it, narrowed
+    /// to the search's valid time.
     pub(crate) filter: FactFilter,
 }
 
 /// Whole milliseconds elapsed since `started`, saturating at `u64::MAX`.
 fn millis_since(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The valid time a search's hydration admits; the backend compiles it with the rest of the
+/// visibility filter (ADR-0021 §5), never a Rust copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidTime {
+    /// Valid at the instant the read is built: the default, so future-dated facts stay hidden.
+    Now,
+    /// Valid at an explicit instant (`valid_at`).
+    At(Timestamp),
+    /// Valid at some instant of the half-open period `[start, end)`.
+    InPeriod { start: Timestamp, end: Timestamp },
+}
+
+impl ValidTime {
+    /// The temporal filter of a read built now; `Now` reads the clock here.
+    pub(crate) fn temporal(self) -> TemporalFilter {
+        match self {
+            Self::Now => TemporalFilter::AsOf(Timestamp::now()),
+            Self::At(t) => TemporalFilter::AsOf(t),
+            Self::InPeriod { start, end } => TemporalFilter::InPeriod { start, end },
+        }
+    }
 }
 
 /// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
@@ -216,12 +224,14 @@ where
     })
 }
 
-/// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts and
-/// assemble the results.
+/// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
+/// the channels' filter narrowed to `valid_time`, and assemble the results. `ValidTime::Now`
+/// is read on the line before that read, after any embedding wait.
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
     channels: Channels,
+    valid_time: ValidTime,
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
     let Channels {
         fts,
@@ -248,7 +258,11 @@ pub(crate) async fn fuse_and_fetch(
     };
 
     let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
-    let facts_by_id = storage.get_facts(&ranked_ids, &filter).await?;
+    let hydration = FactFilter {
+        temporal: valid_time.temporal(),
+        ..filter
+    };
+    let facts_by_id = storage.get_facts(&ranked_ids, &hydration).await?;
     let (results, mut diagnostics) = assemble_results(
         query,
         ranked,
@@ -275,7 +289,8 @@ pub(crate) async fn fuse_and_fetch(
 /// compiled by the backend. That read is the visibility consistency point: a fact moved out of the
 /// scope set, forgotten, expired or erased after a channel saw it is dropped. A later candidate
 /// takes its slot when the overfetch holds one; otherwise a raced search returns fewer than its
-/// limit. Valid time is judged at `query.valid_at`, else at assembly. A write committed after the
+/// limit. Valid time is part of that hydration filter: `query.valid_at`, else the instant the read
+/// is built. A write committed after the
 /// hydration read is ordered after this search.
 ///
 /// # Errors
@@ -301,7 +316,8 @@ pub async fn port_hybrid_search(
         overfetch,
     )
     .await?;
-    fuse_and_fetch(storage, query, channels).await
+    let valid_time = query.valid_at.map_or(ValidTime::Now, ValidTime::At);
+    fuse_and_fetch(storage, query, channels, valid_time).await
 }
 
 #[cfg(test)]
@@ -482,7 +498,7 @@ mod tests {
     /// Like [`new_fact`], but lets a fixture carry explicit valid-time bounds.
     ///
     /// `new_fact`/`new_fact_with_type` hardcode `t_valid: None, t_invalid: None`, so
-    /// the temporal post-filter in [`assemble_results`] is never exercised by the
+    /// the hydration filter's valid time is never exercised by the
     /// other tests above (the `Timestamp::now()` cutoff never excludes a `None`-bounded
     /// fact). This override is the seam the bi-temporal tests need to drive a fact
     /// that is future-dated (`t_valid > cutoff`) or already invalidated
@@ -648,10 +664,10 @@ mod tests {
         assert_eq!(results[0].fact.fact_type, FactType::Semantic);
     }
 
-    // --- bi-temporal post-filter tests (#325) ---
+    // --- bi-temporal hydration-filter tests (#325, #1242) ---
     //
-    // The `t_valid`/`t_invalid` post-filter in `assemble_results` (the only place
-    // `port_hybrid_search` enforces valid-time semantics) is otherwise never
+    // The valid time in the hydration filter (the only place `port_hybrid_search`
+    // enforces valid-time semantics) is otherwise never
     // exercised by the tests above: every other fixture is `t_valid: None,
     // t_invalid: None`, so the `Timestamp::now()` cutoff never excludes anything.
     // `make_fact_temporal` supplies the explicit bounds these three branches need.
@@ -744,10 +760,10 @@ mod tests {
     #[tokio::test]
     async fn hybrid_search_present_survives_overfetch_attrition() {
         // Overfetch boundary: the source queries widen to `overfetch =
-        // effective_target * 3` candidates, and the temporal post-filter runs
-        // *after* that widening. Seed many more than `3 * limit` future/stale
-        // facts (all post-filter-excluded) plus one present (valid) fact; the
-        // present fact must still surface. This pins that the post-filter and
+        // effective_target * 3` candidates, and the hydration filter's valid time
+        // applies *after* that widening. Seed many more than `3 * limit` future/stale
+        // facts (all excluded at hydration) plus one present (valid) fact; the
+        // present fact must still surface. This pins that the hydration filter and
         // the overfetch widening interact correctly when nearly every fetched
         // candidate is filtered out — the survivor is not lost to attrition.
         let storage = seeded_storage().await;
@@ -755,7 +771,7 @@ mod tests {
         let past = Timestamp::now() - me_types::types::Duration::hours(1);
 
         // limit = 3 ⇒ overfetch = 9; seed 20 excluded candidates (> 3 * limit)
-        // so the post-filter would empty the pool without the present fact.
+        // so the hydration filter would empty the pool without the present fact.
         for i in 0..10 {
             storage
                 .insert_fact(&make_fact_temporal(
@@ -922,7 +938,7 @@ mod tests {
         use me_types::types::search::{SearchMode, SearchQuery};
         use me_types::types::{Duration, ForgetOutcome, Timestamp};
 
-        use super::super::{channel_bounds, fuse_and_fetch, search_channels};
+        use super::super::{ValidTime, channel_bounds, fuse_and_fetch, search_channels};
         use super::{new_fact, seeded_storage};
         use me_storage::StorageBackend;
 
@@ -950,8 +966,7 @@ mod tests {
                 fact.scope_id = home;
                 ids.push(storage.insert_fact(&fact).await.unwrap());
             }
-            // Pinned the way `execute_query` pins it: the cutoff is taken before the write
-            // that races the search.
+            // Pinned before the racing write's instant, so the race, not the clock, decides.
             let cutoff = Timestamp::now();
             let query = SearchQuery::new(SearchMode::Fts, 10)
                 .text("kestrel")
@@ -981,9 +996,11 @@ mod tests {
         }
 
         async fn served(raced: Raced) -> Vec<i64> {
-            let (results, _) = fuse_and_fetch(&*raced.storage, &raced.query, raced.channels)
-                .await
-                .unwrap();
+            let valid_time = ValidTime::At(raced.cutoff);
+            let (results, _) =
+                fuse_and_fetch(&*raced.storage, &raced.query, raced.channels, valid_time)
+                    .await
+                    .unwrap();
             results.iter().map(|r| r.fact.id).collect()
         }
 

@@ -412,18 +412,11 @@ impl FactGraph for SqliteBackend {
     // READ
     async fn list_filtered_facts_by_importance(
         &self,
-        scope_ids: &[i64],
-        min_score: f64,
+        filter: &FactFilter,
+        min_score: Option<f64>,
         limit: usize,
-        fact_type: Option<FactType>,
-        pinned_only: bool,
     ) -> Result<Vec<Fact>> {
-        let filter = FactFilter {
-            scope_ids: (!scope_ids.is_empty()).then(|| scope_ids.to_vec()),
-            fact_type,
-            pinned: pinned_only.then_some(true),
-            ..FactFilter::default()
-        };
+        let filter = filter.clone();
         let dim = self.embed_dim;
         self.block_read(move |c| {
             let filter = build_filter_sql(&filter, "")?;

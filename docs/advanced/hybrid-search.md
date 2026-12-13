@@ -2,7 +2,7 @@
 
 **Status: Implemented**
 
-The search system combines full-text search (BM25 via SQLite FTS5), vector similarity (brute-force or HNSW via runtime dispatch), and Reciprocal Rank Fusion (RRF) to rank results. Three search modes are available, with SQL-level and post-filter stages for temporal and scope filtering.
+The search system combines full-text search (BM25 via SQLite FTS5), vector similarity (brute-force or HNSW via runtime dispatch), and Reciprocal Rank Fusion (RRF) to rank results. Three search modes are available, staged as SQL-level channel filters, a valid-time hydration filter, and post-filters.
 
 ## Search Modes
 
@@ -62,7 +62,7 @@ The constant `k=60` dampens the impact of rank position. Items appearing in both
 
 ## Overfetch Strategy
 
-The search computes an effective candidate target from `rerank_depth` (if set) or `limit`, clamped to at least `limit`. The effective target is always multiplied by 3x to compensate for post-filter attrition -- the temporal post-filter runs unconditionally (cutoff defaults to `Timestamp::now()` when `valid_at` is `None`), and Hybrid mode benefits from extra candidates for RRF fusion quality. On the HNSW path, overfetch is adaptive: the widening loop doubles it on each retry (3x → 6x → 12x) before falling back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
+The search computes an effective candidate target from `rerank_depth` (if set) or `limit`, clamped to at least `limit`. The effective target is always multiplied by 3x to compensate for attrition: valid time still applies after the channels' top-k, so hydration drops candidates by scope, expiry, or valid time, and the remaining post-filters (importance, pinned) can drop more; Hybrid mode also benefits from extra candidates for RRF fusion quality. A period query widens further (`rerank_depth` = 3x limit), but a matching fact ranked beyond that candidate pool can still be missed. On the HNSW path, overfetch is adaptive: the widening loop doubles it on each retry (3x → 6x → 12x) before falling back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
 
 ```rust
 let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
@@ -79,19 +79,15 @@ These filters are pushed into the FTS and vector SQL queries:
 - **fact_type**: Optional `FactType` filter (Episodic, Semantic, Procedural).
 - **scope_ids**: Optional scope restriction (resolved from `ScopeQuery` before search).
 
-### Post-Filter: valid_at
+### Hydration filter: valid time
 
-Temporal validity filtering happens after retrieval due to its complex semantics:
+The fused candidates are then read back ("hydration") in one backend query, whose channel filter is narrowed to the query's valid time. The backend compiles the predicate (SQLite: SQL), never Rust code:
 
-```rust
-if let Some(valid_at) = query.valid_at {
-    if let Some(t_valid) = fact.t_valid {
-        if t_valid > valid_at { continue; }       // not yet valid
-    }
-    if let Some(t_invalid) = fact.t_invalid {
-        if t_invalid <= valid_at { continue; }     // no longer valid
-    }
-}
+- A point query -- `valid_at`, else the instant the read is built, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant.
+- A period query admits facts overlapping the half-open period `[start, end)`:
+
+```sql
+(t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)
 ```
 
 Facts with no valid-time bounds pass unconditionally. See [Bi-Temporal Semantics](bi-temporal-semantics.md) for details.
@@ -105,7 +101,7 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     pub limit: usize,
     pub rerank_depth: Option<usize>,          // over-fetch for reranker (clamped to >= limit)
-    pub valid_at: Option<Timestamp>,      // temporal post-filter
+    pub valid_at: Option<Timestamp>,      // valid time, applied by the hydration filter
     pub fact_type: Option<FactType>,          // SQL-level filter
     pub scope: Option<ScopeQuery>,            // SQL-level filter
 }
