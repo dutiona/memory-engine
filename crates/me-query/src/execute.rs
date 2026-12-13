@@ -21,20 +21,19 @@
 //! which is itself unscoped (it never filters on `query.scope`) — would leak
 //! cross-scope archived facts on a scope-miss, silently breaking the #117 contract.
 //!
-//! The bi-temporal/reranker helper functions (`validate_reranker_output`,
-//! `passes_temporal_cutoff`, `fact_to_search_result`) lived in
+//! The reranker/result helper functions (`validate_reranker_output`,
+//! `fact_to_search_result`) lived in
 //! the facade's `engine/mod.rs` rather than `engine/query.rs`, but are consumed
 //! exclusively by the query bodies above (verified: no other call site in the
-//! workspace) — they move here too, along with their `proptest_temporal` coverage.
+//! workspace) — they move here too.
 
 use std::future::Future;
 use std::sync::Arc;
 
-use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::ScopeTree;
-use me_storage::{MemoryCtx, spawn_join_err};
+use me_storage::{FactFilter, MemoryCtx, spawn_join_err};
 use me_traits::Reranker;
 use me_types::error::{ConflictError, MemoryError, RerankerError, Result};
 use me_types::types::Fact;
@@ -110,23 +109,6 @@ fn validate_reranker_output(num_candidates: usize, output: &[(usize, f64)]) -> R
     }
 
     Ok(())
-}
-
-/// Check if a fact's validity window passes the temporal cutoff.
-/// A fact passes if it's valid at the cutoff instant:
-/// `(t_valid IS NULL OR t_valid <= cutoff) AND (t_invalid IS NULL OR t_invalid > cutoff)`
-fn passes_temporal_cutoff(fact: &Fact, cutoff: Timestamp) -> bool {
-    if let Some(t_valid) = fact.t_valid
-        && t_valid > cutoff
-    {
-        return false;
-    }
-    if let Some(t_invalid) = fact.t_invalid
-        && t_invalid <= cutoff
-    {
-        return false;
-    }
-    true
 }
 
 /// Wrap a `Fact` into a `SearchResult` with `MatchType::ImportanceRank`.
@@ -462,8 +444,8 @@ where
 
 /// Store path: no text/vector search, use the storage port directly.
 ///
-/// Strategy: fetch a broad candidate set from the most selective SQL query,
-/// then apply ALL remaining filters as post-filters to guarantee AND semantics.
+/// One importance-ordered listing under a `FactFilter` the backend compiles: scope, type,
+/// pinned and valid time all apply before the limit (ADR-0021 §5).
 async fn execute_store_path(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
@@ -471,53 +453,19 @@ async fn execute_store_path(
     valid_time: ValidTime,
     limit: usize,
 ) -> Result<QueryResponse> {
-    let scope_slice = scope_ids.unwrap_or(&[]);
-
-    let mut facts: Vec<Fact> = if let ValidTime::InPeriod { start, end } = valid_time {
-        ctx.storage
-            .list_active_facts_in_period(start, end, scope_slice, query.fact_type.as_ref())
-            .await?
-    } else {
-        // Overfetch for the temporal filter, which compares parsed timestamps.
-        ctx.storage
-            .list_filtered_facts_by_importance(
-                scope_slice,
-                query.min_importance_score.unwrap_or(0.0),
-                limit.saturating_mul(3),
-                query.fact_type,
-                query.pinned_only,
-            )
-            .await?
+    // One backend read applies every predicate, valid time included, before the limit.
+    let filter = FactFilter {
+        fact_type: query.fact_type,
+        scope_ids: scope_ids.map(<[i64]>::to_vec),
+        pinned: query.pinned_only.then_some(true),
+        temporal: valid_time.temporal(),
+        ..FactFilter::default()
     };
-
+    let facts = ctx
+        .storage
+        .list_filtered_facts_by_importance(&filter, query.min_importance_score, limit)
+        .await?;
     let candidates_before_filter = facts.len();
-
-    // Temporal safety: exclude future-dated facts, judged at the listing's own instant.
-    let cutoff = match valid_time {
-        ValidTime::Now => Some(Timestamp::now()),
-        ValidTime::At(t) => Some(t),
-        ValidTime::InPeriod { .. } => None,
-    };
-    if let Some(cutoff) = cutoff {
-        facts.retain(|f| passes_temporal_cutoff(f, cutoff));
-    }
-
-    if query.has_period() {
-        if let Some(min_score) = query.min_importance_score {
-            facts.retain(|f| f.importance_score >= min_score);
-        }
-        if query.pinned_only {
-            facts.retain(|f| f.is_pinned);
-        }
-    }
-
-    // Sort by importance_score DESC and truncate
-    facts.sort_by(|a, b| {
-        b.importance_score
-            .partial_cmp(&a.importance_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    facts.truncate(limit);
 
     let results: Vec<SearchResult> = facts.into_iter().map(fact_to_search_result).collect();
     let diagnostics = QueryDiagnostics {
@@ -530,109 +478,4 @@ async fn execute_store_path(
         results,
         diagnostics,
     })
-}
-
-/// Property-based coverage for the pure bi-temporal filter helpers (#450).
-///
-/// `passes_temporal_cutoff` encodes interval containment algebra — exactly the place `<` vs `<=` off-by-one
-/// errors hide and example tests routinely miss. These proptests pin the
-/// helpers to their algebraic spec and to monotonicity laws.
-#[cfg(test)]
-mod proptest_temporal {
-    use me_types::types::Timestamp;
-    use proptest::prelude::*;
-
-    use super::passes_temporal_cutoff;
-    use me_types::types::{Fact, FactType};
-
-    // kept: returns `Fact` (not `NewFact`), takes t_valid/t_invalid — bi-temporal
-    // test fixture; semantics differ entirely from the me_types::test_util factories.
-    /// Build a `Fact` carrying only the valid-time fields the helpers read;
-    /// every other field is an inert placeholder.
-    fn make_fact(t_valid: Option<Timestamp>, t_invalid: Option<Timestamp>) -> Fact {
-        Fact {
-            id: 1,
-            content: String::new(),
-            content_hash: String::new(),
-            embedding: vec![],
-            fact_type: FactType::Semantic,
-            t_created: Timestamp::from_timestamp(0, 0).unwrap(),
-            t_expired: None,
-            t_valid,
-            t_invalid,
-            source_event_id: None,
-            base_importance: 0.5,
-            access_count: 0,
-            last_accessed: Timestamp::from_timestamp(0, 0).unwrap(),
-            metadata: serde_json::Value::Null,
-            scope_id: 1,
-            is_pinned: false,
-            importance_score: 0.0,
-            surfaced_at: None,
-        }
-    }
-
-    prop_compose! {
-        /// Timestamps as whole seconds in a wide but always-valid range, so
-        /// `from_timestamp` never returns `None`.
-        fn arb_ts()(s in 0i64..=4_000_000_000) -> Timestamp {
-            Timestamp::from_timestamp(s, 0).unwrap()
-        }
-    }
-
-    /// Reference spec for `passes_temporal_cutoff`, written independently of the
-    /// implementation so the proptest is a genuine cross-check, not a tautology.
-    fn spec_passes(
-        t_valid: Option<Timestamp>,
-        t_invalid: Option<Timestamp>,
-        cutoff: Timestamp,
-    ) -> bool {
-        let valid_ok = t_valid.is_none_or(|tv| tv <= cutoff);
-        let invalid_ok = t_invalid.is_none_or(|ti| ti > cutoff);
-        valid_ok && invalid_ok
-    }
-
-    proptest! {
-        /// The helper agrees with its independent spec for all inputs (catches
-        /// any `<`/`<=`/`>`/`>=` off-by-one regression).
-        #[test]
-        fn cutoff_matches_spec(
-            t_valid in proptest::option::of(arb_ts()),
-            t_invalid in proptest::option::of(arb_ts()),
-            cutoff in arb_ts(),
-        ) {
-            let fact = make_fact(t_valid, t_invalid);
-            prop_assert_eq!(
-                passes_temporal_cutoff(&fact, cutoff),
-                spec_passes(t_valid, t_invalid, cutoff)
-            );
-        }
-
-        /// With `t_invalid` unbounded, passing is monotone in `cutoff`: once a
-        /// fact is valid at `cutoff` it stays valid at every later instant.
-        #[test]
-        fn cutoff_monotone_when_open_ended(
-            t_valid in proptest::option::of(arb_ts()),
-            cutoff in arb_ts(),
-            delta in 0i64..=1_000_000,
-        ) {
-            let fact = make_fact(t_valid, None);
-            let later = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
-            if passes_temporal_cutoff(&fact, cutoff) {
-                prop_assert!(passes_temporal_cutoff(&fact, later));
-            }
-        }
-
-        /// A fact whose validity starts strictly after `cutoff` never passes.
-        #[test]
-        fn cutoff_rejects_future_t_valid(
-            cutoff in arb_ts(),
-            delta in 1i64..=1_000_000,
-            t_invalid in proptest::option::of(arb_ts()),
-        ) {
-            let t_valid = Timestamp::from_timestamp(cutoff.timestamp() + delta, 0).unwrap();
-            let fact = make_fact(Some(t_valid), t_invalid);
-            prop_assert!(!passes_temporal_cutoff(&fact, cutoff));
-        }
-    }
 }

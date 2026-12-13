@@ -1470,12 +1470,14 @@ impl<'a> FactStore<'a> {
         exclude: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Fact>> {
         let filter = FilterSql::active("", None, (!scope_ids.is_empty()).then_some(scope_ids))?;
-        self.list_by_importance_filter(min_score, limit, exclude, &filter)
+        self.list_by_importance_filter(Some(min_score), limit, exclude, &filter)
     }
 
+    /// Facts `filter` admits, minus `exclude`, with `importance_score >= min_score` when one
+    /// is given, by descending importance, at most `limit`.
     pub(crate) fn list_by_importance_filter(
         &self,
-        min_score: f64,
+        min_score: Option<f64>,
         limit: usize,
         exclude: &std::collections::HashSet<i64>,
         filter: &FilterSql,
@@ -1483,13 +1485,23 @@ impl<'a> FactStore<'a> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let exclude = serde_json::to_string(&exclude.iter().copied().collect::<Vec<_>>())
             .expect("serialize exclude_ids");
+        let floor = if min_score.is_some() {
+            "AND importance_score >= ?"
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) AND importance_score >= ?
+            "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) {floor}
                AND id NOT IN (SELECT value FROM json_each(?))
              ORDER BY importance_score DESC LIMIT ?",
             filter.where_clause,
         );
-        let params: [&dyn rusqlite::ToSql; 3] = [&min_score, &exclude, &limit];
+        let params: Vec<&dyn rusqlite::ToSql> = min_score
+            .as_ref()
+            .map(|m| m as &dyn rusqlite::ToSql)
+            .into_iter()
+            .chain([&exclude as &dyn rusqlite::ToSql, &limit])
+            .collect();
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
         let rows = stmt
             .query_map(

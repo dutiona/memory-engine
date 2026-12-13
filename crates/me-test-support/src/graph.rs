@@ -888,3 +888,77 @@ pub async fn get_facts_refuses_an_instant_it_cannot_order<F: ConformanceBackend>
         );
     }
 }
+
+/// `list_filtered_facts_by_importance` applies its whole filter, valid time included, before
+/// its limit, and a floor only when one is given (#1242).
+pub async fn filtered_by_importance_applies_its_filter_before_the_limit<F: ConformanceBackend>(
+    f: &F,
+) {
+    let be = f.make().await;
+    let t = instant("2026-03-01T00:00:00Z");
+    let fact = |content: &str, base_importance: f64, t_valid, t_invalid| NewFact {
+        base_importance,
+        t_valid,
+        t_invalid,
+        ..new_fact(content)
+    };
+    let ids = seed_facts(
+        &be,
+        &[
+            fact("starts_at_t", 0.4, Some(t), None),
+            fact("ends_at_t", 0.9, None, Some(t)),
+            fact("negative", -0.5, None, None),
+        ],
+    )
+    .await;
+    let [starts_at_t, ends_at_t, negative] = ids[..] else {
+        unreachable!("three facts seeded")
+    };
+    let listed = async |temporal: TemporalFilter, min_score: Option<f64>, limit: usize| {
+        be.list_filtered_facts_by_importance(
+            &FactFilter::new().temporal(temporal),
+            min_score,
+            limit,
+        )
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|fact| fact.id)
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), None, 1).await,
+        [starts_at_t],
+        "[{}] the inadmissible top fact (t_invalid == t) yields the next admissible one at limit 1",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), None, 10).await,
+        [starts_at_t, negative],
+        "[{}] no floor without a minimum: a negative score is listed",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::AsOf(t), Some(0.0), 10).await,
+        [starts_at_t],
+        "[{}] a given minimum is a floor",
+        f.name()
+    );
+    let period = TemporalFilter::InPeriod {
+        start: t,
+        end: instant("2026-04-01T00:00:00Z"),
+    };
+    assert_eq!(
+        listed(period, None, 10).await,
+        [starts_at_t, negative],
+        "[{}] a period starting at a fact's t_invalid excludes it",
+        f.name()
+    );
+    assert_eq!(
+        listed(TemporalFilter::Active, None, 10).await,
+        [ends_at_t, starts_at_t, negative],
+        "[{}] Active lists every live fact by descending importance, with no valid time",
+        f.name()
+    );
+}

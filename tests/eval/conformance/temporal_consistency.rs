@@ -8,7 +8,7 @@ use memory_engine::types::{Duration, Timestamp};
 
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::types::{AddFactOptions, EventType, FactType, NewEvent};
-use memory_engine::{ConflictError, MatchType, MemoryError, MemoryQuery, SearchMode};
+use memory_engine::{ConflictError, MatchType, MemoryError, MemoryQuery, SearchMode, SearchQuery};
 
 use crate::helpers::{TestEmbedder, add_fact_with_opts, days_ago, eval_engine};
 
@@ -258,7 +258,10 @@ fn assert_validation<T: std::fmt::Debug>(
         Err(MemoryError::Conflict(ConflictError::QueryValidation(m))) => {
             assert_eq!(m, message, "{case}: wrong validation message");
         }
-        other => panic!("{case}: expected QueryValidation({message:?}), got {other:?}"),
+        other => panic!(
+            "{case}: expected QueryValidation({message:?}), got {:?}",
+            other.map(|_| "Ok(..)")
+        ),
     }
 }
 
@@ -418,4 +421,79 @@ async fn valid_time_is_judged_at_hydration_not_before_the_embedding_wait() {
             .map(|r| r.fact.id)
             .collect::<Vec<_>>()
     );
+}
+
+/// The listing applies valid time before its limit (#1242): high-importance facts that are
+/// not valid yet no longer crowd the present one out of the page.
+#[tokio::test]
+async fn a_listing_is_not_starved_by_future_dated_facts() {
+    let engine = eval_engine();
+    let future = Timestamp::now() + Duration::days(30);
+    for n in ["one", "two", "three", "four"] {
+        add_fact_with_opts(
+            &engine,
+            &format!("scheduled release step {n}"),
+            FactType::Semantic,
+            None,
+            AddFactOptions {
+                t_valid: Some(future),
+                base_importance: Some(0.9),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let present = add_fact_with_opts(
+        &engine,
+        "the present fact",
+        FactType::Semantic,
+        None,
+        AddFactOptions {
+            base_importance: Some(0.1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let response = engine
+        .execute_query(&MemoryQuery::new().limit(1))
+        .await
+        .expect("query");
+    let ids: Vec<i64> = response.results.iter().map(|r| r.fact.id).collect();
+    assert_eq!(ids, [present]);
+}
+
+/// A valid-time instant the store's text encoding cannot order is refused on every entry
+/// point, the listing, the search and `SearchQuery` (#1242).
+#[tokio::test]
+async fn instant_outside_years_0000_9999_is_refused_on_every_path() {
+    let engine = eval_engine();
+    valid_fact(&engine, "kestrel unbounded", None, None).await;
+    let start = at("2026-02-01T00:00:00Z");
+    let message = "valid-time instant outside years 0000-9999";
+    for (case, query) in [
+        (
+            "listing at MAX",
+            MemoryQuery::new().valid_at(Timestamp::MAX),
+        ),
+        (
+            "listing period to MAX",
+            MemoryQuery::new().period(start, Timestamp::MAX),
+        ),
+        (
+            "search at MAX",
+            MemoryQuery::new().text("kestrel").valid_at(Timestamp::MAX),
+        ),
+        (
+            "search period to MAX",
+            MemoryQuery::new()
+                .text("kestrel")
+                .period(start, Timestamp::MAX),
+        ),
+    ] {
+        assert_validation(engine.execute_query(&query).await, message, case);
+    }
+    let search = SearchQuery::new(SearchMode::Fts, 10)
+        .text("kestrel")
+        .valid_at(Timestamp::MAX);
+    assert_validation(engine.query(&search).await, message, "SearchQuery at MAX");
 }

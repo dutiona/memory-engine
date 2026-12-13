@@ -93,6 +93,7 @@ macro_rules! all_behaviors_into {
             get_facts_admits_only_what_its_filter_admits => graph::get_facts_admits_only_what_its_filter_admits,
             get_facts_admits_a_period_as_a_half_open_overlap => graph::get_facts_admits_a_period_as_a_half_open_overlap,
             get_facts_refuses_an_instant_it_cannot_order => graph::get_facts_refuses_an_instant_it_cannot_order,
+            filtered_by_importance_applies_its_filter_before_the_limit => graph::filtered_by_importance_applies_its_filter_before_the_limit,
             get_missing_yields_not_found => graph::get_missing_yields_not_found,
             metadata_key_recent_rejects_injection => graph::metadata_key_recent_rejects_injection,
             metadata_predicate_present_and_absent => graph::metadata_predicate_present_and_absent,
