@@ -6936,6 +6936,7 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
         .newest_facts_where("user:a/project:p", 2, |f| f.content.starts_with("keep"))
         .await
         .unwrap()
+        .facts
         .into_iter()
         .map(|f| f.content)
         .collect();
@@ -6944,6 +6945,64 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
         ["keep two", "keep one"],
         "the limit widens past the refused"
     );
+}
+
+#[tokio::test]
+async fn newest_facts_where_says_when_its_cap_cut_the_search() {
+    use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};
+
+    async fn add(engine: &MemoryEngine, content: String, offset: i64) {
+        engine
+            .add_fact_deferred(&AddFactRequest {
+                content,
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some("user:a/project:p".into()),
+                opts: Some(AddFactOptions {
+                    t_created: Some(Timestamp::now() + Duration::seconds(offset)),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+    }
+
+    // A kept fact buried past the cap: the read stops at 1,024 refused rows and says so.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    add(&engine, "keep".into(), 0).await;
+    for i in 1..1_031 {
+        add(&engine, format!("skip {i}"), i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, |f| f.content.starts_with("keep"))
+        .await
+        .unwrap();
+    assert!(found.facts.is_empty(), "the cap cut before the kept fact");
+    assert!(found.capped, "rows were left unread");
+    assert_eq!(found.scanned, 1_024, "the read stopped at its cap");
+
+    // A Home read out below the cap: fewer than `n` come back, but nothing was left unread.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    for i in 0..1_000 {
+        add(&engine, format!("skip {i}"), i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, |f| f.content.starts_with("keep"))
+        .await
+        .unwrap();
+    assert!(found.facts.is_empty(), "nothing eligible is in the Home");
+    assert!(!found.capped, "the Home was read out");
+
+    // Read out below `n`: two facts, three asked for, nothing capped.
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    add(&engine, "keep a".into(), 0).await;
+    add(&engine, "keep b".into(), 1).await;
+    let found = engine
+        .newest_facts_where("user:a/project:p", 3, |f| f.content.starts_with("keep"))
+        .await
+        .unwrap();
+    assert_eq!(found.facts.len(), 2, "both facts are kept");
+    assert!(!found.capped, "read out below n is not a cap");
 }
 
 #[tokio::test]

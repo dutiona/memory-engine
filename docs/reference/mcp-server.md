@@ -627,7 +627,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
 - `recall_injections`: one row per session-start event the context route read, keyed `(machine, event_id)`. It holds the
   session, the start source, the project key, the session start's order key (`start_key`), the read's time and duration,
   the retrieval `settings` as run. The settings include mode, degraded cause, the whole ADR-0015 embedding space, caps
-  including `min_words`, fusion parameters, search `lanes` and the IDs that contributed seed text. `ended_ms` records
+  including `min_words`, fusion parameters, search `lanes` and the seed (`seed.facts`, the IDs that contributed seed
+  text; `seed.scanned`, the rows its newest-first read scanned; `seed.capped`, true when that read stopped at its
+  1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
   `seed`, `embed` (when an embed was tried) and `build` (retrieval). A stage that did not end is absent: a timed-out row
   without `build` ran out of retrieval time; one with `build` finished retrieval but answered after the handler's

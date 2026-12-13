@@ -1259,6 +1259,39 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
         answer.status_line()
     );
     assert!(row.duration_ms < 800, "{} ms", row.duration_ms);
+    assert_eq!(row.settings["seed"]["capped"], false, "{}", row.settings);
+}
+
+/// More refused memories than the seed read's 1,024-row cap stand above the one it would keep:
+/// the row says the read stopped short.
+#[tokio::test]
+async fn a_seed_cut_by_the_cap_is_logged() {
+    let server = TestServer::start().await;
+    server
+        .seed_as(
+            Some(PROJECT_HOME),
+            "kestrel moved the lock file under the state directory",
+            json!({}),
+            FactType::Semantic,
+            Some(ago(100_000)),
+        )
+        .await;
+    for i in 0..1_030_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                "ok",
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(90_000 - i)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    assert_eq!(row.settings["seed"]["capped"], true, "{}", row.settings);
+    assert_eq!(row.settings["seed"]["scanned"], 1_024, "{}", row.settings);
+    assert_eq!(row.settings["seed"]["facts"], json!([]), "{}", row.settings);
 }
 
 #[tokio::test]

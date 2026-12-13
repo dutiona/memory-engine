@@ -538,6 +538,8 @@ struct Progress {
     full_text: [Option<QueryResponse>; 2],
     /// How the query embed ended, once it did.
     embed: Option<Source>,
+    /// The rows the seed read scanned, and whether its cap cut it short.
+    seed_scan: Option<(usize, bool)>,
 }
 
 /// What a read serves.
@@ -637,7 +639,7 @@ impl Read {
         let progress = progress
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        let embed = progress.embed;
+        let (embed, seed_scan) = (progress.embed, progress.seed_scan);
         // A status not ready by the deadline leaves the line without its waiting part.
         let queue = match queue.transpose() {
             Ok(queue) => queue,
@@ -695,6 +697,10 @@ impl Read {
         };
         if let Some(embed) = embed {
             settings["embed"] = embed.as_str().into();
+        }
+        if let Some((scanned, capped)) = seed_scan {
+            settings["seed"]["scanned"] = scanned.into();
+            settings["seed"]["capped"] = capped.into();
         }
 
         // Checked again under the store's write lock: a memory that went stale during the read
@@ -798,10 +804,18 @@ impl Read {
     ) -> Result<Found, MemoryError> {
         let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
         let engine = &self.server.engine;
-        let seed_facts = engine
+        let newest = engine
             .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
             .await?;
         self.marks.end("seed");
+        if newest.capped {
+            tracing::warn!(
+                scanned = newest.scanned,
+                "the seed read stopped at its cap before finding every seed memory"
+            );
+        }
+        progress().seed_scan = Some((newest.scanned, newest.capped));
+        let seed_facts = newest.facts;
         let separator = "\n\n";
         let joined = seed_facts
             .iter()
@@ -1169,6 +1183,7 @@ mod tests {
             seed: Some(vec![fact(9, "the seed")]),
             full_text: [Some(response(&[1])), Some(response(&[1, 2]))],
             embed: None,
+            seed_scan: None,
         };
         let (served, cause) = settle(cut_build().await, &marks, both).unwrap();
         assert_eq!(cause, Some(LEXICAL_FALLBACK));
@@ -1195,6 +1210,7 @@ mod tests {
                 seed: Some(vec![fact(9, "the seed")]),
                 full_text,
                 embed: None,
+                seed_scan: None,
             };
             let (served, cause) = settle(cut_build().await, &marks, progress).unwrap();
             assert_eq!(cause, Some(LEXICAL_FALLBACK));
@@ -1214,6 +1230,7 @@ mod tests {
                 seed,
                 full_text: [Some(response(&[1])), None],
                 embed: None,
+                seed_scan: None,
             };
             let (served, cause) = settle(cut_build().await, &marks, progress).unwrap();
             assert!(served.is_none());
