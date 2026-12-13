@@ -100,6 +100,27 @@ async fn populated(corpus: &CorpusDefinition) -> (MemoryEngine, Vec<i64>) {
     (engine, fact_ids)
 }
 
+/// `corpus` with every fact's validity bounds removed: what a retriever that ignores valid time sees.
+fn strip_validity(corpus: &CorpusDefinition) -> CorpusDefinition {
+    let facts = corpus
+        .facts
+        .iter()
+        .cloned()
+        .map(|mut fact| {
+            if let Some(opts) = &mut fact.opts {
+                opts.t_valid = None;
+                opts.t_invalid = None;
+            }
+            fact
+        })
+        .collect();
+    CorpusDefinition {
+        epoch: corpus.epoch,
+        facts,
+        queries: corpus.queries.clone(),
+    }
+}
+
 /// Ask every corpus query the way recall asks it, in `mode`.
 async fn retrieve(engine: &MemoryEngine, corpus: &CorpusDefinition, mode: Mode) -> Vec<Run> {
     let mut runs = Vec::with_capacity(corpus.queries.len());
@@ -203,6 +224,30 @@ async fn golden_corpus_retrieval_gate() {
     let runs = retrieve(&engine, &corpus, Mode::FullText).await;
     let failures = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A retriever that ignores validity returns what the engine returns for the corpus stripped of its validity
+/// bounds: valid time is judged after fusion, when candidates are read back, so stripping it changes nothing else.
+#[tokio::test]
+async fn gate_fails_when_the_temporal_filter_is_disabled() {
+    let corpus = golden_corpus();
+    let (engine, fact_ids) = populated(&corpus).await;
+    let runs = retrieve(&engine, &corpus, Mode::FullText).await;
+    let honest = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
+    assert!(honest.is_empty(), "the honest run must pass: {honest:#?}");
+
+    let blind = strip_validity(&corpus);
+    let (engine, fact_ids) = populated(&blind).await;
+    let runs = retrieve(&engine, &blind, Mode::FullText).await;
+    let failures = verdict(&corpus, &fact_ids, Mode::FullText, &runs, &FULL_TEXT_GATES);
+    for query in [2, 25, 26, 27, 28] {
+        assert!(
+            failures
+                .iter()
+                .any(|f| matches!(f, Failure::Forbidden { query: q, .. } if *q == query)),
+            "Q{query} must return its historical fact when validity is ignored: {failures:#?}"
+        );
+    }
 }
 
 #[tokio::test]
