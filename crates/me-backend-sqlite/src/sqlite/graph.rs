@@ -24,7 +24,7 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::edges::EdgeStore;
 use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
-use me_storage::FactFilter;
+use me_storage::{FactFilter, MetadataPredicate};
 use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;

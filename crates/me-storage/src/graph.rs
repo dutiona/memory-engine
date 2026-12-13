@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use me_types::types::Timestamp;
 
-use crate::FactFilter;
+use crate::{FactFilter, MetadataPredicate};
 
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
