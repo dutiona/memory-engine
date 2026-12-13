@@ -102,6 +102,8 @@ struct Setup {
     first_url: Option<FirstUrl>,
     /// The store's directory is made inside this one, which a test picks to sit on a disk.
     store_in: Option<PathBuf>,
+    /// The store's read connections; the engine's default when `None`.
+    read_pool_size: Option<usize>,
     restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
@@ -467,6 +469,15 @@ impl TestServer {
         .await
     }
 
+    /// A server whose store has `size` read connections.
+    pub async fn start_with_read_pool(size: usize) -> Self {
+        Self::start_with(Setup {
+            read_pool_size: Some(size),
+            ..Setup::default()
+        })
+        .await
+    }
+
     /// A server with no embedder: recall is full-text only and nothing is embedded.
     pub async fn start_without_embedder() -> Self {
         Self::start_with(Setup {
@@ -616,6 +627,7 @@ impl TestServer {
             input_limit,
             denylist,
             restore_snapshot,
+            read_pool_size,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -655,12 +667,17 @@ impl TestServer {
                 }
                 Arc::new(provider)
             });
-            let engine = match restore_snapshot {
-                Some(snapshot) => MemoryEngine::restore_json(
+            let engine = if let Some(snapshot) = restore_snapshot {
+                MemoryEngine::restore_json(
                     &snapshot,
                     &memory_engine::engine::EngineConfig::new(db, DIM),
-                ),
-                None => MemoryEngine::builder(DIM).path(db).build(),
+                )
+            } else {
+                let mut builder = MemoryEngine::builder(DIM).path(db);
+                if let Some(size) = read_pool_size {
+                    builder = builder.read_pool_size(size);
+                }
+                builder.build()
             }
             .unwrap();
             (Arc::new(engine), provider)

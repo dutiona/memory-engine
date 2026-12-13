@@ -470,6 +470,22 @@ impl Marks {
     }
 }
 
+/// The queue status and the retrieval, read at once and each cut at `deadline` on its own: a
+/// blocked status read never discards a finished retrieval, nor the reverse. `None` is a read
+/// the deadline cut.
+async fn beside<Q, R>(
+    deadline: Instant,
+    queue: impl Future<Output = Q>,
+    retrieval: impl Future<Output = R>,
+) -> (Option<Q>, Result<R, tokio::time::error::Elapsed>) {
+    let deadline = tokio::time::Instant::from_std(deadline);
+    let (queue, retrieval) = tokio::join!(
+        tokio::time::timeout_at(deadline, queue),
+        tokio::time::timeout_at(deadline, retrieval),
+    );
+    (queue.ok(), retrieval)
+}
+
 /// A build's outcome as the row needs it: what it found and the read's own cause, or the
 /// store's refusal. Only a finished build is marked `build`, so a cut one never reads as late.
 fn settle(
@@ -527,23 +543,29 @@ impl Read {
         let key = facts.key(&self.machine);
         let own = Home::own(key.clone(), &self.machine);
         let (own_path, user_path) = (own.path(user), Home::User.path(user));
-        let queue = match engine.embed_queue_status().await {
+        let queue = async {
+            let queue = engine.embed_queue_status().await;
+            self.marks.end("queue");
+            queue
+        };
+        let (queue, found) = beside(
+            self.marks.start + BUILD_DEADLINE,
+            queue,
+            // Boxed: the retrieval's future is too large to keep inline.
+            Box::pin(self.find(&own_path, &user_path)),
+        )
+        .await;
+        // A status not ready by the deadline leaves the line without its waiting part.
+        let queue = match queue.transpose() {
             Ok(queue) => queue,
             Err(error) => return Reply::Status(status_of(&error)),
         };
-        self.marks.end("queue");
-
-        let found = tokio::time::timeout_at(
-            (self.marks.start + BUILD_DEADLINE).into(),
-            self.find(&own_path, &user_path),
-        )
-        .await;
         let (found, cause) = match settle(found, &self.marks) {
             Ok(settled) => settled,
             Err(error) => return Reply::Status(status_of(&error)),
         };
 
-        let status = status_line(cause, Some(&queue), Timestamp::now(), self.counts);
+        let status = status_line(cause, queue.as_ref(), Timestamp::now(), self.counts);
         let denylist = self.server.denylist.as_deref().unwrap_or_default();
         let (block, candidates, items, settings) = match found.as_ref() {
             None => (
@@ -1008,5 +1030,20 @@ mod tests {
         let (block, items) = block(&line, &[], |_| "p".into(), &[]).unwrap();
         assert_eq!(block, format!("{line}\n"), "no frame, no items");
         assert_eq!(items, Vec::<Value>::new());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_queue_read_never_discards_a_finished_retrieval() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let (queue, retrieval) = beside(
+            deadline,
+            std::future::pending::<EmbedQueueStatus>(),
+            async { 7 },
+        )
+        .await;
+        assert!(queue.is_none());
+        assert_eq!(retrieval.unwrap(), 7);
+        let line = status_line(Some(TIMED_OUT), queue.as_ref(), now(), Counts::default());
+        assert_eq!(line, "memory: degraded (context timed out)");
     }
 }

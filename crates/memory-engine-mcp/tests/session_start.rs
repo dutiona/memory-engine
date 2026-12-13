@@ -815,6 +815,56 @@ async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() 
     assert!(row.block_bytes > expected.len());
 }
 
+/// One read connection, held by start A's slow searches: start B, of another Home, still
+/// answers by its deadline, because its queue status is read beside its retrieval and inside
+/// the deadline. Both `held` reads answer on time, so the wait is the pool's, not a stalled
+/// runtime's (#1237 U1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_behind_busy_reads_answers_by_the_deadline() {
+    let server = TestServer::start_with_read_pool(1).await;
+    let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
+                 jay magpie swift swallow martin wren robin";
+    server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+    let template = server
+        .seed(
+            Some("user:alice"),
+            &format!("{birds} at the user level"),
+            json!({}),
+        )
+        .await;
+    server.slow_scans(template, Duration::from_millis(300));
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "the bucket's own memory",
+            json!({}),
+        )
+        .await;
+
+    let a = start().header("ME-Event-Id", "start-a");
+    let b = keyless(start()).header("ME-Event-Id", "start-b");
+    let (_, b_answer) = tokio::join!(server.read_context("laptop", &a, None), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.read_context("laptop", &b, None).await
+    });
+    assert_eq!(b_answer.status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while injections(&server).len() < 2 {
+        assert!(Instant::now() < deadline, "both rows are written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = injections(&server);
+    for row in &rows {
+        let held = row.settings["ended_ms"]["held"].as_u64().unwrap();
+        assert!(held <= 350, "held {held} in {}", row.settings);
+    }
+    let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
+    assert!(b_row.duration_ms <= 950, "{}", b_row.duration_ms);
+    let queue = b_row.settings["ended_ms"]["queue"].as_u64();
+    assert!(queue.is_none_or(|q| q <= 800), "{}", b_row.settings);
+}
+
 #[tokio::test]
 async fn an_overlapping_retry_gets_the_status_line_alone() {
     let server = TestServer::start().await;
