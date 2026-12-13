@@ -17,7 +17,7 @@ use select::{Evidence, ReadKind};
 use flight::Boarded;
 pub use flight::Shared;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,7 +34,7 @@ use memory_engine::redact;
 use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
-use memory_engine::types::search::SearchResult;
+use memory_engine::types::search::{ChannelScore, SearchResult};
 use memory_engine::types::{EmbedQueueStatus, Fact, FactType};
 use memory_engine::{MemoryQuery, QueryResponse};
 use serde_json::{Value, json};
@@ -675,6 +675,16 @@ impl Found {
         let durable_count = results.len();
         let durable_ids: HashSet<_> = results.iter().map(|r| r.fact.id).collect();
         let general_ids = general.results.iter().map(|r| r.fact.id).collect();
+        // The general lane's channels read three times deeper, so a memory both lanes found may
+        // have a cosine in the general lane alone: the durable copy kept carries it (#1241).
+        let general_vectors: HashMap<i64, ChannelScore> = general
+            .results
+            .iter()
+            .filter_map(|r| Some((r.fact.id, r.vector?)))
+            .collect();
+        for result in results.iter_mut().filter(|r| r.vector.is_none()) {
+            result.vector = general_vectors.get(&result.fact.id).copied();
+        }
         results.extend(
             general
                 .results
@@ -1445,6 +1455,37 @@ mod tests {
             results: ids.iter().map(|&id| result(fact(id, "kestrel"))).collect(),
             diagnostics: memory_engine::types::search::QueryDiagnostics::default(),
         }
+    }
+
+    /// The general lane reads deeper than the durable one, so a semantic memory both lanes found
+    /// may have a cosine in the general lane alone; the durable copy kept must not lose it.
+    #[test]
+    fn a_memory_both_lanes_found_keeps_the_general_lanes_cosine() {
+        let mut durable = response(&[1, 2]);
+        let mut general = response(&[1, 2]);
+        durable.results[0].vector = Some(ChannelScore {
+            rank: 3,
+            score: 0.4,
+        });
+        general.results[0].vector = Some(ChannelScore {
+            rank: 9,
+            score: 0.2,
+        });
+        general.results[1].vector = Some(ChannelScore {
+            rank: 70,
+            score: 0.8,
+        });
+        let found = Found::of(durable, general, "hybrid", None, ReadKind::Vector, vec![]);
+        let vectors: Vec<_> = found
+            .results
+            .iter()
+            .map(|r| r.vector.map(|v| v.score))
+            .collect();
+        assert_eq!(
+            vectors,
+            [Some(0.4), Some(0.8)],
+            "a durable score stays; a missing one is filled"
+        );
     }
 
     /// The precedence at the deadline: both full-text answers, else the seed, else nothing.
