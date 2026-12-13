@@ -819,11 +819,8 @@ impl Read {
         );
         let label = own.scope_label().to_owned();
         let scope_of = |fact: &Fact| home_label(fact, own_id, user_id, &label);
-        // A finished read whose block will show no memory says so; a timed-out one has no
-        // selection. The block shows an offered memory unless it lies outside the two Homes.
-        let nothing_relevant = selection
-            .as_ref()
-            .is_some_and(|s| s.offer.iter().all(|f| scope_of(f).is_none()));
+        // A finished read that offered nothing says so; a timed-out one has no selection.
+        let nothing_relevant = selection.as_ref().is_some_and(|s| s.offer.is_empty());
         let status = status_line(
             cause,
             queue.as_ref(),
