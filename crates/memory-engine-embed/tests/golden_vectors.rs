@@ -88,7 +88,12 @@ fn regenerate_golden_vectors() {
     );
     out.push('\n');
 
+    let mut seen_facts: Vec<&str> = Vec::new();
     for fact in &corpus.facts {
+        if seen_facts.contains(&fact.content) {
+            continue; // one vector per distinct text, as for the queries below.
+        }
+        seen_facts.push(fact.content);
         let vector = provider.embed(fact.content).expect("embed fact");
         assert_eq!(vector.len(), NATIVE_DIM, "fact dim: {:?}", fact.content);
         out.push_str(
