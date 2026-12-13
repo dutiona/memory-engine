@@ -62,7 +62,7 @@ impl MetadataPredicate {
 }
 
 /// JSON equality as `SQLite` compares extracted scalars: a boolean is the integer `0` or `1`,
-/// and an integer equals the real of the same value.
+/// and an integer equals a real only when the real holds exactly that integer.
 fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value;
     let integer = |v: &Value| match v {
@@ -71,16 +71,28 @@ fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         _ => None,
     };
     let real = |v: &Value| match v {
-        Value::Bool(b) => Some(f64::from(u8::from(*b))),
         Value::Number(n) => n.as_f64(),
         _ => None,
     };
     match (integer(a), integer(b)) {
         (Some(x), Some(y)) => x == y,
-        #[expect(clippy::float_cmp, reason = "SQL compares a JSON real exactly")]
-        _ => match (real(a), real(b)) {
+        (Some(i), None) => real(b).is_some_and(|r| holds_exactly(r, i)),
+        (None, Some(i)) => real(a).is_some_and(|r| holds_exactly(r, i)),
+        #[expect(clippy::float_cmp, reason = "SQL compares two JSON reals exactly")]
+        (None, None) => match (real(a), real(b)) {
             (Some(x), Some(y)) => x == y,
             _ => a == b,
         },
     }
+}
+
+/// Whether the real `r` is exactly the integer `i`, with no rounding of either.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the range and fraction checks make the cast exact"
+)]
+fn holds_exactly(r: f64, i: i64) -> bool {
+    // 2^63 is exact as an f64; every integral real in [-2^63, 2^63) is an i64.
+    const BOUND: f64 = 9_223_372_036_854_775_808.0;
+    r.fract() == 0.0 && (-BOUND..BOUND).contains(&r) && r as i64 == i
 }
