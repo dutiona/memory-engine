@@ -13,6 +13,7 @@
 mod flight;
 mod select;
 
+use flight::Boarded;
 pub use flight::Shared;
 
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 use axum::extract::{Extension, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -378,7 +379,7 @@ pub async fn context(
         session_id: record.session_id,
         source,
         counts,
-        marks,
+        marks: Arc::new(marks),
         decision: Arc::clone(&decision),
     };
     // The task holds the fence and the claim; a deadline or a client that hangs up never cancels
@@ -434,7 +435,7 @@ struct Read {
     session_id: String,
     source: Option<String>,
     counts: Counts,
-    marks: Marks,
+    marks: Arc<Marks>,
     decision: Arc<AtomicU8>,
 }
 
@@ -492,24 +493,55 @@ async fn beside<Q, R>(
     (queue.ok(), retrieval)
 }
 
-/// A build's outcome as the row needs it: what the read serves and its own cause, or the
+/// Run `retrieval` for `homes` until `deadline`, publishing on `progress` as it goes and how it
+/// ended last. A boarded flight leaves the board before it ends, so no read joins a finished
+/// one, and holds its own fence until then.
+async fn fly(
+    retrieval: Retrieval,
+    homes: (String, String),
+    deadline: Instant,
+    progress: watch::Sender<Progress>,
+    board: Option<(
+        Arc<Shared>,
+        Arc<flight::Flight>,
+        tokio::sync::OwnedRwLockReadGuard<()>,
+    )>,
+) {
+    let found = tokio::time::timeout_at(
+        deadline.into(),
+        // Boxed: the retrieval's future is too large to keep inline.
+        Box::pin(retrieval.find(&homes.0, &homes.1, &progress)),
+    )
+    .await;
+    if let Some((shared, flight, _fence)) = &board {
+        shared.land(&homes, flight);
+    }
+    let done = match found {
+        Ok(Ok(found)) => Done::Found(Arc::new(found)),
+        Ok(Err(error)) => Done::Failed(Arc::new(error)),
+        Err(_) => Done::Cut,
+    };
+    progress.send_modify(|p| p.done = Some(done));
+}
+
+/// A retrieval's outcome as the row needs it: what the read serves and its own cause, or the
 /// store's refusal. Only a finished build is marked `build`, so a cut one never reads as late.
 ///
-/// A build the deadline cut serves what `progress` holds, in this order: both lanes' full-text
-/// answers, else the seed's memories, else nothing. A lone lane is doubt and falls to the seed.
+/// A retrieval not done by the read's deadline, or cut at its flight's, serves what `progress`
+/// holds, in this order: both lanes' full-text answers, else the seed's memories, else nothing.
+/// A lone lane is doubt and falls to the seed.
 fn settle(
-    result: Result<Result<Found, MemoryError>, tokio::time::error::Elapsed>,
-    marks: &Marks,
     progress: Progress,
-) -> Result<(Option<Served>, Option<&'static str>), MemoryError> {
-    match result {
-        Ok(Ok(found)) => {
+    marks: &Marks,
+) -> Result<(Option<Served>, Option<&'static str>), Arc<MemoryError>> {
+    match progress.done {
+        Some(Done::Found(found)) => {
             marks.end("build");
             let cause = found.degraded;
             Ok((Some(Served::Search(found)), cause))
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => Ok(match progress {
+        Some(Done::Failed(error)) => Err(error),
+        Some(Done::Cut) | None => Ok(match progress {
             Progress {
                 full_text: [Some(durable), Some(general)],
                 seed,
@@ -523,7 +555,10 @@ fn settle(
                     Some(LEXICAL_FALLBACK),
                     seed,
                 );
-                (Some(Served::Search(found)), Some(LEXICAL_FALLBACK))
+                (
+                    Some(Served::Search(Arc::new(found))),
+                    Some(LEXICAL_FALLBACK),
+                )
             }
             Progress {
                 seed: Some(seed), ..
@@ -533,9 +568,9 @@ fn settle(
     }
 }
 
-/// What a read has ready while its retrieval runs: [`settle`] serves from it when the build
-/// deadline cuts the retrieval.
-#[derive(Default)]
+/// What a retrieval has ready while it runs, published on its flight's `watch`: [`settle`]
+/// serves from it when the read's deadline comes first.
+#[derive(Clone, Default)]
 struct Progress {
     /// The seed's memories, once the seed stage ended.
     seed: Option<Vec<Fact>>,
@@ -545,12 +580,23 @@ struct Progress {
     embed: Option<Source>,
     /// The rows the seed read scanned, and whether its cap cut it short.
     seed_scan: Option<(usize, bool)>,
+    /// How the retrieval ended, once it did.
+    done: Option<Done>,
+}
+
+/// How a retrieval ended.
+#[derive(Clone)]
+enum Done {
+    Found(Arc<Found>),
+    Failed(Arc<MemoryError>),
+    /// Its flight's deadline cut it.
+    Cut,
 }
 
 /// What a read serves.
 enum Served {
     /// Both lanes' answers: fused, or their full-text halves at the deadline.
-    Search(Found),
+    Search(Arc<Found>),
     /// The seed's memories, at the deadline.
     Seed(Vec<Fact>),
 }
@@ -633,24 +679,52 @@ impl Read {
             self.marks.end("queue");
             queue
         };
-        let progress = Mutex::new(Progress::default());
-        let (queue, found) = beside(
-            self.marks.start + BUILD_DEADLINE,
-            queue,
-            // Boxed: the retrieval's future is too large to keep inline.
-            Box::pin(self.find(&own_path, &user_path, &progress)),
-        )
-        .await;
-        let progress = progress
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let deadline = self.marks.start + BUILD_DEADLINE;
+        let retrieval = Retrieval {
+            server: self.server.clone(),
+            marks: Arc::clone(&self.marks),
+        };
+        let homes = (own_path.clone(), user_path.clone());
+        // Starts of one Home share one flight; a stopping server (no fence to take) runs the
+        // retrieval inline, alone.
+        let (mut progress, coalesced, inline) =
+            if let Ok(fence) = Arc::clone(&self.server.in_flight).try_read_owned() {
+                match self.server.context.board(homes.clone()) {
+                    Boarded::Joined(rx) => {
+                        // The read's own fence is the request's; this one is a flight's.
+                        drop(fence);
+                        (rx, true, None)
+                    }
+                    Boarded::Leads(flight, tx) => {
+                        let rx = tx.subscribe();
+                        let board = Some((Arc::clone(&self.server.context), flight, fence));
+                        tokio::spawn(fly(retrieval, homes, deadline, tx, board));
+                        (rx, false, None)
+                    }
+                }
+            } else {
+                let (tx, rx) = watch::channel(Progress::default());
+                (rx, false, Some(fly(retrieval, homes, deadline, tx, None)))
+            };
+        let done = async {
+            // The flight's end, or its sender dropped: either way nothing more comes.
+            let wait = async {
+                let _ = progress.wait_for(|p| p.done.is_some()).await;
+            };
+            match inline {
+                Some(inline) => drop(tokio::join!(inline, wait)),
+                None => wait.await,
+            }
+        };
+        let (queue, _) = beside(deadline, queue, Box::pin(done)).await;
+        let progress = progress.borrow().clone();
         let (embed, seed_scan) = (progress.embed, progress.seed_scan);
         // A status not ready by the deadline leaves the line without its waiting part.
         let queue = match queue.transpose() {
             Ok(queue) => queue,
             Err(error) => return Reply::Status(status_of(&error)),
         };
-        let (served, cause) = match settle(found, &self.marks, progress) {
+        let (served, cause) = match settle(progress, &self.marks) {
             Ok(settled) => settled,
             Err(error) => return Reply::Status(status_of(&error)),
         };
@@ -700,12 +774,16 @@ impl Read {
                 (block, selection.candidates, items, settings)
             }
         };
-        if let Some(embed) = embed {
-            settings["embed"] = embed.as_str().into();
-        }
-        if let Some((scanned, capped)) = seed_scan {
-            settings["seed"]["scanned"] = scanned.into();
-            settings["seed"]["capped"] = capped.into();
+        if coalesced {
+            settings["coalesced"] = true.into();
+        } else {
+            if let Some(embed) = embed {
+                settings["embed"] = embed.as_str().into();
+            }
+            if let Some((scanned, capped)) = seed_scan {
+                settings["seed"]["scanned"] = scanned.into();
+                settings["seed"]["capped"] = capped.into();
+            }
         }
 
         // Checked again under the store's write lock: a memory that went stale during the read
@@ -797,14 +875,23 @@ impl Read {
         settings["ended_ms"] = self.marks.ended();
         settings
     }
+}
 
+/// A retrieval: what a flight runs, or a read that cannot board one.
+struct Retrieval {
+    server: MemoryMcpServer,
+    /// The leading read's marks: `seed`, `embed` and `full_text` land on its row alone.
+    marks: Arc<Marks>,
+}
+
+impl Retrieval {
     /// The seed: the text of the own Home's newest memories the block may show, cut to
     /// [`SEED_BYTES`], and the IDs of those whose text it holds. Its memories and its read's scan
     /// are published as soon as it is ready.
-    async fn seed<'p>(
+    async fn seed(
         &self,
         own_path: &str,
-        progress: impl Fn() -> std::sync::MutexGuard<'p, Progress>,
+        progress: &watch::Sender<Progress>,
     ) -> Result<(String, Vec<i64>), MemoryError> {
         let newest = self
             .server
@@ -820,7 +907,7 @@ impl Read {
                 "the seed read stopped at its cap before finding every seed memory"
             );
         }
-        progress().seed_scan = Some((newest.scanned, newest.capped));
+        progress.send_modify(|p| p.seed_scan = Some((newest.scanned, newest.capped)));
         let seed_facts = newest.facts;
         let separator = "\n\n";
         let joined = seed_facts
@@ -841,12 +928,11 @@ impl Read {
             }
             offset += fact.content.len() + separator.len();
         }
-        progress().seed = Some(
-            seed_facts
-                .into_iter()
-                .filter(|f| seed_ids.contains(&f.id))
-                .collect(),
-        );
+        let published: Vec<Fact> = seed_facts
+            .into_iter()
+            .filter(|f| seed_ids.contains(&f.id))
+            .collect();
+        progress.send_modify(|p| p.seed = Some(published));
         Ok((seed, seed_ids))
     }
 
@@ -885,9 +971,8 @@ impl Read {
         &self,
         own_path: &str,
         user_path: &str,
-        progress: &Mutex<Progress>,
+        progress: &watch::Sender<Progress>,
     ) -> Result<Found, MemoryError> {
-        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
         let engine = &self.server.engine;
         let (seed, seed_ids) = self.seed(own_path, progress).await?;
 
@@ -914,7 +999,7 @@ impl Read {
                 .get_or_init(|| async {
                     let answer = self.embed_seed(embedder, own_path, &seed).await;
                     self.marks.end("embed");
-                    progress().embed = Some(answer.source);
+                    progress.send_modify(|p| p.embed = Some(answer.source));
                     answer.vector
                 })
                 .await;
@@ -926,11 +1011,11 @@ impl Read {
             .limit(CANDIDATES);
         let handed = |lane: usize| {
             move |answer| {
-                let both = {
-                    let mut progress = progress();
-                    progress.full_text[lane] = Some(answer);
-                    progress.full_text.iter().all(Option::is_some)
-                };
+                let mut both = false;
+                progress.send_modify(|p| {
+                    p.full_text[lane] = Some(answer);
+                    both = p.full_text.iter().all(Option::is_some);
+                });
                 if both {
                     self.marks.end("full_text");
                 }
@@ -997,10 +1082,11 @@ mod tests {
             channels: json!({}),
         };
         let cut = Marks::new(Instant::now());
-        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
-            .await
-            .unwrap_err();
-        let (none, cause) = settle(Err(elapsed), &cut, Progress::default()).unwrap();
+        let flight_cut = Progress {
+            done: Some(Done::Cut),
+            ..Progress::default()
+        };
+        let (none, cause) = settle(flight_cut, &cut).unwrap();
         assert!(none.is_none());
         assert_eq!(cause, Some(TIMED_OUT));
         assert!(
@@ -1009,7 +1095,11 @@ mod tests {
         );
 
         let finished = Marks::new(Instant::now());
-        let (some, cause) = settle(Ok(Ok(found())), &finished, Progress::default()).unwrap();
+        let done = Progress {
+            done: Some(Done::Found(Arc::new(found()))),
+            ..Progress::default()
+        };
+        let (some, cause) = settle(done, &finished).unwrap();
         assert!(some.is_some());
         assert_eq!(cause, None);
         assert!(finished.ended()["build"].is_u64());
@@ -1220,14 +1310,6 @@ mod tests {
         }
     }
 
-    async fn cut_build() -> Result<Result<Found, MemoryError>, tokio::time::error::Elapsed> {
-        Err(
-            tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
-                .await
-                .unwrap_err(),
-        )
-    }
-
     /// The precedence at the deadline: both full-text answers, else the seed, else nothing.
     #[tokio::test]
     async fn the_cause_of_a_read() {
@@ -1237,8 +1319,9 @@ mod tests {
             full_text: [Some(response(&[1])), Some(response(&[1, 2]))],
             embed: None,
             seed_scan: None,
+            done: None,
         };
-        let (served, cause) = settle(cut_build().await, &marks, both).unwrap();
+        let (served, cause) = settle(both, &marks).unwrap();
         assert_eq!(cause, Some(LEXICAL_FALLBACK));
         let Some(Served::Search(found)) = served else {
             panic!("the full-text answers are served")
@@ -1250,7 +1333,11 @@ mod tests {
         assert_eq!(found.seed, [9]);
 
         let found = Found::of(response(&[]), response(&[]), "hybrid", None, vec![]);
-        let (_, cause) = settle(Ok(Ok(found)), &marks, Progress::default()).unwrap();
+        let done = Progress {
+            done: Some(Done::Found(Arc::new(found))),
+            ..Progress::default()
+        };
+        let (_, cause) = settle(done, &marks).unwrap();
         assert_eq!(cause, None, "a finished build keeps its own cause");
         assert!(marks.ended()["build"].is_u64());
     }
@@ -1264,8 +1351,9 @@ mod tests {
                 full_text,
                 embed: None,
                 seed_scan: None,
+                done: None,
             };
-            let (served, cause) = settle(cut_build().await, &marks, progress).unwrap();
+            let (served, cause) = settle(progress, &marks).unwrap();
             assert_eq!(cause, Some(LEXICAL_FALLBACK));
             let Some(Served::Seed(seed)) = served else {
                 panic!("a lone lane is doubt")
@@ -1284,8 +1372,9 @@ mod tests {
                 full_text: [Some(response(&[1])), None],
                 embed: None,
                 seed_scan: None,
+                done: None,
             };
-            let (served, cause) = settle(cut_build().await, &marks, progress).unwrap();
+            let (served, cause) = settle(progress, &marks).unwrap();
             assert!(served.is_none());
             assert_eq!(cause, Some(TIMED_OUT));
         }
@@ -1399,7 +1488,7 @@ mod tests {
                     session_id: "session".to_owned(),
                     source: None,
                     counts: Counts::default(),
-                    marks: Marks::new(Instant::now().checked_sub(back).unwrap()),
+                    marks: Arc::new(Marks::new(Instant::now().checked_sub(back).unwrap())),
                     decision: Arc::new(AtomicU8::new(PENDING)),
                 }
             }

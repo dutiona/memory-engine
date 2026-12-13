@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{TestServer, event, fixture};
+use common::{TestServer, an_embedding, event, fixture, one_at_a_time_embedder};
 use memory_engine::types::FactType;
 use serde_json::{Value, json};
 use wiremock::matchers::any;
@@ -31,6 +31,7 @@ fn first_line(text: &str) -> &str {
 }
 
 /// One row of the recall log's injections, its JSON columns parsed.
+#[derive(Debug)]
 struct Row {
     machine: String,
     event_id: String,
@@ -1489,4 +1490,187 @@ async fn a_new_memory_changes_the_seed_and_embeds_again() {
     let rows = injections(&server);
     let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
     assert_eq!(second.settings["embed"], "sent", "{}", second.settings);
+}
+
+/// The starts `fixtures`, all at once, each in its own task: every answer with what it took.
+async fn concurrent_starts(
+    server: &std::sync::Arc<TestServer>,
+    fixtures: Vec<common::Fixture>,
+) -> Vec<(common::Context, Duration)> {
+    let mut reads = tokio::task::JoinSet::new();
+    for fixture in fixtures {
+        let server = std::sync::Arc::clone(server);
+        reads.spawn(async move {
+            let began = Instant::now();
+            let answer = server.read_context("laptop", &fixture, None).await;
+            (answer, began.elapsed())
+        });
+    }
+    reads.join_all().await
+}
+
+/// The acceptance case of coalescing: eight starts of one Home share one retrieval and one
+/// embed, and every one answers hybrid inside the budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_of_one_home_share_one_retrieval_inside_the_deadline() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let (query, posts) = one_at_a_time_embedder(Duration::from_millis(350));
+    server.mount_embedder(query, an_embedding()).await;
+    let fixtures = (0..8)
+        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
+        .collect();
+    for (answer, took) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+    }
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one embed"
+    );
+    let rows = injections(&server);
+    assert_eq!(rows.len(), 8);
+    assert!(
+        rows.iter().all(|r| r.settings["mode"] == "hybrid"),
+        "{rows:?}"
+    );
+    let joined = rows
+        .iter()
+        .filter(|r| r.settings["coalesced"] == true)
+        .count();
+    assert_eq!(joined, 7, "{rows:?}");
+}
+
+/// Four Homes start at once: each runs its own retrieval; the embed slot serves one and the
+/// other three degrade at once instead of queueing past the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_of_distinct_homes_answer_inside_the_deadline() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    let mut fixtures = Vec::new();
+    for i in 0..4 {
+        let home = format!("user:alice/project:example.com%2Fexample%2Fproj{i}");
+        server
+            .seed(
+                Some(&home),
+                &format!("kestrel nests on cliff {i}"),
+                json!({}),
+            )
+            .await;
+        fixtures.push(
+            keyless(start())
+                .header(
+                    "ME-Project-Upstream-Url",
+                    &format!("https://example.com/example/proj{i}.git"),
+                )
+                .header("ME-Event-Id", &format!("start-{i}")),
+        );
+    }
+    server.mount_embedder(query, an_embedding()).await;
+    for (answer, _) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+    }
+    let rows = injections(&server);
+    assert_eq!(rows.len(), 4);
+    let sent = rows
+        .iter()
+        .filter(|r| r.settings["embed"] == "sent")
+        .count();
+    let busy: Vec<_> = rows
+        .iter()
+        .filter(|r| r.settings["embed"] == "busy")
+        .collect();
+    assert_eq!(sent, 1, "{rows:?}");
+    assert_eq!(busy.len(), 3, "{rows:?}");
+    assert!(
+        busy.iter()
+            .all(|r| r.settings["degraded"] == "embedder slow"),
+        "{busy:?}"
+    );
+}
+
+/// Sixteen starts of one Home over a single read connection that slow searches hold: every one
+/// answers, none `timed out`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_on_a_saturated_read_pool_answers_every_start() {
+    let server = std::sync::Arc::new(TestServer::start_with_read_pool(1).await);
+    let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
+                 jay magpie swift swallow martin wren robin";
+    server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+    let template = server
+        .seed(
+            Some("user:alice"),
+            &format!("{birds} at the user level"),
+            json!({}),
+        )
+        .await;
+    server.slow_scans(template, Duration::from_millis(50));
+    let fixtures = (0..16)
+        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
+        .collect();
+    for (answer, _) in concurrent_starts(&server, fixtures).await {
+        assert!(
+            !answer.status_line().contains("timed out"),
+            "{}",
+            answer.status_line()
+        );
+    }
+}
+
+/// A fact forgotten while a flight runs, after it was read, is never served to a read that
+/// joined the flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
+    let server = TestServer::start().await;
+    let forgotten = server
+        .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
+        .await;
+    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    server.mount_embedder(query, an_embedding()).await;
+    let leader = start().header("ME-Event-Id", "leader");
+    let joiner = start().header("ME-Event-Id", "joiner");
+    tokio::join!(
+        server.read_context("laptop", &leader, None),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.read_context("laptop", &joiner, None).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server.sql(&format!(
+                "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
+                memory_engine::types::Timestamp::now().to_rfc3339()
+            ));
+        },
+    );
+    let rows = injections(&server);
+    let joiner_row = rows.iter().find(|r| r.event_id == "joiner").unwrap();
+    assert_eq!(
+        joiner_row.settings["coalesced"], true,
+        "{}",
+        joiner_row.settings
+    );
+    for row in &rows {
+        assert!(
+            row.items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["fact"] != forgotten),
+            "{}: {}",
+            row.event_id,
+            row.items
+        );
+    }
 }

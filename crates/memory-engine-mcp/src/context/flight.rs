@@ -1,10 +1,18 @@
 //! What session-start reads share across requests (#1237): the claims on the events being read,
-//! and each own Home's last query vector.
+//! each own Home's last query vector, and the retrieval each Home has in flight.
+//!
+//! Starts of one Home coalesce: the first boards a flight that runs the seed, the embed and both
+//! searches once, under its own deadline and its own fence, writing nothing; every read of that
+//! Home waits on the flight's progress under its own deadline, holds its own claim, and writes
+//! its own row through the commit-time check. A finished flight is never boarded again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use memory_engine::EmbeddingFingerprint;
+use tokio::sync::watch;
+
+use super::Progress;
 
 /// The state every session-start read of one server shares.
 #[derive(Default)]
@@ -15,6 +23,21 @@ pub struct Shared {
     /// One slot per own Home: the vector of its last seed. Replacement is the eviction, so the
     /// Home count bounds it; it lives in memory only.
     vectors: Mutex<HashMap<String, Vector>>,
+    /// The flight of each `(own Home, user level)` while it runs.
+    flights: Mutex<HashMap<(String, String), Arc<Flight>>>,
+}
+
+/// A retrieval in flight: whom a joining read waits on.
+pub struct Flight {
+    progress: watch::Receiver<Progress>,
+}
+
+/// How a read boarded its Home's flight.
+pub(super) enum Boarded {
+    /// A flight ran: wait on its progress.
+    Joined(watch::Receiver<Progress>),
+    /// No flight ran: this read leads the new one, which it starts with the sender.
+    Leads(Arc<Flight>, watch::Sender<Progress>),
 }
 
 struct Vector {
@@ -24,6 +47,30 @@ struct Vector {
 }
 
 impl Shared {
+    /// Join the flight of `homes`, or lead a new one.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lookup and the insert hold one lock, so two reads never both lead"
+    )]
+    pub(super) fn board(&self, homes: (String, String)) -> Boarded {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = flights.get(&homes) {
+            return Boarded::Joined(flight.progress.clone());
+        }
+        let (tx, rx) = watch::channel(Progress::default());
+        let flight = Arc::new(Flight { progress: rx });
+        flights.insert(homes, Arc::clone(&flight));
+        Boarded::Leads(flight, tx)
+    }
+
+    /// Take `flight` off the board, unless another took its place.
+    pub(super) fn land(&self, homes: &(String, String), flight: &Arc<Flight>) {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if flights.get(homes).is_some_and(|f| Arc::ptr_eq(f, flight)) {
+            flights.remove(homes);
+        }
+    }
+
     /// The vector `home` last kept for exactly `seed`, embedded in exactly `space`.
     pub(super) fn vector(
         &self,
