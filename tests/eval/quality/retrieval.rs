@@ -31,10 +31,10 @@ use crate::helpers::{CorpusBuilder, FIXTURE};
 use crate::metrics::{mrr, ndcg_at_k, precision_at_k, recall_at_k};
 use crate::recall_terms::fts_terms;
 
-/// Results per query, as recall returns them (`recall.rs:17`).
+/// Results per query, as recall returns them (`RESULTS` in `recall.rs`).
 const RESULTS: usize = 10;
 
-/// How the gate queries, after recall's modes (`recall.rs:174-178`).
+/// How the gate queries, after recall's modes (the `mode` match in `recall.rs`'s `search`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Recall without an embedder: the named full-text baseline.
