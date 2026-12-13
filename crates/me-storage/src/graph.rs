@@ -226,11 +226,14 @@ pub trait FactGraph: Send + Sync {
         limit: Option<usize>,
     ) -> Result<Vec<Fact>>;
     async fn next_due_time(&self, now: Timestamp, scope_ids: &[i64]) -> Result<Option<Timestamp>>;
+    /// Active facts in `scope_ids`, newest first, minus `exclude_ids`, passing every `metadata`
+    /// predicate; both filters apply before `limit`.
     async fn list_facts_by_scopes_recent(
         &self,
         scope_ids: &[i64],
         limit: usize,
         exclude_ids: &HashSet<i64>,
+        metadata: &[MetadataPredicate],
     ) -> Result<Vec<Fact>>;
     /// List active facts in `scope_ids` whose metadata has top-level `marker_key`
     /// (non-null), most-recent first. `scope_ids` empty = **no scopes** (see the

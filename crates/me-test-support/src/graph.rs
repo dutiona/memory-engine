@@ -288,7 +288,7 @@ pub async fn scope_ids_empty_slice_means_none<F: ConformanceBackend>(f: &F) {
 
     // by_scopes_recent
     let ctl = be
-        .list_facts_by_scopes_recent(&[scope], 100, &empty_excl)
+        .list_facts_by_scopes_recent(&[scope], 100, &empty_excl, &[])
         .await
         .expect("ctl recent");
     assert!(
@@ -297,7 +297,7 @@ pub async fn scope_ids_empty_slice_means_none<F: ConformanceBackend>(f: &F) {
         f.name()
     );
     let empty = be
-        .list_facts_by_scopes_recent(&[], 100, &empty_excl)
+        .list_facts_by_scopes_recent(&[], 100, &empty_excl, &[])
         .await
         .expect("empty recent");
     assert!(

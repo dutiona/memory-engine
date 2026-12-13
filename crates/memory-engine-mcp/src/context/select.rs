@@ -6,8 +6,8 @@
 //! that plausibly carry a fact: every remembered memory, a final message of at least [`MIN_WORDS`]
 //! distinct words, never a compaction summary. The floor is a heuristic, not a fact detector.
 
-use memory_engine::types::Fact;
 use memory_engine::types::search::SearchResult;
+use memory_engine::types::{Fact, MetadataPredicate};
 use serde_json::{Value, json};
 
 use crate::tools::recall::{MemoryKind, results_log, words};
@@ -26,6 +26,12 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
     }
 }
 
+/// The part of [`left_out`] the store applies before ranking: every memory but a compaction
+/// summary. It never refuses a memory `left_out` keeps.
+pub(super) fn candidate_filter() -> MetadataPredicate {
+    MetadataPredicate::KeyNotEquals("capture".into(), json!("compaction_summary"))
+}
+
 /// What the block is offered, and the retrieved candidates as the recall log keeps them.
 pub(super) struct Selection<'a> {
     /// The memories the block may show: remembered ones first, then final messages, each in the
@@ -36,14 +42,26 @@ pub(super) struct Selection<'a> {
     pub candidates: Value,
 }
 
-/// Apply the rule to the retrieved `results`.
-pub(super) fn select(results: &[SearchResult]) -> Selection<'_> {
+/// Apply the rule to the retrieved `results`: the durable lane's `durable` first, then the
+/// general lane's, of which the offer takes the first `general_slots` the block may show. Every
+/// result stays a logged candidate with its verdict.
+pub(super) fn select(
+    results: &[SearchResult],
+    durable: usize,
+    general_slots: usize,
+) -> Selection<'_> {
     let mut candidates = results_log(results);
     for (entry, result) in candidates.as_array_mut().into_iter().flatten().zip(results) {
         annotate(entry, &result.fact);
     }
+    let (durable, general) = results.split_at(durable.min(results.len()));
+    let general = general
+        .iter()
+        .map(|r| &r.fact)
+        .filter(|f| left_out(f).is_none())
+        .take(general_slots);
     Selection {
-        offer: offer_facts(results.iter().map(|r| &r.fact)),
+        offer: offer_facts(durable.iter().map(|r| &r.fact).chain(general)),
         candidates,
     }
 }
@@ -182,7 +200,7 @@ mod tests {
             result(3, "summary", Some("compaction_summary"), FactType::Episodic),
             final_message(4, "ok"),
         ];
-        let selection = select(&results);
+        let selection = select(&results, 0, usize::MAX);
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 1], "remembered first");
 
@@ -206,7 +224,7 @@ mod tests {
             final_message(3, long),
             remembered(4, "never tag on a Friday"),
         ];
-        let selection = select(&results);
+        let selection = select(&results, 0, usize::MAX);
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 4, 1, 3]);
         let ids: Vec<i64> = selection
@@ -234,5 +252,48 @@ mod tests {
         assert_eq!(candidates[0]["lanes"], json!(["seed"]));
         assert!(candidates[0]["fused"].is_null() && candidates[0]["fts"].is_null());
         assert_eq!(candidates[1]["kind"], "remembered");
+    }
+
+    #[test]
+    fn the_candidate_filter_never_refuses_an_eligible_memory() {
+        let facts = [
+            result(
+                1,
+                "continue the task",
+                Some("compaction_summary"),
+                FactType::Episodic,
+            ),
+            final_message(2, "ok"),
+            final_message(3, "Fixed the stale lock file today."),
+            remembered(4, "the kestrel nests on the cliff"),
+            result(
+                5,
+                "a capture of another kind",
+                Some("tool_use"),
+                FactType::Episodic,
+            ),
+        ];
+        for result in &facts {
+            if !candidate_filter().holds(&result.fact.metadata) {
+                assert!(left_out(&result.fact).is_some(), "{}", result.fact.content);
+            }
+        }
+        assert!(!candidate_filter().holds(&facts[0].fact.metadata));
+    }
+
+    #[test]
+    fn the_general_lane_offers_only_its_first_eligible_slots() {
+        let results: Vec<SearchResult> = std::iter::once(remembered(1, "the durable decision"))
+            .chain((2..=5).map(|i| final_message(i, "ok")))
+            .chain((6..=9).map(|i| final_message(i, &format!("Fixed the stale lock number {i}."))))
+            .collect();
+        let selection = select(&results, 1, 2);
+        let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
+        assert_eq!(offered, [1, 6, 7]);
+        assert_eq!(
+            selection.candidates.as_array().unwrap().len(),
+            9,
+            "every verdict is logged"
+        );
     }
 }

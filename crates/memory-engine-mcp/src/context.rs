@@ -672,7 +672,7 @@ impl Read {
                 self.settings("timed out", Some(TIMED_OUT)),
             ),
             Some(Served::Search(found)) => {
-                let mut selection = select::select(&found.results);
+                let mut selection = select::select(&found.results, found.durable_count, CANDIDATES);
                 found.log_lanes(&mut selection.candidates);
                 let (block, items) = match block(&status, selection.offer, scope_of, denylist) {
                     Ok(block) => block,
@@ -777,6 +777,7 @@ impl Read {
                 .as_ref(),
             json!({
                 "candidates": CANDIDATES,
+                "retrieved": [CANDIDATES, CANDIDATES * 3],
                 "seed_facts": SEED_FACTS,
                 "seed_bytes": SEED_BYTES,
                 "item_bytes": ITEM_BYTES,
@@ -792,20 +793,20 @@ impl Read {
         settings
     }
 
-    /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
-    ///
-    /// What is ready on the way is published into `progress`: the seed's memories, the embed's
-    /// source and each lane's full-text answer.
-    async fn find(
+    /// The seed: the text of the own Home's newest memories the block may show, cut to
+    /// [`SEED_BYTES`], and the IDs of those whose text it holds. Its memories and its read's scan
+    /// are published as soon as it is ready.
+    async fn seed<'p>(
         &self,
         own_path: &str,
-        user_path: &str,
-        progress: &Mutex<Progress>,
-    ) -> Result<Found, MemoryError> {
-        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let engine = &self.server.engine;
-        let newest = engine
-            .newest_facts_where(own_path, SEED_FACTS, |f| select::left_out(f).is_none())
+        progress: impl Fn() -> std::sync::MutexGuard<'p, Progress>,
+    ) -> Result<(String, Vec<i64>), MemoryError> {
+        let newest = self
+            .server
+            .engine
+            .newest_facts_where(own_path, SEED_FACTS, &[select::candidate_filter()], |f| {
+                select::left_out(f).is_none()
+            })
             .await?;
         self.marks.end("seed");
         if newest.capped {
@@ -841,11 +842,30 @@ impl Read {
                 .filter(|f| seed_ids.contains(&f.id))
                 .collect(),
         );
+        Ok((seed, seed_ids))
+    }
+
+    /// Search the own Home and the user level with the text of the own Home's newest memories the block may show.
+    ///
+    /// What is ready on the way is published into `progress`: the seed's memories, the embed's
+    /// source and each lane's full-text answer.
+    async fn find(
+        &self,
+        own_path: &str,
+        user_path: &str,
+        progress: &Mutex<Progress>,
+    ) -> Result<Found, MemoryError> {
+        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let engine = &self.server.engine;
+        let (seed, seed_ids) = self.seed(own_path, progress).await?;
 
         let terms = fts_terms(&seed);
+        // Compaction summaries never reach ranking. The four-word floor is no SQL predicate, so
+        // the general lane reads three times its slots and the offer takes its first eligible.
         let mut query = MemoryQuery::new()
             .scope_exact_set([own_path.to_owned(), user_path.to_owned()])
-            .limit(CANDIDATES);
+            .metadata(select::candidate_filter())
+            .limit(CANDIDATES * 3);
         if let Some(terms) = &terms {
             query = query.text(terms.clone());
         }
@@ -870,7 +890,10 @@ impl Read {
                 .await;
             result.as_ref().ok().cloned()
         };
-        let durable_query = query.clone().fact_type(FactType::Semantic);
+        let durable_query = query
+            .clone()
+            .fact_type(FactType::Semantic)
+            .limit(CANDIDATES);
         let handed = |lane: usize| {
             move |answer| {
                 let both = {

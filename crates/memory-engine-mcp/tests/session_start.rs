@@ -951,6 +951,14 @@ fn ago(age: i64) -> memory_engine::types::Timestamp {
     memory_engine::types::Timestamp::now() - memory_engine::types::Duration::seconds(age)
 }
 
+fn is_candidate(row: &Row, id: i64) -> bool {
+    row.candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == id)
+}
+
 fn candidate(row: &Row, id: i64) -> &Value {
     row.candidates
         .as_array()
@@ -1043,12 +1051,15 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
         json!([final_message, remembered])
     );
     assert_eq!(row.settings["caps"]["min_words"], 4);
-    // Precondition: the search did return the chatter and the summary, so the rule is what keeps
-    // them out.
+    // Precondition: the search did return the chatter, so the rule is what keeps it out. The
+    // summary never reached ranking (#1237).
     for id in &acknowledgements {
         assert_eq!(candidate(row, *id)["left_out"], "below floor", "{id}");
     }
-    assert_eq!(candidate(row, summary)["left_out"], "compaction summary");
+    assert!(
+        !is_candidate(row, summary),
+        "a summary is never a candidate"
+    );
     assert_eq!(candidate(row, remembered)["left_out"], Value::Null);
     assert_eq!(candidate(row, final_message)["left_out"], Value::Null);
     // The block shows the two, and nothing else.
@@ -1078,6 +1089,93 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
             .all(|id| [remembered, final_message].contains(id)),
         "{shown:?}"
     );
+}
+
+/// Final messages the block may show, all matching the seed's words.
+async fn eligible_messages(server: &TestServer) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for i in 0..5_i64 {
+        ids.push(
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel moved the lock file under the state directory {i}"),
+                    captured("final_message"),
+                    FactType::Episodic,
+                    Some(ago(100_000 - i)),
+                )
+                .await,
+        );
+    }
+    ids
+}
+
+/// More matching summaries than the general lane's 60-deep pool, each shorter (so ranked above)
+/// than the eligible messages: none reaches ranking, and every eligible message is offered.
+#[tokio::test]
+async fn compaction_summaries_never_reach_ranking() {
+    let server = TestServer::start().await;
+    let eligible = eligible_messages(&server).await;
+    for i in 0..70_i64 {
+        server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &format!("kestrel lock {i}"),
+                captured("compaction_summary"),
+                FactType::Episodic,
+                Some(ago(90_000 - i)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    let candidates = row.candidates.as_array().unwrap();
+    assert!(
+        candidates.iter().all(|c| c["kind"] != "compaction summary"),
+        "{candidates:?}"
+    );
+    let shown: Vec<i64> = row
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fact"].as_i64().unwrap())
+        .collect();
+    for id in &eligible {
+        assert!(is_candidate(row, *id), "{id} is a candidate");
+        assert!(shown.contains(id), "{id} is shown");
+    }
+    assert_eq!(row.settings["caps"]["retrieved"], json!([20, 60]));
+}
+
+/// Sub-floor messages ranked above the eligible ones fill no general slot: all five eligible
+/// are candidates, and the 25 are logged with their verdict.
+#[tokio::test]
+async fn sub_floor_messages_take_no_general_slot() {
+    let server = TestServer::start().await;
+    let eligible = eligible_messages(&server).await;
+    let mut chatter = Vec::new();
+    for i in 0..25_i64 {
+        chatter.push(
+            server
+                .seed_as(
+                    Some(PROJECT_HOME),
+                    &format!("kestrel ok {i}"),
+                    captured("final_message"),
+                    FactType::Episodic,
+                    Some(ago(90_000 - i)),
+                )
+                .await,
+        );
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server)[0];
+    for id in &eligible {
+        assert_eq!(candidate(row, *id)["left_out"], Value::Null, "{id}");
+    }
+    for id in &chatter {
+        assert_eq!(candidate(row, *id)["left_out"], "below floor", "{id}");
+    }
 }
 
 #[tokio::test]
@@ -1126,8 +1224,14 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
     let answer = server.read_context("laptop", &start(), None).await;
     assert!(answer.block().is_some(), "{answer:?}");
     let row = &injections(&server)[0];
+    // The durable lane holds every note; since summaries never reach ranking and the general
+    // lane reads 60 deep, the general lane may hold them too (#1237).
     for id in &notes {
-        assert_eq!(candidate(row, *id)["lanes"], json!(["durable"]), "{id}");
+        let lanes = candidate(row, *id)["lanes"].clone();
+        assert!(
+            lanes.as_array().unwrap().contains(&json!("durable")),
+            "{id}: {lanes}"
+        );
     }
     let items = row.items.as_array().unwrap();
     assert!(items.len() >= notes.len(), "{items:?}");

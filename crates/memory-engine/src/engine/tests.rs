@@ -6933,7 +6933,9 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
     }
 
     let kept: Vec<String> = engine
-        .newest_facts_where("user:a/project:p", 2, |f| f.content.starts_with("keep"))
+        .newest_facts_where("user:a/project:p", 2, &[], |f| {
+            f.content.starts_with("keep")
+        })
         .await
         .unwrap()
         .facts
@@ -6974,7 +6976,9 @@ async fn newest_facts_where_says_when_its_cap_cut_the_search() {
         add(&engine, format!("skip {i}"), i).await;
     }
     let found = engine
-        .newest_facts_where("user:a/project:p", 1, |f| f.content.starts_with("keep"))
+        .newest_facts_where("user:a/project:p", 1, &[], |f| {
+            f.content.starts_with("keep")
+        })
         .await
         .unwrap();
     assert!(found.facts.is_empty(), "the cap cut before the kept fact");
@@ -6987,7 +6991,9 @@ async fn newest_facts_where_says_when_its_cap_cut_the_search() {
         add(&engine, format!("skip {i}"), i).await;
     }
     let found = engine
-        .newest_facts_where("user:a/project:p", 1, |f| f.content.starts_with("keep"))
+        .newest_facts_where("user:a/project:p", 1, &[], |f| {
+            f.content.starts_with("keep")
+        })
         .await
         .unwrap();
     assert!(found.facts.is_empty(), "nothing eligible is in the Home");
@@ -6998,7 +7004,9 @@ async fn newest_facts_where_says_when_its_cap_cut_the_search() {
     add(&engine, "keep a".into(), 0).await;
     add(&engine, "keep b".into(), 1).await;
     let found = engine
-        .newest_facts_where("user:a/project:p", 3, |f| f.content.starts_with("keep"))
+        .newest_facts_where("user:a/project:p", 3, &[], |f| {
+            f.content.starts_with("keep")
+        })
         .await
         .unwrap();
     assert_eq!(found.facts.len(), 2, "both facts are kept");
@@ -7529,4 +7537,42 @@ async fn a_metadata_predicate_filters_the_store_path_listings() {
         sorted_contents(&in_period),
         ["kestrel message", "kestrel remembered"]
     );
+}
+
+/// A refused kind the store filters never takes a place under the newest-first read's cap.
+#[tokio::test]
+async fn newest_facts_where_drops_refused_kinds_before_the_limit() {
+    use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let add = |content: String, metadata: serde_json::Value, offset: i64| {
+        let engine = &engine;
+        async move {
+            engine
+                .add_fact_deferred(&AddFactRequest {
+                    content,
+                    fact_type: FactType::Episodic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        metadata: Some(metadata),
+                        t_created: Some(Timestamp::now() + Duration::seconds(offset)),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let kept = add("the remembered decision".into(), serde_json::json!({}), 0).await;
+    for i in 1..=1_100 {
+        let summary = serde_json::json!({ "capture": "compaction_summary" });
+        add(format!("summary {i}"), summary, i).await;
+    }
+    let found = engine
+        .newest_facts_where("user:a/project:p", 1, &[not_a_summary()], |_| true)
+        .await
+        .unwrap();
+    assert_eq!(found.facts.iter().map(|f| f.id).collect::<Vec<_>>(), [kept]);
+    assert!(!found.capped);
 }

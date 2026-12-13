@@ -940,12 +940,14 @@ impl MemoryEngine {
     /// # }).unwrap();
     /// ```
     pub async fn newest_facts(&self, scope_path: &str, n: usize) -> Result<Vec<Fact>> {
-        self.newest_facts_where(scope_path, n, |_| true)
+        self.newest_facts_where(scope_path, n, &[], |_| true)
             .await
             .map(|found| found.facts)
     }
 
-    /// [`newest_facts`](Self::newest_facts) that also leaves out every fact `keep` refuses.
+    /// [`newest_facts`](Self::newest_facts) that also leaves out every fact `keep` refuses. The
+    /// facts `metadata` refuses are left out in the store, before any row is read, so they never
+    /// take a place under the cap.
     ///
     /// A refused fact is skipped before the limit applies, like one that is not valid now: the read
     /// widens past it, so fewer than `n` come back only when the Home (or the 1,024 newest of it)
@@ -963,7 +965,7 @@ impl MemoryEngine {
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
     /// let kept = engine
-    ///     .newest_facts_where("user:a/project:p", 3, |f| f.content.starts_with("keep"))
+    ///     .newest_facts_where("user:a/project:p", 3, &[], |f| f.content.starts_with("keep"))
     ///     .await?;
     /// assert!(kept.facts.is_empty());
     /// # Ok::<(), memory_engine::MemoryError>(())
@@ -973,6 +975,7 @@ impl MemoryEngine {
         &self,
         scope_path: &str,
         n: usize,
+        metadata: &[crate::types::MetadataPredicate],
         keep: impl Fn(&Fact) -> bool,
     ) -> Result<NewestFacts> {
         const CAP: usize = 1_024;
@@ -992,7 +995,12 @@ impl MemoryEngine {
         loop {
             let rows = self
                 .storage
-                .list_facts_by_scopes_recent(&[scope_id], limit, &std::collections::HashSet::new())
+                .list_facts_by_scopes_recent(
+                    &[scope_id],
+                    limit,
+                    &std::collections::HashSet::new(),
+                    metadata,
+                )
                 .await?;
             let read_out = rows.len() < limit;
             let scanned = rows.len();

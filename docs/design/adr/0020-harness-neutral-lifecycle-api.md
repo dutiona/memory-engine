@@ -471,8 +471,11 @@ The context route returns the harness's finished hook output, rendered by its ad
 The own Home's newest eligible memories supply the seed. Remembered memories are eligible at any length. Final
 messages need at least four distinct case-folded alphanumeric words. Compaction summaries remain available through
 `recall`. Two searches use the same seed over the own Home and user level. The Semantic search gives remembered
-memories their own candidate pool, and the unrestricted search also retrieves eligible final messages. The block
-offers remembered memories first, then final messages, preserving the combined candidate order within each kind.
+memories their own candidate pool, and the unrestricted search also retrieves eligible final messages. Compaction
+summaries are excluded in the store, before ranking, from both searches and the seed. The word floor is not a store
+predicate: the unrestricted search reads three times its 20 slots and offers its first 20 eligible, so sub-floor
+messages take no slot, and every retrieved candidate stays in the log with its verdict. The block offers remembered
+memories first, then final messages, preserving the combined candidate order within each kind.
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.

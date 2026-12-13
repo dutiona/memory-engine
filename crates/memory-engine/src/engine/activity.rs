@@ -280,7 +280,7 @@ impl MemoryEngine {
             .await?;
         let relevant_facts = self
             .storage
-            .list_facts_by_scopes_recent(&scope_ids, fact_limit, &HashSet::new())
+            .list_facts_by_scopes_recent(&scope_ids, fact_limit, &HashSet::new(), &[])
             .await?;
 
         Ok(ProjectContext {

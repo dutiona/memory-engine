@@ -99,6 +99,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `valid_at: Option<Timestamp>` -- temporal filter on valid time; instants outside years 0000-9999 are refused.
 - `fact_type: Option<FactType>` -- filter by fact type.
 - `scope: Option<ScopeQuery>` -- scope resolution strategy.
+- `metadata: Vec<MetadataPredicate>` -- metadata predicates both channels apply (an AND-list).
 
 `MemoryQuery` fields (all optional, AND semantics):
 
@@ -112,6 +113,8 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `pinned_only: bool` -- return only pinned facts.
 - `limit: Option<usize>` -- max results (default: 50).
 - `valid_at: Option<Timestamp>` -- point-in-time filter (mutually exclusive with period); instants outside years 0000-9999 are refused.
+- `metadata: Vec<MetadataPredicate>` -- metadata predicates every result passes (an AND-list; `metadata(p)` appends
+  one), applied by both search channels and the store-path listings.
 - `include_expired_probe: bool` -- also count expired facts matching the FTS query (one extra SQL count; needs `text`).
 - `include_archives: bool` -- also brute-force search the archived `.pak` files, merged and re-ranked by score; a slow
   fallback (`archive` feature).
