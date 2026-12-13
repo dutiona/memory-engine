@@ -31,3 +31,30 @@ pub enum MetadataPredicate {
     /// key passes, and `Null` refuses only a present JSON null.
     KeyNotEquals(String, serde_json::Value),
 }
+
+impl MetadataPredicate {
+    /// Whether a fact whose metadata is `metadata` passes, with the store's SQL semantics:
+    /// `KeyPresent` refuses a JSON null, and an absent key passes `KeyNotEquals`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use me_types::types::MetadataPredicate;
+    /// use serde_json::json;
+    ///
+    /// let not_a_summary =
+    ///     MetadataPredicate::KeyNotEquals("capture".into(), json!("compaction_summary"));
+    /// assert!(not_a_summary.holds(&json!({})));
+    /// assert!(!not_a_summary.holds(&json!({ "capture": "compaction_summary" })));
+    /// ```
+    #[must_use]
+    pub fn holds(&self, metadata: &serde_json::Value) -> bool {
+        let value = |key: &str| metadata.get(key);
+        match self {
+            Self::KeyAbsent(key) => value(key).is_none(),
+            Self::KeyPresent(key) => value(key).is_some_and(|v| !v.is_null()),
+            Self::KeyEquals(key, expected) => value(key) == Some(expected),
+            Self::KeyNotEquals(key, expected) => value(key) != Some(expected),
+        }
+    }
+}

@@ -425,6 +425,7 @@ where
     search_query.text = query.text.clone();
     search_query.fact_type = query.fact_type;
     search_query.scope = query.scope.clone();
+    search_query.metadata = query.metadata.clone();
 
     // Each channel runs unless an explicit mode leaves it out; an explicit full-text mode
     // never polls the pending embedding.
@@ -534,6 +535,7 @@ async fn execute_store_path(
         scope_ids: scope_ids.map(<[i64]>::to_vec),
         pinned: query.pinned_only.then_some(true),
         temporal: valid_time.temporal(),
+        metadata: query.metadata.clone(),
         ..FactFilter::default()
     };
     let facts = ctx

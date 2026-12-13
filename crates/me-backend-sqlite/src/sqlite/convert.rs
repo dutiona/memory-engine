@@ -473,6 +473,39 @@ mod tests {
         assert!(!matches(&f, r#"{"k":null}"#));
     }
 
+    /// `MetadataPredicate::holds`, which filters where no SQL runs, agrees with the SQL the
+    /// store compiles, case by case.
+    #[test]
+    fn holds_agrees_with_the_sql() {
+        use serde_json::{Value, json};
+        let key = || "k".to_owned();
+        let mut predicates = vec![
+            MetadataPredicate::KeyAbsent(key()),
+            MetadataPredicate::KeyPresent(key()),
+        ];
+        for value in [json!(1), json!("a"), Value::Null] {
+            predicates.push(MetadataPredicate::KeyEquals(key(), value.clone()));
+            predicates.push(MetadataPredicate::KeyNotEquals(key(), value));
+        }
+        for predicate in predicates {
+            let filter = FactFilter::new().with_metadata(predicate.clone());
+            for metadata in [
+                "{}",
+                r#"{"k":null}"#,
+                r#"{"k":1}"#,
+                r#"{"k":"a"}"#,
+                r#"{"k":"b"}"#,
+            ] {
+                let parsed: Value = serde_json::from_str(metadata).unwrap();
+                assert_eq!(
+                    predicate.holds(&parsed),
+                    matches(&filter, metadata),
+                    "{predicate:?} over {metadata}"
+                );
+            }
+        }
+    }
+
     /// Whether a row holding `metadata` passes `filter`'s metadata predicates, evaluated by
     /// `SQLite` itself.
     fn matches(filter: &FactFilter, metadata: &str) -> bool {

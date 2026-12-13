@@ -7429,3 +7429,104 @@ mod pending_embedding {
         assert_eq!(answer(&handed), answer(&want));
     }
 }
+
+/// The three captures a metadata predicate tells apart, filed in one Home with one vector.
+async fn three_captures() -> MemoryEngine {
+    use crate::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let fingerprint = crate::EmbeddingFingerprint::new("tei", "m", 4);
+    for (content, metadata) in [
+        (
+            "kestrel summary",
+            serde_json::json!({ "capture": "compaction_summary" }),
+        ),
+        (
+            "kestrel message",
+            serde_json::json!({ "capture": "final_message" }),
+        ),
+        ("kestrel remembered", serde_json::json!({})),
+    ] {
+        engine
+            .add_fact_precomputed(
+                &AddFactRequest {
+                    content: content.into(),
+                    fact_type: FactType::Episodic,
+                    source_event_id: None,
+                    scope: Some("user:a/project:p".into()),
+                    opts: Some(AddFactOptions {
+                        metadata: Some(metadata),
+                        ..Default::default()
+                    }),
+                },
+                vec![1.0, 0.0, 0.0, 0.0],
+                &fingerprint,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    engine
+}
+
+fn not_a_summary() -> crate::types::MetadataPredicate {
+    crate::types::MetadataPredicate::KeyNotEquals(
+        "capture".into(),
+        serde_json::json!("compaction_summary"),
+    )
+}
+
+fn sorted_contents(response: &crate::types::search::QueryResponse) -> Vec<&str> {
+    let mut contents: Vec<&str> = response
+        .results
+        .iter()
+        .map(|r| r.fact.content.as_str())
+        .collect();
+    contents.sort_unstable();
+    contents
+}
+
+#[tokio::test]
+async fn a_metadata_predicate_filters_both_channels() {
+    let engine = three_captures().await;
+    let home = || MemoryQuery::new().scope_exact_set(["user:a/project:p".to_owned()]);
+    for query in [
+        home().text("kestrel"),
+        home().embedding(vec![1.0, 0.0, 0.0, 0.0]),
+        home().text("kestrel").embedding(vec![1.0, 0.0, 0.0, 0.0]),
+    ] {
+        let response = engine
+            .execute_query(&query.metadata(not_a_summary()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted_contents(&response),
+            ["kestrel message", "kestrel remembered"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_metadata_predicate_filters_the_store_path_listings() {
+    let engine = three_captures().await;
+    let home = || {
+        MemoryQuery::new()
+            .scope_exact_set(["user:a/project:p".to_owned()])
+            .metadata(not_a_summary())
+    };
+    let listed = engine.execute_query(&home()).await.unwrap();
+    assert_eq!(
+        sorted_contents(&listed),
+        ["kestrel message", "kestrel remembered"]
+    );
+    let now = crate::types::Timestamp::now();
+    let day = crate::types::Duration::days(1);
+    let in_period = engine
+        .execute_query(&home().period(now - day, now + day))
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_contents(&in_period),
+        ["kestrel message", "kestrel remembered"]
+    );
+}

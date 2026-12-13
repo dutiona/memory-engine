@@ -88,6 +88,8 @@ pub struct SearchQuery {
     pub valid_at: Option<Timestamp>,
     pub fact_type: Option<FactType>,
     pub scope: Option<crate::types::ScopeQuery>,
+    /// Metadata predicates both channels apply (an AND-list).
+    pub metadata: Vec<crate::types::MetadataPredicate>,
 }
 
 impl SearchQuery {
@@ -107,6 +109,7 @@ impl SearchQuery {
             valid_at: None,
             fact_type: None,
             scope: None,
+            metadata: Vec::new(),
         }
     }
 

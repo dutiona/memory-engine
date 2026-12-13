@@ -161,8 +161,8 @@ impl ValidTime {
     }
 }
 
-/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active, the SQL-level
-/// predicates) and the candidate count each fetches.
+/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active + the query's
+/// metadata predicates, the SQL-level predicates) and the candidate count each fetches.
 pub(crate) fn channel_bounds(
     query: &SearchQuery,
     scope_ids: Option<&[i64]>,
@@ -173,6 +173,7 @@ pub(crate) fn channel_bounds(
         fact_type: query.fact_type,
         scope_ids: scope_ids.map(<[i64]>::to_vec),
         temporal: TemporalFilter::Active,
+        metadata: query.metadata.clone(),
         ..FactFilter::default()
     };
     (filter, overfetch)
