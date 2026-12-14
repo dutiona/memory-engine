@@ -1928,15 +1928,19 @@ async fn burst_behind_a_slow_write_lock(
     server.slow_scans(template, Duration::from_millis(900));
     // `rows_over` starts at a million rows, already several times 50 ms on a fast machine: scale
     // one measured burn down instead, as the burn is linear in its rows.
-    let conn = rusqlite::Connection::open(server.db()).unwrap();
-    let timed = |rows: u64| {
-        let began = Instant::now();
-        conn.query_row(&burn(rows), [], |r| r.get::<_, i64>(0))
-            .unwrap();
-        began.elapsed()
+    // Scoped: a connection held across the awaits below would make this future `!Send`.
+    let (rows, burn_ms) = {
+        let conn = rusqlite::Connection::open(server.db()).unwrap();
+        let timed = |rows: u64| {
+            let began = Instant::now();
+            conn.query_row(&burn(rows), [], |r| r.get::<_, i64>(0))
+                .unwrap();
+            began.elapsed()
+        };
+        let rows = u64::try_from(50_000_000 / timed(1_000_000).as_millis().max(1)).unwrap();
+        let burn_ms = timed(rows).as_millis();
+        (rows, burn_ms)
     };
-    let rows = u64::try_from(50_000_000 / timed(1_000_000).as_millis().max(1)).unwrap();
-    let burn_ms = timed(rows).as_millis();
     server.sql(&slow_commit(rows));
 
     let fixtures = (0..4)

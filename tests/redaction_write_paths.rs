@@ -1939,7 +1939,7 @@ async fn an_otherwise_injection_is_redacted() {
                 &served,
                 &otherwise,
                 Box::new(|| false),
-                Box::new(|_| {}),
+                Box::new(|| 0),
                 &[],
                 &[],
             )
@@ -2027,7 +2027,7 @@ async fn an_injection_counts_only_the_row_it_writes() {
                 &served,
                 &otherwise,
                 Box::new(|| false),
-                Box::new(|_| {}),
+                Box::new(|| 0),
                 &[],
                 &[],
             )

@@ -542,7 +542,15 @@ pub(crate) fn record_injection_or(
         &other
     };
     let mut row = row.clone();
-    locked(&mut row.settings);
+    let at = locked();
+    if let Some(settings) = row.settings.as_object_mut() {
+        let ended = settings
+            .entry("ended_ms")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(ended) = ended.as_object_mut() {
+            ended.insert("lock".to_owned(), at.into());
+        }
+    }
     let written = insert_injection(&tx, &row)?;
     tx.commit().map_err(classify)?;
     Ok(written)
@@ -1741,7 +1749,7 @@ mod tests {
                     seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     true
                 }),
-                locked: Box::new(|_| {}),
+                locked: Box::new(|| 0),
                 facts,
             },
         )
@@ -1769,7 +1777,7 @@ mod tests {
                 me_storage::lifecycle::Otherwise {
                     row: injection_row("e1", "memory: degraded (context timed out)"),
                     serve: Box::new(|| true),
-                    locked: Box::new(|s| s["stamped"] = serde_json::json!(1)),
+                    locked: Box::new(|| 7),
                     facts,
                 },
             )
@@ -1789,7 +1797,11 @@ mod tests {
         let h = Harness::new();
         let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
         let stamped = stamp(&h, vec![fact]);
-        assert_eq!(stamped["stamped"], serde_json::json!(1), "{stamped}");
+        assert_eq!(
+            stamped["ended_ms"]["lock"],
+            serde_json::json!(7),
+            "{stamped}"
+        );
 
         let h = Harness::new();
         let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("gone")));
@@ -1800,7 +1812,11 @@ mod tests {
             )
             .unwrap();
         let stamped = stamp(&h, vec![fact]);
-        assert_eq!(stamped["stamped"], serde_json::json!(1), "{stamped}");
+        assert_eq!(
+            stamped["ended_ms"]["lock"],
+            serde_json::json!(7),
+            "{stamped}"
+        );
     }
 
     #[test]

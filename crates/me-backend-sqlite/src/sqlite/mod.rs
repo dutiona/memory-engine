@@ -505,8 +505,13 @@ impl SqliteBackend {
             if !wanted.load(Ordering::Acquire) {
                 return Err(gone());
             }
-            let conn = Abandoning::new(&mut conn, move || wanted.load(Ordering::Acquire))?;
-            f(&conn)
+            // The handler goes before the connection returns to the pool: the guard is a
+            // temporary of this statement.
+            let result = f(&*Abandoning::new(&mut conn, move || {
+                wanted.load(Ordering::Acquire)
+            })?);
+            drop(conn);
+            result
         })
         .await
         .map_err(map_join)?
@@ -558,8 +563,12 @@ impl SqliteBackend {
             // The scan stops at its next row once the receiver is gone, and its SQL between rows
             // stops too (#1266).
             let closed = tx.clone();
-            let conn = Abandoning::new(&mut conn, move || !closed.is_closed())?;
-            scan(&conn, &tx)
+            let result = scan(
+                &*Abandoning::new(&mut conn, move || !closed.is_closed())?,
+                &tx,
+            );
+            drop(conn);
+            result
         });
 
         let mut cb_err: Option<MemoryError> = None;
@@ -908,6 +917,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
+        drop(conn);
         assert_eq!(counted, 100_000);
     }
 }

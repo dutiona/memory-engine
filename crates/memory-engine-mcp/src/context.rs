@@ -964,25 +964,26 @@ impl Read {
         let locked_at = Arc::new(AtomicU64::new(0));
         let locked = {
             let (marks, locked_at) = (Arc::clone(&self.marks), Arc::clone(&locked_at));
-            Box::new(move |settings: &mut Value| {
+            Box::new(move || {
                 let at = marks.elapsed_ms();
                 locked_at.store(at, Ordering::SeqCst);
-                settings["ended_ms"]["lock"] = at.into();
+                at
             })
         };
         let written = engine
             .record_injection_or(&served, &late, serve, locked, &facts, denylist)
             .await;
-        // A row cannot hold its own commit: a served block whose commit ends past the budget is
-        // one the session never saw (ADR-0020 section 9), so say when it happens.
+        // A row cannot hold its own commit: a served block whose write (its commit, then the
+        // redaction tally) ends past the budget is one the session never saw (ADR-0020 section 9),
+        // so say when it happens.
         if matches!(written, Ok(true))
             && self.decision.load(Ordering::SeqCst) == SERVED
             && self.marks.start.elapsed() >= BUDGET
         {
             tracing::warn!(
                 lock_ms = locked_at.load(Ordering::SeqCst),
-                commit_ms = self.marks.elapsed_ms(),
-                "a served context block committed past the budget; the session saw the status line"
+                written_ms = self.marks.elapsed_ms(),
+                "a served context block was written past the budget; the session saw the status line"
             );
         }
         match written {
@@ -1922,7 +1923,7 @@ mod tests {
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
             let reply = fixture
-                .read(BUILD_DEADLINE - Duration::from_millis(200))
+                .read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200)))
                 .run()
                 .await;
             let (status, block) = served(&reply);
@@ -1946,7 +1947,7 @@ mod tests {
             let fixture = read_fixture(Duration::from_secs(3)).await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
             let reply = fixture
-                .read(BUILD_DEADLINE - Duration::from_millis(200))
+                .read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200)))
                 .run()
                 .await;
             let (status, block) = served(&reply);
@@ -1993,7 +1994,7 @@ mod tests {
                     .seed("user:owner/project:elsewhere", "the kestrel of elsewhere")
                     .await;
                 let reply = fixture
-                    .read(BUILD_DEADLINE - Duration::from_millis(200))
+                    .read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200)))
                     .run()
                     .await;
                 let (status, _) = served(&reply);
@@ -2024,7 +2025,7 @@ mod tests {
             // The deadline falls 400 ms from now, before the embed's own 500 ms limit.
             let fixture = read_fixture(Duration::from_secs(3)).await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
-            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(400));
+            let read = fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(400)));
             let run = tokio::spawn(read.run());
             tokio::time::sleep(Duration::from_millis(200)).await;
             fixture.expire(id);
@@ -2049,7 +2050,7 @@ mod tests {
             fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
-            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(200));
+            let read = fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200)));
             read.decision.store(ANSWERED_LATE, Ordering::SeqCst);
             let reply = read.run().await;
             let (status, _) = served(&reply);
@@ -2069,7 +2070,7 @@ mod tests {
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
             let lock = fixture.lock();
-            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(200));
+            let read = fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200)));
             let start = read.marks.start;
             let run = tokio::spawn(read.run());
             tokio::time::sleep_until((start + BUDGET + Duration::from_millis(50)).into()).await;
