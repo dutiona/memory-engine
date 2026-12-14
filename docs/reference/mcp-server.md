@@ -655,7 +655,10 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
   `seed`, `embed` (when an embed was tried), `full_text` (both searches' full-text answers handed over) and `build`
-  (retrieval); `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
+  (retrieval), and `lock`, when the row's write held the store's lock, on every row it writes (#1266): `lock −
+  duration_ms` is the time from the row's build to the lock (redaction, the blocking hop and the lock wait). The commit
+  follows the lock and is in no row; a served block whose commit ends past the budget is logged as a warning instead.
+  `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
   keys: `caps.retrieved`, `embed` (`sent`, `busy` or `cached`) and `coalesced`. A stage that did not end is absent: a timed-out row
   without `build` ran out of retrieval time; one with `build` finished retrieval but answered after the handler's
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in

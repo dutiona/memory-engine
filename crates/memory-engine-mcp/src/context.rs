@@ -19,7 +19,7 @@ pub use flight::Shared;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -913,10 +913,33 @@ impl Read {
                 .compare_exchange(PENDING, SERVED, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         });
-        match engine
-            .record_injection_or(&served, &late, serve, &facts, denylist)
-            .await
+        // When the write held the store's lock, on whichever row it writes: `lock − duration_ms`
+        // is the time from the row's build to the lock (#1266).
+        let locked_at = Arc::new(AtomicU64::new(0));
+        let locked = {
+            let (marks, locked_at) = (Arc::clone(&self.marks), Arc::clone(&locked_at));
+            Box::new(move |settings: &mut Value| {
+                let at = marks.elapsed_ms();
+                locked_at.store(at, Ordering::SeqCst);
+                settings["ended_ms"]["lock"] = at.into();
+            })
+        };
+        let written = engine
+            .record_injection_or(&served, &late, serve, locked, &facts, denylist)
+            .await;
+        // A row cannot hold its own commit: a served block whose commit ends past the budget is
+        // one the session never saw (ADR-0020 section 9), so say when it happens.
+        if matches!(written, Ok(true))
+            && self.decision.load(Ordering::SeqCst) == SERVED
+            && self.marks.start.elapsed() >= BUDGET
         {
+            tracing::warn!(
+                lock_ms = locked_at.load(Ordering::SeqCst),
+                commit_ms = self.marks.elapsed_ms(),
+                "a served context block committed past the budget; the session saw the status line"
+            );
+        }
+        match written {
             Ok(true) if self.decision.load(Ordering::SeqCst) == SERVED => Reply::Hook {
                 status,
                 block: Some(block),

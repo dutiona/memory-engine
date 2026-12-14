@@ -525,6 +525,7 @@ pub(crate) fn record_injection_or(
     let me_storage::lifecycle::Otherwise {
         row: other,
         serve,
+        locked,
         facts,
     } = otherwise;
     // `serve` is asked only once every served fact is known to hold.
@@ -540,7 +541,9 @@ pub(crate) fn record_injection_or(
     } else {
         &other
     };
-    let written = insert_injection(&tx, row)?;
+    let mut row = row.clone();
+    locked(&mut row.settings);
+    let written = insert_injection(&tx, &row)?;
     tx.commit().map_err(classify)?;
     Ok(written)
 }
@@ -1738,6 +1741,7 @@ mod tests {
                     seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     true
                 }),
+                locked: Box::new(|_| {}),
                 facts,
             },
         )
@@ -1752,6 +1756,51 @@ mod tests {
             )
             .unwrap();
         (called.load(std::sync::atomic::Ordering::SeqCst), status)
+    }
+
+    /// The `locked` callback stamps the settings of whichever row is written, under the write
+    /// lock: the served row when `serve` answers true, the otherwise row when a fact went stale.
+    #[test]
+    fn the_lock_stamp_lands_on_the_written_row() {
+        let stamp = |h: &Harness, facts: Vec<i64>| -> serde_json::Value {
+            let written = record_injection_or(
+                &h.conn,
+                &injection_row("e1", "memory: OK"),
+                me_storage::lifecycle::Otherwise {
+                    row: injection_row("e1", "memory: degraded (context timed out)"),
+                    serve: Box::new(|| true),
+                    locked: Box::new(|s| s["stamped"] = serde_json::json!(1)),
+                    facts,
+                },
+            )
+            .unwrap();
+            assert!(written);
+            let text: String = h
+                .conn
+                .query_row(
+                    "SELECT settings FROM recall_injections WHERE event_id = 'e1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let h = Harness::new();
+        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
+        let stamped = stamp(&h, vec![fact]);
+        assert_eq!(stamped["stamped"], serde_json::json!(1), "{stamped}");
+
+        let h = Harness::new();
+        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("gone")));
+        h.conn
+            .execute(
+                "UPDATE facts SET t_expired = ?1 WHERE id = ?2",
+                params![Timestamp::now().to_rfc3339(), fact],
+            )
+            .unwrap();
+        let stamped = stamp(&h, vec![fact]);
+        assert_eq!(stamped["stamped"], serde_json::json!(1), "{stamped}");
     }
 
     #[test]

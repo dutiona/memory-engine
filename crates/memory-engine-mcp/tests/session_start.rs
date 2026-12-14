@@ -464,6 +464,16 @@ async fn the_injection_holds_the_recall_log() {
         .collect();
     assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
     assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
+    // The write took the store's lock after the row was built and inside the budget (#1266).
+    let lock = ended["lock"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("lock: {ended}"));
+    let budget = settings["caps"]["budget_ms"].as_u64().unwrap();
+    assert!(
+        row.duration_ms <= lock && lock <= budget,
+        "{ended} {}",
+        row.duration_ms
+    );
     for channel in ["lexical", "vector"] {
         let times = settings["channels_ms"][channel].as_array().unwrap();
         assert_eq!(times.len(), 2, "one per lane: {}", settings["channels_ms"]);
@@ -768,6 +778,14 @@ async fn a_blocked_store_answers_within_the_budget() {
         row.settings["ended_ms"]
     );
     assert_eq!(row.block_bytes, expected.len());
+    // The late row is stamped too: its write took the lock once the test let go of it, past the
+    // budget (#1266).
+    let lock = row.settings["ended_ms"]["lock"].as_u64().unwrap();
+    assert!(
+        lock > row.settings["caps"]["budget_ms"].as_u64().unwrap(),
+        "{}",
+        row.settings["ended_ms"]
+    );
 }
 
 /// A recursive CTE of `rows` iterations: the CPU a slow WAL checkpoint or fsync would spend.

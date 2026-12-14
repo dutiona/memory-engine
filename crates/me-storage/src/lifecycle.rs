@@ -15,6 +15,10 @@ pub struct Otherwise {
     /// Called once, after the write lock is held and before anything is written: `true` writes
     /// the first row, `false` this one.
     pub serve: Box<dyn FnOnce() -> bool + Send>,
+    /// Called once under the write lock, after the decision, on the settings of the row about to
+    /// be written, whichever row that is (served, otherwise, or the stale abstain). It runs after
+    /// redaction, so it adds numbers, never text.
+    pub locked: Box<dyn FnOnce(&mut serde_json::Value) + Send>,
     /// The facts the first row serves. Under the write lock, before `serve`, each must still be
     /// unexpired and valid at that moment; if one is not, `serve` is never called and this row is
     /// written. The forget and supersede writers take the same lock, so the check is the read's

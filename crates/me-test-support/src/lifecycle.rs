@@ -1245,6 +1245,7 @@ pub async fn an_injection_follows_its_decision<F: ConformanceBackend>(f: &F) {
             Otherwise {
                 row: late.clone(),
                 serve: decide(false),
+                locked: Box::new(|_| {}),
                 facts: Vec::new(),
             },
         )
@@ -1262,6 +1263,7 @@ pub async fn an_injection_follows_its_decision<F: ConformanceBackend>(f: &F) {
             Otherwise {
                 row: late,
                 serve: decide(true),
+                locked: Box::new(|_| {}),
                 facts: Vec::new(),
             },
         )
@@ -1274,6 +1276,7 @@ pub async fn an_injection_follows_its_decision<F: ConformanceBackend>(f: &F) {
             Otherwise {
                 row: served,
                 serve: decide(true),
+                locked: Box::new(|_| {}),
                 facts: Vec::new(),
             },
         )
