@@ -613,8 +613,10 @@ so in a vector read a lexical match alone is no evidence. The seed's own memorie
 records the retrieval settings, the IDs that contributed seed text, and the eligibility and evidence decision for each
 candidate.
 
-**Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100
-ms under ADR-0020's 1,000 ms for the answer's own transport. A retrieval that reaches 800 ms before its fused answer serves
+**Budgets.** The clock starts when the body is complete. Retrieval has 650 ms; the handler has 900 ms, which leaves 100
+ms under ADR-0020's 1,000 ms for the answer's own transport, and keeps the last 250 ms for settling, the block and the
+recall-log write (#1266, measured under a burst of starts behind a slow write lock). A retrieval that reaches 650 ms
+before its fused answer serves
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
 scores and the lane `seed`). With nothing ready, or past the handler's 900 ms, the block is the status line alone,
@@ -625,7 +627,9 @@ whatever the read task is doing, so no answer outlives the budget; the task keep
 goes on. If the task had not yet decided to serve under the store's write lock, the handler's decision makes it write
 the timed-out row that matches the answer. If it had claimed `SERVED` but not yet committed, the answer is still the
 status line, and the row it later holds carries a block the session never saw (ADR-0020 §9), which the plan's Risk 4
-accepts. A block is answered only after its row commits, so no session receives a block the log does not hold.
+accepts. A block is answered only after its row commits, so no session receives a block the log does not hold. When a
+timer fires late, as on a loaded host, the clock decides (#1266): a `SERVED` claim stands only if the clock was under
+900 ms after it was taken, and the handler answers a block only if the clock is under 900 ms when it returns.
 
 The row classification:
 
@@ -655,7 +659,10 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
   `seed`, `embed` (when an embed was tried), `full_text` (both searches' full-text answers handed over) and `build`
-  (retrieval); `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
+  (retrieval), and `lock`, when the row's write held the store's lock, on every row it writes (#1266): `lock −
+  duration_ms` is the time from the row's build to the lock (redaction, the blocking hop and the lock wait). The commit
+  follows the lock and is in no row; a served block whose commit ends past the budget is logged as a warning instead.
+  `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
   keys: `caps.retrieved`, `embed` (`sent`, `busy` or `cached`) and `coalesced`. A stage that did not end is absent: a timed-out row
   without `build` ran out of retrieval time; one with `build` finished retrieval but answered after the handler's
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in

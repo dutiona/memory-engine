@@ -15,6 +15,13 @@ pub struct Otherwise {
     /// Called once, after the write lock is held and before anything is written: `true` writes
     /// the first row, `false` this one.
     pub serve: Box<dyn FnOnce() -> bool + Send>,
+    /// Called once under the write lock, after the decision, whichever row is written (served,
+    /// otherwise, or the stale abstain): the store records its answer, in milliseconds, as the
+    /// row's `settings.ended_ms.lock` (ADR-0020 §9), when `settings` is an object whose
+    /// `ended_ms` is absent or an object, as every session-start row's is. Any other shape is
+    /// written unchanged, never refused: the row records what was served. A number, so nothing it
+    /// returns bypasses the row's redaction.
+    pub locked: Box<dyn FnOnce() -> u64 + Send>,
     /// The facts the first row serves. Under the write lock, before `serve`, each must still be
     /// unexpired and valid at that moment; if one is not, `serve` is never called and this row is
     /// written. The forget and supersede writers take the same lock, so the check is the read's

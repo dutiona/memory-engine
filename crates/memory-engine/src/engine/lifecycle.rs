@@ -316,7 +316,10 @@ impl MemoryEngine {
     /// supersede writers also take, is the read's linearization point (#1237). Both rows are
     /// checked and redacted first. The session-start route uses it so that the row matches what
     /// it answered when its deadline passed while it waited for the lock, and so that it never
-    /// serves a memory that went stale during the read.
+    /// serves a memory that went stale during the read. `locked` runs once under the store's
+    /// write lock, after the decision, and its answer is recorded as the written row's
+    /// `settings.ended_ms.lock`, in milliseconds, when the settings have that shape (see
+    /// `Otherwise::locked`).
     ///
     /// # Errors
     ///
@@ -365,7 +368,7 @@ impl MemoryEngine {
     ///
     /// // The read was served: `served` is written, and the declined row's finding is not counted.
     /// assert!(engine
-    ///     .record_injection_or(&served, &late, Box::new(|| true), &[], &denylist)
+    ///     .record_injection_or(&served, &late, Box::new(|| true), Box::new(|| 0), &[], &denylist)
     ///     .await?);
     /// // A second read gave up at its deadline: `late2` is written, its finding counted.
     /// let served2 = row("e2", "memory: OK", serde_json::json!([]));
@@ -375,11 +378,11 @@ impl MemoryEngine {
     ///     serde_json::json!(["acme-host"]),
     /// );
     /// assert!(engine
-    ///     .record_injection_or(&served2, &late2, Box::new(|| false), &[], &denylist)
+    ///     .record_injection_or(&served2, &late2, Box::new(|| false), Box::new(|| 0), &[], &denylist)
     ///     .await?);
     /// // A held key writes nothing, whichever row `serve` picks.
     /// assert!(!engine
-    ///     .record_injection_or(&served, &late, Box::new(|| false), &[], &denylist)
+    ///     .record_injection_or(&served, &late, Box::new(|| false), Box::new(|| 0), &[], &denylist)
     ///     .await?);
     /// engine.close().await?;
     /// assert_eq!(memory_engine::read_redaction_counts(&db)?.redacted, 1);
@@ -391,6 +394,7 @@ impl MemoryEngine {
         injection: &Injection,
         otherwise: &Injection,
         serve: Box<dyn FnOnce() -> bool + Send>,
+        locked: Box<dyn FnOnce() -> u64 + Send>,
         facts: &[i64],
         denylist: &[String],
     ) -> Result<bool> {
@@ -417,6 +421,7 @@ impl MemoryEngine {
                 me_storage::lifecycle::Otherwise {
                     row: other,
                     serve,
+                    locked,
                     facts: facts.to_vec(),
                 },
             )

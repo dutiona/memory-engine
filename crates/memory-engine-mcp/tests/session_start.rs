@@ -464,6 +464,16 @@ async fn the_injection_holds_the_recall_log() {
         .collect();
     assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
     assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
+    // The write took the store's lock after the row was built and inside the budget (#1266).
+    let lock = ended["lock"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("lock: {ended}"));
+    let budget = settings["caps"]["budget_ms"].as_u64().unwrap();
+    assert!(
+        row.duration_ms <= lock && lock <= budget,
+        "{ended} {}",
+        row.duration_ms
+    );
     for channel in ["lexical", "vector"] {
         let times = settings["channels_ms"][channel].as_array().unwrap();
         assert_eq!(times.len(), 2, "one per lane: {}", settings["channels_ms"]);
@@ -768,6 +778,14 @@ async fn a_blocked_store_answers_within_the_budget() {
         row.settings["ended_ms"]
     );
     assert_eq!(row.block_bytes, expected.len());
+    // The late row is stamped too: its write took the lock once the test let go of it, past the
+    // budget (#1266).
+    let lock = row.settings["ended_ms"]["lock"].as_u64().unwrap();
+    assert!(
+        lock > row.settings["caps"]["budget_ms"].as_u64().unwrap(),
+        "{}",
+        row.settings["ended_ms"]
+    );
 }
 
 /// A recursive CTE of `rows` iterations: the CPU a slow WAL checkpoint or fsync would spend.
@@ -1854,6 +1872,207 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
             "{}: {}",
             row.event_id,
             row.items
+        );
+    }
+}
+
+/// What a burst's build has ready at its deadline (#1266).
+#[derive(Clone, Copy, Debug)]
+enum Ready {
+    /// The seed's memories: both full-text lanes are slowed past the budget.
+    Seed,
+    /// Both lanes' full-text answers: the vector scan is slowed past the budget.
+    FullText,
+}
+
+/// #1266: four coalesced starts of one Home whose recall-log commits queue behind a slowed write
+/// lock, about 50 ms of measured CPU each (production's burst left its writes 200+ ms in the
+/// queue), with `ready` ready at the build deadline. It waits for all four rows whatever the
+/// answers were and prints them, with one commit's burn, for the share's measurement.
+async fn burst_behind_a_slow_write_lock(
+    ready: Ready,
+) -> (Vec<(common::Context, Duration)>, Vec<Row>) {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    let template = match ready {
+        Ready::Seed => {
+            let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven \
+                         rook crow jay magpie swift swallow martin wren robin";
+            server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+            server
+                .seed(
+                    Some("user:alice"),
+                    &format!("{birds} at the user level"),
+                    json!({}),
+                )
+                .await
+        }
+        Ready::FullText => {
+            server
+                .seed(
+                    Some(PROJECT_HOME),
+                    "kestrel falcon merlin hobby osprey",
+                    json!({}),
+                )
+                .await;
+            // Words the seed does not share: the copies leave both full-text lanes fast, while
+            // their vectors keep the brute-force vector scan running past the deadline.
+            server
+                .seed(
+                    Some("user:alice"),
+                    "granite basalt marble slate quartz",
+                    json!({}),
+                )
+                .await
+        }
+    };
+    server.slow_scans(template, Duration::from_millis(900));
+    // `rows_over` starts at a million rows, already several times 50 ms on a fast machine: scale
+    // one measured burn down instead, as the burn is linear in its rows.
+    // Scoped: a connection held across the awaits below would make this future `!Send`.
+    let (rows, burn_ms) = {
+        let conn = rusqlite::Connection::open(server.db()).unwrap();
+        let timed = |rows: u64| {
+            let began = Instant::now();
+            conn.query_row(&burn(rows), [], |r| r.get::<_, i64>(0))
+                .unwrap();
+            began.elapsed()
+        };
+        let rows = u64::try_from(50_000_000 / timed(1_000_000).as_millis().max(1)).unwrap();
+        let burn_ms = timed(rows).as_millis();
+        (rows, burn_ms)
+    };
+    server.sql(&slow_commit(rows));
+
+    let fixtures = (0..4)
+        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
+        .collect();
+    let answers = concurrent_starts(&server, fixtures).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while injections(&server).len() < 4 {
+        assert!(Instant::now() < deadline, "all four rows are written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = injections(&server);
+    for row in &rows {
+        eprintln!(
+            "#1266 {ready:?} burn_ms={burn_ms} event={} mode={} duration_ms={} build_ms={} ended_ms={}",
+            row.event_id,
+            row.settings["mode"],
+            row.duration_ms,
+            row.settings["caps"]["build_ms"],
+            row.settings["ended_ms"],
+        );
+    }
+    (answers, rows)
+}
+
+fn assert_each_start_served(answers: &[(common::Context, Duration)], rows: &[Row], mode: &str) {
+    for (answer, took) in answers {
+        assert_eq!(answer.status, 200);
+        assert!(
+            answer
+                .status_line()
+                .starts_with("memory: degraded (context lexical fallback"),
+            "{}",
+            answer.status_line()
+        );
+        assert!(
+            answer.block().unwrap().contains("kestrel"),
+            "{:?}",
+            answer.block()
+        );
+        assert!(*took < Duration::from_millis(1_000), "{took:?}");
+    }
+    assert!(rows.iter().all(|r| r.settings["mode"] == mode), "{rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_behind_a_slow_write_lock_serves_the_seed_ready_at_the_deadline() {
+    let (answers, rows) = burst_behind_a_slow_write_lock(Ready::Seed).await;
+    assert_each_start_served(&answers, &rows, "seed only");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_behind_a_slow_write_lock_serves_the_full_text_ready_at_the_deadline() {
+    let (answers, rows) = burst_behind_a_slow_write_lock(Ready::FullText).await;
+    // `full_text` is the leading read's mark: the one flight's two lanes ended before its cut.
+    let marked: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| r.settings["ended_ms"]["full_text"].as_u64())
+        .collect();
+    let build_ms = rows[0].settings["caps"]["build_ms"].as_u64().unwrap();
+    assert!(
+        marked.len() == 1 && marked[0] < build_ms,
+        "the full-text lanes end before the deadline: {rows:?}"
+    );
+    assert_each_start_served(&answers, &rows, "full-text only");
+}
+
+/// One read connection, held by start A's slow scans past its deadline: once A has answered,
+/// start B finds the connection free, because A's cut build stopped its SQL (#1266).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
+    let server = TestServer::start_with_read_pool(1).await;
+    let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
+                 jay magpie swift swallow martin wren robin";
+    server.seed(Some(PROJECT_HOME), birds, json!({})).await;
+    let template = server
+        .seed(
+            Some("user:alice"),
+            &format!("{birds} at the user level"),
+            json!({}),
+        )
+        .await;
+    server.slow_scans(template, Duration::from_millis(1_800));
+    server
+        .seed(
+            Some("unscoped:laptop"),
+            "the bucket's own memory",
+            json!({}),
+        )
+        .await;
+
+    let a = start().header("ME-Event-Id", "start-a");
+    assert_eq!(server.read_context("laptop", &a, None).await.status, 200);
+    let b = keyless(start()).header("ME-Event-Id", "start-b");
+    let b_answer = server.read_context("laptop", &b, None).await;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while injections(&server).len() < 2 {
+        assert!(Instant::now() < deadline, "both rows are written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = injections(&server);
+    let a_row = rows.iter().find(|r| r.event_id == "start-a").unwrap();
+    let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
+    // The tripwire: A's build was cut at its deadline while its scan still ran. Were it not, a
+    // synchronous call would be blocking the build, not the late polling #1266 fixes.
+    let build_ms = a_row.settings["caps"]["build_ms"].as_u64().unwrap();
+    assert!(
+        a_row.duration_ms <= build_ms + 150,
+        "{} > {build_ms} + 150",
+        a_row.duration_ms
+    );
+    let held = b_row.settings["ended_ms"]["held"].as_u64().unwrap();
+    assert!(held < 150, "held {held}: {}", b_row.settings);
+    assert!(
+        !b_answer.status_line().contains("timed out"),
+        "{}",
+        b_answer.status_line()
+    );
+}
+
+/// #1266's measurement of the post-deadline phase: both bursts, every row printed, no
+/// served-mode assertion that could cut a run short. Run on a quiet host (the plan's item 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "#1266's measurement: run on a quiet host"]
+async fn measure_the_post_deadline_phase() {
+    for ready in [Ready::Seed, Ready::FullText] {
+        let (_, rows) = burst_behind_a_slow_write_lock(ready).await;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter().all(|r| r.settings["ended_ms"]["lock"].is_u64()),
+            "{rows:?}"
         );
     }
 }

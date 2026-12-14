@@ -232,6 +232,12 @@ impl std::ops::Deref for ReadGuard<'_> {
     }
 }
 
+impl std::ops::DerefMut for ReadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("ReadGuard conn already returned")
+    }
+}
+
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
@@ -269,6 +275,12 @@ impl std::ops::Deref for SerializedReadGuard<'_> {
     }
 }
 
+impl std::ops::DerefMut for SerializedReadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
 #[cfg(debug_assertions)]
 impl Drop for SerializedReadGuard<'_> {
     fn drop(&mut self) {
@@ -287,6 +299,15 @@ pub enum ReadConn<'a> {
 impl std::ops::Deref for ReadConn<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
+        match self {
+            ReadConn::Pooled(g) => g,
+            ReadConn::InMemory(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ReadConn<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
         match self {
             ReadConn::Pooled(g) => g,
             ReadConn::InMemory(g) => g,

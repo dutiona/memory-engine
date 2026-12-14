@@ -54,45 +54,36 @@ impl SearchIndex for SqliteBackend {
 
         // HNSW dispatch (Stage B): mirrors `engine/mod.rs:should_use_hnsw()` exactly.
         // `hnsw` is stored as `Arc<HnswStrategy>` so we can clone it into the
-        // `'static` `spawn_blocking` closure without unsafe code. The Arc clone is
+        // `'static` `block_read` closure without unsafe code. The Arc clone is
         // cheap (pointer copy + refcount bump); no data is copied.
         #[cfg(feature = "ann")]
         if self.should_use_hnsw(&filter) {
             let fact_type = filter.fact_type;
             let scope_ids = filter.scope_ids.clone();
-            let pool = std::sync::Arc::clone(&self.pool);
             // `should_use_hnsw` already confirmed `self.hnsw.is_some()`.
             let hnsw = std::sync::Arc::clone(
                 self.hnsw
                     .as_ref()
                     .expect("should_use_hnsw() is true only when hnsw is Some"),
             );
-            // The read guard (`conn`) must be held for the entire HNSW search because
-            // the batched candidate fetch (one query per widening attempt) uses the
-            // same connection. Dropping it early would require a separate `pool.read()`
-            // per attempt, which is both more expensive and semantically inconsistent.
-            #[allow(
-                clippy::significant_drop_tightening,
-                reason = "conn guard must outlive the HNSW search; early drop would \
-                          require a separate connection per candidate-fetch query"
-            )]
-            let out = tokio::task::spawn_blocking(move || {
-                use crate::search::strategy::VectorSearchStrategy as _;
-                let conn = pool.read()?;
-                // `HnswStrategy::search` post-filters + exact-scores all HNSW
-                // candidates in ONE batched query per widening attempt (#288/#362):
-                // `t_expired IS NULL` + fact_type + scope_id, then cosine in Rust.
-                let results =
-                    hnsw.search(&conn, &q, dim, k, fact_type.as_ref(), scope_ids.as_deref())?;
-                // Widen f32 → f64 at the backend boundary (value-exact, order-preserving).
-                Ok(results
-                    .into_iter()
-                    .map(|r| (r.fact_id, f64::from(r.score)))
-                    .collect::<Vec<_>>())
-            })
-            .await
-            .map_err(super::map_join)?;
-            return out;
+            // One read connection for the whole search: the batched candidate fetch (one query
+            // per widening attempt) uses it. Through `block_read`, a caller that stops waiting
+            // gives the read back or stops its SQL (#1266).
+            return self
+                .block_read(move |conn| {
+                    use crate::search::strategy::VectorSearchStrategy as _;
+                    // `HnswStrategy::search` post-filters + exact-scores all HNSW
+                    // candidates in ONE batched query per widening attempt (#288/#362):
+                    // `t_expired IS NULL` + fact_type + scope_id, then cosine in Rust.
+                    let results =
+                        hnsw.search(conn, &q, dim, k, fact_type.as_ref(), scope_ids.as_deref())?;
+                    // Widen f32 → f64 at the backend boundary (value-exact, order-preserving).
+                    Ok(results
+                        .into_iter()
+                        .map(|r| (r.fact_id, f64::from(r.score)))
+                        .collect::<Vec<_>>())
+                })
+                .await;
         }
 
         self.block_read(move |c| {
