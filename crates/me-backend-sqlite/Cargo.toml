@@ -18,7 +18,8 @@ me-storage = { path = "../me-storage" }
 # directly, so they move below the seam with the SQL that produces/consumes them, but the
 # consumer-facing config/stats types they take/return still live in `me-traits`.
 me-traits = { path = "../me-traits" }
-rusqlite = { version = "0.43", features = ["bundled"] }
+# `hooks`: the progress handler that stops a read whose caller stopped waiting (#1266).
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 blake3 = "1"

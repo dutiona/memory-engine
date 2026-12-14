@@ -36,10 +36,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use me_types::error::{MemoryError, Result};
-// `StorageError` lost its last non-test user when #926 removed `map_seam_err`;
-// it is still referenced by the `#[cfg(test)]` tests and this module's seam
-// doc-links, so import it for those configs only (avoids an unused-import warn).
 use crate::pool::ConnectionPool;
 #[cfg(feature = "ann")]
 use crate::search::ann::HnswStrategy;
@@ -47,8 +43,8 @@ use crate::search::strategy::SearchConfig;
 #[cfg(feature = "ann")]
 use crate::search::strategy::VectorSearchStrategy as _;
 use crate::store::upcaster::UpcasterRegistry;
-#[cfg(any(test, doc))]
 use me_types::error::StorageError;
+use me_types::error::{MemoryError, Result};
 
 #[cfg(feature = "archive")]
 mod cold_storage;
@@ -441,6 +437,41 @@ impl Drop for Wanted {
     }
 }
 
+/// VM instructions between two checks of a read's caller: the check is one atomic load, so this
+/// sets its cost, not a latency cap.
+const CHECK_EVERY: std::os::raw::c_int = 1_000;
+
+/// A read's connection whose statements abort once `wanted` answers false: a progress handler,
+/// removed when this is dropped, before the connection goes back to the pool, on every exit path,
+/// unwinding included, so no later user of the connection inherits it (#1266).
+struct Abandoning<'c>(&'c mut rusqlite::Connection);
+
+impl<'c> Abandoning<'c> {
+    fn new(
+        conn: &'c mut rusqlite::Connection,
+        wanted: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self> {
+        conn.progress_handler(CHECK_EVERY, Some(move || !wanted()))
+            .map_err(StorageError::backend)?;
+        Ok(Self(conn))
+    }
+}
+
+impl std::ops::Deref for Abandoning<'_> {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &rusqlite::Connection {
+        self.0
+    }
+}
+
+impl Drop for Abandoning<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.progress_handler(0, None::<fn() -> bool>) {
+            tracing::error!(%error, "a read's progress handler could not be removed");
+        }
+    }
+}
+
 impl SqliteBackend {
     /// Acquire a READ connection and run `f` on a blocking thread.
     ///
@@ -455,8 +486,14 @@ impl SqliteBackend {
     {
         let pool = Arc::clone(&self.pool);
         // A caller that stops waiting drops this future and with it `caller`; a read still
-        // queued for a connection then gives its turn back instead of running its SQL. SQL
-        // already running is not interrupted.
+        // queued for a connection then gives its turn back instead of running its SQL, and a
+        // running one has its SQL stopped (#1266). The bound: after the caller leaves, any
+        // statement of the read that reaches `CHECK_EVERY` VM instructions aborts, which covers
+        // the long scans, whose per-row Rust work runs between steps of one statement. Not
+        // bounded: a shorter statement completes; the closure's Rust work between statements
+        // runs to its next long statement or its end, and after its last one it holds the
+        // connection until it returns. The `ann` HNSW walk is such work: each widening attempt
+        // runs to its end, its batched statement aborting only if it reaches `CHECK_EVERY`.
         let caller = Wanted::default();
         let wanted = Arc::clone(&caller.0);
         tokio::task::spawn_blocking(move || {
@@ -464,10 +501,11 @@ impl SqliteBackend {
             if !wanted.load(Ordering::Acquire) {
                 return Err(gone());
             }
-            let conn = pool.read()?;
+            let mut conn = pool.read()?;
             if !wanted.load(Ordering::Acquire) {
                 return Err(gone());
             }
+            let conn = Abandoning::new(&mut conn, move || wanted.load(Ordering::Acquire))?;
             f(&conn)
         })
         .await
@@ -516,7 +554,11 @@ impl SqliteBackend {
         let pool = Arc::clone(&self.pool);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<T>(1);
         let handle = tokio::task::spawn_blocking(move || {
-            let conn = pool.read()?;
+            let mut conn = pool.read()?;
+            // The scan stops at its next row once the receiver is gone, and its SQL between rows
+            // stops too (#1266).
+            let closed = tx.clone();
+            let conn = Abandoning::new(&mut conn, move || !closed.is_closed())?;
             scan(&conn, &tx)
         });
 
@@ -760,5 +802,112 @@ mod tests {
             matches!(err, MemoryError::Storage(StorageError::Backend(_))),
             "got {err:?}"
         );
+    }
+
+    /// A backend whose pool has one read connection, on a file.
+    fn one_reader() -> (tempfile::TempDir, Arc<SqliteBackend>) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ConnectionPool::open(&dir.path().join("w.db"), 4, 1, None).unwrap();
+        let be = SqliteBackend::from_pool(Arc::new(pool), Arc::new(UpcasterRegistry::new()));
+        (dir, Arc::new(be))
+    }
+
+    /// Step an endless recursive CTE row by row, for at most 10 s.
+    fn endless(
+        c: &rusqlite::Connection,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
+        let mut stmt = c
+            .prepare(
+                "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT x FROM c",
+            )
+            .map_err(StorageError::backend)?;
+        let mut rows = stmt.query([]).map_err(StorageError::backend)?;
+        rows.next().map_err(StorageError::backend)?;
+        if let Some(started) = started {
+            started.send(()).ok();
+        }
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_secs(10) {
+            if rows.next().map_err(StorageError::backend)?.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read 2 on the only connection, which must be free within a second.
+    async fn the_next_read_answers_at_once(be: &SqliteBackend) {
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            be.block_read(|c| {
+                Ok(c.query_row("SELECT 42", [], |r| r.get::<_, i64>(0))
+                    .map_err(StorageError::backend)?)
+            }),
+        )
+        .await;
+        assert_eq!(answer.expect("read 2 waited for read 1's SQL").unwrap(), 42);
+    }
+
+    /// #1266: a read whose caller left while its statement runs stops it and frees the connection.
+    #[tokio::test]
+    async fn a_read_whose_caller_left_mid_statement_gives_its_connection_back() {
+        let (_dir, be) = one_reader();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let reader = {
+            let be = Arc::clone(&be);
+            tokio::spawn(async move { be.block_read(move |c| endless(c, Some(started))).await })
+        };
+        running.await.unwrap();
+        reader.abort();
+        the_next_read_answers_at_once(&be).await;
+    }
+
+    /// #1266: a statement a read starts after its caller left aborts too.
+    #[tokio::test]
+    async fn a_read_whose_caller_left_between_statements_runs_no_further_sql() {
+        let (_dir, be) = one_reader();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let reader = {
+            let be = Arc::clone(&be);
+            tokio::spawn(async move {
+                be.block_read(move |c| {
+                    c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                        .map_err(StorageError::backend)?;
+                    started.send(()).ok();
+                    gate.recv().ok();
+                    endless(c, None)
+                })
+                .await
+            })
+        };
+        running.await.unwrap();
+        reader.abort();
+        // Let the abort drop the caller's future before read 1 starts its next statement.
+        let _ = reader.await;
+        go.send(()).unwrap();
+        the_next_read_answers_at_once(&be).await;
+    }
+
+    /// #1266: a read that panicked leaves no handler on its connection for the next user.
+    #[tokio::test]
+    async fn a_read_that_panicked_leaves_no_handler_on_its_connection() {
+        let (_dir, be) = one_reader();
+        let panicked = be
+            .block_read(|_| -> Result<()> { panic!("read 1 fails") })
+            .await;
+        assert!(panicked.is_err());
+        // Read 1's caller is gone now, so a handler left behind would abort this statement.
+        let conn = be.pool.read().unwrap();
+        let counted: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 \
+                 FROM c WHERE x < 100000) SELECT x FROM c)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(counted, 100_000);
     }
 }
