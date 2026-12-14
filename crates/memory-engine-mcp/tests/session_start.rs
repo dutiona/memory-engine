@@ -2057,3 +2057,18 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
         b_answer.status_line()
     );
 }
+
+/// #1266's measurement of the post-deadline phase: both bursts, every row printed, no
+/// served-mode assertion that could cut a run short. Run on a quiet host (the plan's item 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "#1266's measurement: run on a quiet host"]
+async fn measure_the_post_deadline_phase() {
+    for ready in [Ready::Seed, Ready::FullText] {
+        let (_, rows) = burst_behind_a_slow_write_lock(ready).await;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter().all(|r| r.settings["ended_ms"]["lock"].is_u64()),
+            "{rows:?}"
+        );
+    }
+}

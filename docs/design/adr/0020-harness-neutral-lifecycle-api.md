@@ -83,7 +83,7 @@ Session starts still timed out when the embed, a busy read pool or a burst of st
 the seed and the full-text answers were usually ready. §10's budget values are unchanged; what a read does inside them
 changes ([#1237](https://github.com/dutiona/memory-engine/issues/1237)):
 
-- **What is ready is served.** At the 800 ms build deadline a read serves the fused answer, else both searches'
+- **What is ready is served.** At the build deadline (§10) a read serves the fused answer, else both searches'
   full-text answers, else the seed's memories, else nothing. The two middle steps carry the cause
   `context lexical fallback` and keep every validity, supersession and scope filter of a full read.
 - **The commit is the linearization point.** Every served memory is checked again inside the transaction that records
@@ -114,6 +114,19 @@ explicit `recall` is unchanged ([#1241](https://github.com/dutiona/memory-engine
   embedding model and query instruction, and is recalibrated once the recall gate is repaired
   ([#1238](https://github.com/dutiona/memory-engine/issues/1238)). Each row records the policy and the floor.
 - **A read that offers nothing says so.** Its status line ends in `, nothing relevant`, distinct from a timed-out read.
+
+### The #1266 amendment
+
+Under rc.11, 8 of 10 session starts still answered `context timed out` though their seed or full-text answers were
+ready: the starts came in bursts, and once the read settled at 800 ms its recall-log write queued for the store's lock
+past the 900 ms handler budget ([#1266](https://github.com/dutiona/memory-engine/issues/1266)):
+
+- **The write has a measured share.** The handler budget keeps the last 250 ms for settling, the block and the write;
+  the build deadline is 650 ms. The share was measured under a burst of four starts behind a slow write lock.
+- **The row records when its write took the lock** (`ended_ms.lock`). A row cannot hold its own commit; a served block
+  whose commit ends past the budget is logged.
+- **The clock decides when a timer is late.** A claim to serve stands only if the clock was under the budget after it
+  was taken, and the handler answers a block only inside the budget. A read whose caller stopped waiting stops its SQL.
 
 ### Sources
 
@@ -482,7 +495,7 @@ An injection records what the server served, not what the session saw. Normally 
 | SessionStart server budget | 1,000 ms from request to response | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
 | Client timeout on the context read | 2.5 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 2.5` | The client's fallback line |
 
-500 ms is about four times the embedder's measured 95th percentile under load. 1,000 ms leaves the full-text fallback room. 2.5 s adds connection setup over a slow link, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 800 ms; at that deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
+500 ms is about four times the embedder's measured 95th percentile under load. 1,000 ms leaves the full-text fallback room. 2.5 s adds connection setup over a slow link, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 650 ms and the write that records the row the last 250 ms of the handler's 900 (the #1266 amendment, measured under concurrent starts); at the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
 
 #### Output
 

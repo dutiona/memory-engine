@@ -59,11 +59,17 @@ const ITEM_BYTES: usize = 1_500;
 /// The block's cap: ADR-0020 section 10's 9,000 bytes, under Claude Code's 10,000 characters.
 const BLOCK_BYTES: usize = 9_000;
 /// Retrieval's own deadline: past it the read serves what is ready (see [`settle`]).
-const BUILD_DEADLINE: Duration = Duration::from_millis(800);
+const BUILD_DEADLINE: Duration = BUDGET.saturating_sub(SERVE_SHARE);
 /// The handler's deadline after admission, 100 ms under ADR-0020 section 10's 1,000 ms for the
 /// answer's own transport: past it the block is the status line alone and the task that holds
 /// the fence goes on.
 const BUDGET: Duration = Duration::from_millis(900);
+/// What [`BUDGET`] keeps after the build deadline for settling, choosing the block, redaction, the
+/// write's lock wait and its commit (#1266). 250 ms: the largest post-deadline phase, 227 ms, plus
+/// the ten runs' spread, 10 ms, measured 2026-12-15 on a quiet host by
+/// `measure_the_post_deadline_phase` (four coalesced starts, about 50 ms per commit: the issue's
+/// 200+ ms write queue), rounded up to 50 ms.
+const SERVE_SHARE: Duration = Duration::from_millis(250);
 /// How long a repeated read waits for the queue's status.
 const REPEAT_QUEUE_WAIT: Duration = Duration::from_millis(300);
 
@@ -1915,7 +1921,10 @@ mod tests {
             let id = fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
-            let reply = fixture.read(Duration::from_millis(600)).run().await;
+            let reply = fixture
+                .read(BUILD_DEADLINE - Duration::from_millis(200))
+                .run()
+                .await;
             let (status, block) = served(&reply);
             assert_eq!(status, "memory: degraded (context lexical fallback)");
             assert!(
@@ -1936,7 +1945,10 @@ mod tests {
         async fn a_read_whose_searches_miss_the_deadline_serves_the_seed() {
             let fixture = read_fixture(Duration::from_secs(3)).await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
-            let reply = fixture.read(Duration::from_millis(600)).run().await;
+            let reply = fixture
+                .read(BUILD_DEADLINE - Duration::from_millis(200))
+                .run()
+                .await;
             let (status, block) = served(&reply);
             assert_eq!(status, "memory: degraded (context lexical fallback)");
             assert!(
@@ -1980,7 +1992,10 @@ mod tests {
                 let foreign = fixture
                     .seed("user:owner/project:elsewhere", "the kestrel of elsewhere")
                     .await;
-                let reply = fixture.read(Duration::from_millis(600)).run().await;
+                let reply = fixture
+                    .read(BUILD_DEADLINE - Duration::from_millis(200))
+                    .run()
+                    .await;
                 let (status, _) = served(&reply);
                 assert_eq!(status, "memory: degraded (context lexical fallback)");
                 let (_, settings, _, items) = fixture.row();
@@ -2009,7 +2024,7 @@ mod tests {
             // The deadline falls 400 ms from now, before the embed's own 500 ms limit.
             let fixture = read_fixture(Duration::from_secs(3)).await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
-            let read = fixture.read(Duration::from_millis(400));
+            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(400));
             let run = tokio::spawn(read.run());
             tokio::time::sleep(Duration::from_millis(200)).await;
             fixture.expire(id);
@@ -2034,7 +2049,7 @@ mod tests {
             fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
-            let read = fixture.read(Duration::from_millis(600));
+            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(200));
             read.decision.store(ANSWERED_LATE, Ordering::SeqCst);
             let reply = read.run().await;
             let (status, _) = served(&reply);
@@ -2054,7 +2069,7 @@ mod tests {
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
             let lock = fixture.lock();
-            let read = fixture.read(Duration::from_millis(600));
+            let read = fixture.read(BUILD_DEADLINE - Duration::from_millis(200));
             let start = read.marks.start;
             let run = tokio::spawn(read.run());
             tokio::time::sleep_until((start + BUDGET + Duration::from_millis(50)).into()).await;
