@@ -100,6 +100,21 @@ changes ([#1237](https://github.com/dutiona/memory-engine/issues/1237)):
 - **Ineligible memories take no slot.** Compaction summaries are excluded in the store, before ranking, from both
   searches and the seed; sub-floor final messages are dropped before the 20-candidate cut of the general search.
 
+### The #1241 amendment
+
+Session starts injected memories unrelated to the session: the full-text query ORs every word of a seed of up to
+1,024 bytes, so a lexical match is nearly universal, and listing reads had no scores at all. Injecting an obsolete
+memory is worse than missing a useful one, so the unprompted injection now abstains without evidence of relevance;
+explicit `recall` is unchanged ([#1241](https://github.com/dutiona/memory-engine/issues/1241)):
+
+- **Evidence.** In a read that ran its vector search, a cosine at or above the floor; a full-text match counts there
+  only for a memory whose embedding still waits in the queue. In a read without a vector, a full-text match. The
+  seed's own memories (the recency lane) and a listing are exempt, and logged as such.
+- **The floor is provisional.** Policy 1's floor was judged on a sample of the live recall log; it belongs to one
+  embedding model and query instruction, and is recalibrated once the recall gate is repaired
+  ([#1238](https://github.com/dutiona/memory-engine/issues/1238)). Each row records the policy and the floor.
+- **A read that offers nothing says so.** Its status line ends in `, nothing relevant`, distinct from a timed-out read.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -449,7 +464,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
-- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count and any eligibility exclusion; a candidate served from the seed at the deadline has no score and the search membership `seed`. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
+- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the evidence policy and its vector floor, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count, its `evidence` of relevance (`seed`, `listing`, `vector`, `pending` or `full text`) and any exclusion (an eligibility one, else `below vector floor` or `no evidence`); a candidate served from the seed at the deadline has no score and the search membership `seed`. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, and whether the answer was degraded. The session ID is filled in when the call is linked.
 - **Uptake**, written when a segment ends. One row per main-agent completed stop of the segment, naming the session's injection whose session start has the greatest order key below the stop's, among the injections the server holds then. A late completed stop gets its row when it is applied. A row is never rewritten, and it names no injection when none is held.
 
@@ -500,6 +515,11 @@ predicate: the unrestricted search reads three times its 20 slots and offers its
 messages take no slot, and every retrieved candidate stays in the log with its verdict. The block offers remembered
 memories first, then final messages, preserving the combined candidate order within each kind.
 
+A retrieved memory is offered only on evidence of relevance to the seed (the #1241 amendment). In a read that ran its
+vector search, the evidence is a cosine at or above the vector floor, or a full-text match for a memory whose embedding
+still waits in the queue; one the embedder refused for good has no such exception. In a read without a vector, a
+full-text match is the evidence. The seed's own memories and a listing are exempt.
+
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.
 
@@ -508,7 +528,7 @@ budget bounds how much is shown. Retrieval weighting and dosing are left to #247
 One grammar, for the lines the server writes and the lines the client writes:
 
 ```text
-line  = "memory: " state [ "; outbox " N " queued, " N " parked" ]
+line  = "memory: " state [ ", nothing relevant" ] [ "; outbox " N " queued, " N " parked" ]
 state = "OK" / "degraded (" cause [ ", " N " waiting, oldest " age ] ")"
       / "unreachable" / "token rejected" / "no token file" / "error " status
 cause = "embedder down" / "embedder slow" / "embedder key rejected" / "context timed out"
@@ -520,6 +540,7 @@ age   = N ( "m" / "h" / "d" )
 - The waiting part appears when the embedding queue is not empty. `OK` never takes it.
 - Degraded means that this read fell back to full-text search, that the embedding queue is paused, or that a context read served what was ready at its build deadline. It never means merely that items wait.
 - `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again when the row commits. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
+- `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`); never on a timed-out read.
 - `age` uses the largest whole unit.
 - **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client prints a JSON object with `systemMessage` only. It picks one of four fixed templates and substitutes integers only (the status, the counts), so it never has to escape a string.
 
@@ -616,6 +637,7 @@ The helper accepts exactly one line holding an absolute path that names an exist
 - Restoring a backup loses up to 6 h of acknowledged events. Fact IDs issued since the backup are issued again to other facts, so an ID a model still holds from that window can name another fact.
 - Nothing is distilled or deduplicated across sessions while the derived jobs are off.
 - A final message under four distinct words or a compaction summary stays available through `recall` and is omitted from the session-start block.
+- A retrieved memory is injected at session start only on evidence of relevance: a cosine at or above the floor, or a full-text match where no vector ran or where the memory's embedding still waits. A useful memory below the floor is missed; the seed's memories and a listing are exempt.
 - Untrusted text can reach a final message, become a memory and come back in every later block. That is why the context block frames its items as recalled claims with their provenance, not as instructions (#1027).
 - A project with no remote is one project per machine. A session on a second machine starts without the first machine's project memories, until ADR-0021's alias joins the two.
 - The stores start empty. Nothing filed at the root scope, or under a scope path that does not follow §7, is read.

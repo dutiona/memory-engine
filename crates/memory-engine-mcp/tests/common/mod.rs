@@ -932,6 +932,27 @@ impl TestServer {
         fact_type: memory_engine::types::FactType,
         t_created: Option<memory_engine::types::Timestamp>,
     ) -> i64 {
+        self.seed_vector(
+            home,
+            content,
+            metadata,
+            fact_type,
+            t_created,
+            vec![0.25; DIM],
+        )
+        .await
+    }
+
+    /// [`seed_as`](Self::seed_as) with its own `vector` in place of the mock embedder's.
+    pub async fn seed_vector(
+        &self,
+        home: Option<&str>,
+        content: &str,
+        metadata: Value,
+        fact_type: memory_engine::types::FactType,
+        t_created: Option<memory_engine::types::Timestamp>,
+        vector: Vec<f32>,
+    ) -> i64 {
         use memory_engine::traits::EmbeddingProvider;
         let fingerprint = self.provider.as_ref().map_or_else(
             || memory_engine::EmbeddingFingerprint::new("tei", "m", DIM),
@@ -950,7 +971,7 @@ impl TestServer {
                         ..Default::default()
                     }),
                 },
-                vec![0.25; DIM],
+                vector,
                 &fingerprint,
                 None,
             )

@@ -578,7 +578,8 @@ The 200 answer is `application/json`:
 `systemMessage` is the status line, the only field Claude Code shows the user; `additionalContext` is the block, which only
 the model sees, and its first line repeats the status line. The status line is `memory: ` and `OK`, or `degraded (cause)`
 with `, N waiting, oldest A` when the embedding queue is not empty, then `; outbox Q queued, P parked` when either client
-count is not zero. A degraded cause is this read's own (`embedder down`, `embedder slow`, `embedder key rejected`,
+count is not zero. A read that finished and offered no memory ends its state in `, nothing relevant`
+(`memory: OK, nothing relevant`, or after a degraded state), never a timed-out one. A degraded cause is this read's own (`embedder down`, `embedder slow`, `embedder key rejected`,
 `context timed out`, `context lexical fallback`), else a paused queue (`embedder key rejected`). `A` is the oldest item's age in the largest whole unit,
 `m`, `h` or `d`.
 
@@ -604,8 +605,13 @@ row (a joiner's says `coalesced: true`). Each search's full-text channel runs
 while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both searches.
 With neither text terms nor a vector, both list by importance. The combined candidates start with the durable results,
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
-final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. The log
-records the retrieval settings, the IDs that contributed seed text, and the eligibility decision for each candidate.
+final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. A candidate is
+offered only on evidence of relevance to the seed: in a read that ran its vector search, a cosine at or above the vector
+floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding still waits in the queue (not one
+the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
+so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt. The log
+records the retrieval settings, the IDs that contributed seed text, and the eligibility and evidence decision for each
+candidate.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 800 ms; the handler has 900 ms, which leaves 100
 ms under ADR-0020's 1,000 ms for the answer's own transport. A retrieval that reaches 800 ms before its fused answer serves
@@ -644,7 +650,7 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
 - `recall_injections`: one row per session-start event the context route read, keyed `(machine, event_id)`. It holds the
   session, the start source, the project key, the session start's order key (`start_key`), the read's time and duration,
   the retrieval `settings` as run. The settings include mode, degraded cause, the whole ADR-0015 embedding space, caps
-  including `min_words`, fusion parameters, search `lanes` and the seed (`seed.facts`, the IDs that contributed seed
+  including `min_words`, fusion parameters, the evidence rule (`evidence.policy`, `evidence.vector_floor`), search `lanes` and the seed (`seed.facts`, the IDs that contributed seed
   text; `seed.scanned`, the rows its newest-first read scanned; `seed.capped`, true when that read stopped at its
   1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
@@ -655,9 +661,10 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in
   `lanes` order), `null` for a channel that did not run; the vector time excludes the wait for the embedding. Each entry
   in `candidates` has the fact ID, rank, fused score and each channel's rank and raw score, plus `lanes`, `kind`,
-  `words` and `left_out`. The exclusion reason is `compaction summary`, `below floor`, `outside the two Homes` or null.
-  The row also holds the injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out
-  row has no seed and an empty candidate array.
+  `words`, `evidence` and `left_out`. The evidence is `seed`, `listing`, `vector`, `pending`, `full text` or null; the
+  exclusion reason is `compaction summary`, `below floor`, `below vector floor`, `no evidence`, `outside the two Homes`
+  or null. The row also holds the injected `items` (fact ID, position, bytes), the block's size and the status line. A
+  timed-out row has no seed and an empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection names none.

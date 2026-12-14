@@ -3,6 +3,8 @@
 //!
 //! Queue-wide state lives in `config` keys, named here once.
 
+use std::collections::HashSet;
+
 use me_types::types::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -277,6 +279,30 @@ pub fn forget_errors_of(conn: &Connection, erased: &[i64]) -> Result<()> {
     Ok(())
 }
 
+/// The subset of `ids` still waiting in the queue: a row not failed. A fact the embedder
+/// refused for good, or that has its vector, is not waiting.
+///
+/// # Errors
+///
+/// Returns `MemoryError::Storage` on a query failure.
+pub fn waiting_among(conn: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids_json = serde_json::to_string(ids)?;
+    let mut rows = conn
+        .prepare_cached(
+            "SELECT fact_id FROM embed_queue
+              WHERE failed_at IS NULL AND fact_id IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(StorageError::backend)?;
+    Ok(rows
+        .query_map(params![ids_json], |r| r.get(0))
+        .map_err(StorageError::backend)?
+        .collect::<std::result::Result<HashSet<i64>, rusqlite::Error>>()
+        .map_err(StorageError::backend)?)
+}
+
 /// The queue as `status` reports it: counts, the oldest waiting item, and the queue-wide
 /// state. Reads only, so it runs on a read-only connection; inside `tx`, so every field
 /// comes from one commit.
@@ -372,6 +398,27 @@ mod tests {
         conn.execute("DELETE FROM embed_queue WHERE fact_id <> ?1", [failed])
             .unwrap();
         assert_eq!(next(&conn, at("9")).unwrap(), NextEmbedding::Idle);
+    }
+
+    #[test]
+    fn waiting_names_only_the_ids_still_in_the_queue() {
+        let conn = setup_memory_db();
+        let waiting = seed_without_vector(&conn, "waiting");
+        let failed = seed_without_vector(&conn, "failed");
+        let embedded = seed_without_vector(&conn, "embedded");
+        conn.execute(
+            "UPDATE embed_queue SET failed_at = ?2 WHERE fact_id = ?1",
+            params![failed, "2026-01-01T00:00:00+00:00"],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM embed_queue WHERE fact_id = ?1", [embedded])
+            .unwrap();
+
+        assert_eq!(
+            waiting_among(&conn, &[waiting, failed, embedded, 9999]).unwrap(),
+            HashSet::from([waiting])
+        );
+        assert!(waiting_among(&conn, &[]).unwrap().is_empty());
     }
 
     /// A settle that lands after its item left the queue (its fact erased, #1023) writes
