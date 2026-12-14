@@ -625,7 +625,9 @@ whatever the read task is doing, so no answer outlives the budget; the task keep
 goes on. If the task had not yet decided to serve under the store's write lock, the handler's decision makes it write
 the timed-out row that matches the answer. If it had claimed `SERVED` but not yet committed, the answer is still the
 status line, and the row it later holds carries a block the session never saw (ADR-0020 §9), which the plan's Risk 4
-accepts. A block is answered only after its row commits, so no session receives a block the log does not hold.
+accepts. A block is answered only after its row commits, so no session receives a block the log does not hold. When a
+timer fires late, as on a loaded host, the clock decides (#1266): a `SERVED` claim stands only if the clock was under
+900 ms after it was taken, and the handler answers a block only if the clock is under 900 ms when it returns.
 
 The row classification:
 
