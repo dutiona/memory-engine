@@ -1819,6 +1819,37 @@ mod tests {
         );
     }
 
+    /// Settings of another shape are written unchanged: the stamp is skipped, the row is not.
+    #[test]
+    fn a_row_whose_settings_have_another_shape_is_written_unstamped() {
+        for settings in [json!([1]), json!({"ended_ms": "x"})] {
+            let h = Harness::new();
+            let mut row = injection_row("e1", "memory: OK");
+            row.settings = settings.clone();
+            let written = record_injection_or(
+                &h.conn,
+                &row,
+                me_storage::lifecycle::Otherwise {
+                    row: row.clone(),
+                    serve: Box::new(|| true),
+                    locked: Box::new(|| 7),
+                    facts: Vec::new(),
+                },
+            )
+            .unwrap();
+            assert!(written);
+            let text: String = h
+                .conn
+                .query_row(
+                    "SELECT settings FROM recall_injections WHERE event_id = 'e1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), settings);
+        }
+    }
+
     #[test]
     fn an_injection_whose_facts_hold_is_served() {
         let h = Harness::new();

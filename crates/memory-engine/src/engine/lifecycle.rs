@@ -318,7 +318,8 @@ impl MemoryEngine {
     /// it answered when its deadline passed while it waited for the lock, and so that it never
     /// serves a memory that went stale during the read. `locked` runs once under the store's
     /// write lock, after the decision, and its answer is recorded as the written row's
-    /// `settings.ended_ms.lock`, in milliseconds.
+    /// `settings.ended_ms.lock`, in milliseconds, when the settings have that shape (see
+    /// `Otherwise::locked`).
     ///
     /// # Errors
     ///
