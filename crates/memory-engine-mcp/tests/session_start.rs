@@ -18,6 +18,8 @@ const OTHER_PROJECT: &str = "user:alice/project:example.org%2Fother%2Fproj";
 /// The server's session-start budgets (ADR-0020 §10, the #1270 amendment): the handler's, the build deadline 250 ms
 /// under it, and the answer the client gets within ADR-0020's 100 ms of transport after the handler's.
 const BUDGET_MS: u64 = 3_000;
+/// The context build's own query embed limit; `recall` keeps 500 ms.
+const CONTEXT_EMBED_MS: u64 = 2_000;
 const BUILD_MS: u64 = 2_750;
 const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
@@ -143,7 +145,7 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     let server = TestServer::start().await;
     server.embedder.reset().await;
     Mock::given(any())
-        .respond_with(common::an_embedding().set_delay(Duration::from_secs(10)))
+        .respond_with(common::an_embedding().set_delay(Duration::from_secs(3)))
         .mount(&server.embedder)
         .await;
     let stop = event("stop", "final-1", 0, 1);
@@ -171,8 +173,8 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     assert_eq!(row.settings["mode"], "full-text only");
     assert_eq!(row.settings["degraded"], "embedder slow");
     assert!(
-        row.settings["ended_ms"]["embed"].as_u64().unwrap() >= 500,
-        "the embed ended at its limit: {}",
+        row.settings["ended_ms"]["embed"].as_u64().unwrap() >= CONTEXT_EMBED_MS,
+        "the embed ended at the context build's limit, not recall's: {}",
         row.settings["ended_ms"]
     );
     assert_eq!(row.settings["channels_ms"]["vector"], json!([null, null]));

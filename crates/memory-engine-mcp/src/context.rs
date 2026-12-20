@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
 use crate::auth::Machine;
-use crate::embedding::{self, Degraded, Embedded, QueryEmbedder, Source};
+use crate::embedding::{Degraded, Embedded, QueryEmbedder, Source};
 use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
@@ -67,7 +67,7 @@ const BUILD_DEADLINE: Duration = BUDGET.saturating_sub(SERVE_SHARE);
 const BUDGET: Duration = Duration::from_millis(3_000);
 /// The context build's query embed limit: under [`BUILD_DEADLINE`], so a slow embedder still
 /// leaves the full-text answers time to be served. `recall` keeps its own
-/// [`embedding::RECALL_EMBED_LIMIT`].
+/// [`crate::embedding::RECALL_EMBED_LIMIT`].
 const CONTEXT_EMBED_LIMIT: Duration = Duration::from_millis(2_000);
 /// What [`BUDGET`] keeps after the build deadline for settling, choosing the block, redaction, the
 /// write's lock wait and its commit (#1266). 250 ms: the largest post-deadline phase, 227 ms, plus
@@ -2040,7 +2040,7 @@ mod tests {
             assert_eq!(items, json!([]));
             let seed_ended = settings["ended_ms"]["seed"].as_u64();
             assert!(
-                seed_ended.is_some_and(|ms| ms < BUILD_DEADLINE.as_millis() as u64 - 50),
+                seed_ended.is_some_and(|ms| u128::from(ms) < BUILD_DEADLINE.as_millis() - 50),
                 "the seed was published before the forget: {settings}"
             );
         }
@@ -2085,7 +2085,7 @@ mod tests {
             assert_eq!(row_status, status);
             assert_eq!(items, json!([]));
             let lock_ms = settings["ended_ms"]["lock"].as_u64().unwrap();
-            assert!(lock_ms > BUDGET.as_millis() as u64, "{settings}");
+            assert!(u128::from(lock_ms) > BUDGET.as_millis(), "{settings}");
         }
     }
 }
