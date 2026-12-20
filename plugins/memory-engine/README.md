@@ -41,8 +41,8 @@ The `SessionStart` hook queues its event like every other hook, starts the flush
 `POST <me_url>/lifecycle/context` with the queued event's headers, the machine's queued and parked counts and the hook
 input as its body. What the hook prints is the status line the interface shows, and, when the server answers, the block of
 recalled memories that goes into the model's context (the block is the server's: see Session-start context in
-[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 2.5 s in
-all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes out:
+[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 4 s in
+all, one try and no redirect, inside the hook's 8 s. Exactly one of these comes out:
 
 | Output | When |
 |---|---|
@@ -53,6 +53,7 @@ all, one try and no redirect, inside the hook's 5 s. Exactly one of these comes 
 | `memory: no token file` | The token file is missing, empty or unreadable. No read is made. |
 
 The last four are fixed lines, made by the hook, with `; outbox Q queued, P parked` appended when either count is not zero.
+Q counts only events queued two minutes or more: one captured just before the start is still being delivered.
 The status line is the only text the user sees; a failed read adds nothing to the model's context. The read cannot
 lose the event: it is queued before the read and leaves the outbox only on the server's acknowledgement.
 

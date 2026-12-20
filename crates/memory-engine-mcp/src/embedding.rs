@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use memory_engine::error::{EmbedderError, MemoryError};
 pub use memory_engine_embed::HttpEmbeddingProvider;
 
-/// ADR-0020 §10: past this, `recall` (and #1027's context build) answers from full-text
-/// search, flagged.
+/// ADR-0020 §10: past this, `recall` answers from full-text search, flagged. The context build
+/// has its own, longer limit.
 pub const RECALL_EMBED_LIMIT: Duration = Duration::from_millis(500);
 
 /// How often the server's embedder connections are warmed (#1180), so a recall rarely pays for
@@ -21,7 +21,7 @@ pub enum Degraded {
     /// The query embed failed: no connection, no answer (a reset, a broken body), an error
     /// answer, or anything else.
     EmbedderDown,
-    /// No answer within [`RECALL_EMBED_LIMIT`].
+    /// No answer by the call's deadline.
     EmbedderSlow,
     /// The embedder answered 401 or 403.
     EmbedderKeyRejected,

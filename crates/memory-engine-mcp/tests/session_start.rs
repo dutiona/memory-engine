@@ -15,6 +15,11 @@ use wiremock::{Mock, ResponseTemplate};
 
 const PROJECT_HOME: &str = "user:alice/project:example.com%2Fexample%2Fproj";
 const OTHER_PROJECT: &str = "user:alice/project:example.org%2Fother%2Fproj";
+/// The server's session-start budgets (ADR-0020 §10, the #1270 amendment): the handler's, the build deadline 250 ms
+/// under it, and the answer the client gets within ADR-0020's 100 ms of transport after the handler's.
+const BUDGET_MS: u64 = 3_000;
+const BUILD_MS: u64 = 2_750;
+const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
 fn start() -> common::Fixture {
     fixture("session-start-resume")
@@ -138,7 +143,7 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     let server = TestServer::start().await;
     server.embedder.reset().await;
     Mock::given(any())
-        .respond_with(common::an_embedding().set_delay(Duration::from_secs(3)))
+        .respond_with(common::an_embedding().set_delay(Duration::from_secs(10)))
         .mount(&server.embedder)
         .await;
     let stop = event("stop", "final-1", 0, 1);
@@ -152,7 +157,7 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     let began = Instant::now();
     let answer = server.read_context("laptop", &start(), None).await;
     assert!(
-        began.elapsed() < Duration::from_millis(1_000),
+        began.elapsed() < ANSWER,
         "{:?}",
         began.elapsed()
     );
@@ -754,7 +759,7 @@ async fn a_blocked_store_answers_within_the_budget() {
     let began = Instant::now();
     let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
     let took = began.elapsed();
-    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert!(took < ANSWER, "{took:?}");
     assert_eq!(answer.status, 200);
     let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
     assert_eq!(answer.status_line(), expected);
@@ -828,18 +833,18 @@ fn slow_commit(rows: u64) -> String {
 async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() {
     let server = TestServer::start().await;
     server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
-    // The trigger must outlast the 900 ms budget on any runner; three budgets of measured CPU
+    // The trigger must outlast the budget on any runner; three budgets of measured CPU
     // leave the deadline no chance to see the commit, whatever the machine.
     server.sql(&slow_commit(rows_over(
         &server,
-        Duration::from_millis(2_700),
+        Duration::from_millis(3 * BUDGET_MS),
     )));
 
     let began = Instant::now();
     let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
     let took = began.elapsed();
     let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
-    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert!(took < ANSWER, "{took:?}");
     assert_eq!(answer.status, 200);
     assert_eq!(answer.status_line(), expected);
     assert_eq!(
@@ -904,9 +909,9 @@ async fn a_start_behind_busy_reads_answers_by_the_deadline() {
         assert!(held <= 350, "held {held} in {}", row.settings);
     }
     let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
-    assert!(b_row.duration_ms <= 950, "{}", b_row.duration_ms);
+    assert!(b_row.duration_ms <= BUDGET_MS + 50, "{}", b_row.duration_ms);
     let queue = b_row.settings["ended_ms"]["queue"].as_u64();
-    assert!(queue.is_none_or(|q| q <= 800), "{}", b_row.settings);
+    assert!(queue.is_none_or(|q| q <= BUILD_MS + 150), "{}", b_row.settings);
 }
 
 #[tokio::test]
@@ -1925,7 +1930,7 @@ async fn burst_behind_a_slow_write_lock(
                 .await
         }
     };
-    server.slow_scans(template, Duration::from_millis(900));
+    server.slow_scans(template, Duration::from_millis(BUDGET_MS));
     // `rows_over` starts at a million rows, already several times 50 ms on a fast machine: scale
     // one measured burn down instead, as the burn is linear in its rows.
     // Scoped: a connection held across the awaits below would make this future `!Send`.
@@ -1981,7 +1986,7 @@ fn assert_each_start_served(answers: &[(common::Context, Duration)], rows: &[Row
             "{:?}",
             answer.block()
         );
-        assert!(*took < Duration::from_millis(1_000), "{took:?}");
+        assert!(*took < ANSWER, "{took:?}");
     }
     assert!(rows.iter().all(|r| r.settings["mode"] == mode), "{rows:?}");
 }
@@ -2023,7 +2028,7 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
             json!({}),
         )
         .await;
-    server.slow_scans(template, Duration::from_millis(1_800));
+    server.slow_scans(template, Duration::from_millis(BUILD_MS + 1_150));
     server
         .seed(
             Some("unscoped:laptop"),

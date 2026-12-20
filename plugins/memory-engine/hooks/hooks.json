@@ -11,7 +11,7 @@
               "${CLAUDE_PLUGIN_ROOT}/libexec/me-hook",
               "session-start"
             ],
-            "timeout": 5
+            "timeout": 8
           }
         ]
       }
