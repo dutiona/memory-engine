@@ -156,11 +156,7 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
 
     let began = Instant::now();
     let answer = server.read_context("laptop", &start(), None).await;
-    assert!(
-        began.elapsed() < ANSWER,
-        "{:?}",
-        began.elapsed()
-    );
+    assert!(began.elapsed() < ANSWER, "{:?}", began.elapsed());
     assert_eq!(answer.status, 200);
     assert_eq!(
         answer.status_line(),
@@ -911,7 +907,11 @@ async fn a_start_behind_busy_reads_answers_by_the_deadline() {
     let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
     assert!(b_row.duration_ms <= BUDGET_MS + 50, "{}", b_row.duration_ms);
     let queue = b_row.settings["ended_ms"]["queue"].as_u64();
-    assert!(queue.is_none_or(|q| q <= BUILD_MS + 150), "{}", b_row.settings);
+    assert!(
+        queue.is_none_or(|q| q <= BUILD_MS + 150),
+        "{}",
+        b_row.settings
+    );
 }
 
 #[tokio::test]

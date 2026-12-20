@@ -1114,10 +1114,7 @@ impl Retrieval {
             };
         }
         let answer = embedder
-            .embed(
-                seed.to_owned(),
-                Instant::now() + CONTEXT_EMBED_LIMIT,
-            )
+            .embed(seed.to_owned(), Instant::now() + CONTEXT_EMBED_LIMIT)
             .await;
         if let Ok(vector) = &answer.vector {
             self.server.context.keep_vector(
