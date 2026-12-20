@@ -135,6 +135,12 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
 
+## Upgrading from 0.4.0
+
+`claude plugin update memory-engine@memory-engine` with no session open. 0.4.1 reports only events queued two minutes
+or more at session start, and waits up to 4 s for the context read (the hook's timeout is 8 s) to match memory-engine
+0.2.0-rc.13's session-start budget (#1270). Against an older server the read simply ends sooner. Nothing else changes.
+
 ## Upgrading from 0.3.0
 
 `claude plugin update memory-engine@memory-engine` with no session open, and only once the server runs memory-engine
