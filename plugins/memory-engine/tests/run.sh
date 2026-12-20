@@ -725,6 +725,17 @@ queue() {
 	settle
 }
 
+# backdate: give every queued event an order key ten minutes old, as an event the queue has held that long. The session
+# start counts only those.
+backdate() {
+	_old=$(($(date +%s) - 600))
+	for _e in "$O"/[0-9]*; do
+		[ -d "$_e" ] || continue
+		_b=${_e##*/}
+		mv "$_e" "$O/$_old-${_b#*-}"
+	done
+}
+
 t_status_classes() {
 	for code in 204 400 409 413 422 408 429 500 503 000 401 403 200 201 202 302 307 404 405 410 418; do
 		reset_outbox
@@ -1261,6 +1272,7 @@ t_session_start_no_token() {
 	eq "$(count)" 1 "events"
 	settle
 	queue A
+	backdate
 	mkdir -p "$O/rejected/1-000000-1"
 	session_start_out
 	eq "$(cat "$C/out")" '{"systemMessage":"memory: no token file; outbox 2 queued, 1 parked"}' "the line with counts"
@@ -1331,7 +1343,7 @@ t_context_success() {
 	cmp "$C/in" "$FAKE_CURL_DIR/calls/1/body" || fail "the delivered body is not the hook input"
 	eq "$(cat "$R/stdin")" "Authorization: Bearer $TOKV" "stdin"
 	! grep -q "$TOKV" "$R/argv" || fail "the token is on the command line"
-	for want in --connect-timeout 1 --max-time 2.5 "http://127.0.0.1:9/lifecycle/context"; do
+	for want in --connect-timeout 1 --max-time 4 "http://127.0.0.1:9/lifecycle/context"; do
 		grep -qxF -e "$want" "$R/argv" || fail "argv lacks $want"
 	done
 	for no in -L --location --retry --retry-all-errors; do
@@ -1402,6 +1414,7 @@ ctx_outbox() {
 		queue "e$_n"
 		_n=$((_n + 1))
 	done
+	backdate
 	_n=0
 	while [ "$_n" -lt "$3" ]; do
 		mkdir -p "$O/rejected/1-00000$_n-1"
@@ -1437,6 +1450,21 @@ t_context_counts() {
 	ctx_line_is '{"systemMessage":"memory: token rejected; outbox 1 queued, 0 parked"}' "queued alone"
 }
 
+# An event queued moments before the start is still being delivered: only one the queue has held for two minutes counts.
+t_context_counts_only_stale() {
+	ctx_outbox 401 1 0
+	queue fresh1 fresh2
+	session_start_out
+	grep -qxF 'ME-Outbox-Queued: 1' "$FAKE_CURL_DIR/ctx/1/headers" || fail "queued count: $(cat "$FAKE_CURL_DIR/ctx/1/headers")"
+	ctx_line_is '{"systemMessage":"memory: token rejected; outbox 1 queued, 0 parked"}' "stale alone counted"
+	eq "$(count)" 4 "every event stays queued"
+	settle
+	ctx_outbox 401 0 0
+	queue fresh
+	session_start_out
+	ctx_line_is '{"systemMessage":"memory: token rejected"}' "a fresh event alone is not reported"
+}
+
 t_context_once_and_queued() {
 	for plan in 401 000/28 200; do
 		ctx_set "$plan" application/json "$CTX_BODY"
@@ -1459,13 +1487,13 @@ t_context_real_timeout() {
 	URL=http://127.0.0.1:$port
 	token
 	# date +%s has whole seconds (no %N on macOS): the difference of two readings is the elapsed time rounded either way.
-	# A read that honours --max-time 2.5 takes under 3.5 s, so at most 4 by the readings; one that waited out the stub's
-	# 9 s would read 9 or more. The bound sits between them.
-	printf '9' >"$C/stub/context.delay"
+	# A read that honours --max-time 4 takes under 5 s, so at most 6 by the readings; one that waited out the stub's
+	# 12 s would read 12 or more. The bound sits between them.
+	printf '12' >"$C/stub/context.delay"
 	t0=$(date +%s)
 	session_start_out
 	t1=$(date +%s)
-	[ $((t1 - t0)) -le 5 ] || fail "the hook took $((t1 - t0)) s with a context route that waits 9 s"
+	[ $((t1 - t0)) -le 7 ] || fail "the hook took $((t1 - t0)) s with a context route that waits 12 s"
 	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a timed-out read"
 	settle
 	# The same stub, answering at once: the real request carries the headers and the answer is printed as it is.
@@ -1486,6 +1514,7 @@ t_context_no_token() {
 	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call without a token file"
 	mkdir -p "${TOKF%/*}"
 	: >"$TOKF"
+	backdate
 	session_start_out
 	ctx_line_is '{"systemMessage":"memory: no token file; outbox 1 queued, 0 parked"}' "an empty token file"
 	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call with an empty token file"
@@ -1930,7 +1959,7 @@ lock_live lock_dead lock_age lock_unreadable lock_stamp lock_killed lock_broken_
 release_race second_look no_second_look simultaneous prune
 stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_root
 session_start_no_token session_start_empty_token session_start_token
-context_success context_media_type context_fallbacks context_counts context_once_and_queued context_real_timeout
+context_success context_media_type context_fallbacks context_counts context_counts_only_stale context_once_and_queued context_real_timeout
 context_no_token context_cleanup context_token_once
 headers_match_capture headers_json headers_stdin headers_bytes headers_token headers_kb headers_writes_nothing
 hostile_git_config
