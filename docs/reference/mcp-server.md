@@ -597,7 +597,8 @@ Two searches run concurrently over the own Home and the user level. The durable 
 Semantic facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types except
 compaction summaries, which the store excludes before ranking (from the seed too); it reads 60 deep and offers its
 first 20 eligible, so sub-floor messages take no slot (`caps.retrieved` is `[20, 60]`). Both use the same text and, if
-available within 500 ms (an absolute deadline that ends every HTTP attempt and failover step), the same embedding. At
+available within 2,000 ms (an absolute deadline that ends every HTTP attempt and failover step; `recall`'s is 500 ms),
+the same embedding. At
 most one query embed call is outstanding on the server: a read or a `recall` that finds it taken answers
 `embedder slow` at once and sends nothing. A start whose seed text and embedding space match its Home's last ones
 reuses that vector (`settings.embed` `cached`). Concurrent starts of one Home share one retrieval; each writes its own
@@ -613,13 +614,14 @@ so in a vector read a lexical match alone is no evidence. The seed's own memorie
 records the retrieval settings, the IDs that contributed seed text, and the eligibility and evidence decision for each
 candidate.
 
-**Budgets.** The clock starts when the body is complete. Retrieval has 650 ms; the handler has 900 ms, which leaves 100
-ms under ADR-0020's 1,000 ms for the answer's own transport, and keeps the last 250 ms for settling, the block and the
-recall-log write (#1266, measured under a burst of starts behind a slow write lock). A retrieval that reaches 650 ms
+**Budgets.** The clock starts when the body is complete. Retrieval has 2,500 ms and its query embed 2,000 ms; the
+handler has 3,000 ms, which leaves 100 ms under ADR-0020's 3,100 ms for the answer's own transport, and keeps the last
+500 ms for settling, the block and the recall-log write (#1266 and #1270, measured under a burst of starts behind a
+slow write lock). The budget is generous on purpose (#1270): an answer ready early returns at once. A retrieval that reaches 2,500 ms
 before its fused answer serves
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
-scores and the lane `seed`). With nothing ready, or past the handler's 900 ms, the block is the status line alone,
+scores and the lane `seed`). With nothing ready, or past the handler's 3,000 ms, the block is the status line alone,
 `memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. Every served memory is checked again
 when the row commits: one gone stale makes the read abstain with `context timed out`. `settings.embed` says whether the
 query embed was `sent`, found the one embed slot `busy`, or reused the Home's vector (`cached`). At its deadline the handler answers that line
@@ -629,7 +631,7 @@ the timed-out row that matches the answer. If it had claimed `SERVED` but not ye
 status line, and the row it later holds carries a block the session never saw (ADR-0020 §9), which the plan's Risk 4
 accepts. A block is answered only after its row commits, so no session receives a block the log does not hold. When a
 timer fires late, as on a loaded host, the clock decides (#1266): a `SERVED` claim stands only if the clock was under
-900 ms after it was taken, and the handler answers a block only if the clock is under 900 ms when it returns.
+3,000 ms after it was taken, and the handler answers a block only if the clock is under 3,000 ms when it returns.
 
 The row classification:
 

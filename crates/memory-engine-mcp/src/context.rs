@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::claude_code;
 use crate::auth::Machine;
-use crate::embedding::{self, Degraded, Embedded, QueryEmbedder, Source};
+use crate::embedding::{Degraded, Embedded, QueryEmbedder, Source};
 use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
@@ -60,16 +60,21 @@ const ITEM_BYTES: usize = 1_500;
 const BLOCK_BYTES: usize = 9_000;
 /// Retrieval's own deadline: past it the read serves what is ready (see [`settle`]).
 const BUILD_DEADLINE: Duration = BUDGET.saturating_sub(SERVE_SHARE);
-/// The handler's deadline after admission, 100 ms under ADR-0020 section 10's 1,000 ms for the
+/// The handler's deadline after admission, 100 ms under ADR-0020 section 10's 3,100 ms for the
 /// answer's own transport: past it the block is the status line alone and the task that holds
-/// the fence goes on.
-const BUDGET: Duration = Duration::from_millis(900);
+/// the fence goes on. Generous on purpose: a start waits for its fused answer rather than serve a
+/// fallback, and only a slow read pays for it.
+const BUDGET: Duration = Duration::from_millis(3_000);
+/// The context build's query embed limit: under [`BUILD_DEADLINE`], so a slow embedder still
+/// leaves the full-text answers time to be served. `recall` keeps its own
+/// [`crate::embedding::RECALL_EMBED_LIMIT`].
+const CONTEXT_EMBED_LIMIT: Duration = Duration::from_millis(2_000);
 /// What [`BUDGET`] keeps after the build deadline for settling, choosing the block, redaction, the
-/// write's lock wait and its commit (#1266). 250 ms: the largest post-deadline phase, 227 ms, plus
-/// the ten runs' spread, 10 ms, measured 2026-12-15 on a quiet host by
-/// `measure_the_post_deadline_phase` (four coalesced starts, about 50 ms per commit: the issue's
-/// 200+ ms write queue), rounded up to 50 ms.
-const SERVE_SHARE: Duration = Duration::from_millis(250);
+/// write's lock wait and its commit (#1266). The largest post-deadline phase measured 227 ms on a
+/// quiet host (2026-12-15, `measure_the_post_deadline_phase`: four coalesced starts, about 50 ms per
+/// commit); a loaded host stretched the same four commits to 230 ms past the deadline and the last
+/// crossed a 250 ms share (#1270). 500 ms, twice the quiet measure, now that the budget has room.
+const SERVE_SHARE: Duration = Duration::from_millis(500);
 /// How long a repeated read waits for the queue's status.
 const REPEAT_QUEUE_WAIT: Duration = Duration::from_millis(300);
 
@@ -1024,7 +1029,7 @@ impl Read {
                 "item_bytes": ITEM_BYTES,
                 "min_words": select::MIN_WORDS,
                 "block_bytes": BLOCK_BYTES,
-                "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis(),
+                "embed_ms": CONTEXT_EMBED_LIMIT.as_millis(),
                 "build_ms": BUILD_DEADLINE.as_millis(),
                 "budget_ms": BUDGET.as_millis(),
             }),
@@ -1109,10 +1114,7 @@ impl Retrieval {
             };
         }
         let answer = embedder
-            .embed(
-                seed.to_owned(),
-                Instant::now() + embedding::RECALL_EMBED_LIMIT,
-            )
+            .embed(seed.to_owned(), Instant::now() + CONTEXT_EMBED_LIMIT)
             .await;
         if let Ok(vector) = &answer.vector {
             self.server.context.keep_vector(
@@ -2022,7 +2024,7 @@ mod tests {
         /// A memory forgotten after the seed was published makes the read abstain at commit.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_fact_forgotten_after_publication_makes_the_read_abstain() {
-            // The deadline falls 400 ms from now, before the embed's own 500 ms limit.
+            // The deadline falls 400 ms from now, before the embed's own limit.
             let fixture = read_fixture(Duration::from_secs(3)).await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
             let read = fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(400)));
@@ -2038,7 +2040,7 @@ mod tests {
             assert_eq!(items, json!([]));
             let seed_ended = settings["ended_ms"]["seed"].as_u64();
             assert!(
-                seed_ended.is_some_and(|ms| ms < 600),
+                seed_ended.is_some_and(|ms| u128::from(ms) < BUILD_DEADLINE.as_millis() - 50),
                 "the seed was published before the forget: {settings}"
             );
         }
@@ -2083,7 +2085,7 @@ mod tests {
             assert_eq!(row_status, status);
             assert_eq!(items, json!([]));
             let lock_ms = settings["ended_ms"]["lock"].as_u64().unwrap();
-            assert!(lock_ms > 900, "{settings}");
+            assert!(u128::from(lock_ms) > BUDGET.as_millis(), "{settings}");
         }
     }
 }

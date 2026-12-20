@@ -128,6 +128,22 @@ past the 900 ms handler budget ([#1266](https://github.com/dutiona/memory-engine
 - **The clock decides when a timer is late.** A claim to serve stands only if the clock was under the budget after it
   was taken, and the handler answers a block only inside the budget. A read whose caller stopped waiting stops its SQL.
 
+### The #1270 amendment
+
+Under rc.12, 4 of 50 session starts got their fused answer: the 650 ms build deadline fell before the query embed and
+the full-text search both ended, and under host I/O load every start timed out
+([#1270](https://github.com/dutiona/memory-engine/issues/1270)). Michaël chose a generous budget over a fast fallback
+(2026-12-20):
+
+- **The budget is generous.** The server budget is 3,100 ms, the handler's 3,000 ms and the build deadline 2,500 ms: the
+  #1266 share doubles to 500 ms, as a loaded host stretched four coalesced commits past 250 ms. A read whose answer is
+  ready early still returns at once; only a slow read waits.
+- **The context build has its own embed limit**, 2,000 ms, under the build deadline so a slow embedder leaves the
+  full-text answers time to be served. `recall` keeps 500 ms.
+- **The client waits for it.** The Claude Code read has `--max-time 4`, inside a SessionStart hook timeout of 8 s.
+- **The outbox count names stuck events only.** The hook counts events queued for two minutes or more: the event
+  captured just before a start is still being delivered.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -491,11 +507,11 @@ An injection records what the server served, not what the session saw. Normally 
 
 | Budget | Value | Past it |
 |---|---|---|
-| Recall embed time limit | 500 ms, an absolute deadline that ends every HTTP attempt and failover step, for `recall` and for the context build | Full-text search, flagged as degraded |
-| SessionStart server budget | 1,000 ms from request to response | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
-| Client timeout on the context read | 2.5 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 2.5` | The client's fallback line |
+| Recall embed time limit | 500 ms for `recall`, 2,000 ms for the context build (the #1270 amendment): an absolute deadline that ends every HTTP attempt and failover step | Full-text search, flagged as degraded |
+| SessionStart server budget | 3,100 ms from request to response (the #1270 amendment) | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
+| Client timeout on the context read | 4 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 4`, inside the hook's 8 s | The client's fallback line |
 
-500 ms is about four times the embedder's measured 95th percentile under load. 1,000 ms leaves the full-text fallback room. 2.5 s adds connection setup over a slow link, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 650 ms and the write that records the row the last 250 ms of the handler's 900 (the #1266 amendment, measured under concurrent starts); at the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
+500 ms is about four times the embedder's measured 95th percentile under load. The session start waits longer on purpose (the #1270 amendment): its fused answer is worth a few seconds at the start of a session. 4 s adds connection setup over a slow link to the server's 3,100 ms, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 2,500 ms and the write that records the row the last 500 ms of the handler's 3,000 (the #1266 and #1270 amendments, measured under concurrent starts); at the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
 
 #### Output
 
@@ -643,7 +659,7 @@ The helper accepts exactly one line holding an absolute path that names an exist
 
 ### Negative
 
-- A session start can wait up to 2.5 s when the server is slow or unreachable.
+- A session start can wait up to 4 s when the server is slow or unreachable.
 - A session is split by a silence or an outage longer than 30 minutes.
 - A server fault that hits one machine's oldest event holds that machine's queue. It shows as a queued count that stays above zero at session start.
 - A quarantined body cannot be recovered from the server. The transcript on the machine still has it.

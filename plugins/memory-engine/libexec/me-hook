@@ -185,11 +185,21 @@ record_endpoint() {
 	rm -f "$O/tmp/$$.endpoint" "$O/endpoint"
 }
 
-# count_outbox: Q and P := the queued and parked events, before this hook's own event is published.
+# count_outbox NOW: Q := the queued events at least STALE seconds older than NOW (epoch seconds), P := the parked events,
+# before this hook's own event is published. An event captured just before (PostCompact, the previous session's
+# SessionEnd) is still being delivered by its own flush: counting it would report a stuck queue on almost every start.
+# STALE is two periods of the watcher, which flushes every minute.
+STALE=120
 count_outbox() {
 	Q=0
 	P=0
-	for _e in "$O"/[0-9]*; do [ -d "$_e" ] && Q=$((Q + 1)); done
+	for _e in "$O"/[0-9]*; do
+		[ -d "$_e" ] || continue
+		_ce=${_e##*/}
+		_ce=${_ce%%-*}
+		case $_ce in *[!0-9]*) continue ;; esac
+		[ "$_ce" -le $(($1 - STALE)) ] && Q=$((Q + 1))
+	done
 	for _e in "$O"/rejected/[0-9]*; do [ -d "$_e" ] && P=$((P + 1)); done
 }
 
@@ -246,7 +256,7 @@ ctx_line() {
 }
 
 # context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 1 s to connect and
-# 2.5 s in all. The body of a 200 whose media type is application/json is printed as it is; anything else is one fixed
+# 4 s in all. The body of a 200 whose media type is application/json is printed as it is; anything else is one fixed
 # line. A session-start hook's plain output goes into the model's context, so nothing else is ever printed.
 context_read() {
 	URL=${ME_URL%/}
@@ -257,7 +267,7 @@ context_read() {
 		return 0
 	fi
 	_r=$(printf 'Authorization: Bearer %s\n' "$TOK" |
-		curl -q -g -s --noproxy '*' --connect-timeout 1 --max-time 2.5 -o "$O/tmp/$$.ctx.out" \
+		curl -q -g -s --noproxy '*' --connect-timeout 1 --max-time 4 -o "$O/tmp/$$.ctx.out" \
 			-w '%{http_code} %{content_type}' -H @- -H "@$O/tmp/$$.ctx.headers" \
 			--data-binary "@$O/tmp/$$.ctx.body" "$URL/lifecycle/context") || _r=000
 	_code=${_r%% *}
@@ -329,7 +339,7 @@ capture() {
 			lane_line
 	} >"$_t/headers" || abandon
 	if [ "$SUB" = session-start ]; then
-		count_outbox
+		count_outbox "$_ep"
 		ctx_prepare
 	fi
 	mv "$_t" "$O/$_id" || abandon
