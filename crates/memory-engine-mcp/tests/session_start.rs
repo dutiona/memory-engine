@@ -140,6 +140,30 @@ async fn an_oversized_store_stays_under_9000() {
     );
 }
 
+/// An embedder slower than `recall`'s 500 ms but inside the context build's own limit still gives the start its fused
+/// answer (#1270).
+#[tokio::test]
+async fn an_embed_past_recalls_limit_still_gives_a_hybrid_answer() {
+    let server = TestServer::start().await;
+    server
+        .seed(Some(PROJECT_HOME), "kestrel nest", json!({}))
+        .await;
+    server.embedder.reset().await;
+    Mock::given(any())
+        .respond_with(common::an_embedding().set_delay(Duration::from_millis(1_000)))
+        .mount(&server.embedder)
+        .await;
+
+    let answer = server.read_context("laptop", &start(), None).await;
+    assert_eq!(answer.status, 200);
+    assert!(
+        answer.status_line().starts_with("memory: OK"),
+        "{}",
+        answer.status_line()
+    );
+    assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
+}
+
 #[tokio::test]
 async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
     let server = TestServer::start().await;

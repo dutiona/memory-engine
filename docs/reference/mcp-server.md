@@ -597,7 +597,8 @@ Two searches run concurrently over the own Home and the user level. The durable 
 Semantic facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types except
 compaction summaries, which the store excludes before ranking (from the seed too); it reads 60 deep and offers its
 first 20 eligible, so sub-floor messages take no slot (`caps.retrieved` is `[20, 60]`). Both use the same text and, if
-available within 500 ms (an absolute deadline that ends every HTTP attempt and failover step), the same embedding. At
+available within 2,000 ms (an absolute deadline that ends every HTTP attempt and failover step; `recall`'s is 500 ms),
+the same embedding. At
 most one query embed call is outstanding on the server: a read or a `recall` that finds it taken answers
 `embedder slow` at once and sends nothing. A start whose seed text and embedding space match its Home's last ones
 reuses that vector (`settings.embed` `cached`). Concurrent starts of one Home share one retrieval; each writes its own
