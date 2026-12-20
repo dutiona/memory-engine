@@ -168,7 +168,7 @@ for e in events:
     sub = "session-start" if e == "SessionStart" else "capture"
     want = {"type": "command", "command": "/bin/sh",
             "args": ["${CLAUDE_PLUGIN_ROOT}/libexec/me-hook", sub],
-            "timeout": 5}
+            "timeout": 8 if e == "SessionStart" else 5}
     assert groups[0]["hooks"] == [want], (e, groups[0]["hooks"])
 ' "$PLUGIN/hooks/hooks.json" || fail "hooks.json is not the ten ADR-0020 handlers"
 	for never in PreCompact PreModelSwitch WorktreeCreate WorktreeRemove MessageDisplay async user_config; do
