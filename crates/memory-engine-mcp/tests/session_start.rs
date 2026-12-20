@@ -15,12 +15,12 @@ use wiremock::{Mock, ResponseTemplate};
 
 const PROJECT_HOME: &str = "user:alice/project:example.com%2Fexample%2Fproj";
 const OTHER_PROJECT: &str = "user:alice/project:example.org%2Fother%2Fproj";
-/// The server's session-start budgets (ADR-0020 §10, the #1270 amendment): the handler's, the build deadline 250 ms
+/// The server's session-start budgets (ADR-0020 §10, the #1270 amendment): the handler's, the build deadline 500 ms
 /// under it, and the answer the client gets within ADR-0020's 100 ms of transport after the handler's.
 const BUDGET_MS: u64 = 3_000;
 /// The context build's own query embed limit; `recall` keeps 500 ms.
 const CONTEXT_EMBED_MS: u64 = 2_000;
-const BUILD_MS: u64 = 2_750;
+const BUILD_MS: u64 = 2_500;
 const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
 fn start() -> common::Fixture {
@@ -1956,7 +1956,7 @@ async fn burst_behind_a_slow_write_lock(
                 .await
         }
     };
-    server.slow_scans(template, Duration::from_millis(BUDGET_MS));
+    server.slow_scans(template, Duration::from_millis(BUILD_MS + 250));
     // `rows_over` starts at a million rows, already several times 50 ms on a fast machine: scale
     // one measured burn down instead, as the burn is linear in its rows.
     // Scoped: a connection held across the awaits below would make this future `!Send`.

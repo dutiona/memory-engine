@@ -70,11 +70,11 @@ const BUDGET: Duration = Duration::from_millis(3_000);
 /// [`crate::embedding::RECALL_EMBED_LIMIT`].
 const CONTEXT_EMBED_LIMIT: Duration = Duration::from_millis(2_000);
 /// What [`BUDGET`] keeps after the build deadline for settling, choosing the block, redaction, the
-/// write's lock wait and its commit (#1266). 250 ms: the largest post-deadline phase, 227 ms, plus
-/// the ten runs' spread, 10 ms, measured 2026-12-15 on a quiet host by
-/// `measure_the_post_deadline_phase` (four coalesced starts, about 50 ms per commit: the issue's
-/// 200+ ms write queue), rounded up to 50 ms.
-const SERVE_SHARE: Duration = Duration::from_millis(250);
+/// write's lock wait and its commit (#1266). The largest post-deadline phase measured 227 ms on a
+/// quiet host (2026-12-15, `measure_the_post_deadline_phase`: four coalesced starts, about 50 ms per
+/// commit); a loaded host stretched the same four commits to 230 ms past the deadline and the last
+/// crossed a 250 ms share (#1270). 500 ms, twice the quiet measure, now that the budget has room.
+const SERVE_SHARE: Duration = Duration::from_millis(500);
 /// How long a repeated read waits for the queue's status.
 const REPEAT_QUEUE_WAIT: Duration = Duration::from_millis(300);
 

@@ -614,10 +614,10 @@ so in a vector read a lexical match alone is no evidence. The seed's own memorie
 records the retrieval settings, the IDs that contributed seed text, and the eligibility and evidence decision for each
 candidate.
 
-**Budgets.** The clock starts when the body is complete. Retrieval has 2,750 ms and its query embed 2,000 ms; the
+**Budgets.** The clock starts when the body is complete. Retrieval has 2,500 ms and its query embed 2,000 ms; the
 handler has 3,000 ms, which leaves 100 ms under ADR-0020's 3,100 ms for the answer's own transport, and keeps the last
-250 ms for settling, the block and the recall-log write (#1266, measured under a burst of starts behind a slow write
-lock). The budget is generous on purpose (#1270): an answer ready early returns at once. A retrieval that reaches 2,750 ms
+500 ms for settling, the block and the recall-log write (#1266 and #1270, measured under a burst of starts behind a
+slow write lock). The budget is generous on purpose (#1270): an answer ready early returns at once. A retrieval that reaches 2,500 ms
 before its fused answer serves
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
