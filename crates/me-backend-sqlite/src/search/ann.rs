@@ -443,10 +443,7 @@ impl VectorSearchStrategy for HnswStrategy {
                 cands
             }; // Read lock released here
 
-            // Phase 2: Post-filter + exact-score ALL candidates in ONE batched
-            // query (#288/#362). The old per-candidate `check_fact_filters` +
-            // `load_embedding` pair issued 2N round-trips; a single query over the
-            // candidate id set returns only the rows `filter` admits, with their embeddings.
+            // Phase 2: filter and exact-score all candidates in one batched query (#288/#362).
             let surviving = fetch_candidate_embeddings(conn, &candidates, filter, self.embed_dim)?;
 
             results.clear();

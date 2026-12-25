@@ -83,8 +83,6 @@ impl SearchIndex for SqliteBackend {
             return self
                 .block_read(move |conn| {
                     use crate::search::strategy::VectorSearchStrategy as _;
-                    // `HnswStrategy::search` filters + exact-scores all HNSW candidates in ONE
-                    // batched query per widening attempt (#288/#362), then cosine in Rust.
                     let fsql = convert::build_filter_sql(&filter, "")?;
                     let results = hnsw.search(conn, &q, dim, k, &fsql)?;
                     // Widen f32 → f64 at the backend boundary (value-exact, order-preserving).
@@ -1334,12 +1332,11 @@ mod hnsw_tests {
         let now = Timestamp::now();
         let mut ended = fact("ended", [1.0, 0.0, 0.0, 0.0]);
         ended.t_invalid = Some(now - Duration::hours(1));
-        let pool = seeded(&[ended, fact("current", [0.9, 0.3, 0.0, 0.0])]);
+        let pool = seeded(&[ended]);
+        let insert = |f: &NewFact| FactStore::new(&pool.write(), DIM).insert(f).unwrap();
+        let current = insert(&fact("current", [0.9, 0.3, 0.0, 0.0]));
         let be = backend_with_ann(Arc::clone(&pool), 0);
-        let unindexed = FactStore::new(&pool.write(), DIM)
-            .insert(&fact("unindexed", [0.9, 0.1, 0.0, 0.0]))
-            .unwrap();
-        let current = unindexed - 1;
+        let unindexed = insert(&fact("unindexed", [0.9, 0.1, 0.0, 0.0]));
 
         let period = TemporalFilter::InPeriod {
             start: now,

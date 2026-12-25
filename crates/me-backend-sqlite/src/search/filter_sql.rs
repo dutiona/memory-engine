@@ -32,7 +32,8 @@ pub struct FilterSql {
     /// Positional bind values — one per `?` in `where_clause`, in order.
     pub params: Vec<Box<dyn ToSql>>,
     /// Whether `idx_facts_home` finds the rows this fragment admits: it names scopes, admits
-    /// active facts alone, and names no fact ids. A search then reads its Homes' index entries,
+    /// active facts alone (any of them, or those valid at an instant or in a non-empty period),
+    /// and names no fact ids. A search then reads its Homes' index entries,
     /// where the planner, which has no statistics, would visit every active fact (#1228). Only
     /// then may a query say `INDEXED BY` it: a partial index that cannot apply is an error.
     pub by_home: bool,
