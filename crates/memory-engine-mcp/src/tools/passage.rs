@@ -298,4 +298,27 @@ mod tests {
         let shown = shown(&text, &word);
         assert!(shown.starts_with('é') && word.starts_with(shown), "{shown}");
     }
+
+    /// Measures what the passage of a long memory costs, for a query that hits every 21 bytes:
+    /// `cargo test -p memory-engine-mcp cost_of_a_passage -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cost_of_a_passage_by_size() {
+        for size in [94_000, 1 << 20, 16 << 20] {
+            let words = [
+                "alpha", "bravo", "store", "delta", "locked", "golf", "hotel",
+            ];
+            let text: String = (0..)
+                .map(|i: usize| words[i.wrapping_mul(2_654_435_761) % 7])
+                .flat_map(|word| [word, " "])
+                .scan(0, |len, piece| {
+                    *len += piece.len();
+                    (*len <= size).then_some(piece)
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            let found = hits(&text, "where is the store lock file").unwrap().len();
+            println!("{size} bytes: {found} hits, {:?}", start.elapsed());
+        }
+    }
 }
