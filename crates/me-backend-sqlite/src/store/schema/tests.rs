@@ -970,6 +970,19 @@ fn migrate_v2_to_v3_enforces_scope_fk() {
     );
 }
 
+/// Compare the full-text index with `facts`. Rank 1 is what reads the table: without it, and in
+/// `PRAGMA integrity_check`, an index that misses a changed text passes.
+fn check_text_index(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO facts_fts(facts_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )
+}
+
+fn assert_text_index_in_step(conn: &Connection) {
+    check_text_index(conn).expect("the full-text index is in step with facts");
+}
+
 #[test]
 fn migrate_v2_to_v3_preserves_fts() {
     let conn = open_memory().unwrap();
@@ -1007,6 +1020,7 @@ fn migrate_v2_to_v3_preserves_fts() {
         )
         .unwrap();
     assert_eq!(count, 1);
+    assert_text_index_in_step(&conn);
 }
 
 #[test]
