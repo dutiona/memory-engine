@@ -48,28 +48,19 @@ pub async fn apply_cycle_report(
     upcaster_registry: &UpcasterRegistry,
     report: &CycleReport,
 ) -> Result<ApplyResult> {
-    apply(ctx, graph, upcaster_registry, None, report).await
+    apply_in(ctx, graph, upcaster_registry, None, report).await
 }
 
-/// [`apply_cycle_report`] for a report of one visibility class (ADR-0022 §3): it is refused whole
-/// when it touches a fact of another Home or retires a memory the user wrote.
+/// [`apply_cycle_report`], inside one visibility class when `class` names one (ADR-0022 §3): the
+/// report is then refused whole when it touches a fact of another Home or retires a memory the
+/// user wrote.
 ///
 /// # Errors
 ///
-/// As [`apply_cycle_report`], and
+/// As [`apply_cycle_report`], and with a class
 /// [`CycleError::OutsideClass`](me_types::error::CycleError::OutsideClass) or
 /// [`CycleError::UserWritten`](me_types::error::CycleError::UserWritten).
-pub async fn apply_unit_deltas(
-    ctx: MemoryCtx<'_>,
-    graph: &RwLock<MemoryGraph>,
-    upcaster_registry: &UpcasterRegistry,
-    class: VisibilityClass,
-    report: &CycleReport,
-) -> Result<ApplyResult> {
-    apply(ctx, graph, upcaster_registry, Some(class), report).await
-}
-
-async fn apply(
+pub async fn apply_in(
     ctx: MemoryCtx<'_>,
     graph: &RwLock<MemoryGraph>,
     upcaster_registry: &UpcasterRegistry,

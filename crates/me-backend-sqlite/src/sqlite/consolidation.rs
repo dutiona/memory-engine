@@ -634,19 +634,17 @@ impl ConsolidationStore for SqliteBackend {
                     )?;
 
                     // Append the cycle history in the same transaction.
-                    {
-                        let mut history: Vec<me_types::types::cycle_report::CycleMetadata> =
-                            match get_config(&tx, DREAM_CYCLE_HISTORY)? {
-                                Some(s) => serde_json::from_str(&s)?,
-                                None => Vec::new(),
-                            };
-                        history.push(report.metadata);
-                        let len = history.len();
-                        if len > DREAM_CYCLE_HISTORY_MAX {
-                            history.drain(0..len - DREAM_CYCLE_HISTORY_MAX);
-                        }
-                        set_config(&tx, DREAM_CYCLE_HISTORY, &serde_json::to_string(&history)?)?;
+                    let mut history: Vec<me_types::types::cycle_report::CycleMetadata> =
+                        match get_config(&tx, DREAM_CYCLE_HISTORY)? {
+                            Some(s) => serde_json::from_str(&s)?,
+                            None => Vec::new(),
+                        };
+                    history.push(report.metadata);
+                    let len = history.len();
+                    if len > DREAM_CYCLE_HISTORY_MAX {
+                        history.drain(0..len - DREAM_CYCLE_HISTORY_MAX);
                     }
+                    set_config(&tx, DREAM_CYCLE_HISTORY, &serde_json::to_string(&history)?)?;
                 }
 
                 tx.commit().map_err(StorageError::backend)?;

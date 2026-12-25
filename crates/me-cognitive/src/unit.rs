@@ -2,7 +2,7 @@
 //!
 //! A unit gets its own [`DreamCtx`], over the storage port and its class, and is never handed the
 //! engine's, whose methods read and write the whole store. What it proposes is applied by
-//! [`apply_unit_deltas`](crate::apply_unit_deltas), which refuses a report that leaves the class.
+//! [`apply_in`](crate::apply_in), which refuses a report that leaves the class.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,15 +45,8 @@ impl UnitReport {
     }
 }
 
-/// Run `cycle` over the memories of `class` alone.
-///
-/// - The window is every valid memory of the Home that no cycle has processed yet. It has no
-///   start: the `dream_cycle` mark leaves out what was processed.
-/// - The prior wisdom is the pinned memories of the Home and, as context, of the user.
-/// - The cycle's other [`DreamCtx`] methods are refused with [`CycleError::UnitCapability`], and
-///   outcome counts are answered for the Home's memories only.
-/// - A delta that would retire a memory the service did not capture is taken out of the report:
-///   the user wrote it (ADR-0022 §5).
+/// Run `cycle` over the memories of `class` alone. What it is shown, may call and may propose is
+/// on the facade's `MemoryEngine::run_unit_cycle`.
 ///
 /// # Errors
 ///
@@ -197,7 +190,7 @@ impl DreamCtx for UnitCtx<'_> {
 mod tests {
     use super::*;
     use crate::test_support::TestEngine;
-    use crate::{DefaultDreamCycle, apply_unit_deltas};
+    use crate::{DefaultDreamCycle, apply_in};
     use me_types::types::{Duration, FactType, NewFact};
 
     const DIM: usize = 4;
@@ -246,11 +239,11 @@ mod tests {
             add(&engine, class, &format!("pattern {i}"), None).await;
         }
         let first = run(&engine, class).await;
-        let applied = apply_unit_deltas(
+        let applied = apply_in(
             engine.ctx(),
             &engine.graph,
             &engine.upcaster_registry,
-            first.class(),
+            Some(first.class()),
             first.report(),
         )
         .await

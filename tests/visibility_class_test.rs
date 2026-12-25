@@ -1,7 +1,8 @@
 //! A consolidation unit stays inside one visibility class and retires nothing by itself (#1277,
 //! ADR-0022 §3, §5, §6).
 //!
-//! [`near`], [`run_unit`] and [`apply_unit`] hold the only calls under test.
+//! The first commit of this file made the same assertions of `consolidate` and `run_dream_cycle`,
+//! and each failed.
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 
 use std::sync::{Arc, Mutex};
@@ -10,11 +11,11 @@ use memory_engine::traits::{
     CycleCtx, DeltaProposer, DreamCycle, EmbeddingProvider, SummarizableContent, SummaryGenerator,
 };
 use memory_engine::{
-    AddFactOptions, AddFactRequest, ApplyResult, ConsolidationConfig, ConsolidationProposal,
-    CycleDelta, CycleMetadata, CycleReport, DefaultDreamCycle, EmbeddingFingerprint, EventType,
-    Fact, FactType, IdentityOutput, LlmDreamCycle, MemoryEngine, MergeGroup, NewEvent, NewFact,
-    Outcome, PromoteRequest, PromotionProvenance, PrunePolicy, Result, SearchMode, SearchQuery,
-    UnitReport, VisibilityClass, types::Timestamp,
+    AddFactOptions, AddFactRequest, ConsolidationConfig, ConsolidationProposal, CycleDelta,
+    CycleMetadata, CycleReport, DefaultDreamCycle, EmbeddingFingerprint, EventType, Fact, FactType,
+    IdentityOutput, LlmDreamCycle, MemoryEngine, MergeGroup, NewEvent, NewFact, Outcome,
+    PromoteRequest, PromotionProvenance, PrunePolicy, Result, SearchMode, SearchQuery, UnitReport,
+    VisibilityClass, types::Timestamp,
 };
 use serde_json::json;
 
@@ -24,12 +25,6 @@ const P: &str = "user:alice/project:p";
 const Q: &str = "user:alice/project:q";
 
 // ── The calls under test ─────────────────────────────────────────────────────
-
-/// One unit's run.
-struct Ran {
-    unit: UnitReport,
-    report: CycleReport,
-}
 
 async fn class(engine: &MemoryEngine, home: &str) -> VisibilityClass {
     let id = |path| engine.resolve_scope_path(path).unwrap();
@@ -45,17 +40,9 @@ async fn near(engine: &MemoryEngine, home: &str) -> Vec<(i64, i64)> {
     near.pairs.iter().map(|p| (p.older, p.newer)).collect()
 }
 
-async fn run_unit(engine: &MemoryEngine, home: &str, cycle: &dyn DreamCycle) -> Ran {
+async fn run_unit(engine: &MemoryEngine, home: &str, cycle: &dyn DreamCycle) -> UnitReport {
     let class = class(engine, home).await;
-    let unit = engine.run_unit_cycle(class, cycle).await.unwrap();
-    Ran {
-        report: unit.report().clone(),
-        unit,
-    }
-}
-
-async fn apply_unit(engine: &MemoryEngine, ran: &Ran) -> Result<ApplyResult> {
-    engine.apply_unit_report(&ran.unit).await
+    engine.run_unit_cycle(class, cycle).await.unwrap()
 }
 
 // ── Doubles ──────────────────────────────────────────────────────────────────
@@ -320,7 +307,7 @@ async fn a_user_written_memory_is_never_proposed_for_retirement() {
             .unwrap();
     }
     let ran = run_unit(&engine, P, &DefaultDreamCycle::with_defaults()).await;
-    assert_eq!(retired(&ran.report), [0; 0], "three negative outcomes");
+    assert_eq!(retired(ran.report()), [0; 0], "three negative outcomes");
 
     let proposer = Arc::new(Recorder {
         merges: vec![MergeGroup {
@@ -331,7 +318,7 @@ async fn a_user_written_memory_is_never_proposed_for_retirement() {
     });
     let ran = run_unit(&engine, P, &llm(&proposer)).await;
     assert_eq!(
-        retired(&ran.report),
+        retired(ran.report()),
         [0; 0],
         "a merge with its near-duplicate"
     );
@@ -371,7 +358,7 @@ async fn a_merge_group_that_straddles_classes_is_not_produced() {
         new_fact,
     };
     let ran = run_unit(&engine, P, &Proposes(vec![merge])).await;
-    let applied = apply_unit(&engine, &ran).await;
+    let applied = engine.apply_unit_report(&ran).await;
     assert!(stands(&engine, p).await && stands(&engine, q).await);
     assert_eq!(applied.unwrap().synthesized, 0);
 }
@@ -384,7 +371,7 @@ async fn a_memory_moved_after_the_run_is_refused() {
     let id = add(&engine, P, "p memory", captured()).await;
     engine.record_outcome(id, Outcome::Positive).await.unwrap();
     let ran = run_unit(&engine, P, &DefaultDreamCycle::with_defaults()).await;
-    assert_eq!(ran.report.deltas.len(), 1, "one rescoring");
+    assert_eq!(ran.report().deltas.len(), 1, "one rescoring");
 
     let from = engine.resolve_scope_path(P).unwrap();
     let record = NewEvent {
@@ -403,7 +390,7 @@ async fn a_memory_moved_after_the_run_is_refused() {
         .await
         .unwrap();
     let before = engine.get_fact(id).await.unwrap();
-    assert!(apply_unit(&engine, &ran).await.is_err());
+    assert!(engine.apply_unit_report(&ran).await.is_err());
     assert_eq!(engine.get_fact(id).await.unwrap(), before);
 }
 
@@ -423,7 +410,7 @@ async fn an_oversized_promotion_of_another_home_is_refused_not_blocked() {
         provenance: provenance(),
     };
     let ran = run_unit(&engine, P, &Proposes(vec![promote])).await;
-    let refused = apply_unit(&engine, &ran).await;
+    let refused = engine.apply_unit_report(&ran).await;
     assert!(refused.is_err(), "{refused:?}");
 }
 
@@ -434,7 +421,7 @@ async fn a_promotion_stays_in_its_home() {
         add(&engine, P, &format!("pattern {i}"), captured()).await;
     }
     let ran = run_unit(&engine, P, &DefaultDreamCycle::with_defaults()).await;
-    let applied = apply_unit(&engine, &ran).await.unwrap();
+    let applied = engine.apply_unit_report(&ran).await.unwrap();
     let promoted = engine.get_fact(applied.promoted_fact_ids[0]).await.unwrap();
     assert_eq!(Some(promoted.scope_id), engine.resolve_scope_path(P));
     for key in ["last_dream_cycle_at", "dream_cycle_history"] {

@@ -80,7 +80,8 @@ It compares the memories filed at one Home, at `dedup_threshold`, and writes not
 similarity is a reason to look, never to retire: a memory copied with one number corrected sits at
 1.00 with the one it corrects. Pinned memories, those whose validity ended and those still waiting
 for their vector are left out. The pairs of the newest memories come first. `complete` is `false` when
-the Home holds more than 50,000 memories, and nothing was compared, or more than 50,000 pairs.
+the Home is over `MAX_FACTS_FOR_DEDUP` and nothing was compared, or has more than `MAX_NEAR_PAIRS`
+pairs (`me_types::limits`).
 
 ## Configuration
 

@@ -86,8 +86,7 @@ impl MemoryEngine {
     /// plain duplicate.
     ///
     /// Only `config.dedup_threshold` is used. Pinned memories, those whose validity ended and
-    /// those still waiting for their vector are not compared. `complete` is `false` when the class
-    /// is too large to compare or has more pairs than one answer lists.
+    /// those still waiting for their vector are not compared.
     ///
     /// # Errors
     ///

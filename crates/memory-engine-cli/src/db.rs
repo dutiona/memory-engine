@@ -34,6 +34,14 @@ pub fn peek_embed_dim_from_db(path: &Path) -> anyhow::Result<usize> {
         })
 }
 
+/// A transient read-only connection, for a look at a database that no engine opens.
+fn peek(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
 /// Peek the live `schema_version` from an existing database's `config` table.
 ///
 /// Opens a transient read-only connection and reads the version **without**
@@ -47,10 +55,7 @@ pub fn peek_schema_version_from_db(path: &Path) -> anyhow::Result<u32> {
         path.display()
     );
 
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = peek(path)?;
     let raw: String = conn
         .query_row(
             "SELECT value FROM config WHERE key = 'schema_version'",
@@ -72,10 +77,7 @@ pub fn peek_schema_version_from_db(path: &Path) -> anyhow::Result<u32> {
 /// A store without that table is from before schema 18, which brought capture, so its events
 /// decide. A program that writes through the library's capture API counts as the service.
 pub fn written_by_the_service(path: &Path) -> anyhow::Result<bool> {
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = peek(path)?;
     let answer = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
     let called = answer("SELECT EXISTS (SELECT 1 FROM events WHERE source = 'mcp')")?;
     let captures = answer(

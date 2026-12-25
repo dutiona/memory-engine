@@ -6,9 +6,8 @@ use std::time::Instant;
 
 use memory_engine::MemoryQuery;
 use memory_engine::traits::EmbeddingProvider as _;
-pub use memory_engine::types::MemoryKind;
 use memory_engine::types::search::{ChannelScore, RRF_K, SearchResult};
-use memory_engine::types::{Fact, Timestamp};
+use memory_engine::types::{Fact, MemoryKind, Timestamp};
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};

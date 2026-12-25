@@ -61,8 +61,9 @@ const ROOT: i64 = 1;
 /// Today a class is one Home, since no Audience is stored yet: the ADR-0021 stage that stores
 /// them extends this type, or two classes of one Home would pass for one.
 ///
-/// It can only be made from stored scope nodes of the right shape, so holding one means that no
-/// read through it is root-wide. It does not check who asks: the store has one owner.
+/// It can only be made from scope nodes of the right shape, so no read through it is root-wide.
+/// The nodes are taken as given: `MemoryEngine::visibility_class` reads them from the store. It
+/// does not check who asks: the store has one owner.
 ///
 /// # Examples
 ///
@@ -78,7 +79,7 @@ const ROOT: i64 = 1;
 /// assert_eq!(class.readable(), [3, 2]); // its own memories, and the user's as context
 /// assert!(VisibilityClass::of(&alice, &p).is_err());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibilityClass {
     home: i64,
     user: i64,

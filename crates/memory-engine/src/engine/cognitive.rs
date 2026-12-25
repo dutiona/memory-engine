@@ -436,13 +436,14 @@ impl MemoryEngine {
             metadata,
             embedding_fingerprint: report.embedding_fingerprint.clone(),
         };
-        let (ctx, graph, registry) = (self.mem_ctx(), &self.graph, &self.upcaster_registry);
-        let mut result = match class {
-            None => crate::cognitive::apply_cycle_report(ctx, graph, registry, &report).await,
-            Some(class) => {
-                crate::cognitive::apply_unit_deltas(ctx, graph, registry, class, &report).await
-            }
-        }?;
+        let mut result = crate::cognitive::apply_in(
+            self.mem_ctx(),
+            &self.graph,
+            &self.upcaster_registry,
+            class,
+            &report,
+        )
+        .await?;
         result.blocked += blocked;
         self.tally(found, 0).await;
         Ok(result)

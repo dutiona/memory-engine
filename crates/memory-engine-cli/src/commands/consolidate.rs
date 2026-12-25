@@ -142,8 +142,7 @@ async fn run_llm(
 pub async fn run(db: &Path, args: &ConsolidateArgs, format: OutputFormat) -> anyhow::Result<()> {
     ensure_store_exists(db)?;
     let lock = lock_store(db)?;
-    // The cycle runs over the whole store and its report is applied at once: on the service's
-    // store it would read, merge and retire memories across Homes (ADR-0022 §3 and §4).
+    // ADR-0022 §3 and §4.
     anyhow::ensure!(
         !written_by_the_service(db)?,
         "this store belongs to the memory service: `consolidate` works across the whole store, and \

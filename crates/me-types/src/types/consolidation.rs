@@ -153,9 +153,10 @@ pub struct NearPair {
 pub struct NearPairs {
     /// Each pair once, those of the newest memories first.
     pub pairs: Vec<NearPair>,
-    /// Whether every pair of the class is listed. `false` when the class holds more memories than
-    /// [`MAX_FACTS_FOR_DEDUP`](crate::limits::MAX_FACTS_FOR_DEDUP), and nothing was compared, or
-    /// more near pairs than [`MAX_NEAR_PAIRS`](crate::limits::MAX_NEAR_PAIRS). A memory still
-    /// waiting for its vector is not compared and does not count here.
+    /// `false` when pairs may be missing: the class holds more memories than
+    /// [`MAX_FACTS_FOR_DEDUP`](crate::limits::MAX_FACTS_FOR_DEDUP), those still waiting for their
+    /// vector included, and nothing was compared; or it has more near pairs than
+    /// [`MAX_NEAR_PAIRS`](crate::limits::MAX_NEAR_PAIRS). A memory without a vector is never
+    /// compared, and that alone does not make the list incomplete.
     pub complete: bool,
 }

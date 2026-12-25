@@ -15,10 +15,10 @@
 use std::collections::HashSet;
 
 use memory_engine::types::search::SearchResult;
-use memory_engine::types::{Fact, MetadataPredicate};
+use memory_engine::types::{Fact, MemoryKind, MetadataPredicate};
 use serde_json::{Value, json};
 
-use crate::tools::recall::{MemoryKind, results_log, words};
+use crate::tools::recall::{results_log, words};
 
 /// The distinct words below which a final message carries no fact ("ok", "Done.", "All tests pass.").
 pub(super) const MIN_WORDS: usize = 4;
