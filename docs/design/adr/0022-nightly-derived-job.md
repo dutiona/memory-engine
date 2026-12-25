@@ -27,8 +27,9 @@ What stands in the way:
 - The cycle reads facts in a time window, never a segment's events. It cannot check a memory against what happened.
 - The model-backed cycle shows one prompt the facts of every scope in the window and every pinned fact of every scope.
   It checks only that a merge's sources share a scope.
-- The 3-pass `consolidate()` of ADR-0005 loads the active set with no scope predicate, expires the newer of two facts on
-  a cosine threshold, and gives a cluster summary the majority scope of its sources. ADR-0021 §10 already says the jobs
+- The 3-pass `consolidate()` of ADR-0005 loads the active set with no scope predicate, expires one of two facts on a
+  cosine threshold (the less important, and the newer when importance is equal, as it is between captured memories), and
+  gives a cluster summary the majority scope of its sources. ADR-0021 §10 already says the jobs
   "stay off until they follow this section".
 - A retired fact gets `t_expired`, the transaction time. Its validity is not ended.
 - No report is kept beyond a metadata ring, and no command shows one.
@@ -48,7 +49,11 @@ single author, its own benchmark).
 - It is off by default. A deployment turns it on in the server's configuration. *(settled here)*
 - A night is a list of **units**. A unit is one ended segment, or one visibility class (§3) for work that spans
   segments. Each unit produces one report and commits or fails alone. *(settled here)*
-- A segment carries a mark once its unit has run. A late event does not clear it (ADR-0020 §5, rule 1). *(settled here)*
+- A segment whose memories lie in several classes (a `remember` at `user` level during project work) gives one unit
+  per class. *(proposed, after review)*
+- A segment carries a mark once its units have run. A late event does not clear it (ADR-0020 §5, rule 1). *(settled here)*
+- The window watermark, the caller-write cursor and the cycle history, one value each today, are kept per class.
+  *(proposed, after review)*
 - A fact that still waits for its first vector is held back by the embedding queue's state, not by a missing-vector
   test, and every vector the job proposes comes from the server's own embedder, so ADR-0015's identity check holds.
   *(settled here, from #1127's plan)*
@@ -65,8 +70,10 @@ single author, its own benchmark).
 
 A visibility class is a Home and an Audience as ADR-0021 §10 defines their meet.
 
-- A unit reads, compares and writes inside one class. Prior memories shown to a model are those of that class, and of
-  `user` where ADR-0021 §10 gives a meet.
+- A unit reads, compares and writes inside one class. Prior memories shown to a model are those of that class.
+- A project or bucket unit may also be shown the `user` memories, which every context reads (ADR-0021 §10), as
+  context only: it derives from them into its own class (`user` ∧ X = X) and never compares them with its own for
+  retirement, nor writes them. The `user` class has its own units. *(settled here, after review)*
 - A derived memory's Home is the meet of its sources' Homes and its Audience their meet. No meet: the memory is not
   produced.
 - Two memories in different classes are never compared. Both stand.
@@ -91,14 +98,21 @@ as today.
 ### 5. Retiring a memory
 
 - **A similarity score nominates. It never retires.** A proposal to retire needs a second ground that a reader can
-  check: a stated rule that matched, or a model's verdict that quotes the evidence in the segment. *(owner, #1123)*
+  check: a stated rule that matched, or a model's verdict with the evidence the next rule asks for. *(owner, #1123)*
+- The one stated rule so far is identical text after whitespace and case folding, the only ground that was safe under
+  Evidence. Token overlap and correction markers are not adopted. *(proposed, after review)*
 - A model's verdict that one memory corrects another counts only with evidence the server can check: the identifiers
   of the segment's events it rests on, which the report shows beside the proposal. Without them, the pair is reported
   as a conflict and nothing is proposed. A quotation the model copies is not such evidence. *(settled here; revised
   after the second experiment under Evidence, which showed that a copied quotation neither makes a verdict right nor is
   reliably reproduced)*
 - A memory the user wrote is never proposed for retirement by the job. A conflict with it is reported. (#829)
-  *(settled here)*
+  User-written is what `recall` calls remembered (ADR-0020 §8): a memory with no capture marker that the job did not
+  derive. The safety slice pins imported memories against the stored markers. *(settled here, after review)*
+- A nominated pair and a conflict are observations in the unit's report. They are not deltas, and ADR-0014's
+  vocabulary gains only what tells a correction (validity end) from a duplicate (expiry). *(proposed, after review)*
+- With no model, a unit runs the deterministic backend inside its class: its promotions and rescoring under §4, exact
+  duplicates as held proposals, every other near pair as an observation. *(proposed, after review)*
 - A correction ends the old memory's validity: `t_invalid` is set to the successor's `t_valid`, with the `supersedes`
   edge. An exact duplicate is expired in transaction time, with the same edge. Nothing is copied. *(settled here)*
 - When two memories conflict and neither is plainly the later correction, both stand and the report says so.
@@ -106,15 +120,13 @@ as today.
 
 ### 6. The 3-pass pipeline in the service
 
-*(proposed)* The service keeps pass 1 of ADR-0005 as a **candidate finder**: inside one class, it lists near pairs for
+*(proposed here; accepted by the owner, 2026-12-25)* The service keeps pass 1 of ADR-0005 as a **candidate finder**: inside one class, it lists near pairs for
 §5 and expires nothing. The service does not run pass 2 (cluster summaries) or pass 3 (the root-scoped global summary).
 
 Why. The deterministic cycle does not deduplicate, so something must find the pairs, and pass 1 already does at the
 right cost. Passes 2 and 3 write summaries whose scope ADR-0021 §10 has superseded, they rewrite in place with no
 report to review, and the segment unit of §2 produces better-grounded summaries because it reads the events. The
 library keeps all three passes for embedded consumers.
-
-If vetoed: passes 2 and 3 are rebuilt to follow §3 and §4 before the job is turned on, as a slice of their own.
 
 ### 7. Order of work and promotion
 
@@ -145,7 +157,8 @@ If vetoed: passes 2 and 3 are rebuilt to follow §3 and §4 before the job is tu
 ### 10. The cold tier
 
 The full redacted tool calls of a segment are kept until 30 days after the owner accepts that segment's report, then
-dropped. *(owner)* #1124 decides its format; erasure and backup reach it.
+dropped. *(owner)* #1124 decides its format; erasure and backup reach it. Keeping full tool calls amends the capture
+promise of ADR-0020 §6 (512 bytes); that amendment is #1124's (owner, 2026-11-22) and is not yet written into ADR-0020.
 
 ## Evidence
 
@@ -162,13 +175,15 @@ the rule written first: 23 duplicates, 1 correction, 36 distinct. "Retire" is ri
 | Cosine shortlist, then Gemma 4 E4B (Q4_K_S) | 26 | 7 | 0.73 | 0.79 |
 
 - Similarity alone retired wrongly 12 times in 30. This supports §5's first rule.
-- Neither model reached the 0.90 precision predicted for it, and the larger one was not better. Their "duplicate"
-  verdicts were mostly right (21 of 21 and 18 of 20); their "correction" verdicts were mostly wrong (3 of 14 and
-  1 of 6 retirable). Hence §5's second rule, and §4 holding every retirement.
+- The experimenter had predicted, before scoring, a precision of at least 0.90 for the 12B model. It reached 0.69, and
+  was not more precise than the E4B, though it missed fewer (recall 1.00 against 0.79). "Duplicate" verdicts were
+  mostly right (12B 21 of 21, E4B 18 of 20); "correction" verdicts were mostly wrong (12B 3 of 14 retirable, E4B 1 of
+  6). Hence §5's evidence rule, and §4 holding every retirement.
 - Cost on a 32 GiB Apple M4: the 12B model took 10 GB and a median 9.2 s a pair, the E4B 3.1 GB and 3.6 s.
 
-Limits. One labeller, the experimenter; 15 pairs it marked hard await the owner's judgment, and they carry most of the
-models' errors. 60 pairs. Most pairs above 0.95 were identical one-word messages, so the experiment says nothing for
+Limits. One labeller, the experimenter. 15 pairs it marked hard carry most of the models' errors and were not put to
+the owner, since no model may retire alone: judged in the models' favour they would give 0.86 (12B) and 0.96 (E4B), so
+each precision is a range. Recall is within the sample, which starts at cosine 0.80. 60 pairs. Most pairs above 0.95 were identical one-word messages, so the experiment says nothing for
 a higher threshold. One untuned prompt, reasoning off, notes cut to 1,500 characters. One machine's sessions, not the
 service's store. One correction in the sample: telling a correction from a duplicate by similarity is untested here.
 
@@ -184,10 +199,13 @@ rule and the judging rule were written before any output existed.
   4 of 20 segments for the 12B model) was refuted: 0 of 20, for both models.
 - **Corrections.** 6 real corrections had a cosine of 0.49 to 0.86 with the memory they correct: the shipped threshold
   would never see them. 8 synthetic ones (a memory copied with one number changed) all sat at 1.00, where the shipped
-  rule expires the newer memory, the corrected one (read in the code, not run).
-- **Quotations.** Asked for a verbatim quotation, the models still called 10 and 12 of 36 distinct pairs a correction,
-  and 7 and 8 of those quotations were found. On the 6 real corrections the quotation was found 2 times and 1 time.
-- **Model size.** The 12B model was better than the E4B on no measure, at 2.3 times the time and 10 GB against 3.1 GB.
+  rule, at the equal importance captured memories have, expires the newer memory, the corrected one (read in
+  `choose_expiry`, not run).
+- **Quotations.** Asked for a verbatim quotation, the E4B and the 12B still called 10 and 12 of 36 distinct pairs a
+  correction, and 7 and 8 of those quotations were found. On the 6 real corrections the quotation was found 2 times
+  (E4B) and 1 time (12B).
+- **Model size.** In this experiment the 12B model was better than the E4B on no measure, at 2.3 times the time on the
+  segment reader (median 90.8 s against 38.6 s) and 10 GB against 3.1 GB.
 
 Limits of the second experiment. 20 segments; tool input and output were the 512-byte excerpts of ADR-0020 §6, and the
 cold tier of §10 may change the result; one untuned prompt, reasoning off; final messages written by a strong model
