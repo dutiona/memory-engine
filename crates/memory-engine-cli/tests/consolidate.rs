@@ -93,6 +93,56 @@ async fn dream_cycle_backend_drains_and_runs_in_one_invocation() {
     );
 }
 
+/// The memory service's store holds many Homes, and this command reads and writes across all of
+/// them (#1277): refused before anything is opened for writing, whichever mark the service left.
+#[tokio::test]
+async fn a_store_the_service_has_written_is_refused_untouched() {
+    let marks = [
+        "INSERT INTO events (timestamp, event_type, source) VALUES ('t', 'memory_op', 'mcp')",
+        "INSERT INTO lifecycle_receipts (machine, event_id, body_sha256, received_at, quarantine)
+         VALUES ('laptop', 'e1', zeroblob(32), 't', '{}')",
+    ];
+    for mark in marks {
+        let (_dir, db) = create_db().await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(mark).unwrap();
+        // One file, so that comparing its bytes compares the store.
+        conn.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        drop(conn);
+        let before = std::fs::read(&db).unwrap();
+        for backend in ["dream-cycle", "llm"] {
+            let out = Command::cargo_bin("memory-engine-cli")
+                .unwrap()
+                .args(["--db", db.to_str().unwrap(), "consolidate"])
+                .args(["--backend", backend])
+                .args(["--llm-url", "http://127.0.0.1:9/", "--llm-model", "m"])
+                .args(["--embed-url", "http://127.0.0.1:9/", "--embed-model", "m"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{backend}: {mark}");
+            assert!(stderr.contains("the memory service"), "{stderr}");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before, "{mark}");
+    }
+}
+
+/// An embedded store may name its scopes as the service names Homes: labels are not the test.
+#[tokio::test]
+async fn an_embedded_store_with_user_scopes_still_runs() {
+    let (_dir, db) = create_db().await;
+    let engine = memory_engine::MemoryEngine::builder(DIM)
+        .path(db.clone())
+        .build()
+        .unwrap();
+    for path in ["user:michael/project:demo", "unscoped:laptop"] {
+        engine.ensure_scope_path(path).await.unwrap();
+    }
+    drop(engine);
+    let res = run_consolidate(&db, &["--backend", "dream-cycle"]);
+    assert_eq!(res["outcome"], "ran", "{res}");
+}
+
 #[tokio::test]
 async fn llm_backend_requires_its_urls() {
     let (_dir, db) = create_db().await;

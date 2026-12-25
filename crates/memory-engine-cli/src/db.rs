@@ -66,6 +66,24 @@ pub fn peek_schema_version_from_db(path: &Path) -> anyhow::Result<u32> {
         .map_err(|_| anyhow::anyhow!("invalid schema_version value in config table: {raw:?}"))
 }
 
+/// Whether the memory service has written the database at `path` (#1277): every tool call leaves
+/// an event of source `mcp`, and every captured or uploaded event a row in `lifecycle_receipts`.
+///
+/// A store without that table is from before schema 18, which brought capture, so its events
+/// decide. A program that writes through the library's capture API counts as the service.
+pub fn written_by_the_service(path: &Path) -> anyhow::Result<bool> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let answer = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+    let called = answer("SELECT EXISTS (SELECT 1 FROM events WHERE source = 'mcp')")?;
+    let captures = answer(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_receipts')",
+    )?;
+    Ok(called || (captures && answer("SELECT EXISTS (SELECT 1 FROM lifecycle_receipts)")?))
+}
+
 /// Open a `MemoryEngine` in **read-only** mode.
 ///
 /// Uses the library's `read_only` config flag so the connection pool
@@ -141,8 +159,8 @@ pub fn ensure_store_exists(path: &Path) -> anyhow::Result<()> {
 /// the existing store.
 ///
 /// Used by every command that mutates a previously-embedded database, does not already know
-/// its embedding dimension and embeds nothing — e.g. `record-outcome`, `migrate` and
-/// `consolidate --backend dream-cycle`. A command that embeds opens through
+/// its embedding dimension and embeds nothing — e.g. `record-outcome` and `migrate`; `consolidate
+/// --backend dream-cycle` checks the store first, then uses [`open_locked`]. A command that embeds opens through
 /// [`open_engine_writable_with_embedder`]; `add-fact`, which knows its dimension from its
 /// input, uses [`open_engine_writable_with_dim`]. Sets `backup_dir` next to the
 /// database so any schema migration creates a WAL-safe backup first. The store lock is
@@ -150,6 +168,11 @@ pub fn ensure_store_exists(path: &Path) -> anyhow::Result<()> {
 pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
+    open_locked(path, lock)
+}
+
+/// [`open_engine_writable`] under a store lock already taken.
+pub fn open_locked(path: &Path, lock: StoreLock) -> anyhow::Result<Writable> {
     let embed_dim = peek_embed_dim_from_db(path)?;
     build_writable(path, embed_dim, None, lock)
 }
@@ -227,6 +250,16 @@ pub async fn open_engine_writable_with_embedder(
 ) -> anyhow::Result<(Writable, HttpEmbeddingProvider)> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
+    open_locked_with_embedder(path, lock, embed_dim, embed).await
+}
+
+/// [`open_engine_writable_with_embedder`] under a store lock already taken.
+pub async fn open_locked_with_embedder(
+    path: &Path,
+    lock: StoreLock,
+    embed_dim: Option<usize>,
+    embed: &EmbeddingArgs,
+) -> anyhow::Result<(Writable, HttpEmbeddingProvider)> {
     let dim = match embed_dim {
         Some(dim) => dim,
         None => peek_embed_dim_from_db(path)?,
@@ -297,6 +330,23 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    // --- written_by_the_service ---
+
+    #[test]
+    fn a_store_from_before_capture_is_judged_on_its_events() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (source TEXT); INSERT INTO events VALUES ('bootstrap');",
+        )
+        .unwrap();
+        assert!(!written_by_the_service(&path).unwrap());
+        conn.execute_batch("INSERT INTO events VALUES ('mcp')")
+            .unwrap();
+        assert!(written_by_the_service(&path).unwrap());
+    }
 
     // --- peek_embed_dim_from_db ---
 
