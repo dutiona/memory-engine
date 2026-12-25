@@ -161,8 +161,13 @@ pub(crate) fn search_archives(
     let mut paks_scanned = 0usize;
     let mut paks_unscored = 0usize;
 
-    // Pre-compute the lowercased query once; it is invariant across all facts.
-    let query_text_lower = query.text.as_ref().map(|text| text.to_lowercase());
+    // Pre-compute the lowercased query once; it is invariant across all facts. A blank text
+    // matches nothing, as in the live search: every content would contain it.
+    let query_text_lower = query
+        .text
+        .as_ref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.to_lowercase());
 
     for entry in manifest_entries {
         // Path-traversal guard: reject any entry whose relative path could escape
@@ -200,18 +205,11 @@ pub(crate) fn search_archives(
             }
 
             let mut score = 0.0_f64;
-            // `matched` is set from three independent conditions below (text, vector,
-            // match-all), with `score` accumulated alongside. The let-if-seq lint's
-            // single-`if` rewrite would drop the other two branches, so suppress it.
-            #[allow(clippy::useless_let_if_seq)]
-            let mut matched = false;
-
             // Text matching — simple case-insensitive substring
             if let Some(ref text_lower) = query_text_lower
                 && fact.content.to_lowercase().contains(text_lower)
             {
                 score += 1.0;
-                matched = true;
             }
 
             // Vector similarity — reuse existing cosine_similarity
@@ -223,17 +221,10 @@ pub(crate) fn search_archives(
                 let cos = cosine_similarity(query_emb, &fact.embedding);
                 if cos > 0.0 {
                     score += f64::from(cos);
-                    matched = true;
                 }
             }
 
-            // If neither text nor embedding is set, match all facts
-            if query.text.is_none() && query.embedding.is_none() {
-                matched = true;
-                score = 1.0;
-            }
-
-            if matched {
+            if score > 0.0 {
                 push_bounded(&mut heap, fact, score, limit);
             }
         }
@@ -551,30 +542,34 @@ mod tests {
         assert!((out.results[0].score - 2.0).abs() < 1e-6);
     }
 
-    // --- Match-all fallback (no text, no embedding) ---
-
+    /// Live search answers nothing to a blank text; every content contains the empty string.
     #[test]
-    fn no_query_matches_all_facts() {
+    fn a_blank_text_matches_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pak = pak_with(vec![
-            fact(1, "a", FactType::Episodic, vec![]),
-            fact(2, "b", FactType::Semantic, vec![]),
+            fact(1, "two  words", FactType::Episodic, vec![1.0, 0.0]),
+            fact(2, "more  words", FactType::Episodic, vec![0.0, 1.0]),
         ]);
-        let entry = write_entry(dir.path(), "all.pak", &pak);
-
-        let query = MemoryQuery::new();
-        let out = search_archives(
-            dir.path(),
-            &[entry],
-            &query,
-            &now(),
-            10,
-            Some(&identity("a")),
-        )
-        .expect("search");
-
-        assert_eq!(out.results.len(), 2);
-        assert!(out.results.iter().all(|r| (r.score - 1.0).abs() < 1e-6));
+        let entries = [write_entry(dir.path(), "blank.pak", &pak)];
+        let active = identity("a");
+        let found = |query: &MemoryQuery| -> Vec<i64> {
+            search_archives(dir.path(), &entries, query, &now(), 10, Some(&active))
+                .expect("search")
+                .results
+                .iter()
+                .map(|r| r.fact.id)
+                .collect()
+        };
+        for blank in ["", "  "] {
+            let query = MemoryQuery::new().text(blank);
+            assert_eq!(found(&query), [0_i64; 0], "{blank:?}");
+            assert_eq!(
+                found(&query.embedding(vec![1.0, 0.0])),
+                [1],
+                "{blank:?} and a vector"
+            );
+        }
+        assert_eq!(found(&MemoryQuery::new()), [0_i64; 0], "no search input");
     }
 
     // --- Visibility (#1244) ---
@@ -719,7 +714,7 @@ mod tests {
             blake3_hash: String::new(),
         };
 
-        let query = MemoryQuery::new();
+        let query = MemoryQuery::new().text("secret");
         let out = search_archives(
             dir.path(),
             &[entry],
@@ -760,7 +755,7 @@ mod tests {
             blake3_hash: String::new(),
         };
 
-        let query = MemoryQuery::new();
+        let query = MemoryQuery::new().text("here");
         let out = search_archives(
             dir.path(),
             &[present, absent],
@@ -866,7 +861,7 @@ mod tests {
             &pak_with(vec![fact(1, "x", FactType::Episodic, vec![])]),
         );
 
-        let query = MemoryQuery::new();
+        let query = MemoryQuery::new().text("x");
         let out = search_archives(
             dir.path(),
             &[entry],
