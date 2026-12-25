@@ -55,11 +55,13 @@ mkrbin() {
 	esac
 }
 
-# wrap NAME BODY: replace one utility of the case's PATH with a script; BODY runs before the real one and sees "$@".
+# wrap NAME BODY: replace one utility of the case's PATH with a script; BODY runs before the real one and sees "$@". The
+# real one gets the system's PATH: it can itself be a stand-in that looks for the next utility of its name (Claude Code's
+# rm guard), and would find this script.
 wrap() {
 	_real=$(command -v "$1")
 	rm -f "$RB/$1"
-	printf '#!/bin/sh\n%s\nexec %s "$@"\n' "$2" "$_real" >"$RB/$1"
+	printf '#!/bin/sh\n%s\nPATH=/usr/bin:/bin exec %s "$@"\n' "$2" "$_real" >"$RB/$1"
 	chmod 755 "$RB/$1"
 }
 
@@ -105,9 +107,11 @@ flush_fg() {
 	PATH=$RB /bin/sh "$HB" flush </dev/null >"$C/fout" 2>&1
 }
 
+# settle: wait until no hook of the case runs. macOS's pgrep misses a process in the middle of an exec, as a detached flush
+# is when it starts, so only two misses in a row mean none.
 settle() {
 	_i=0
-	while pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1; do
+	while pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1 || pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1; do
 		_i=$((_i + 1))
 		[ "$_i" -lt 100 ] || fail "flushers still running after 10 s"
 		sleep 0.1
@@ -162,15 +166,17 @@ events = ["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse", "P
           "Stop", "StopFailure", "SubagentStop", "PostCompact", "SessionEnd"]
 hooks = d["hooks"]
 assert sorted(hooks) == sorted(events), sorted(hooks)
+forgot = {"matcher": "mcp__plugin_memory-engine_me__forget", "hooks": [
+    {"type": "command", "command": "/bin/sh", "args": ["${CLAUDE_PLUGIN_ROOT}/libexec/me-hook", "forgot"], "timeout": 5}]}
 for e in events:
-    groups = hooks[e]
-    assert len(groups) == 1 and set(groups[0]) == {"hooks"}, (e, groups)
     sub = "session-start" if e == "SessionStart" else "capture"
-    want = {"type": "command", "command": "/bin/sh",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/libexec/me-hook", sub],
-            "timeout": 8 if e == "SessionStart" else 5}
-    assert groups[0]["hooks"] == [want], (e, groups[0]["hooks"])
-' "$PLUGIN/hooks/hooks.json" || fail "hooks.json is not the ten ADR-0020 handlers"
+    want = [{"hooks": [{"type": "command", "command": "/bin/sh",
+                        "args": ["${CLAUDE_PLUGIN_ROOT}/libexec/me-hook", sub],
+                        "timeout": 8 if e == "SessionStart" else 5}]}]
+    if e in ("PostToolUse", "PostToolUseFailure"):
+        want.append(forgot)
+    assert hooks[e] == want, (e, hooks[e])
+' "$PLUGIN/hooks/hooks.json" || fail "hooks.json is not the ten ADR-0020 handlers and the two of a forget"
 	for never in PreCompact PreModelSwitch WorktreeCreate WorktreeRemove MessageDisplay async user_config; do
 		! grep -q "$never" "$PLUGIN/hooks/hooks.json" || fail "hooks.json names $never"
 	done
@@ -247,25 +253,26 @@ os.makedirs(os.path.join(sys.argv[1], "cut", "a"), exist_ok=True)
 	for m; do [ ! -e "$m" ] || fail "a helper ran code from a path: $m"; done
 }
 
-# The skill names exactly the seven tools of the manifest's servers, and the README no other tool-level name.
+# The skill and the README name exactly the tools of the manifest's servers, judge_query included, which
+# knowledge-base serves since 0.2.0-rc.4.
 t_skill() {
 	py '
 import json, re, sys
 plugin, skill_path, readme = sys.argv[1:4]
 servers = json.load(open(plugin))["mcpServers"]
-approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "ingest_text", "ingest_url")}
+approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "judge_query", "ingest_text", "ingest_url")}
 assert set(servers) == set(approved), sorted(servers)
-seven = {"mcp__plugin_memory-engine_%s__%s" % (k, t) for k, tools in approved.items() for t in tools}
+tools = {"mcp__plugin_memory-engine_%s__%s" % (k, t) for k, names in approved.items() for t in names}
 skill = open(skill_path).read()
 front = re.match(r"---\nname: memory\ndescription: \S.*\n---\n", skill)
 assert front, skill[:200]
 named = set(re.findall(r"mcp__[A-Za-z0-9_-]+", skill))
-assert named == seven, sorted(named ^ seven)
+assert named == tools, sorted(named ^ tools)
 for banned in ("mcp__memory-engine__", "memory_", "memory-engine-cli"):
     assert banned not in skill, banned
 assert "Pruning and deletion are never yours" in skill
 names = set(re.findall(r"mcp__plugin_memory-engine_[a-z]+__[a-z_]+", open(readme).read()))
-assert names <= seven, sorted(names - seven)
+assert names == tools, sorted(names ^ tools)
 ' "$PLUGIN/.claude-plugin/plugin.json" "$PLUGIN/skills/memory/SKILL.md" "$PLUGIN/README.md" ||
 		fail "the skill or the README names a tool the servers do not serve"
 }
@@ -1336,9 +1343,9 @@ t_context_success() {
 	[ -f "$FAKE_CURL_DIR/calls/1/headers" ] || fail "the event was not delivered"
 	{
 		cat "$FAKE_CURL_DIR/calls/1/headers"
-		printf 'ME-Outbox-Queued: 0\nME-Outbox-Parked: 0\n'
+		printf 'ME-Outbox-Queued: 0\nME-Outbox-Parked: 0\nME-Keep-Block: 1\n'
 	} >"$C/want"
-	cmp "$C/want" "$R/headers" || fail "the headers are not the event's plus the two counts: $(cat "$R/headers")"
+	cmp "$C/want" "$R/headers" || fail "the headers are not the event's plus the read's three: $(cat "$R/headers")"
 	cmp "$C/in" "$R/body" || fail "the body is not the hook input"
 	cmp "$C/in" "$FAKE_CURL_DIR/calls/1/body" || fail "the delivered body is not the hook input"
 	eq "$(cat "$R/stdin")" "Authorization: Bearer $TOKV" "stdin"
@@ -1554,6 +1561,321 @@ t_context_cleanup() {
 	[ ! -e "$1" ] || fail "files left after a failed copy: $*"
 	[ ! -e "$FAKE_CURL_DIR/ctx" ] || fail "a context call after a failed copy"
 	eq "$(count)" 1 "events after a failed copy"
+}
+
+# ---------------------------------------------------------------- the kept block (#1228)
+
+# The answer's second line, as the server sends it (docs/reference/mcp-server.md, A block to keep): every byte that a shell
+# or a printf could change.
+KEPT=',"hookSpecificOutput":{"additionalContext":"memory: the server gave no usable answer to this start.\n  > \"q\" '"'"'s'"'"' C:\\new\\t 100% %s %d $(id) `id` \u00e9 é日 \u0001 '"$(printf '\177')"' * ~  two","hookEventName":"SessionStart"}}'
+
+# kept_set PLAN SECOND: ctx_set, the answer to the read being the server's JSON object, then the line SECOND.
+kept_set() {
+	ctx_set "$1" application/json "$CTX_BODY$NL$2"
+}
+
+# kept_start DIR: a session start in the project DIR.
+kept_start() {
+	CLAUDE_PROJECT_DIR=$1
+	export CLAUDE_PROJECT_DIR
+	session_start_out
+	settle
+}
+
+# keep DIR: a start in DIR that keeps the block KEPT.
+keep() {
+	[ -d "$1" ] || mkrepo "$1"
+	kept_set 200 "$KEPT"
+	kept_start "$1"
+}
+
+blocks() {
+	set -- "$S"/blocks/*
+	if [ -e "$1" ]; then echo $#; else echo 0; fi
+}
+
+# age SECONDS: rewrite the start time of every kept block to SECONDS ago.
+age() {
+	py '
+import glob, sys, time
+for f in glob.glob(sys.argv[1] + "/blocks/*"):
+    head, rest = open(f, "rb").read().split(b" ", 1)
+    int(head)
+    open(f, "wb").write(b"%d " % (time.time() - int(sys.argv[2])) + rest)
+' "$S" "$1"
+}
+
+# shown STATE [TAIL]: the hook printed the kept block under STATE, as one JSON object, its text byte for byte.
+shown() {
+	py '
+import json, re, sys
+out = open(sys.argv[1], "rb").read()
+kept, state, tail = (a.encode("utf-8", "surrogateescape") for a in sys.argv[2:5])
+head = rb"\{\"systemMessage\":\"memory: " + re.escape(state) + rb", showing memories of 20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ" + re.escape(tail) + rb"\""
+m = re.match(head, out)
+assert m, out[:200]
+assert out[m.end():] == kept + b"\n", out[m.end():]
+d = json.loads(out)
+assert list(d) == ["systemMessage", "hookSpecificOutput"], list(d)
+assert d["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+' "$C/out" "$KEPT" "$1" "${2-}" || fail "the kept block is not shown under [$1]: $(cat "$C/out")"
+}
+
+t_kept_block_stored() {
+	keep "$C/r"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the first line alone is printed"
+	eq "$(blocks)" 1 "blocks"
+	set -- "$S"/blocks/*
+	eq "${1##*/}" "$(printf %s "$C/r" | git hash-object --stdin)" "the file's name"
+	eq "$(sed -n 2p "$1")" "$KEPT" "the line as sent"
+	eq "$(sed -n 1p "$1" | cut -d' ' -f3-)" "$URL ME-Project-Root: $(pct_oracle "$C/r")" "what must match at use"
+	out=$(find "$S" \( -type d ! -perm 700 \) -o \( -type f ! -perm 600 \))
+	[ -z "$out" ] || fail "wrong modes: $out"
+	set -- "$O"/tmp/*
+	[ ! -e "$1" ] || fail "files left: $*"
+	keep "$C/r"
+	eq "$(blocks)" 1 "blocks after a second start"
+	keep "$C/r2"
+	eq "$(blocks)" 2 "blocks of two projects"
+	# Nothing to file it under, or no way to write it: the session gets its answer and nothing is kept.
+	rm -rf "$S/blocks"
+	unset CLAUDE_PROJECT_DIR
+	kept_set 200 "$KEPT"
+	session_start_out
+	eq "$(cat "$C/out")" "$CTX_BODY" "the answer with no project directory"
+	eq "$(blocks)" 0 "blocks with no project directory"
+	rm -rf "$S/blocks"
+	: >"$S/blocks"
+	keep "$C/r"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the answer when blocks/ cannot be made"
+	rm "$S/blocks" "$RB/git"
+	keep "$C/r"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the answer without git"
+	eq "$(blocks)" 0 "blocks without git"
+}
+
+# A server that does not know the header sends one line; a line this client does not know is not its to judge.
+t_kept_block_old_server() {
+	mkrepo "$C/r"
+	for body in "$CTX_BODY" "$CTX_BODY$NL" "$CTX_BODY$NL{}" "$CTX_BODY$NL,\"hookSpecificOutput\":{"; do
+		ctx_set 200 application/json "$body"
+		kept_start "$C/r"
+		printf '%s' "$body" >"$C/want"
+		cmp "$C/want" "$C/out" || fail "stdout is not the answer byte for byte: $(cat "$C/out")"
+		eq "$(blocks)" 0 "blocks after $body"
+	done
+}
+
+t_kept_block_none_clears() {
+	keep "$C/r"
+	keep "$C/r2"
+	kept_set 200 none
+	kept_start "$C/r"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the answer that offers nothing"
+	eq "$(blocks)" 1 "blocks after none"
+	ctx_set 503
+	kept_start "$C/r"
+	ctx_line_is '{"systemMessage":"memory: error 503"}' "the project's block is gone"
+	ctx_set 503
+	kept_start "$C/r2"
+	shown 'error 503'
+}
+
+t_kept_block_forget() {
+	hook forgot <"$C/in"
+	[ ! -s "$C/out" ] && [ ! -s "$C/err" ] || fail "forgot printed: $(cat "$C/out" "$C/err")"
+	sleep 1.1
+	keep "$C/r"
+	keep "$C/r2"
+	eq "$(blocks)" 2 "blocks"
+	cp -R "$S/blocks" "$C/copy"
+	hook forgot <"$C/in"
+	[ ! -s "$C/out" ] && [ ! -s "$C/err" ] || fail "forgot printed: $(cat "$C/out" "$C/err")"
+	eq "$(blocks)" 0 "blocks after a forget"
+	set -- "$O"/tmp/*
+	[ ! -e "$1" ] || fail "files left: $*"
+	for d in r r2; do
+		ctx_set 000/28
+		kept_start "$C/$d"
+		ctx_line_is '{"systemMessage":"memory: unreachable"}' "after a forget"
+	done
+	# A block older than the forget is not shown even if its file is there, and the next flush removes it.
+	mkdir -p "$S/blocks"
+	cp "$C/copy"/* "$S/blocks/"
+	ctx_set 000/28
+	printf '000\n' >"$FAKE_CURL_DIR/plan"
+	kept_start "$C/r"
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a block older than the forget"
+	flush_fg
+	eq "$(blocks)" 0 "blocks older than the forget after a flush"
+	# A missing directory does not cost the forget its time.
+	rm -rf "$O" "$S/forgot"
+	hook forgot <"$C/in"
+	[ -s "$S/forgot" ] || fail "the forget recorded no time"
+	# Without a state directory to write in, a forget still ends well and silent.
+	rm -rf "$S"
+	mkdir -p "${S%/*}"
+	: >"$S"
+	hook forgot <"$C/in"
+	[ ! -s "$C/out" ] && [ ! -s "$C/err" ] || fail "forgot printed: $(cat "$C/out" "$C/err")"
+}
+
+# A forget that lands while a start is in flight: the start's answer may hold the memory, so it is not kept.
+t_kept_block_forget_race() {
+	mkrepo "$C/r"
+	kept_set 200 "$KEPT"
+	printf '/bin/sh "%s" forgot </dev/null\n' "$HB" >"$FAKE_CURL_DIR/ctx.oncall.1"
+	kept_start "$C/r"
+	[ -f "$S/forgot" ] || fail "the forget did not run"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the start's own answer"
+	eq "$(blocks)" 0 "blocks after a forget during the read"
+	# The forget lands between the start's own steps, just before the block is moved into place.
+	sleep 1.1
+	kept_set 200 "$KEPT"
+	wrap mv 'case $2 in */blocks/*) [ -e "'"$C"'/raced" ] || { : >"'"$C"'/raced"; PATH=/usr/bin:/bin /bin/sh "'"$HB"'" forgot </dev/null; } ;; esac'
+	kept_start "$C/r"
+	[ -e "$C/raced" ] || fail "the forget did not run"
+	eq "$(blocks)" 0 "blocks after a forget during the store"
+	# Two forgets at once, the first one slow: the time on record is not the older of the two.
+	wrap mv 'case $2 in */forgot) [ -e "'"$C"'/slow" ] || { : >"'"$C"'/slow"; PATH=/usr/bin:/bin; sleep 1.1; /bin/sh "'"$HB"'" forgot </dev/null; cat "$2" >"'"$C"'/second"; } ;; esac'
+	hook forgot <"$C/in"
+	[ "$(cat "$S/forgot")" -ge "$(cat "$C/second")" ] || fail "an older forget replaced the time of a newer one"
+	# A full disk: the time can be recorded only once the blocks are gone, and an answer in flight must still find it.
+	sleep 1.1
+	keep "$C/r"
+	rm "$S/forgot"
+	wrap mv 'case $2 in */forgot) [ ! -d "${2%/*}/blocks" ] || exit 1 ;; esac'
+	hook forgot <"$C/in"
+	[ -s "$S/forgot" ] || fail "the forget recorded no time"
+	eq "$(blocks)" 0 "blocks after a forget on a full disk"
+	# A start after the forget keeps its block again.
+	sleep 1.1
+	keep "$C/r"
+	eq "$(blocks)" 1 "blocks of a start after the forget"
+}
+
+t_kept_block_rejected_token() {
+	for code in 401 403; do
+		keep "$C/r"
+		keep "$C/r2"
+		eq "$(blocks)" 2 "blocks"
+		kept_set "$code" "$KEPT"
+		kept_start "$C/r"
+		ctx_line_is '{"systemMessage":"memory: token rejected"}' "$code"
+		eq "$(blocks)" 0 "blocks after $code"
+	done
+}
+
+t_kept_block_pruned() {
+	for row in 86000:1 86401:0 -3600:0; do
+		keep "$C/r"
+		age "${row%:*}"
+		flush_fg
+		eq "$(blocks)" "${row#*:}" "blocks ${row%:*} s old after a flush"
+	done
+	keep "$C/r"
+	for bad in '' x 'x y z'; do
+		printf '%s\n' "$bad" >"$S/blocks/bad"
+		flush_fg
+		eq "$(blocks)" 1 "blocks after a flush with a file holding [$bad]"
+	done
+}
+
+t_kept_block_shown() {
+	keep "$C/r"
+	for row in 000/28:unreachable 000/7:unreachable 503:error\ 503 500:error\ 500; do
+		ctx_set "${row%%:*}" application/json "$CTX_BODY$NL$KEPT"
+		kept_start "$C/r"
+		shown "${row#*:}"
+	done
+	ctx_set 200 text/html '<html>'
+	kept_start "$C/r"
+	shown 'error 200'
+	ctx_set 200 application/json
+	kept_start "$C/r"
+	shown 'error 200'
+	kept_set 200 last
+	kept_start "$C/r"
+	shown 'degraded (context timed out)'
+	# A Home spans branches and linked worktrees.
+	git -C "$C/r" checkout -q -b other
+	ctx_set 503
+	kept_start "$C/r"
+	shown 'error 503'
+	git -C "$C/r" worktree add -q -b wt "$C/w"
+	ctx_set 503
+	kept_start "$C/w"
+	shown 'error 503'
+	# The hook runs in the session's directory, whose repository can use another hash.
+	git init -q --object-format=sha256 "$C/sha256"
+	ctx_set 503
+	(cd "$C/sha256" && kept_start "$C/r") || exit 1
+	shown 'error 503'
+	ctx_outbox 503 2 1
+	kept_start "$C/r"
+	shown 'error 503' '; outbox 2 queued, 1 parked'
+	ctx_set 503
+	age 86000
+	kept_start "$C/r"
+	shown 'error 503'
+	eq "$(blocks)" 1 "showing a block keeps it"
+	# Without a block, a read that timed out shows the server's own line.
+	rm -rf "$S/blocks"
+	kept_set 200 last
+	kept_start "$C/r"
+	eq "$(cat "$C/out")" "$CTX_BODY" "the server's line when nothing is kept"
+}
+
+t_kept_block_never_shown() {
+	export CLAUDE_PLUGIN_OPTION_DEV_ROOT=/x/dev
+	keep "$C/r"
+	cp -R "$S/blocks" "$C/copy"
+	# never WHAT [URL]: a start of $C/r that gets no answer shows no block. Another flusher holds the lock, so that the
+	# start's own flush prunes nothing.
+	live_pid
+	never() {
+		ctx_set 503
+		mklock "$LIVE" "$(date +%s)"
+		_url=$URL
+		URL=${2-$URL}
+		kept_start "$C/r"
+		URL=$_url
+		ctx_line_is '{"systemMessage":"memory: error 503"}' "$1"
+		rm -rf "$S/blocks"
+		cp -R "$C/copy" "$S/blocks"
+	}
+	age 86401
+	never "24 hours and 1 s old"
+	age -3600
+	never "a date in the future"
+	never "another server" http://127.0.0.1:10
+	CLAUDE_PLUGIN_OPTION_DEV_ROOT=/x/other
+	never "another dev root"
+	CLAUDE_PLUGIN_OPTION_DEV_ROOT=/x/dev
+	git -C "$C/r" remote add origin https://example.com/o/other.git
+	never "another project at the same path"
+	git -C "$C/r" remote remove origin
+	for f in "$S"/blocks/*; do sed 2d "$f" >"$f.cut" && mv "$f.cut" "$f"; done
+	never "a block cut short"
+	kill_live
+	mkrepo "$C/r2"
+	ctx_set 503
+	kept_start "$C/r2"
+	ctx_line_is '{"systemMessage":"memory: error 503"}' "another root"
+	ctx_set 503
+	rm "$TOKF"
+	kept_start "$C/r"
+	ctx_line_is '{"systemMessage":"memory: no token file"}' "no token"
+	ctx_set 503
+	url=$URL
+	URL=
+	kept_start "$C/r"
+	URL=$url
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "no server configured"
+	# The same block, for the start it belongs to.
+	ctx_set 503
+	kept_start "$C/r"
+	shown 'error 503'
 }
 
 # ---------------------------------------------------------------- the MCP channel's helper (#1028)
@@ -1961,6 +2283,8 @@ stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_ro
 session_start_no_token session_start_empty_token session_start_token
 context_success context_media_type context_fallbacks context_counts context_counts_only_stale context_once_and_queued context_real_timeout
 context_no_token context_cleanup context_token_once
+kept_block_stored kept_block_old_server kept_block_none_clears kept_block_forget kept_block_forget_race
+kept_block_rejected_token kept_block_pruned kept_block_shown kept_block_never_shown
 headers_match_capture headers_json headers_stdin headers_bytes headers_token headers_kb headers_writes_nothing
 hostile_git_config
 lane lane_session_id lane_queue_time lane_noop_keeps_the_event lane_foreign_owner lane_not_on_mcp
