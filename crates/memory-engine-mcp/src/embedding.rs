@@ -126,7 +126,7 @@ impl QueryEmbedder {
     }
 
     #[cfg(test)]
-    fn with_embed(
+    pub(crate) fn with_embed(
         provider: Arc<HttpEmbeddingProvider>,
         embed: impl Fn(&str, Instant) -> Result<Vec<f32>, MemoryError> + Send + Sync + 'static,
     ) -> Self {

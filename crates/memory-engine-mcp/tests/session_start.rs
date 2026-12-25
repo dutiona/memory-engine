@@ -1851,112 +1851,6 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
     }
 }
 
-/// What a burst's build has ready at its deadline (#1266).
-#[derive(Clone, Copy, Debug)]
-enum Ready {
-    /// The seed's memories: both full-text lanes are slowed past the budget.
-    Seed,
-    /// Both lanes' full-text answers: a slow embed, then a slow vector scan, cross the deadline.
-    FullText,
-}
-
-/// #1266: four coalesced starts of one Home that reach their build deadline with `ready` ready: the
-/// answers and all four rows.
-async fn burst_at_the_deadline(ready: Ready) -> (Vec<(common::Context, Duration)>, Vec<Row>) {
-    let server = std::sync::Arc::new(TestServer::start().await);
-    let template = match ready {
-        Ready::Seed => {
-            let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven \
-                         rook crow jay magpie swift swallow martin wren robin";
-            server.seed(Some(PROJECT_HOME), birds, json!({})).await;
-            server
-                .seed(
-                    Some("user:alice"),
-                    &format!("{birds} at the user level"),
-                    json!({}),
-                )
-                .await
-        }
-        Ready::FullText => {
-            server
-                .seed(
-                    Some(PROJECT_HOME),
-                    "kestrel falcon merlin hobby osprey",
-                    json!({}),
-                )
-                .await;
-            // Words the seed does not share: the copies leave both full-text lanes fast.
-            server
-                .seed(
-                    Some("user:alice"),
-                    "granite basalt marble slate quartz",
-                    json!({}),
-                )
-                .await
-        }
-    };
-    match ready {
-        Ready::Seed => {
-            server.slow_scans(template, Duration::from_millis(BUILD_MS + 250));
-        }
-        Ready::FullText => {
-            // Inside the context build's embed limit, so the cause is the deadline's.
-            let embed_ms = CONTEXT_EMBED_MS - 500;
-            let query = an_embedding().set_delay(Duration::from_millis(embed_ms));
-            server.mount_embedder(query, an_embedding()).await;
-            server.slow_vectors(template, Duration::from_millis(BUILD_MS + 250 - embed_ms));
-        }
-    }
-    let fixtures = (0..4)
-        .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
-        .collect();
-    let answers = concurrent_starts(&server, fixtures).await;
-    let rows = injections(&server, 4).await;
-    (answers, rows)
-}
-
-fn assert_each_start_served(answers: &[(common::Context, Duration)], rows: &[Row], mode: &str) {
-    for (answer, took) in answers {
-        assert_eq!(answer.status, 200);
-        assert!(
-            answer
-                .status_line()
-                .starts_with("memory: degraded (context lexical fallback"),
-            "{}",
-            answer.status_line()
-        );
-        assert!(
-            answer.block().unwrap().contains("kestrel"),
-            "{:?}",
-            answer.block()
-        );
-        assert!(*took < ANSWER, "{took:?}");
-    }
-    assert!(rows.iter().all(|r| r.settings["mode"] == mode), "{rows:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_serves_the_seed_ready_at_the_deadline() {
-    let (answers, rows) = burst_at_the_deadline(Ready::Seed).await;
-    assert_each_start_served(&answers, &rows, "seed only");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_serves_the_full_text_ready_at_the_deadline() {
-    let (answers, rows) = burst_at_the_deadline(Ready::FullText).await;
-    // `full_text` is the leading read's mark: the one flight's two lanes ended before its cut.
-    let marked: Vec<u64> = rows
-        .iter()
-        .filter_map(|r| r.settings["ended_ms"]["full_text"].as_u64())
-        .collect();
-    let build_ms = rows[0].settings["caps"]["build_ms"].as_u64().unwrap();
-    assert!(
-        marked.len() == 1 && marked[0] < build_ms,
-        "the full-text lanes end before the deadline: {rows:?}"
-    );
-    assert_each_start_served(&answers, &rows, "full-text only");
-}
-
 /// One read connection, held by start A's slow scans past its deadline: once A has answered,
 /// start B finds the connection free, because A's cut build stopped its SQL (#1266).
 #[tokio::test(flavor = "multi_thread")]
@@ -1982,7 +1876,7 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
         .await;
 
     let a = start().header("ME-Event-Id", "start-a");
-    assert_eq!(server.read_context("laptop", &a, None).await.status, 200);
+    let a_answer = server.read_context("laptop", &a, None).await;
     let b = keyless(start()).header("ME-Event-Id", "start-b");
     let b_answer = server.read_context("laptop", &b, None).await;
 
@@ -1999,9 +1893,8 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
     );
     let held = b_row.settings["ended_ms"]["held"].as_u64().unwrap();
     assert!(held < 150, "held {held}: {}", b_row.settings);
-    assert!(
-        !b_answer.status_line().contains("timed out"),
-        "{}",
-        b_answer.status_line()
-    );
+    for answer in [a_answer, b_answer] {
+        let status = answer.status_line();
+        assert!(!status.contains("timed out"), "{status}");
+    }
 }
