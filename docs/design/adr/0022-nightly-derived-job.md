@@ -6,8 +6,8 @@
 **Amends:** [ADR-0005](0005-consolidation-3pass.md) (which passes the service runs), [ADR-0020](0020-harness-neutral-lifecycle-api.md) §8 "Derived jobs" (turns them on, under the rules below)
 **Related:** [ADR-0003](0003-bi-temporal-model.md) (validity), [ADR-0010](0010-wisdom-revision-gate-dsl.md) (promotion gate), [ADR-0014](0014-delta-based-cycle-report.md) (cycle report), [ADR-0015](0015-cross-layer-embedding-identity-policy.md) (embedding identity), [ADR-0021](0021-memory-scope-model.md) §10 (derived memories), #161, #771, #829, #957, #1108, #1114, #1124
 
-Each decision carries its provenance: *(owner)* for a decision the owner made on 2026-12-25, *(proposed)* for one this
-record argues and the owner can veto in review, *(settled here)* for a detail this record fixes.
+Each decision carries its provenance: *(owner)* for a decision the owner made on 2026-12-25, *(proposed,
+accepted)* for one this record argued and the owner accepted the same day, *(settled here)* for a detail this record fixes.
 
 ## Context
 
@@ -50,10 +50,10 @@ single author, its own benchmark).
 - A night is a list of **units**. A unit is one ended segment, or one visibility class (§3) for work that spans
   segments. Each unit produces one report and commits or fails alone. *(settled here)*
 - A segment whose memories lie in several classes (a `remember` at `user` level during project work) gives one unit
-  per class. *(proposed, after review)*
+  per class. *(proposed, accepted)*
 - A segment carries a mark once its units have run. A late event does not clear it (ADR-0020 §5, rule 1). *(settled here)*
 - The window watermark, the caller-write cursor and the cycle history, one value each today, are kept per class.
-  *(proposed, after review)*
+  *(proposed, accepted)*
 - A fact that still waits for its first vector is held back by the embedding queue's state, not by a missing-vector
   test, and every vector the job proposes comes from the server's own embedder, so ADR-0015's identity check holds.
   *(settled here, from #1127's plan)*
@@ -100,7 +100,7 @@ as today.
 - **A similarity score nominates. It never retires.** A proposal to retire needs a second ground that a reader can
   check: a stated rule that matched, or a model's verdict with the evidence the next rule asks for. *(owner, #1123)*
 - The one stated rule so far is identical text after whitespace and case folding, the only ground that was safe under
-  Evidence. Token overlap and correction markers are not adopted. *(proposed, after review)*
+  Evidence. Token overlap and correction markers are not adopted. *(proposed, accepted)*
 - A model's verdict that one memory corrects another counts only with evidence the server can check: the identifiers
   of the segment's events it rests on, which the report shows beside the proposal. Without them, the pair is reported
   as a conflict and nothing is proposed. A quotation the model copies is not such evidence. *(settled here; revised
@@ -110,9 +110,9 @@ as today.
   User-written is what `recall` calls remembered (ADR-0020 §8): a memory with no capture marker that the job did not
   derive. The safety slice pins imported memories against the stored markers. *(settled here, after review)*
 - A nominated pair and a conflict are observations in the unit's report. They are not deltas, and ADR-0014's
-  vocabulary gains only what tells a correction (validity end) from a duplicate (expiry). *(proposed, after review)*
+  vocabulary gains only what tells a correction (validity end) from a duplicate (expiry). *(proposed, accepted)*
 - With no model, a unit runs the deterministic backend inside its class: its promotions and rescoring under §4, exact
-  duplicates as held proposals, every other near pair as an observation. *(proposed, after review)*
+  duplicates as held proposals, every other near pair as an observation. *(proposed, accepted)*
 - A correction ends the old memory's validity: `t_invalid` is set to the successor's `t_valid`, with the `supersedes`
   edge. An exact duplicate is expired in transaction time, with the same edge. Nothing is copied. *(settled here)*
 - When two memories conflict and neither is plainly the later correction, both stand and the report says so.
