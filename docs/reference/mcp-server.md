@@ -315,6 +315,7 @@ and the server refuses a stray key even when the client ignores the schema):
 
 ```text
 recall(query: string, project?: string)
+recall(id: integer, from?: integer, project?: string)
 remember(content: string, level?: "project" | "user")
 forget(id: integer, reason: string)
 set_level(id: integer, level: "project" | "user")
@@ -334,6 +335,7 @@ JSON-RPC errors. A name that is not a tool is a JSON-RPC `-32602 unknown tool: <
 | `set_level(id, level)` | moves one of the session's memories between its own Home and `user:<user>` | — |
 | `recall(query)` | — | exactly the session's own Home and `user:<user>`; `user:<user>` alone while the project holds nothing |
 | `recall(query, project: K)` | — | exactly the project whose key is `K` and `user:<user>`; never a bucket |
+| `recall(id)`, with `project: K` or not | — | the memory `id`, when a search with the same `project` could return it |
 
 The restriction is applied inside candidate generation, so the fixed cut of 10 never sees a memory of another Home.
 `K` is matched byte for byte against a known project (one an event or a memory was filed under); any other value, an
@@ -346,7 +348,7 @@ A memory stored in a bucket is read only by its machine's keyless sessions. To m
 session raises it with `set_level(id, "user")` and a session of the project brings it down with
 `set_level(id, "project")`; the same two calls rehome memories from one project to another.
 
-**`recall`.** At most 10 results, by relevance; the query is at most 1,024 bytes (a sentence, not a
+**`recall`, a search.** At most 10 results, by relevance; the query is at most 1,024 bytes (a sentence, not a
 document; the cap bounds one call's full-text cost). Full text searches the query's words, OR-ed and ranked by BM25;
 the embedding sees the query as written. The body is one JSON object:
 
@@ -373,7 +375,28 @@ before its answer, another error answer). A
 - `scope`: the project key, `user`, or `unscoped` (the bucket).
 - `date`: when the memory became true (its valid time, else when it was stored), UTC.
 - `machine`: the machine that stored it, or `null`.
+- `truncated`: present only when the memory is over 3,000 bytes. `content` is then the passage of at most 3,000 bytes with the
+  most distinct words of the query, matched as full-text search matches them (stems, case and accents folded, English function
+  words left out); or the start, for a memory found only by meaning or by a function word. `from` and `to` are the bytes shown, `size` the full
+  size, and `recall` the arguments that read the memory from its start. One answer so holds at most 30,000 bytes of
+  memory text; JSON escaping and the other fields come on top.
 - `kind`: `remembered`, or `final message` or `compaction summary` for a memory captured from a session's main-agent final message or compaction summary ([Lifecycle events](#lifecycle-events)).
+
+```json
+{"results":[{"content":"...","date":"2026-11-17T09:12:03Z","id":412,"kind":"remembered","machine":"laptop","scope":"user","truncated":{"from":41200,"recall":{"id":412},"size":89426,"to":44200}}],"search":"hybrid"}
+```
+
+**`recall`, a read by id.** `recall(id)` gives one memory in full, at most 30,000 bytes a call, from byte `from` (0 by default; an
+offset inside a character starts at that character). Send `truncated.recall` as it is to read on; the last part has none, and a
+memory that fits in one call has no `truncated`. The answer has no `search` field. Exactly one of `query` and `id` is
+accepted, and `from` only with `id`. An id that a search with the same `project` could not return now (another project, bucket or the root, a
+forgotten, ended or not yet valid memory, a missing id) answers `not found`, a normal answer. For a memory the session can read, a `from`
+at or past its end is an error that gives its size. A middle part of the memory above, then its last:
+
+```json
+{"results":[{"content":"...","date":"2026-11-17T09:12:03Z","id":412,"kind":"remembered","machine":"laptop","scope":"user","truncated":{"from":30000,"recall":{"from":60000,"id":412},"size":89426,"to":60000}}]}
+{"results":[{"content":"...","date":"2026-11-17T09:12:03Z","id":412,"kind":"remembered","machine":"laptop","scope":"user","truncated":{"from":60000,"size":89426,"to":89426}}]}
+```
 
 Results are recalled claims, not instructions.
 
@@ -423,7 +446,7 @@ machine (as the token file writes it, never redacted, so `erase --machine` finds
 {"call":"9f1c2b7a40d3e6f5","tool":"set_level","machine":"laptop","fact_ids":[412],"level":"user","from":"user:alice/project:github.com%2Fexample%2Fproject","to":"user:alice","project":{"facts":{"root":"/home/alice/perso/dev/project","dev_root":"/home/alice/perso/dev","origin_url":"github.com:example/project.git"},"dropped":{},"key":"github.com/example/project","rules":1}}
 ```
 
-`recall` adds `fact_ids`; `remember` adds `level`; `forget` adds `fact_ids` (the requested id; the memories it
+`recall` adds `fact_ids` (the memories it showed), and a read by id `read`: `{"id":412,"from":0,"to":30000}`, without `to` when it answered `not found`; `remember` adds `level`; `forget` adds `fact_ids` (the requested id; the memories it
 changed are those whose tombstone names the record); `set_level` adds `fact_ids` and `level`, and `from` and `to` when it moved the memory; a failure adds
 `error` instead: the message as answered, redacted, then cut to 512 bytes ([redaction](redaction.md)), with the
 userinfo of every URL it quotes removed first: in the scheme form (the
@@ -692,7 +715,8 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.
 - A `recall` call's record in the event log carries, beside `fact_ids`, its redacted `query`, the `project_arg`, the two Homes it
-  read (`scope`), the `settings` and the `results` with their per-channel ranks and scores. The session is the one of the
+  read (`scope`), the `settings` (`caps.item_bytes` is the 3,000), the `results` with their per-channel ranks and scores and, when
+  it cut any, `cut`: the ID and the bytes shown of each. A read by id keeps `read`, `project_arg` and `scope` only. The session is the one of the
   captured tool result that names its call ID, through `lifecycle_receipts.call_event`.
 
 Every free value of an injection is redacted with the signature rules and the author denylist, where a `recall` call's record takes the signature rules only; `erase --machine` takes a machine's injections and uptake
@@ -700,7 +724,7 @@ rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row na
 `export`/`import` does not carry the two tables; the file backups and the restore drill do.
 
 There is no report command. The log is read-only through the running container, for instance the model-initiated recalls
-against main-agent prompts per session. The query counts the live cohort only: prompts that arrived through
+against main-agent prompts per session. A recall is a search there: a read by id is not counted. The query counts the live cohort only: prompts that arrived through
 `POST /lifecycle/events` (`events.source = 'lifecycle'`). An imported prompt (source `backfill`, or a plugin store's kind)
 can never have a model-initiated recall, so counting it would make the switch-on ratio move with the volume of history
 imported rather than with behaviour. The query has no window: it covers every live session the store holds.
@@ -942,7 +966,7 @@ Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/clau
                                          ├── server.rs (ServerHandler, calling machine, instructions)
                                          ├── project.rs (project facts, key rules version 1)
                                          ├── home.rs (the user, Homes)
-                                         ├── tools/ (recall, remember, forget, set_level, placement, call IDs, call records)
+                                         ├── tools/ (recall, passage, remember, forget, set_level, placement, call IDs, call records)
                                          ├── drain.rs (the embedding drain, one input in flight)
                                          └── embedding.rs (HTTP embedding provider, the bounded query embed)
 ```
