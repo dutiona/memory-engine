@@ -642,6 +642,17 @@ The row classification:
 | seed at the deadline | `seed only` | `context lexical fallback` |
 | nothing ready, or a memory gone stale | `timed out` | `context timed out` |
 
+**A block to keep.** A read with the header `ME-Keep-Block: 1` gets a second line after the JSON object, for a client that
+shows its last good block when a later start gets no usable answer. The line is one of:
+
+| Second line | When | The client |
+|---|---|---|
+| `,"hookSpecificOutput":{"additionalContext":"memory: the server gave no usable answer to this start. These memories were recalled at 2026-12-25T14:10:05Z; some may have been corrected or forgotten since.\nRecalled memories follow. ...","hookEventName":"SessionStart"}}` | the block holds memories | keeps the line in place of any other; to show it, prints `{"systemMessage":"<its own status line>"` followed by the line, unparsed |
+| `none` | the read finished and offered no memory | drops the block it kept |
+| `last` | the read answered `context timed out` | shows the block it kept, if any, instead of the first line |
+
+A repeated read has no second line, and neither has a read without the header.
+
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
 first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with
 `systemMessage` alone.

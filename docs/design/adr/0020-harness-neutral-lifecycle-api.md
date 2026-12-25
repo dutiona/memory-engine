@@ -164,6 +164,10 @@ could still lose them while its row waited for the store's write lock
   reply nobody waited for logs the timed-out row.
 - **A cold store is promised its seed.** A start that finds nothing in memory has time for its Home's newest memories,
   served as `context lexical fallback`; the searches may miss the deadline.
+- **A client can keep its last good block**, to show it, dated, when a later start gets no usable answer. It asks with
+  `ME-Keep-Block: 1` (§3), and the answer then has a second line, which a client that never parses JSON stores or obeys as
+  it is: memories to keep, `none` (forget the kept block) or `last` (show it now). The bytes are in
+  [the reference](../../reference/mcp-server.md#session-start-context).
 
 ### Sources
 
@@ -229,6 +233,7 @@ A neutral record has:
 | `ME-Lane` | no | The session's lane as the client read it when it queued the event (ADR-0021 §4): a slug or a provisional label, percent-encoded as the project facts are, at most 256 bytes once decoded. Provenance only: never part of the key |
 | `ME-Outbox-Queued` | no, context read only | 1 to 6 decimal digits: the events waiting in the client's queue, the read's own event excluded |
 | `ME-Outbox-Parked` | no, context read only | 1 to 6 decimal digits: the events in the client's `outbox/rejected/` |
+| `ME-Keep-Block` | no, context read only | `1`: the client keeps its last good block, and wants the answer's second line (the second #1228 amendment) |
 | `ME-Event-Outcome` | response, on every 204 | `stored`, `duplicate`, `quarantined` or `skipped` |
 
 - **The time format** is what `date -u +%Y-%m-%dT%H:%M:%SZ` prints on both GNU and BSD. BSD `date` has no `%N`, so a client timestamp has second resolution and `ME-Event-Seq` breaks ties.

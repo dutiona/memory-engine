@@ -391,6 +391,8 @@ pub struct Context {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Option<Value>,
+    /// The second line, which only a client that asks for a block to keep gets.
+    pub kept: Option<String>,
 }
 
 impl Context {
@@ -1066,11 +1068,14 @@ impl TestServer {
             .headers()
             .get("content-type")
             .map(|v| v.to_str().unwrap().to_owned());
-        let bytes = response.bytes().await.unwrap();
+        let text = response.text().await.unwrap();
+        let mut lines = text.split('\n');
+        let output = lines.next().filter(|line| !line.is_empty());
         Context {
             status,
             content_type,
-            body: (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap()),
+            body: output.map(|line| serde_json::from_str(line).unwrap()),
+            kept: lines.next().map(str::to_owned),
         }
     }
 

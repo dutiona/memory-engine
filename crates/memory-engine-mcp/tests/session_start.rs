@@ -378,6 +378,40 @@ async fn a_second_read_gets_the_status_line_alone() {
     assert!(other_machine.block().is_some(), "the key is per machine");
 }
 
+/// A client that keeps its last good block (#1228) asks for it with a header, and gets a second
+/// line; the first is the hook output any client gets.
+#[tokio::test]
+async fn a_client_that_asks_gets_a_block_to_keep() {
+    let server = TestServer::start().await;
+    let asking = |id: &str| {
+        start()
+            .header("ME-Keep-Block", "1")
+            .header("ME-Event-Id", id)
+    };
+    let empty = server.read_context("laptop", &asking("empty"), None).await;
+    assert_eq!(empty.kept.as_deref(), Some("none"));
+
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let answer = server.read_context("laptop", &asking("asked"), None).await;
+    let kept = answer.kept.as_deref().unwrap();
+    let shown: Value = serde_json::from_str(&format!("{{\"systemMessage\":\"x\"{kept}")).unwrap();
+    let shown = shown["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        shown.split_once('\n').unwrap().1,
+        answer.block().unwrap().split_once('\n').unwrap().1,
+        "the same memories, under a line that dates them"
+    );
+
+    let again = server.read_context("laptop", &asking("asked"), None).await;
+    assert_eq!(again.kept, None, "a repeated read has nothing to keep");
+    let plain = start().header("ME-Event-Id", "plain");
+    let plain = server.read_context("laptop", &plain, None).await;
+    assert_eq!(plain.kept, None, "no header, no second line");
+    assert_eq!(plain.block(), answer.block());
+}
+
 #[tokio::test]
 async fn the_read_records_no_event() {
     let server = TestServer::start().await;

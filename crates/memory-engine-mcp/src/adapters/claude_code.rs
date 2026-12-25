@@ -82,6 +82,27 @@ pub fn session_start_output(status: &str, block: Option<&str>) -> Value {
     output
 }
 
+/// What a client may keep to show later, when the server gives no usable answer (#1228).
+///
+/// It is the rest of a hook output after its `systemMessage`, so that a client that never parses
+/// JSON writes `{"systemMessage":"<its own line>"` and appends this as it is.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine_mcp::adapters::claude_code::session_start_kept;
+///
+/// let kept = session_start_kept("old memories\n- one");
+/// let shown = format!("{{\"systemMessage\":\"memory: unreachable\"{kept}");
+/// let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+/// assert_eq!(shown["hookSpecificOutput"]["additionalContext"], "old memories\n- one");
+/// ```
+#[must_use]
+pub fn session_start_kept(block: &str) -> String {
+    let output = session_start_output("", Some(block));
+    format!(",\"hookSpecificOutput\":{}}}", output["hookSpecificOutput"])
+}
+
 fn parse(body: &[u8]) -> Result<Map<String, Value>, ParseFailure> {
     if let Err(e) = std::str::from_utf8(body) {
         let mut lines = body[..e.valid_up_to()].split(|b| *b == b'\n');
