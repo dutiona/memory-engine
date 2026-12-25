@@ -505,13 +505,8 @@ mod tests {
 
     // --- port_hybrid_search behavior tests (XR-4d) ---
     //
-    // Re-pointed from the deleted sync `hybrid_search` twin (raw `&Connection` +
-    // `BruteForce`) onto the live async `port_hybrid_search` against a real
-    // `SqliteBackend` built through `me_test_support::factory::SqliteFactory` —
-    // matching the original engine path exactly (a backend with no `search_config`
-    // never activates HNSW, so this is always the brute-force path, same as the
-    // deleted twin's explicit `&BruteForce`). Assertions are unchanged from the
-    // original sync tests; only the setup/seed/call plumbing moved to the port.
+    // Against a real `SqliteBackend` built through `me_test_support::factory::SqliteFactory`,
+    // which has no `search_config`: the vector channel is always the exact scan.
 
     use std::sync::Arc;
 

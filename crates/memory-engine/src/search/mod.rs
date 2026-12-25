@@ -24,7 +24,7 @@
 //! the `me-query` carve, so a normal build no longer reaches it — only `lib.rs`'s
 //! `fuzz_seam::fuzz_fts_query` still does. `VectorSearchStrategy` is NOT re-exported
 //! (Wave 2 #816 / S4, sub-PR 2, API-break #2 superseded — see ADR-0018): it is now a
-//! `me-backend-sqlite`-internal dispatch trait (`HnswStrategy` vs `BruteForce`) that
+//! `me-backend-sqlite`-internal trait, implemented by `HnswStrategy`, that
 //! never crosses the port boundary, and the facade has zero remaining consumers of it
 //! (verified: `grep -rn VectorSearchStrategy src` matches only this note).
 #[cfg(fuzzing)]
