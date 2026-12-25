@@ -1885,8 +1885,8 @@ mod tests {
             /// Four starts of one Home at their build deadline: the answers. `stage` is the one
             /// that has ended by then, and `meanwhile` runs between the two. The query embed is
             /// still pending: it is held until the clock has passed the deadline, so a build that
-            /// was not cut there ends hybrid. The clock is paused, and a pending embed keeps it
-            /// from moving on its own.
+            /// was not cut there ends hybrid. The clock is paused, and tokio does not advance a
+            /// paused clock by itself while a blocking call runs, which the held embed is.
             async fn burst_at_the_deadline(
                 &mut self,
                 stage: &str,
