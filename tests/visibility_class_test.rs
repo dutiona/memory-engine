@@ -14,7 +14,7 @@ use memory_engine::{
     CycleDelta, CycleMetadata, CycleReport, DefaultDreamCycle, EmbeddingFingerprint, EventType,
     Fact, FactType, IdentityOutput, LlmDreamCycle, MemoryEngine, MergeGroup, NewEvent, NewFact,
     Outcome, PromoteRequest, PromotionProvenance, PrunePolicy, Result, SearchMode, SearchQuery,
-    types::Timestamp,
+    UnitReport, VisibilityClass, types::Timestamp,
 };
 use serde_json::json;
 
@@ -27,7 +27,13 @@ const Q: &str = "user:alice/project:q";
 
 /// One unit's run.
 struct Ran {
+    unit: UnitReport,
     report: CycleReport,
+}
+
+async fn class(engine: &MemoryEngine, home: &str) -> VisibilityClass {
+    let id = |path| engine.resolve_scope_path(path).unwrap();
+    engine.visibility_class(id(home), id(USER)).await.unwrap()
 }
 
 /// The near pairs of `home`, each the older id then the newer.
@@ -40,14 +46,17 @@ async fn near(engine: &MemoryEngine, _home: &str) -> Vec<(i64, i64)> {
     Vec::new()
 }
 
-async fn run_unit(engine: &MemoryEngine, _home: &str, cycle: &dyn DreamCycle) -> Ran {
+async fn run_unit(engine: &MemoryEngine, home: &str, cycle: &dyn DreamCycle) -> Ran {
+    let class = class(engine, home).await;
+    let unit = engine.run_unit_cycle(class, cycle).await.unwrap();
     Ran {
-        report: engine.run_dream_cycle(cycle).await.unwrap(),
+        report: unit.report().clone(),
+        unit,
     }
 }
 
 async fn apply_unit(engine: &MemoryEngine, ran: &Ran) -> Result<ApplyResult> {
-    engine.apply_cycle_report(&ran.report).await
+    engine.apply_unit_report(&ran.unit).await
 }
 
 // ── Doubles ──────────────────────────────────────────────────────────────────

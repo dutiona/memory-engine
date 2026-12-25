@@ -333,7 +333,7 @@ pub use storage::{
 pub use cognitive::{
     ApplyResult, CycleContext, CycleDelta, CycleMetadata, CycleOutcome, CycleReport,
     DefaultDreamCycle, IMPORTANCE_STEP, INSIGHT_MARKER_KEY, IdentityOutput, LlmDreamCycle,
-    MAX_ADJUSTMENT, SkipReason, TimeWindow,
+    MAX_ADJUSTMENT, SkipReason, TimeWindow, UnitReport,
 };
 
 /// Fuzz-only seam (`--cfg fuzzing`, set only by `cargo fuzz`).

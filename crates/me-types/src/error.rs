@@ -409,6 +409,11 @@ pub enum CycleError {
     /// capture: the user wrote it (ADR-0022 §5).
     #[error("fact {0} was not captured, so no cycle may retire it")]
     UserWritten(crate::types::FactId),
+
+    /// A cycle that runs inside one visibility class called a method that reads or writes the
+    /// whole store.
+    #[error("`{0}` is not available to a cycle that runs inside one visibility class")]
+    UnitCapability(&'static str),
 }
 
 /// A failure that originates **at the pluggable-storage seam** and cannot be

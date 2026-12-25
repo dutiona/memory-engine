@@ -294,6 +294,65 @@ impl MemoryEngine {
             .await
     }
 
+    /// Run a `DreamCycle` over the memories of one visibility class (ADR-0022 §3), returning its
+    /// **unapplied** report; [`Self::apply_unit_report`] applies it.
+    ///
+    /// The cycle is shown the valid memories of the class's Home that no cycle has processed yet,
+    /// and the pinned memories of the Home and of the user. It cannot reach the rest of the store:
+    /// the other methods of its context are refused with
+    /// [`CycleError::UnitCapability`](crate::error::CycleError::UnitCapability). A delta that would
+    /// retire a memory the user wrote is taken out of the report (ADR-0022 §5).
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::ReadOnly` if the engine is read-only, or a store or cycle error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{DefaultDreamCycle, MemoryEngine, MemoryError};
+    ///
+    /// tokio::runtime::Runtime::new().unwrap().block_on(async {
+    ///     let engine = MemoryEngine::builder(4).build()?;
+    ///     let p = engine.ensure_scope_path("user:alice/project:p").await?;
+    ///     let alice = engine.ensure_scope_path("user:alice").await?;
+    ///     let class = engine.visibility_class(p, alice).await?;
+    ///
+    ///     let unit = engine.run_unit_cycle(class, &DefaultDreamCycle::with_defaults()).await?;
+    ///     // ... show `unit.report()` to whoever decides ...
+    ///     let applied = engine.apply_unit_report(&unit).await?;
+    ///     assert_eq!(applied.promoted, 0); // the project holds nothing yet
+    ///     Ok::<(), MemoryError>(())
+    /// })
+    /// .unwrap();
+    /// ```
+    pub async fn run_unit_cycle(
+        &self,
+        class: crate::types::VisibilityClass,
+        cycle: &dyn DreamCycle,
+    ) -> Result<crate::cognitive::UnitReport> {
+        crate::cognitive::run_unit_cycle(self.mem_ctx(), class, cycle).await
+    }
+
+    /// Validate and apply the report of one unit atomically, inside its class.
+    ///
+    /// It applies all of the report, the retirements of captured memories included: calling it is
+    /// the approval. As [`Self::apply_cycle_report`], redaction included (#1024), except that a
+    /// promotion is filed at the unit's Home and the store-wide cycle window and history are left
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_cycle_report`], and, with nothing written,
+    /// [`CycleError::OutsideClass`](crate::error::CycleError::OutsideClass) when a fact the report
+    /// names is not filed at the Home, or no longer: run the unit again.
+    pub async fn apply_unit_report(
+        &self,
+        unit: &crate::cognitive::UnitReport,
+    ) -> Result<crate::cognitive::ApplyResult> {
+        self.apply_gated(unit.report(), Some(unit.class())).await
+    }
+
     /// Validate and apply a [`CycleReport`](crate::cognitive::CycleReport) atomically.
     ///
     /// The full validation + delta dispatch + dream-marking + watermark/history update
@@ -326,6 +385,16 @@ impl MemoryEngine {
     pub async fn apply_cycle_report(
         &self,
         report: &crate::cognitive::CycleReport,
+    ) -> Result<crate::cognitive::ApplyResult> {
+        self.apply_gated(report, None).await
+    }
+
+    /// The redaction gate and the apply that [`Self::apply_cycle_report`] and
+    /// [`Self::apply_unit_report`] share.
+    async fn apply_gated(
+        &self,
+        report: &crate::cognitive::CycleReport,
+        class: Option<crate::types::VisibilityClass>,
     ) -> Result<crate::cognitive::ApplyResult> {
         use crate::limits::check_str_size;
         self.ensure_writable()?;
@@ -367,13 +436,13 @@ impl MemoryEngine {
             metadata,
             embedding_fingerprint: report.embedding_fingerprint.clone(),
         };
-        let mut result = crate::cognitive::apply_cycle_report(
-            self.mem_ctx(),
-            &self.graph,
-            &self.upcaster_registry,
-            &report,
-        )
-        .await?;
+        let (ctx, graph, registry) = (self.mem_ctx(), &self.graph, &self.upcaster_registry);
+        let mut result = match class {
+            None => crate::cognitive::apply_cycle_report(ctx, graph, registry, &report).await,
+            Some(class) => {
+                crate::cognitive::apply_unit_deltas(ctx, graph, registry, class, &report).await
+            }
+        }?;
         result.blocked += blocked;
         self.tally(found, 0).await;
         Ok(result)

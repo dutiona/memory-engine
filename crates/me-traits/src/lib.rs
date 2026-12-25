@@ -371,11 +371,12 @@ pub trait InsightStream: Send + Sync {
 /// CycleCtx` — carries the full capability set natively, no downcast and no engine
 /// type in `me-traits`.
 ///
-/// There are exactly two implementors: `EngineDreamCtx`, a **private borrow-newtype**
-/// over `&MemoryEngine` in the facade, and `CycleContext` in `me-cognitive`, which
-/// forwards to a held `&dyn DreamCtx`.
+/// There are three implementors: `EngineDreamCtx`, a **private borrow-newtype** over
+/// `&MemoryEngine` in the facade; `UnitCtx` in `me-cognitive`, private too, which answers for one
+/// visibility class and refuses the methods that reach the whole store (#1277); and
+/// `CycleContext` there, which forwards to a held `&dyn DreamCtx`.
 ///
-/// # ⚠️ Before you add a third
+/// # ⚠️ Before you add another
 ///
 /// **Do not `impl DreamCtx for T` when `T` has inherent methods sharing these names**
 /// (`query`, `list_active_facts`, `get_fact`, `consolidate`, `prune` all collide on
