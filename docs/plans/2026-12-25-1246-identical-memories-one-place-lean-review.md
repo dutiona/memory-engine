@@ -1,0 +1,13 @@
+Reviewer: agy (gemini-4-hydrogen-medium) via agy-review-round.py run
+
+~~~~
+[Antigravity Review] [HIGH] Item 1 (`crates/memory-engine-mcp/src/context/select.rs`, `select`): running deduplication over the durable lane and then the general lane separately breaks either the single-item invariant or Decision 1. `Found::of` in `crates/memory-engine-mcp/src/context.rs` only deduplicates across lanes by `fact.id`, so two distinct facts with the same `(scope_id, folded text)` (e.g., a `Remembered` fact in `durable` and a `FinalMessage` or a >20th `Remembered` fact in `general`) can both appear in `results`. If `select` collapses `durable` and `general` independently, that text is offered twice; if `general` skips keys already taken by `durable`, an older `Remembered` copy in `durable` beats a newer `Remembered` copy in `general`, violating Decision 1. Collapse across both lanes together (upgrading a `durable` entry in place if `general` holds a better copy under Decision 1, and excluding `general` copies of `durable` texts before `general_slots` are counted).
+
+[Antigravity Review] [HIGH] Item 2 (`crates/memory-engine-mcp/tests/session_start.rs`, `a_captured_copy_does_not_hide_the_remembered_one_from_the_seed`): as specified ("a newer final message and a remembered memory of one text, at cosine -1 from the query"), this test is green before Item 2 and will not turn red on the mutant "the seed predicate without the kind". With `SEED_FACTS = 3` (`crates/memory-engine-mcp/src/context.rs`), a Home with only 2 eligible facts puts both into `seed` regardless of deduplication, and Item 1's `select` already prefers the remembered copy. To be red before Item 2 and catch the kind-omitted mutant, the Home needs at least `SEED_FACTS` (3) newer captured copies of that text above the remembered one.
+
+[Antigravity Review] [LOW] Item 1 (`crates/memory-engine-mcp/src/context/select.rs`, unit tests): `one_text_in_two_homes_is_offered_twice` and `a_copy_without_evidence_stands_for_nothing` are listed under "Red first, unit", but both are already green before the change (one text in two Homes is already offered twice, and an unevidenced copy already gets `left_out: "no evidence"` without being offered). Mark them as guards alongside `near_identical_texts_are_both_offered`.
+
+[Antigravity Review] [LOW] Evidence section: the latency bound is measured for 80 memories ("80 is the most a start retrieves (20 + 60)"), whereas Item 2's `newest_facts_where` (`crates/memory-engine/src/engine/mod.rs`) widens up to `CAP = 1_024` rows per pass (`3 -> 12 -> 48 -> 192 -> 768 -> 1_024`), invoking `keep` up to 2,047 times if a Home has over a thousand copies of one text.
+
+REVIEW COMPLETE
+~~~~
