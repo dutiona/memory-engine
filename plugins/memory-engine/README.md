@@ -154,6 +154,13 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
 
+## Upgrading from 0.4.1
+
+`claude plugin update memory-engine@memory-engine` with no session open, once the server runs memory-engine 0.2.0-rc.14 or
+later: an older server ignores the request for a block to keep, so nothing is kept and every start shows what 0.4.1 shows.
+0.5.0 adds [the kept block](#the-kept-block) and a second hook on the plugin's `forget` tool; the options, the token file,
+the outbox and the watcher's stable copy are unchanged.
+
 ## Upgrading from 0.4.0
 
 `claude plugin update memory-engine@memory-engine` with no session open. 0.4.1 reports only events queued two minutes
