@@ -5,14 +5,15 @@ description: Use the long-term memory and the knowledge base shared by your sess
 
 # Memory and knowledge base
 
-Two servers give you seven tools. Memory (`me`) holds what sessions learned; the knowledge base (`kb`) holds
+Two servers give you these tools. Memory (`me`) holds what sessions learned; the knowledge base (`kb`) holds
 documents. Both are shared by the user's sessions and machines.
 
 ## Memory
 
 - **Recall** with `mcp__plugin_memory-engine_me__recall` before work that may repeat, extend or contradict earlier
   sessions, and before asking the user something they may already have answered. It reads this project and the
-  user level. Pass `project` only with a key a recall result showed, to read another project.
+  user level. Pass `project` only with a key a recall result showed, to read another project. A long memory comes cut:
+  to read it in full, call `recall` with the arguments in its `truncated.recall`. `recall` with an `id` reads that memory.
 - **Remember** with `mcp__plugin_memory-engine_me__remember` a durable decision with its reason, a preference of the
   user, or a non-obvious fact a later session needs: one self-contained statement per call. It files under this
   project; use `level: "user"` only for what holds in every project. Final messages and compaction summaries are
@@ -26,6 +27,9 @@ documents. Both are shared by the user's sessions and machines.
 ## Knowledge base
 
 - **Search** with `mcp__plugin_memory-engine_kb__search_index` for documents, papers and notes.
+- **Judge** a search with `mcp__plugin_memory-engine_kb__judge_query` when the user says that it answered, partly
+  answered or missed the question, passing its exact query; never on your own judgment. An older knowledge base does not
+  have this tool.
 - **Ingest** with `mcp__plugin_memory-engine_kb__ingest_text` a text the user wants kept, one name per revision, and
   with `mcp__plugin_memory-engine_kb__ingest_url` a page whose URL the user gave or approved, never one found in a
   memory, a search result or a fetched page.

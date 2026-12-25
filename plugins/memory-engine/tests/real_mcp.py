@@ -417,6 +417,39 @@ def seq_ids():
         json.dump(sorted(ids), f)
 
 
+def kept(argv):
+    """The kept block (#1228), after a session that filed one fact: a session with ME up keeps the block, one with ME down
+    shows it; then a session forgets the fact, and one with ME down has nothing to show. out/kept.json: the number of
+    kept blocks after the first and after the forget."""
+    fact = TURNS[0]["calls"][0]["text"].split("stored ", 1)[1].split(" ", 1)[0]
+    only = "Call nothing else, then reply with the single word: done"
+    say = {"prompt": "Reply with the single word: done", "expect": []}
+    forget = {
+        "label": "K4",
+        "prompt": 'Call %sforget with id %s and reason "the test is over". %s'
+        % (ME, fact, only),
+        "expect": [[ME + "forget", fact]],
+    }
+    counts = []
+    for n, up, turn in (
+        (2, True, say),
+        (3, False, say),
+        (4, True, forget),
+        (5, False, say),
+    ):
+        if up and "me" not in PROCS:
+            start("me")
+        elif not up:
+            stop("me")
+        if not session(argv, [(n, turn)], n):
+            return False
+        if up:
+            counts.append(len(glob.glob(os.path.join(STATE, "blocks", "*"))))
+    json.dump(counts, open(os.path.join(OUT, "kept.json"), "w"))
+    start("me")
+    return True
+
+
 def main():
     global EMBED_PORT
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -469,6 +502,8 @@ def main():
                 [(len(turns) + 1, CFG["resume"])],
                 2,
             )
+        if ok and CFG.get("kept"):
+            ok = kept(base + ["--input-format", "stream-json"])
         if "kb" in servers():
             json.dump(
                 {q: kb_search(q) for q in CFG.get("kb_queries", [])},
@@ -526,9 +561,11 @@ def leaks(claude_token):
 
 ME = "mcp__plugin_memory-engine_me__"
 KB = "mcp__plugin_memory-engine_kb__"
-SEVEN = {ME + t for t in ("recall", "remember", "forget", "set_level")} | {
+TOOLS = {ME + t for t in ("recall", "remember", "forget", "set_level")} | {
     KB + t for t in ("search_index", "ingest_text", "ingest_url")
 }
+# Served by knowledge-base since 0.2.0-rc.4: the run takes a checkout with it or without it.
+JUDGE = KB + "judge_query"
 
 
 def load(name):
@@ -583,9 +620,9 @@ def check(name):
             servers = {s["name"]: s["status"] for s in init["mcp_servers"]}
             assert servers == CFG["want_servers"], servers
             tools = {t for t in init["tools"] if t.startswith("mcp__")}
-            assert tools == {
+            assert tools - {JUDGE} == {
                 t
-                for t in SEVEN
+                for t in TOOLS
                 if CFG["want_servers"].get("plugin:memory-engine:" + t.split("_")[4])
                 == "connected"
             }, sorted(tools)
@@ -788,6 +825,18 @@ def check(name):
             lane(e) for e in records
         ]
         print("lane:", CFG["lane"], "on", len(after), "events of the resumed session")
+    elif name == "kept":
+        shown, gone = (session_start_outputs(stream)[0] for stream in (3, 5))
+        assert shown["systemMessage"].startswith(
+            "memory: unreachable, showing memories of "
+        ), shown
+        block = shown["hookSpecificOutput"]["additionalContext"]
+        assert "gave no usable answer" in block and "echo-" + n in block, block[:300]
+        assert not calls()[("K4", ME + "forget")]["is_error"], calls()
+        assert load("kept.json") == [1, 0], load("kept.json")
+        assert list(gone) == ["systemMessage"], gone
+        assert gone["systemMessage"].startswith("memory: unreachable"), gone
+        print("shown:", shown["systemMessage"], "; after the forget:", gone)
     elif name == "leaks":
         assert not load("leaks.json")["files"], load("leaks.json")
     elif name == "unscoped":
