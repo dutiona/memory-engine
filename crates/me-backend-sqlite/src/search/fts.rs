@@ -635,8 +635,9 @@ mod tests {
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("Rust language")).unwrap();
         // CHECK(json_valid(metadata)) rejects a plain UPDATE; bypass it to simulate
-        // on-disk tampering or a writer without the constraint.
-        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+        // on-disk tampering or a writer without the constraint. The Home index evaluates the
+        // JSON too, so it goes first.
+        conn.execute_batch("DROP INDEX idx_facts_home; PRAGMA ignore_check_constraints = ON")
             .unwrap();
         conn.execute("UPDATE facts SET metadata = '{' WHERE id = ?1", [id])
             .unwrap();

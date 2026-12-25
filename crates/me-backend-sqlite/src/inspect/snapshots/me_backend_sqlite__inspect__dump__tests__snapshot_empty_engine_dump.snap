@@ -1,5 +1,5 @@
 ---
-source: src/inspect/dump.rs
+source: crates/me-backend-sqlite/src/inspect/dump.rs
 expression: snapshot
 ---
 schema_version: 19
@@ -21,7 +21,7 @@ tombstones: []
 lifecycle_receipts: []
 lifecycle_segments: []
 config:
-  schema_version: "19"
+  schema_version: "20"
   storage_epoch: "1"
 sequences:
   scopes: 1

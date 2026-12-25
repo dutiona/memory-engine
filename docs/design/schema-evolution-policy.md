@@ -206,6 +206,15 @@ every event delivered since; the restore drill does not rehearse that path. That
 while no migration step touches data: once a later step rewrites rows, dropping the added tables no
 longer reconstructs the prior version.
 
+**v19→v20** (#1228) adds one index, no data move: `idx_facts_home`, each scope's active facts by when their work
+happened, with the two columns a session start filters on, so that reading a Home's newest facts, or finding which
+full-text matches are the Home's, reads no fact row. The step reads every fact once, on top of the pre-migration copy.
+The oracles are `migrate_v19_to_v20_adds_the_home_index`, `fresh_vs_migrated_home_index_converge`, the goldens and
+`all_nine_indexes_created` = **43**. A v19 binary refuses a v20 store. Rolling an image back does not need the
+`memory.db.v19.bak`, which loses every event delivered since: with the server stopped, run
+`crates/me-backend-sqlite/src/store/schema/downgrade_v20_to_v19.sql` with `sqlite3` on the store. It drops the index and
+sets `schema_version` to 19, and `the_v20_downgrade_gives_back_v19_and_migrates_again` runs that file.
+
 ## Event Envelope Versioning
 
 Events in the append-only log carry a per-event-type revision via the `event_revision` column.

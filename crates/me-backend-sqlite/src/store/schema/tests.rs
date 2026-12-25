@@ -743,8 +743,8 @@ fn all_nine_indexes_created() {
             |r| r.get(0),
         )
         .unwrap();
-    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19)
-    assert_eq!(count, 42);
+    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20)
+    assert_eq!(count, 43);
 }
 
 // --- Migration framework tests ---
@@ -1620,6 +1620,9 @@ CREATE INDEX idx_facts_expired ON facts(t_expired);
 
 -- index: idx_facts_hash
 CREATE INDEX idx_facts_hash ON facts(content_hash);
+
+-- index: idx_facts_home
+CREATE INDEX idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"')) WHERE t_expired IS NULL;
 
 -- index: idx_facts_importance_score
 CREATE INDEX idx_facts_importance_score ON facts(importance_score);
@@ -3233,4 +3236,89 @@ fn fresh_vs_migrated_recall_log_converge() {
             "fresh-init and migrated {obj} DDL must converge"
         );
     }
+}
+
+// --- v19 → v20 (the Home index, #1228) ---
+
+/// Roll a fresh DB back to v19 with the recipe an operator runs to go back to the previous
+/// release: the tests execute the documented file.
+fn simulate_v19(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch(include_str!("downgrade_v20_to_v19.sql"))
+        .unwrap();
+}
+
+/// Every schema object's name and normalized SQL, in name order.
+fn schema_objects(conn: &Connection) -> Vec<(String, String)> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|name| {
+            let sql = normalized_object_sql(conn, &name);
+            (name, sql)
+        })
+        .collect()
+}
+
+#[test]
+fn migrate_v19_to_v20_adds_the_home_index() {
+    let conn = open_memory().unwrap();
+    simulate_v19(&conn);
+    assert!(!index_exists(&conn, "idx_facts_home"));
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    assert!(index_exists(&conn, "idx_facts_home"));
+}
+
+#[test]
+fn fresh_vs_migrated_home_index_converge() {
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+    let migrated = open_memory().unwrap();
+    simulate_v19(&migrated);
+    migrate(&migrated, None).unwrap();
+    assert_eq!(schema_objects(&fresh), schema_objects(&migrated));
+}
+
+/// The way back to the previous release keeps every row, adds and drops nothing but the index,
+/// and leaves a store the next upgrade migrates again.
+#[test]
+fn the_v20_downgrade_gives_back_v19_and_migrates_again() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, last_accessed)
+         VALUES ('kestrel', 'h', X'', 'episodic', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let mut before = schema_objects(&conn);
+    before.retain(|(name, _)| name != "idx_facts_home");
+
+    for _ in 0..2 {
+        conn.execute_batch(include_str!("downgrade_v20_to_v19.sql"))
+            .unwrap();
+        assert_eq!(
+            get_config(&conn, "schema_version").unwrap().as_deref(),
+            Some("19")
+        );
+        assert_eq!(schema_objects(&conn), before);
+    }
+    migrate(&conn, None).unwrap();
+    assert!(index_exists(&conn, "idx_facts_home"));
+    let facts: i64 = conn
+        .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(facts, 1);
 }

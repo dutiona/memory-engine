@@ -77,6 +77,9 @@ CREATE INDEX idx_facts_expired ON facts(t_expired);
 -- index: idx_facts_hash
 CREATE INDEX idx_facts_hash ON facts(content_hash);
 
+-- index: idx_facts_home
+CREATE INDEX idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$."capture"')) WHERE t_expired IS NULL;
+
 -- index: idx_facts_importance_score
 CREATE INDEX idx_facts_importance_score ON facts(importance_score);
 
