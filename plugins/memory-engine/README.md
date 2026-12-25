@@ -46,7 +46,7 @@ all, one try and no redirect, inside the hook's 8 s. Exactly one of these comes 
 
 | Output | When |
 |---|---|
-| The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. |
+| The server's JSON, as it is | A 200 whose media type is `application/json`. Its `systemMessage` is the status line, e.g. `memory: OK; outbox 2 queued, 1 parked`. The second line the server adds for the kept block (below) is not printed. |
 | `memory: unreachable` | No answer in time, a refused connection, `me_url` unset or not an `http://` or `https://` URL, or the hook could not copy the event for the read (no read is made). |
 | `memory: token rejected` | A 401 or 403. |
 | `memory: error N` | Any other status N, and a 200 with no body or of another media type, a type with a leading space included (`N` is 200 then). |
@@ -54,8 +54,24 @@ all, one try and no redirect, inside the hook's 8 s. Exactly one of these comes 
 
 The last four are fixed lines, made by the hook, with `; outbox Q queued, P parked` appended when either count is not zero.
 Q counts only events queued two minutes or more: one captured just before the start is still being delivered.
-The status line is the only text the user sees; a failed read adds nothing to the model's context. The read cannot
-lose the event: it is queued before the read and leaves the outbox only on the server's acknowledgement.
+The status line is the only text the user sees. The read cannot lose the event: it is queued before the read and leaves the
+outbox only on the server's acknowledgement.
+
+### The kept block
+
+The hook keeps each project's last block of memories, and shows it when a later start gets no usable answer: `unreachable`,
+`error N`, or a server that ran out of time. The status line then dates it, and the block's first line tells the model that
+the memories may have been corrected or forgotten since:
+
+```text
+memory: unreachable, showing memories of 2026-12-25T14:10:05Z; outbox 2 queued, 0 parked
+```
+
+A kept block is a private file on this machine, at most 24 hours old when shown, and shown only to the same project, against
+the same server and with a token. It is deleted when the server answers that it has nothing to offer. All projects' blocks
+are deleted when the server rejects the token, and as soon as a session on this machine calls the plugin's `forget`. A forget
+made on another machine, or an administrator's erasure, does not reach the file: the memory can still show here for up to
+24 hours, only while the server gives no answer. To drop every kept block by hand: `rm -r ~/.local/state/memory-engine/blocks`.
 
 ## The lane
 
@@ -112,6 +128,8 @@ Everything lives under `~/.local/state/memory-engine/`, directories 0700 and fil
 | `outbox/rejected/<id>/` | An event the server refused, kept for ever |
 | `outbox/endpoint` | The server URL the hooks recorded |
 | `outbox/seq/`, `outbox/tmp/`, `outbox/lock/` | Seq reservations, files being written, the flusher's lock |
+| `blocks/<hash>` | One project's kept block: a line with its time, the server and the project facts, then the memories. The name is git's hash of the project root |
+| `forgot` | The time of the last `forget` on this machine: no block of an earlier start is kept or shown |
 
 `<id>` is `<epoch>-<seq>-<pid>`, so the queue lists in delivery order. Queued bodies are not redacted (the server
 redacts): they stay on the machine, like Claude Code's own transcripts.

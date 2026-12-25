@@ -168,7 +168,7 @@ could still lose them while its row waited for the store's write lock
 - **A client can keep its last good block**, to show it, dated, when a later start gets no usable answer. It asks with
   `ME-Keep-Block: 1` (§3), and the answer then has a second line, which a client that never parses JSON stores or obeys as
   it is: memories to keep, `none` (forget the kept block) or `last` (show it now). The bytes are in
-  [the reference](../../reference/mcp-server.md#session-start-context).
+  [the reference](../../reference/mcp-server.md#session-start-context), and the Claude Code client's rules in §12.
 
 ### Sources
 
@@ -539,7 +539,7 @@ An injection records what the server served, not what the session saw: a link ca
 |---|---|---|
 | Recall embed time limit | 500 ms for `recall`, 2,000 ms for the context build (the #1270 amendment): an absolute deadline that ends every HTTP attempt and failover step | Full-text search, flagged as degraded |
 | SessionStart server budget | 3,100 ms from request to response (the #1270 amendment) | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
-| Client timeout on the context read | 4 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 4`, inside the hook's 8 s | The client's fallback line |
+| Client timeout on the context read | 4 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 4`, inside the hook's 8 s | The client's fallback line, with the project's kept block when there is one (§12) |
 
 500 ms is about four times the embedder's measured 95th percentile under load. The session start waits longer on purpose (the #1270 amendment): its fused answer is worth a few seconds at the start of a session. 4 s adds connection setup over a slow link to the server's 3,100 ms, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 2,500 ms, and the last 500 ms of the handler's 3,000 are for choosing the block and checking it against the store; the row is written after the answer (the second #1228 amendment). At the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its check, answers `context timed out`.
 
@@ -587,7 +587,7 @@ budget bounds how much is shown. Retrieval weighting and dosing are left to #247
 One grammar, for the lines the server writes and the lines the client writes:
 
 ```text
-line  = "memory: " state [ ", nothing relevant" ] [ "; outbox " N " queued, " N " parked" ]
+line  = "memory: " state [ ", nothing relevant" / ", showing memories of " time ] [ "; outbox " N " queued, " N " parked" ]
 state = "OK" / "degraded (" cause [ ", " N " waiting, oldest " age ] ")"
       / "unreachable" / "token rejected" / "no token file" / "error " status
 cause = "embedder down" / "embedder slow" / "embedder key rejected" / "context timed out"
@@ -601,7 +601,8 @@ age   = N ( "m" / "h" / "d" )
 - `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again just before the answer. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
 - `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`); never on a timed-out read.
 - `age` uses the largest whole unit.
-- **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client prints a JSON object with `systemMessage` only. It picks one of four fixed templates and substitutes integers only (the status, the counts), so it never has to escape a string.
+- `showing memories of`: the client had no usable answer and shows its kept block (§12). `time` is the UTC time of the start that got the block, `YYYY-MM-DDTHH:MM:SSZ`. It follows `unreachable`, `error` and `degraded (context timed out)`, never `token rejected` or `no token file`.
+- **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client then prints a JSON object with `systemMessage` only, or `systemMessage` and the kept block. It picks a fixed template and substitutes only the status, the counts and a time it wrote itself, so it never has to escape a string.
 
 ### 11. Claude Code adapter
 
@@ -623,6 +624,8 @@ The actor is `subagent` when the hook is `SubagentStart` or `SubagentStop`, or w
 | `SessionEnd` | `session_end` | The reason |
 
 `PostToolUseFailure` is captured so that a failed tool call keeps its outcome.
+
+The two tool hooks have a second registration, matched on the plugin's own `forget` tool, which captures nothing: it deletes the blocks the client kept (§12).
 
 A `UserPromptSubmit` whose prompt begins with `<task-notification>` is the harness's own message for a finished
 background task, and §6 does not keep it. The spelling is undocumented and the hook input carries no marker, so the
@@ -659,6 +662,11 @@ Only what both sides rely on. The rest belongs to #1019.
 - **Transfer limits.** A flush bounds stalls, not total time (`--connect-timeout`, `--speed-limit`, `--speed-time`), so a 16 MiB event on a slow link still gets through; the speed limit is set so that it does within the lock's hour. The detached flush redirects its input and output; otherwise Claude Code waits up to 10 s for the hook.
 - **The watcher** is a per-machine timer that runs the flush with no session open (dutiona/my-dotfiles#1911), so an offline machine's events arrive later without another session.
 - **The context read.** The session-start hook counts the queue, enqueues its own event, starts the flush, then posts the same body and header file plus the counts, once and with no retry, and prints as §3 and §10 say.
+- **The kept block** (plugin 0.5.0, the second #1228 amendment). The read sends `ME-Keep-Block: 1`, and the client keeps the memories line of the answer, one 0600 file per project root under `~/.local/state/memory-engine/blocks/`, published by rename. With it goes what must be the same at use: the server's URL and the project facts, without the branch, because a Home spans branches. A start with no project directory, or a machine without git, keeps nothing.
+  - **It is shown** when the server gives no usable answer: none in time, a status other than 200, 401 and 403, a 200 that is not JSON, or `last`. The status line says so and dates it (§10), and the block's own first line, which the server wrote, tells the model.
+  - **It is never shown** when it is over 24 hours old or dated in the future, for another project, server or dev root, without a token, or on a 401 or 403.
+  - **It is deleted** by `none` (that project's), by a 401 or 403 (every project's), by a flush once it can no longer be shown, and by a forget (every project's, because the client never parses which memory was forgotten). The plugin registers a second hook for that, on `PostToolUse` and `PostToolUseFailure` of its own `forget` tool. That hook also records its time, and a block whose start is not later is neither kept nor shown, which covers a start in flight.
+  - **What a forget cannot reach** (accepted by the owner with the plan, #1274): a forget made on another machine, or by `memory-engine-cli erase`, and one whose hook never ran because Claude Code died first. Such a memory can still show for up to 24 hours, only when the server gives no answer, under a line that dates it and says that it may have been forgotten since.
 - **The lane** (plugin 0.4.0). Each hook that queues an event reads the first line of `~/.local/state/agent-lane/claude-code/<session ID>` and stamps it as `ME-Lane`, percent-encoded as the project facts are, with the value it read at that moment: an event delivered later keeps the lane it was captured with, and an amendment applies from the next event. The session ID is the `CLAUDE_CODE_SESSION_ID` environment variable, which the client uses because it never parses the hook input. It must match `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`, or no file is read: the grammar keeps the path inside the directory. No file, an empty first line, a line over 256 bytes or an unreadable file sends no header, and none of these fails the hook. The path ignores `XDG_STATE_HOME` on purpose: the client derives it from `$HOME` alone, as the outbox is, because it also runs under `env -i` in the watcher's stable copy. The client never follows a symlink and reads only a regular file owned by the user (`[ ! -L ]`, `[ -f ]`, `[ -O ]`; a shell cannot open with `O_NOFOLLOW`), so a stray link at that path cannot send another file's first line as the lane. The file belongs to dutiona/my-dotfiles#2840, whose contract is the issue comment dutiona/memory-engine#1209 v2: the client never writes it and reads nothing else. The file's value is a slug (`[A-Za-z0-9_%][A-Za-z0-9_.%-]*`) or a provisional label that starts with `~`; the server alone judges which (ADR-0021 §4). Observed on Claude Code 2.1.337, in a headless session with logging hooks: the variable equals the hook input's `session_id` in every captured hook; `--resume`, `--continue` and `/compact` keep the session ID, and `--fork-session` mints a new one; a subagent's hooks and shell carry the parent's session ID, so on Claude Code a subagent is in its parent's lane (ADR-0021 §2; other harnesses give a subagent its own session ID, or none); a fresh conversation or `/clear` has a new ID and so no lane until its tooling declares one.
 
 #### The MCP channel
