@@ -1740,6 +1740,14 @@ t_kept_block_forget_race() {
 	wrap mv 'case $2 in */forgot) [ -e "'"$C"'/slow" ] || { : >"'"$C"'/slow"; PATH=/usr/bin:/bin; sleep 1.1; /bin/sh "'"$HB"'" forgot </dev/null; cat "$2" >"'"$C"'/second"; } ;; esac'
 	hook forgot <"$C/in"
 	[ "$(cat "$S/forgot")" -ge "$(cat "$C/second")" ] || fail "an older forget replaced the time of a newer one"
+	# A full disk: the time can be recorded only once the blocks are gone, and an answer in flight must still find it.
+	sleep 1.1
+	keep "$C/r"
+	rm "$S/forgot"
+	wrap mv 'case $2 in */forgot) [ ! -d "${2%/*}/blocks" ] || exit 1 ;; esac'
+	hook forgot <"$C/in"
+	[ -s "$S/forgot" ] || fail "the forget recorded no time"
+	eq "$(blocks)" 0 "blocks after a forget on a full disk"
 	# A start after the forget keeps its block again.
 	sleep 1.1
 	keep "$C/r"

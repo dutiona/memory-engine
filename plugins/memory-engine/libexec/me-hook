@@ -289,23 +289,18 @@ kept_show() {
 	ctx_line "$1, showing memories of $K_TM" "$_kept"
 }
 
-# forgot_mark: record the present second as the last forget's.
-forgot_mark() {
-	now && printf '%s\n' "$NOW" >"$O/tmp/$$.forgot" && mv "$O/tmp/$$.forgot" "$S/forgot"
-}
-
 # forgot: the hook of a forget, whatever its outcome. It deletes the blocks of every project, because the client never
-# learns which one held the memory; the time it records covers a start in flight. A second that ended before the record was
-# in place is recorded again, or a slow forget would put an older time over another's. It prints nothing and exits 0. Its
-# input is read last, so that Claude Code never writes to a closed pipe.
+# learns which one held the memory; the time it records covers a start in flight. The time is recorded again when the write
+# failed (a full disk, until the blocks are gone) or when its second ended meanwhile (another forget may have recorded a
+# later one). It prints nothing and exits 0. Its input is read last, so that Claude Code never writes to a closed pipe.
 forgot() {
 	[ -n "$H" ] || exit 0
 	exec 2>/dev/null
-	while :; do
-		forgot_mark || { heal && forgot_mark; }
-		_at=$NOW
+	for _try in 1 2 3; do
+		_at=
+		now && printf '%s\n' "$NOW" >"$O/tmp/$$.forgot" && mv "$O/tmp/$$.forgot" "$S/forgot" && _at=$NOW || heal
 		rm -rf "$S/blocks"
-		now && [ "$NOW" -gt "$_at" ] || break
+		now && [ "$NOW" = "$_at" ] && break
 	done
 	cat >/dev/null
 	exit 0
