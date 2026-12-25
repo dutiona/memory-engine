@@ -33,6 +33,8 @@ mod cluster;
 mod dedup;
 mod global;
 
+pub use dedup::compute_near_pairs;
+
 // `Timestamp`/`Connection`/`get_config`/`set_config` are production-unused here
 // since `load_snapshot`/`load_snapshot_capped`/`apply_plan` live in me-backend-sqlite —
 // they're needed only by this file's own `#[cfg(test)]` `consolidate`/

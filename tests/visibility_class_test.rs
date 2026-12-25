@@ -37,13 +37,12 @@ async fn class(engine: &MemoryEngine, home: &str) -> VisibilityClass {
 }
 
 /// The near pairs of `home`, each the older id then the newer.
-async fn near(engine: &MemoryEngine, _home: &str) -> Vec<(i64, i64)> {
+async fn near(engine: &MemoryEngine, home: &str) -> Vec<(i64, i64)> {
+    let class = class(engine, home).await;
     let config = ConsolidationConfig::default();
-    engine
-        .consolidate(Arc::new(Join), Arc::new(Same), &config)
-        .await
-        .unwrap();
-    Vec::new()
+    let near = engine.near_pairs(class, &config).await.unwrap();
+    assert!(near.complete);
+    near.pairs.iter().map(|p| (p.older, p.newer)).collect()
 }
 
 async fn run_unit(engine: &MemoryEngine, home: &str, cycle: &dyn DreamCycle) -> Ran {
@@ -293,6 +292,28 @@ async fn a_correction_and_the_memory_it_corrects_both_stand() {
     let pairs = near(&engine, P).await;
     assert!(stands(&engine, wrong).await && stands(&engine, right).await);
     assert_eq!(pairs, [(wrong, right)]);
+}
+
+#[tokio::test]
+async fn near_pairs_skip_pinned_vectorless_and_ended_memories() {
+    let engine = store().await;
+    let ended = AddFactOptions {
+        t_invalid: Some(Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()),
+        ..captured()
+    };
+    let first = add(&engine, P, "first", captured()).await;
+    add(&engine, P, "pinned", pinned()).await;
+    add(&engine, P, "ended", ended).await;
+    let waiting = AddFactRequest {
+        content: "waiting".into(),
+        fact_type: FactType::Semantic,
+        source_event_id: None,
+        scope: Some(P.into()),
+        opts: Some(captured()),
+    };
+    engine.add_fact_deferred(&waiting).await.unwrap();
+    let last = add(&engine, P, "last", captured()).await;
+    assert_eq!(near(&engine, P).await, [(first, last)]);
 }
 
 // ── What a unit proposes ─────────────────────────────────────────────────────

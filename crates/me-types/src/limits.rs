@@ -79,6 +79,12 @@ pub const MAX_FACTS_FOR_DEDUP: usize = 50_000;
 /// [`MAX_FACTS_FOR_DEDUP`] for the same single-source reason (#983).
 pub const MAX_FACTS_FOR_CLUSTERING: usize = 50_000;
 
+/// How many near pairs one listing of a visibility class returns (#1277).
+///
+/// It bounds the answer, not the comparison: a Home full of one repeated message has a pair for
+/// every two of them.
+pub const MAX_NEAR_PAIRS: usize = 50_000;
+
 /// Measure the serialized byte length of `value`, aborting once it provably
 /// exceeds `limit`.
 ///

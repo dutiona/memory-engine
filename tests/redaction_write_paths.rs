@@ -139,6 +139,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("newest_facts", "a read: no write"),
     ("recent_homes", "a read: no write"),
     ("visibility_class", "a read: no write"),
+    ("near_pairs", "a read: no write"),
     ("newest_facts_where", "a read: no write"),
     ("link_session_facts", "edges between existing facts"),
     ("expire_edge", "no text"),

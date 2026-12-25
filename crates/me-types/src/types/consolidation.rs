@@ -135,3 +135,27 @@ impl DedupComputed {
         }
     }
 }
+
+/// Two memories of one visibility class whose vectors are at least as similar as the dedup
+/// threshold: a candidate to look at, never a reason to retire either (ADR-0022 §5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearPair {
+    /// The one stored first.
+    pub older: FactId,
+    /// The one stored last. A copy with one number corrected is as near as a plain duplicate.
+    pub newer: FactId,
+    /// Their cosine similarity.
+    pub similarity: f32,
+}
+
+/// The near pairs of one visibility class.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearPairs {
+    /// Each pair once, those of the newest memories first.
+    pub pairs: Vec<NearPair>,
+    /// Whether every pair of the class is listed. `false` when the class holds more memories than
+    /// [`MAX_FACTS_FOR_DEDUP`](crate::limits::MAX_FACTS_FOR_DEDUP), and nothing was compared, or
+    /// more near pairs than [`MAX_NEAR_PAIRS`](crate::limits::MAX_NEAR_PAIRS). A memory still
+    /// waiting for its vector is not compared and does not count here.
+    pub complete: bool,
+}

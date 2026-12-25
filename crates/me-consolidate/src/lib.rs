@@ -42,9 +42,67 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use me_index::MemoryGraph;
-use me_storage::{MemoryCtx, spawn_join_err};
+use me_storage::{FactFilter, MemoryCtx, TemporalFilter, spawn_join_err};
 use me_traits::{ConsolidationConfig, ConsolidationStats, EmbeddingProvider, SummaryGenerator};
 use me_types::error::Result;
+use me_types::limits::{MAX_FACTS_FOR_DEDUP, MAX_NEAR_PAIRS};
+use me_types::types::consolidation::NearPairs;
+use me_types::types::{Timestamp, VisibilityClass};
+
+/// List the near pairs of one visibility class: pass 1 as a candidate finder, which expires
+/// nothing (ADR-0022 §6).
+///
+/// It compares the unpinned memories filed at the class's Home and valid now, two by two, and
+/// loads no other vector. It reads and writes no consolidation state: passes 2 and 3 have no
+/// class-scoped form, because their summaries take a scope ADR-0021 §10 supersedes.
+///
+/// # Errors
+///
+/// `MemoryError::EmbeddingReopenRequired` if the handle is fenced (#742), `MemoryError::Conflict`
+/// if `config` fails validation, or a storage error.
+pub async fn near_pairs(
+    ctx: MemoryCtx<'_>,
+    class: VisibilityClass,
+    config: &ConsolidationConfig,
+) -> Result<NearPairs> {
+    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP).await
+}
+
+async fn near_pairs_capped(
+    ctx: MemoryCtx<'_>,
+    class: VisibilityClass,
+    config: &ConsolidationConfig,
+    max_facts: usize,
+) -> Result<NearPairs> {
+    ctx.ensure_open()?;
+    config.validate()?;
+    let filter = FactFilter::new()
+        .scope_ids([class.home()])
+        .pinned(false)
+        .temporal(TemporalFilter::AsOf(Timestamp::now()));
+    let facts = ctx
+        .storage
+        .list_filtered_facts_by_importance(&filter, None, max_facts + 1)
+        .await?;
+    // Counted before those without a vector are left out: the limit has already cut the list.
+    if facts.len() > max_facts {
+        tracing::warn!(
+            home = class.home(),
+            max = max_facts,
+            "near pairs not listed: the Home holds too many memories to compare two by two"
+        );
+        return Ok(NearPairs {
+            pairs: Vec::new(),
+            complete: false,
+        });
+    }
+    let threshold = config.dedup_threshold;
+    tokio::task::spawn_blocking(move || {
+        pipeline::compute_near_pairs(facts, threshold, MAX_NEAR_PAIRS)
+    })
+    .await
+    .map_err(spawn_join_err)
+}
 
 /// Run three-pass consolidation: local dedup, cluster fusion, global integration.
 ///
@@ -145,4 +203,59 @@ pub async fn consolidate(
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use me_backend_sqlite::pool::ConnectionPool;
+    use me_backend_sqlite::sqlite::SqliteBackend;
+    use me_storage::{StorageBackend, UpcasterRegistry};
+    use me_types::types::{FactType, NewFact};
+
+    use super::*;
+
+    const DIM: usize = 4;
+
+    /// The count is taken before the memories without a vector are left out: a list the limit cut
+    /// is never called complete.
+    #[test]
+    fn near_pairs_compare_nothing_over_the_cap() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
+            let storage: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::from_pool(
+                pool,
+                Arc::new(UpcasterRegistry::new()),
+            ));
+            let p = storage
+                .ensure_scope_path("user:alice/project:p")
+                .await
+                .unwrap();
+            let home = storage.get_scope(p).await.unwrap();
+            let user = storage.get_scope(home.parent_id.unwrap()).await.unwrap();
+            let class = VisibilityClass::of(&home, &user).unwrap();
+            for content in ["a", "b", "c"] {
+                let fact = NewFact::builder(content, vec![0.1; DIM], FactType::Episodic)
+                    .scope_id(p)
+                    .build();
+                storage.insert_fact(&fact).await.unwrap();
+            }
+            let reopen_required = AtomicUsize::new(0);
+            let ctx = MemoryCtx {
+                storage: &storage,
+                embed_dim: DIM,
+                read_only: false,
+                reopen_required: &reopen_required,
+            };
+            let config = ConsolidationConfig::default();
+            let over = near_pairs_capped(ctx, class, &config, 2).await.unwrap();
+            assert_eq!((over.pairs, over.complete), (Vec::new(), false));
+            let at = near_pairs_capped(ctx, class, &config, 3).await.unwrap();
+            assert_eq!((at.pairs.len(), at.complete), (3, true));
+        });
+    }
 }
