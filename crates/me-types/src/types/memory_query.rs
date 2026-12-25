@@ -83,6 +83,9 @@ pub struct MemoryQuery {
     /// search. Results are merged and re-ranked by score. This is a slow
     /// fallback — use only when recalling archived facts is required.
     ///
+    /// An archived fact must pass every filter of the query, valid time included: one that
+    /// decayed is found now, one that was superseded only at a time when it was valid.
+    ///
     /// Requires the `archive` feature.
     #[cfg(feature = "archive")]
     pub include_archives: bool,

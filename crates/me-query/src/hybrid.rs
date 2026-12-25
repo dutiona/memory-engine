@@ -139,7 +139,7 @@ fn millis_since(started: std::time::Instant) -> u64 {
 }
 
 /// The valid time a search's hydration admits; the backend compiles it with the rest of the
-/// visibility filter (ADR-0021 §5), never a Rust copy.
+/// visibility filter (ADR-0021 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValidTime {
     /// Valid at the instant the read is built: the default, so future-dated facts stay hidden.
