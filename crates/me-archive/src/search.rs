@@ -95,27 +95,6 @@ pub(crate) fn is_within_archive_dir(pak_path: &str) -> bool {
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
-/// Whether the pak described by `entry` can be **soundly** skipped for `query`
-/// without reading it — i.e. it provably contains no fact the query could match.
-///
-/// CAUTION — the only manifest bounds available are `fact_id_{min,max}` and
-/// `t_created_{min,max}` (transaction/system time). [`MemoryQuery`] currently
-/// exposes only *valid-time* temporal filters (`period_start`/`period_end`/
-/// `valid_at` map to `t_valid`/`t_invalid`). Pruning a `t_created` range against
-/// a valid-time window is **unsound**: a fact created early can be valid late, so
-/// such a prune would silently drop real matches (#387). We therefore prune
-/// **only** on dimensions where manifest metadata and query semantics genuinely
-/// align — today that is the fact-id range, and `MemoryQuery` has no fact-id
-/// filter, so no prune currently fires. The check is structured so a future
-/// id-range (or a `t_created`-based query window) slots in here without
-/// reintroducing the unsound cross-axis prune.
-const fn entry_is_prunable(_entry: &ArchiveManifestEntry, _query: &MemoryQuery) -> bool {
-    // No sound prune is currently expressible: see the doc comment. Returning
-    // `false` means every (in-bounds, present) pak is still scanned — correctness
-    // over speed, exactly as #387's triage requires.
-    false
-}
-
 /// Brute-force search through all listed `.pak` files.
 ///
 /// Applies text substring matching and cosine similarity as available from the
@@ -131,9 +110,8 @@ const fn entry_is_prunable(_entry: &ArchiveManifestEntry, _query: &MemoryQuery) 
 ///
 /// Paks are decompressed one at a time and only the top-`limit` matches (by
 /// score) are retained in a bounded min-heap, so peak memory is `O(limit)`
-/// matching facts rather than `O(total matches)` (#342). Manifest entries are
-/// pruned via `entry_is_prunable` before reading where the prune is provably
-/// sound (#387). Results are returned sorted descending by score.
+/// matching facts rather than `O(total matches)` (#342). Results are returned
+/// sorted descending by score.
 ///
 /// # Errors
 ///
@@ -180,10 +158,8 @@ pub(crate) fn search_archives(
         if !is_within_archive_dir(&entry.pak_path) {
             continue;
         }
-        // Manifest-metadata prune: skip paks that provably hold no match (#387).
-        if entry_is_prunable(entry, query) {
-            continue;
-        }
+        // No skip on the manifest's `t_created` bounds (#387): a query constrains valid time
+        // only, and a fact created early can be valid late.
         let pak_path = archive_dir.join(&entry.pak_path);
         // `is_file` (not `exists`): a path occupied by a directory is treated as
         // an absent pak and skipped, rather than handed to `read_pak` only to
@@ -948,36 +924,7 @@ mod tests {
         assert!(!is_within_archive_dir(r"C:\Windows\system32"));
     }
 
-    // --- entry_is_prunable: must NOT prune (no sound prune today, #387) ---
-
-    #[test]
-    fn no_entry_is_pruned_without_a_sound_filter() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pak = pak_with(vec![fact(42, "needle", FactType::Episodic, vec![])]);
-        let entry = write_entry(dir.path(), "prune.pak", &pak);
-
-        // A valid-time period query must NOT prune by t_created (unsound): the
-        // matching fact must still be found.
-        let now = Timestamp::now();
-        let query = MemoryQuery::new().text("needle").period(
-            now - me_types::types::Duration::days(365),
-            now + me_types::types::Duration::days(365),
-        );
-        assert!(!entry_is_prunable(&entry, &query));
-
-        let out = search_archives(
-            dir.path(),
-            &[entry],
-            &query,
-            &year_around(now),
-            10,
-            Some(&identity("a")),
-        )
-        .expect("search");
-        assert_eq!(out.paks_scanned, 1);
-        assert_eq!(out.results.len(), 1);
-        assert_eq!(out.results[0].fact.id, 42);
-    }
+    // --- No prune on the manifest's t_created bounds (#387) ---
 
     #[test]
     fn t_created_outside_valid_time_window_is_not_pruned() {
@@ -985,9 +932,7 @@ mod tests {
         // the only temporal axis the manifest carries) lies WELL OUTSIDE the
         // query period, but whose *valid* time falls INSIDE it. Pruning a
         // `t_created` range against a valid-time window would silently drop this
-        // real match. The fixture in `no_entry_is_pruned_without_a_sound_filter`
-        // keeps `t_created = now` (inside the period), so it cannot expose such a
-        // prune — this case can, and asserts the fact is still found.
+        // real match.
         let dir = tempfile::tempdir().expect("tempdir");
         let now = Timestamp::now();
 
@@ -1003,14 +948,7 @@ mod tests {
         // period, so any `t_created`-vs-period prune would skip this pak.
         assert!(entry.t_created_max < now - me_types::types::Duration::days(365));
 
-        let query = MemoryQuery::new().text("needle").period(
-            now - me_types::types::Duration::days(365),
-            now + me_types::types::Duration::days(365),
-        );
-
-        // No sound prune is expressible (#387), and pruning on the system-time
-        // axis against a valid-time window is unsound — the fact must survive.
-        assert!(!entry_is_prunable(&entry, &query));
+        let query = MemoryQuery::new().text("needle");
 
         let out = search_archives(
             dir.path(),
