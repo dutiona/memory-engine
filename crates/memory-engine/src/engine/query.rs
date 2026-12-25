@@ -182,20 +182,19 @@ impl MemoryEngine {
         #[cfg(feature = "archive")]
         let query = resolved.as_ref().unwrap_or(query);
         #[cfg(feature = "archive")]
-        if query.has_search() && query.include_archives {
-            let limit = query.effective_limit();
-            match self.search_archives_fallback(query, &visible, limit).await {
+        let room = query
+            .effective_limit()
+            .saturating_sub(response.results.len());
+        #[cfg(feature = "archive")]
+        if query.has_search() && query.include_archives && room > 0 {
+            match self.search_archives_fallback(query, &visible, room).await {
                 Ok(Some(archive_results)) => {
                     response.diagnostics.archive_paks_scanned = archive_results.paks_scanned;
                     response.diagnostics.archive_paks_unscored = archive_results.paks_unscored;
                     response.diagnostics.archive_search_ms = archive_results.search_ms;
+                    // After the live results, never among them: the two scores share no scale.
                     response.results.extend(archive_results.results);
-                    response.results.sort_by(|a, b| {
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    response.results.truncate(limit);
+                    response.diagnostics.results_returned = response.results.len();
                 }
                 Ok(None) => {}
                 Err(e) => {

@@ -210,10 +210,10 @@ pub struct SearchResult {
 /// cross-reference with `ExpiredReason` via `explain_fact()`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct QueryDiagnostics {
-    /// Total candidates ranked before hydration (scope, expiry, valid time) and the
-    /// post-filters (importance, pinned).
+    /// Total live candidates ranked before hydration (scope, expiry, valid time) and the
+    /// post-filters (importance, pinned); archived facts are not counted.
     pub candidates_before_filter: usize,
-    /// Total results returned after all filters and truncation.
+    /// Total results returned after all filters and truncation, archived ones included.
     pub results_returned: usize,
     /// Number of expired facts matching the FTS5 query text with the same
     /// `fact_type` and `scope` filters. Does NOT apply `min_importance_score`
@@ -232,7 +232,8 @@ pub struct QueryDiagnostics {
     /// Milliseconds the vector channel took once it had the query embedding, never the wait
     /// for it; `None` when it did not run.
     pub vector_ms: Option<u64>,
-    /// Number of archive `.pak` files scanned. `0` when archives not searched.
+    /// Number of archive `.pak` files scanned. `0` when archives were not searched, as when the
+    /// live results fill the limit.
     #[cfg(feature = "archive")]
     pub archive_paks_scanned: usize,
     /// Total milliseconds spent decompressing and searching archives.

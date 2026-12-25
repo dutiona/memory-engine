@@ -80,8 +80,9 @@ pub struct MemoryQuery {
     /// will be `None`).
     pub include_expired_probe: bool,
     /// When `true`, brute-force search archived `.pak` files after the normal
-    /// search. Results are merged and re-ranked by score. This is a slow
-    /// fallback — use only when recalling archived facts is required.
+    /// search, when its results leave room under the limit. Archived facts follow
+    /// the live ones, in their own order. This is a slow fallback — use only when
+    /// recalling archived facts is required.
     ///
     /// An archived fact must pass every filter of the query, valid time included: one that
     /// decayed is found now, one that was superseded only at a time when it was valid.

@@ -810,4 +810,63 @@ mod tests {
             assert_eq!(cold, want, "{name}: archived");
         }
     }
+
+    /// #1244: live results keep their own order and archived ones follow, within the limit.
+    #[tokio::test]
+    async fn archived_hits_follow_the_live_ranking_and_never_displace_it() {
+        use crate::search::MemoryQuery;
+        use crate::types::search::SearchMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = [
+            make_active_fact("kestrel and a long tail of other words that dilute the match"),
+            make_active_fact("kestrel kestrel kestrel"),
+            make_active_fact("kestrel with a few words"),
+        ];
+        let cold = ["kestrel cold one", "kestrel cold two"]
+            .map(|c| make_expired_fact(c, Timestamp::now() - Duration::hours(1)));
+        let engine = engine_with(dir.path(), &live, &cold).await;
+
+        let plain = MemoryQuery::new()
+            .text("kestrel")
+            .search_mode(SearchMode::Fts);
+        let ranked = engine.execute_query(&plain).await.unwrap();
+        let ranked = tiers(&ranked).0;
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0], "kestrel kestrel kestrel", "best BM25 first");
+
+        for limit in [2, 3, 4, 50] {
+            let query = plain.clone().limit(limit).include_archives();
+            let response = engine.execute_query(&query).await.unwrap();
+            let (got_live, got_cold) = tiers(&response);
+            assert_eq!(
+                got_live,
+                ranked[..limit.min(3)],
+                "limit {limit}: live order"
+            );
+            assert_eq!(
+                got_cold.len(),
+                limit.saturating_sub(3).min(2),
+                "limit {limit}: archived hits only fill the room left"
+            );
+            assert!(
+                response
+                    .results
+                    .iter()
+                    .skip(got_live.len())
+                    .all(|r| r.match_type == crate::MatchType::Archive),
+                "limit {limit}: archived hits come last"
+            );
+            assert_eq!(
+                response.diagnostics.results_returned,
+                response.results.len(),
+                "limit {limit}: the count covers both tiers"
+            );
+            assert_eq!(
+                response.diagnostics.archive_paks_scanned,
+                usize::from(limit > 3),
+                "limit {limit}: a full live answer reads no pak"
+            );
+        }
+    }
 }
