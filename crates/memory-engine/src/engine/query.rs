@@ -176,7 +176,7 @@ impl MemoryEngine {
                     diagnostics: QueryDiagnostics::default(),
                 });
             }
-            me_query::QueryExecution::Executed(response) => response,
+            me_query::QueryExecution::Executed { response, .. } => response,
         };
 
         // Archive fallback (opt-in, best-effort) — kept in the facade (not moved to

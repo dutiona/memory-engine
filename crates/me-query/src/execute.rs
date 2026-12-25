@@ -201,14 +201,23 @@ pub async fn query(
 /// The [`ScopeMissing`](QueryExecution::ScopeMissing) variant deliberately carries **no**
 /// [`QueryResponse`]: a caller physically cannot reach a response to augment on the
 /// scope-miss path, which is what makes the #117 contract un-bypassable at the type level.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per query, taken apart by its caller at once: a box would buy nothing"
+)]
 #[derive(Debug)]
 pub enum QueryExecution {
     /// A scope was provided but does not exist (#117). No results; the caller returns an
     /// empty response and MUST skip any unscoped augmentation such as the archive fallback.
     ScopeMissing,
-    /// The query executed (unscoped, or a scope that resolved). Carries the response, which
-    /// the caller MAY augment (e.g. with archived facts).
-    Executed(QueryResponse),
+    /// The query executed (unscoped, or a scope that resolved).
+    Executed {
+        /// The live results, which the caller MAY augment (e.g. with archived facts).
+        response: QueryResponse,
+        /// What `query` admits, over the scope ids resolved for `response`: every fact the
+        /// caller adds must pass it.
+        visible: FactFilter,
+    },
 }
 
 /// Execute a composed query using the [`MemoryQuery`] builder.
@@ -278,10 +287,9 @@ where
 
     let limit = query.effective_limit();
 
-    let scope_ids = scope_ids.as_deref();
     let response = if query.has_search() {
         let bounds = Bounds {
-            scope_ids,
+            scope_ids: scope_ids.as_deref(),
             valid_time,
             limit,
         };
@@ -290,15 +298,35 @@ where
         let query = query.clone().embedding(embedding);
         let none = std::future::ready(None);
         let bounds = Bounds {
-            scope_ids,
+            scope_ids: scope_ids.as_deref(),
             valid_time,
             limit,
         };
         execute_search_path(ctx, &query, bounds, none, full_text).await?
     } else {
-        execute_store_path(ctx, query, scope_ids, valid_time, limit).await?
+        execute_store_path(ctx, query, scope_ids.as_deref(), valid_time, limit).await?
     };
-    Ok(QueryExecution::Executed(response))
+    Ok(QueryExecution::Executed {
+        response,
+        visible: visible_filter(query, scope_ids, valid_time),
+    })
+}
+
+/// Everything `query` admits but its minimum importance, which [`FactFilter`] does not carry.
+/// `ValidTime::Now` reads the clock here.
+fn visible_filter(
+    query: &MemoryQuery,
+    scope_ids: Option<Vec<i64>>,
+    valid_time: ValidTime,
+) -> FactFilter {
+    FactFilter {
+        fact_type: query.fact_type,
+        scope_ids,
+        pinned: query.pinned_only.then_some(true),
+        temporal: valid_time.temporal(),
+        metadata: query.metadata.clone(),
+        ..FactFilter::default()
+    }
 }
 
 /// The valid time `query` selects (validation already ran): its period, else its `valid_at`,
@@ -530,14 +558,7 @@ async fn execute_store_path(
     limit: usize,
 ) -> Result<QueryResponse> {
     // One backend read applies every predicate, valid time included, before the limit.
-    let filter = FactFilter {
-        fact_type: query.fact_type,
-        scope_ids: scope_ids.map(<[i64]>::to_vec),
-        pinned: query.pinned_only.then_some(true),
-        temporal: valid_time.temporal(),
-        metadata: query.metadata.clone(),
-        ..FactFilter::default()
-    };
+    let filter = visible_filter(query, scope_ids.map(<[i64]>::to_vec), valid_time);
     let facts = ctx
         .storage
         .list_filtered_facts_by_importance(&filter, query.min_importance_score, limit)
