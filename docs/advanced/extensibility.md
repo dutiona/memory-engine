@@ -273,13 +273,13 @@ For higher-quality extraction, implement `SessionExtractor` with an LLM to produ
 
 ## VectorSearchStrategy: Internal Dispatch Trait
 
-`VectorSearchStrategy` is an internal trait that enables runtime dispatch between brute-force and HNSW vector search. Unlike the consumer traits above, this is **not** implemented by consumers — it is an engine-internal abstraction.
+`VectorSearchStrategy` is the internal trait of an in-memory vector index. Unlike the consumer traits above, this is **not** implemented by consumers — it is an engine-internal abstraction.
 
 ```rust
 pub trait VectorSearchStrategy: Send + Sync {
     fn search(&self, conn: &Connection, query_embedding: &[f32],
               embed_dim: usize, limit: usize,
-              fact_type: Option<&FactType>, scope_ids: Option<&[i64]>,
+              filter: &FilterSql,
     ) -> Result<Vec<VectorResult>>;
 
     fn notify_insert(&self, _fact_id: i64, _embedding: &[f32]) -> Result<()> { Ok(()) }
@@ -289,14 +289,7 @@ pub trait VectorSearchStrategy: Send + Sync {
 }
 ```
 
-Two implementations exist:
-
-| Strategy       | Feature flag | When used                       |
-| -------------- | ------------ | ------------------------------- |
-| `BruteForce`   | (always)     | `active_count < ann_threshold`  |
-| `HnswStrategy` | `ann`        | `active_count >= ann_threshold` |
-
-The lifecycle hooks (`notify_insert`, `notify_expire`) are no-ops on `BruteForce` and maintain the in-memory HNSW index on `HnswStrategy`.
+`HnswStrategy` (feature `ann`) implements it, and serves a search when `active_count >= ann_threshold`; otherwise the search is an exact scan, which needs no index. The lifecycle hooks (`notify_insert`, `notify_expire`) maintain the in-memory HNSW index.
 
 ## SearchConfig: ANN Dispatch Threshold
 
@@ -338,5 +331,5 @@ This is a policy (parameter set), not a strategy (pluggable algorithm). See [For
 | `Reranker`              | consumer trait | `query()`             | Cross-encoder reranking (Phase 4a)                |
 | `SessionExtractor`      | consumer trait | `bootstrap_session()` | Episode-to-fact extraction                        |
 | `PrunePolicy`          | struct         | `prune()`             | Decay parameters                                  |
-| `VectorSearchStrategy`  | internal trait | `query()`             | Engine (BruteForce or HnswStrategy)               |
+| `VectorSearchStrategy`  | internal trait | `query()`             | Engine (HnswStrategy)                             |
 | `SearchConfig`          | struct         | `builder()`           | ANN dispatch threshold                            |

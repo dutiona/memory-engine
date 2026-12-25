@@ -2,7 +2,7 @@
 
 **Status: Implemented**
 
-The search system combines full-text search (BM25 via SQLite FTS5), vector similarity (brute-force or HNSW via runtime dispatch), and Reciprocal Rank Fusion (RRF) to rank results. Three search modes are available, staged as SQL-level channel filters, a valid-time hydration filter, and post-filters.
+The search system combines full-text search (BM25 via SQLite FTS5), vector similarity (brute-force or HNSW via runtime dispatch), and Reciprocal Rank Fusion (RRF) to rank results. Three search modes are available. The query's whole filter applies inside each channel, before it keeps its best candidates.
 
 ## Search Modes
 
@@ -16,7 +16,7 @@ pub enum SearchMode {
 
 ### FTS Mode
 
-Uses SQLite FTS5 for BM25-ranked full-text search. Requires `SearchQuery.text` to be set. Expired facts, fact type, and scope are filtered at the SQL level.
+Uses SQLite FTS5 for BM25-ranked full-text search. Requires `SearchQuery.text` to be set. The query's filters apply at the SQL level.
 
 ### Vector Mode
 
@@ -62,35 +62,38 @@ The constant `k=60` dampens the impact of rank position. Items appearing in both
 
 ## Overfetch Strategy
 
-The search computes an effective candidate target from `rerank_depth` (if set) or `limit`, clamped to at least `limit`. The effective target is always multiplied by 3x to compensate for attrition: valid time still applies after the channels' top-k, so hydration drops candidates by scope, expiry, or valid time, and the remaining post-filters (importance, pinned) can drop more; Hybrid mode also benefits from extra candidates for RRF fusion quality. A period query widens further (`rerank_depth` = 3x limit), but a matching fact ranked beyond that candidate pool can still be missed. On the HNSW path, overfetch is adaptive: the widening loop doubles it on each retry (3x → 6x → 12x) before falling back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
+Each channel ranks 3x the effective target, which is `rerank_depth` (if set) or `limit`, clamped to at least `limit`. Every one of those candidates already passed the query's whole filter, so facts the query refuses take no place, however many of them would outrank the others. The extra candidates give RRF more to fuse, and one of them takes the place of a fact that a concurrent write or the clock removes before hydration. On the HNSW path the window grows on each retry (3x → 6x → 12x) before the search falls back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
 
 ```rust
 let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
-let overfetch = effective_target.saturating_mul(3).max(effective_target);
+let depth = effective_target.saturating_mul(3);
 ```
 
 ## Filtering
 
-### SQL-Level Filters (Pre-Retrieval)
+### In the channels, before their top-k
 
-These filters are pushed into the FTS and vector SQL queries:
+Both channels apply the whole filter before they keep their best candidates. The backend compiles it (SQLite: SQL):
 
 - **t_expired IS NULL**: Only active (non-expired) facts.
 - **fact_type**: Optional `FactType` filter (Episodic, Semantic, Procedural).
 - **scope_ids**: Optional scope restriction (resolved from `ScopeQuery` before search).
-
-### Hydration filter: valid time
-
-The fused candidates are then read back ("hydration") in one backend query, whose channel filter is narrowed to the query's valid time. The backend compiles the predicate (SQLite: SQL), never Rust code:
-
-- A point query -- `valid_at`, else the instant the read is built, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant.
-- A period query admits facts overlapping the half-open period `[start, end)`:
+- **metadata**: Optional predicates on metadata keys.
+- **valid time**: A point query -- `valid_at`, else the instant the channels start, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant. A period query admits facts overlapping the half-open period `[start, end)`:
 
 ```sql
 (t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)
 ```
 
+- **pinned** and **minimum importance**: `MemoryQuery::pinned_only` and `min_importance_score`.
+
 Facts with no valid-time bounds pass unconditionally. See [Bi-Temporal Semantics](bi-temporal-semantics.md) for details.
+
+A scoped full-text search on SQLite finds its matches in an index of the scopes, without reading a fact. That index does not hold valid time, pinned or importance, so these are tested on the ranked facts one at a time, best first, until enough pass.
+
+### At hydration, against concurrent writes
+
+The fused candidates are then read back ("hydration") in one backend query under the same filter, with the default instant read again. A fact that was forgotten, moved or unpinned since its channel read, or whose valid time ended during the wait for the query's embedding, is not served. One that starts to be valid during that wait is missed by that search.
 
 ## SearchQuery
 
@@ -101,7 +104,7 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     pub limit: usize,
     pub rerank_depth: Option<usize>,          // over-fetch for reranker (clamped to >= limit)
-    pub valid_at: Option<Timestamp>,      // valid time, applied by the hydration filter
+    pub valid_at: Option<Timestamp>,      // valid time, SQL-level filter
     pub fact_type: Option<FactType>,          // SQL-level filter
     pub scope: Option<ScopeQuery>,            // SQL-level filter
 }
@@ -157,7 +160,7 @@ let query = SearchQuery::new(SearchMode::Hybrid, 10)
     .rerank_depth(50);  // reranker sees 50 candidates, output truncated to 10
 ```
 
-When `rerank_depth` is `None`, falls back to `limit` (no over-fetch beyond temporal 3x).
+When `rerank_depth` is `None`, falls back to `limit`.
 
 ### Activation Conditions
 
@@ -274,13 +277,13 @@ HNSW search uses a two-phase approach to minimize lock contention:
 
 1. **Phase 1 (read lock held):** Query the HNSW graph for candidate fact IDs. Tombstoned indices are excluded. The read lock is released immediately after.
 
-2. **Phase 2 (no lock):** For each candidate, verify it is still active in the database (`t_expired IS NULL`), apply fact_type and scope filters, load the stored embedding, and compute exact cosine similarity for final scoring.
+2. **Phase 2 (no lock):** Read the candidates that pass the search's whole filter in one SQL query, load their stored embeddings, and compute exact cosine similarity for final scoring.
 
 This design ensures that the HNSW read lock is held only for the graph traversal (microseconds), not for database I/O.
 
 ### Widening Loop
 
-If aggressive filters (scope, fact_type) eliminate too many HNSW candidates, the search widens:
+If the filter eliminates too many HNSW candidates, the search widens, and the brute-force scan applies the same filter:
 
 ```
 Attempt 1: ef=max(100, window),  window=min(limit×3,  index size)
@@ -291,7 +294,7 @@ Fallback:  brute-force (guaranteed correct)
 
 Both `ef_search` (search pool accuracy) and `overfetch` (candidate count) are doubled each retry. This prevents the failure mode where increasing only `ef` finds the same small candidate set more accurately without discovering new candidates. `ef` is never below the window, HNSW's own `ef >= k` rule: the walk's pool holds at most `ef` nodes, so a smaller `ef` would cut the window short.
 
-A walk can also return fewer neighbours than the window, because it does not reach every node (#1111). Its prefix is post-filtered like any other candidate set: an attempt with at least `limit` survivors is served as is, and one with fewer widens like a filtered query.
+A walk can also return fewer neighbours than the window, because it does not reach every node (#1111). Its prefix is filtered like any other candidate set: an attempt with at least `limit` survivors is served as is, and one with fewer widens like a filtered query.
 
 ### Lifecycle Hooks
 

@@ -80,7 +80,7 @@ Set `valid_at` to filter facts by their real-world validity window (`t_valid` / 
 - `t_valid` is unset or `<= valid_at`, AND
 - `t_invalid` is unset or `> valid_at`
 
-This is a post-filter applied after FTS/vector scoring. The engine over-fetches 3x to compensate for post-filter attrition.
+The filter applies inside the FTS and vector queries, before they keep their best matches, so facts outside the window never push a valid one out of the results.
 
 ```rust
 use memory_engine::types::Timestamp;
@@ -114,7 +114,7 @@ let results = engine.query(&SearchQuery {
 })?;
 ```
 
-The fact type filter is pushed into the SQL query (not a post-filter), so it does not reduce result count below `limit` unexpectedly.
+The fact type filter is pushed into the SQL query too, so it does not reduce result count below `limit` unexpectedly.
 
 ## Scope-aware queries
 

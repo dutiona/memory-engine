@@ -77,14 +77,14 @@ let query = SearchQuery::new(SearchMode::Fts, 10)
 let results = engine.query(&query).await?;
 ```
 
-The FTS/vector channels run under `t_expired IS NULL` only; the fused candidates are then read back ("hydration") in one backend query whose channel filter is narrowed to the query's valid time. The backend compiles the predicate (SQLite: SQL), never Rust code:
+The FTS and vector channels apply valid time before they keep their best candidates, so facts that are not valid take no place in the results. The backend compiles the predicate (SQLite: SQL), never Rust code:
 
-- A point query -- `valid_at`, else the instant the read is built, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant.
+- A point query -- `valid_at`, else the instant the channels start, so future-dated facts stay hidden -- admits facts whose valid-time window contains that instant.
 - A period query admits facts overlapping the half-open period `[start, end)`: `(t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)`.
 - Facts with no valid-time bounds pass through unconditionally.
 - Expired facts are excluded at the SQL level, in both the channels and hydration.
 
-Because valid time still applies after the channels' top-k, the 3x overfetch in hybrid search compensates for candidates dropped at hydration (scope, expiry, valid time) and by the remaining post-filters (importance, pinned); a period query widens further (`rerank_depth` = 3x limit), but a matching fact ranked beyond that candidate pool can still be missed.
+The candidates are then read back ("hydration") under the same filter, with the default instant read again: a fact whose valid time ends during the wait for the query's embedding is not served, and one that starts to be valid during that wait is missed by that search.
 
 ## Conflict Resolution and Bi-Temporal Expiry
 
