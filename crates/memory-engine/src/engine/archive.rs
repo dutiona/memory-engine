@@ -869,4 +869,35 @@ mod tests {
             );
         }
     }
+
+    /// An explicit search mode leaves out the same channel for archived facts as for live ones.
+    #[tokio::test]
+    async fn an_explicit_mode_leaves_its_other_channel_out_of_the_archive_search() {
+        use crate::search::MemoryQuery;
+        use crate::types::search::SearchMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let expired = |content: &str, sign: f32| NewFact {
+            embedding: vec![sign; DIM],
+            ..make_expired_fact(content, Timestamp::now() - Duration::hours(1))
+        };
+        let engine = engine_with(
+            dir.path(),
+            &[],
+            &[expired("kestrel", -1.0), expired("same vector", 1.0)],
+        )
+        .await;
+        let both = MemoryQuery::new()
+            .text("kestrel")
+            .embedding(vec![1.0; DIM])
+            .include_archives();
+        for (mode, want) in [
+            (SearchMode::Fts, "kestrel"),
+            (SearchMode::Vector, "same vector"),
+        ] {
+            let query = both.clone().search_mode(mode);
+            let response = engine.execute_query(&query).await.unwrap();
+            assert_eq!(tiers(&response).1, [want], "{mode:?}");
+        }
+    }
 }

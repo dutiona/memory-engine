@@ -56,8 +56,8 @@ impl MemoryEngine {
     /// `embedding` yields `Some(e)`, and for `query` as given when it yields `None`, archives
     /// included. Validation reads `query` as given, so an explicit
     /// [`SearchMode`](crate::types::search::SearchMode) needs its inputs on the query, and an
-    /// explicit `SearchMode::Fts` ignores the pending embedding everywhere, archive scoring
-    /// included (as it ignores the query's own embedding for fact search).
+    /// explicit `SearchMode::Fts` ignores the pending embedding and the query's own
+    /// everywhere, archive scoring included.
     ///
     /// # Errors
     ///

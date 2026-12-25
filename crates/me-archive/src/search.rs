@@ -14,7 +14,7 @@ use crate::types::ArchiveManifestEntry;
 use me_storage::{FactFilter, TemporalFilter};
 use me_types::error::{MemoryError, Result};
 use me_types::math::cosine_similarity;
-use me_types::types::search::{MatchType, MemoryQuery, SearchResult};
+use me_types::types::search::{MatchType, MemoryQuery, SearchMode, SearchResult};
 use me_types::types::{EmbeddingFingerprint, Fact};
 
 /// Summary result from scanning archives.
@@ -26,7 +26,7 @@ pub struct ArchiveSearchResult {
     pub results: Vec<SearchResult>,
     pub paks_scanned: usize,
     /// Scanned paks whose vectors were not compared with the query's embedding: their
-    /// recorded identity is not the active one (#1061). `0` for a query with no embedding.
+    /// recorded identity is not the active one (#1061). `0` for a query that scores none.
     pub paks_unscored: usize,
     pub search_ms: u64,
 }
@@ -161,13 +161,18 @@ pub(crate) fn search_archives(
     let mut paks_scanned = 0usize;
     let mut paks_unscored = 0usize;
 
-    // Pre-compute the lowercased query once; it is invariant across all facts. A blank text
-    // matches nothing, as in the live search: every content would contain it.
+    // An explicit mode leaves its other channel out, as in the live search. A blank text
+    // matches nothing there either, and every content would contain it here. The lowercased
+    // text is computed once; it is invariant across all facts.
     let query_text_lower = query
         .text
         .as_ref()
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| query.search_mode != Some(SearchMode::Vector) && !text.trim().is_empty())
         .map(|text| text.to_lowercase());
+    let query_embedding = query
+        .embedding
+        .as_ref()
+        .filter(|_| query.search_mode != Some(SearchMode::Fts));
 
     for entry in manifest_entries {
         // Path-traversal guard: reject any entry whose relative path could escape
@@ -190,7 +195,7 @@ pub(crate) fn search_archives(
         let pak = read_pak(&pak_path)?;
         paks_scanned += 1;
         let comparable = active.is_some() && pak.embedding_identity.as_ref() == active;
-        if query.embedding.is_some() && !comparable {
+        if query_embedding.is_some() && !comparable {
             paks_unscored += 1;
         }
 
@@ -214,7 +219,7 @@ pub(crate) fn search_archives(
 
             // Vector similarity — reuse existing cosine_similarity
             if comparable
-                && let Some(ref query_emb) = query.embedding
+                && let Some(query_emb) = query_embedding
                 && query_emb.len() == fact.embedding.len()
                 && !fact.embedding.is_empty()
             {
