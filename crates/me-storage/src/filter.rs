@@ -10,8 +10,10 @@ use me_types::types::Timestamp;
 
 use me_types::types::FactType;
 
-/// A closed, declarative filter over the fact table, consumed by the
-/// `SearchIndex` channels and by `FactGraph::get_facts`, which hydrates their candidates.
+/// A closed, declarative filter over the fact table.
+///
+/// Consumed by the `SearchIndex` channels, by `FactGraph::get_facts`, which hydrates their
+/// candidates, and by the archive search, which evaluates it on each archived fact.
 ///
 /// `metadata` is an AND-list (every predicate must hold; empty = no metadata
 /// constraint). This is deliberately the *search* predicate set — list/scan knobs

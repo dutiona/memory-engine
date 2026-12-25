@@ -11,10 +11,11 @@ use std::time::Instant;
 
 use crate::pak::read_pak;
 use crate::types::ArchiveManifestEntry;
-use me_types::error::Result;
+use me_storage::{FactFilter, TemporalFilter};
+use me_types::error::{MemoryError, Result};
 use me_types::math::cosine_similarity;
-use me_types::types::EmbeddingFingerprint;
-use me_types::types::search::{MatchType, MemoryQuery, SearchResult};
+use me_types::types::search::{MatchType, MemoryQuery, SearchMode, SearchResult};
+use me_types::types::{EmbeddingFingerprint, Fact};
 
 /// Summary result from scanning archives.
 ///
@@ -25,7 +26,7 @@ pub struct ArchiveSearchResult {
     pub results: Vec<SearchResult>,
     pub paks_scanned: usize,
     /// Scanned paks whose vectors were not compared with the query's embedding: their
-    /// recorded identity is not the active one (#1061). `0` for a query with no embedding.
+    /// recorded identity is not the active one (#1061). `0` for a query that scores none.
     pub paks_unscored: usize,
     pub search_ms: u64,
 }
@@ -94,31 +95,11 @@ pub(crate) fn is_within_archive_dir(pak_path: &str) -> bool {
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
-/// Whether the pak described by `entry` can be **soundly** skipped for `query`
-/// without reading it — i.e. it provably contains no fact the query could match.
-///
-/// CAUTION — the only manifest bounds available are `fact_id_{min,max}` and
-/// `t_created_{min,max}` (transaction/system time). [`MemoryQuery`] currently
-/// exposes only *valid-time* temporal filters (`period_start`/`period_end`/
-/// `valid_at` map to `t_valid`/`t_invalid`). Pruning a `t_created` range against
-/// a valid-time window is **unsound**: a fact created early can be valid late, so
-/// such a prune would silently drop real matches (#387). We therefore prune
-/// **only** on dimensions where manifest metadata and query semantics genuinely
-/// align — today that is the fact-id range, and `MemoryQuery` has no fact-id
-/// filter, so no prune currently fires. The check is structured so a future
-/// id-range (or a `t_created`-based query window) slots in here without
-/// reintroducing the unsound cross-axis prune.
-const fn entry_is_prunable(_entry: &ArchiveManifestEntry, _query: &MemoryQuery) -> bool {
-    // No sound prune is currently expressible: see the doc comment. Returning
-    // `false` means every (in-bounds, present) pak is still scanned — correctness
-    // over speed, exactly as #387's triage requires.
-    false
-}
-
 /// Brute-force search through all listed `.pak` files.
 ///
 /// Applies text substring matching and cosine similarity as available from the
-/// query. Fact-type filtering is applied when `query.fact_type` is set.
+/// query, to the facts that pass `visible` and the query's minimum importance. `visible`
+/// carries every other constraint of the query; those on `query` itself are not read.
 ///
 /// Cosine similarity is computed only for a pak whose recorded
 /// [`embedding_identity`](crate::types::ArchivePak::embedding_identity) equals `active`,
@@ -129,15 +110,15 @@ const fn entry_is_prunable(_entry: &ArchiveManifestEntry, _query: &MemoryQuery) 
 ///
 /// Paks are decompressed one at a time and only the top-`limit` matches (by
 /// score) are retained in a bounded min-heap, so peak memory is `O(limit)`
-/// matching facts rather than `O(total matches)` (#342). Manifest entries are
-/// pruned via `entry_is_prunable` before reading where the prune is provably
-/// sound (#387). Results are returned sorted descending by score.
+/// matching facts rather than `O(total matches)` (#342). Results are returned
+/// sorted descending by score.
 ///
 /// # Errors
 ///
 /// Returns `MemoryError::Archive` on I/O or decompression failure.
 /// Returns `MemoryError::Serialization` if a `.pak` file's JSON is corrupt or
 /// truncated (surfaced by `read_pak` during decompression and deserialization).
+/// Returns `MemoryError::Internal` for a `visible` that names no valid time.
 ///
 /// Each `.pak` is opened via [`read_pak`], whose schema gate checks `me-types`'
 /// backend-independent `ARCHIVE_SCHEMA_VERSION` — the same constant the write side
@@ -146,6 +127,7 @@ pub(crate) fn search_archives(
     archive_dir: &Path,
     manifest_entries: &[ArchiveManifestEntry],
     query: &MemoryQuery,
+    visible: &FactFilter,
     limit: usize,
     active: Option<&EmbeddingFingerprint>,
 ) -> Result<ArchiveSearchResult> {
@@ -157,8 +139,17 @@ pub(crate) fn search_archives(
     let mut paks_scanned = 0usize;
     let mut paks_unscored = 0usize;
 
-    // Pre-compute the lowercased query once; it is invariant across all facts.
-    let query_text_lower = query.text.as_ref().map(|text| text.to_lowercase());
+    // An explicit mode leaves its other channel out, as in the live search. A blank text
+    // matches nothing there either, and every content would contain it here.
+    let query_text_lower = query
+        .text
+        .as_ref()
+        .filter(|text| query.search_mode != Some(SearchMode::Vector) && !text.trim().is_empty())
+        .map(|text| text.to_lowercase());
+    let query_embedding = query
+        .embedding
+        .as_ref()
+        .filter(|_| query.search_mode != Some(SearchMode::Fts));
 
     for entry in manifest_entries {
         // Path-traversal guard: reject any entry whose relative path could escape
@@ -166,10 +157,8 @@ pub(crate) fn search_archives(
         if !is_within_archive_dir(&entry.pak_path) {
             continue;
         }
-        // Manifest-metadata prune: skip paks that provably hold no match (#387).
-        if entry_is_prunable(entry, query) {
-            continue;
-        }
+        // No skip on the manifest's `t_created` bounds (#387): a query constrains valid time
+        // only, and a fact created early can be valid late.
         let pak_path = archive_dir.join(&entry.pak_path);
         // `is_file` (not `exists`): a path occupied by a directory is treated as
         // an absent pak and skipped, rather than handed to `read_pak` only to
@@ -181,56 +170,41 @@ pub(crate) fn search_archives(
         let pak = read_pak(&pak_path)?;
         paks_scanned += 1;
         let comparable = active.is_some() && pak.embedding_identity.as_ref() == active;
-        if query.embedding.is_some() && !comparable {
+        if query_embedding.is_some() && !comparable {
             paks_unscored += 1;
         }
 
         for fact in &pak.facts {
-            // Fact-type filter
-            if let Some(ref ft) = query.fact_type
-                && &fact.fact_type != ft
+            // Before scoring and the heap: a hidden fact must never take a visible one's place.
+            if !admits(visible, fact)?
+                || query
+                    .min_importance_score
+                    .is_some_and(|min| fact.importance_score < min)
             {
-                continue;
-            }
-            if !query.metadata.iter().all(|p| p.holds(&fact.metadata)) {
                 continue;
             }
 
             let mut score = 0.0_f64;
-            // `matched` is set from three independent conditions below (text, vector,
-            // match-all), with `score` accumulated alongside. The let-if-seq lint's
-            // single-`if` rewrite would drop the other two branches, so suppress it.
-            #[allow(clippy::useless_let_if_seq)]
-            let mut matched = false;
-
             // Text matching — simple case-insensitive substring
             if let Some(ref text_lower) = query_text_lower
                 && fact.content.to_lowercase().contains(text_lower)
             {
                 score += 1.0;
-                matched = true;
             }
 
             // Vector similarity — reuse existing cosine_similarity
             if comparable
-                && let Some(ref query_emb) = query.embedding
+                && let Some(query_emb) = query_embedding
                 && query_emb.len() == fact.embedding.len()
                 && !fact.embedding.is_empty()
             {
                 let cos = cosine_similarity(query_emb, &fact.embedding);
                 if cos > 0.0 {
                     score += f64::from(cos);
-                    matched = true;
                 }
             }
 
-            // If neither text nor embedding is set, match all facts
-            if query.text.is_none() && query.embedding.is_none() {
-                matched = true;
-                score = 1.0;
-            }
-
-            if matched {
+            if score > 0.0 {
                 push_bounded(&mut heap, fact, score, limit);
             }
         }
@@ -252,6 +226,52 @@ pub(crate) fn search_archives(
     })
 }
 
+/// Whether `visible` admits the archived `fact`: a store's answer for the same live fact, but
+/// for `t_expired`, which every archived fact has.
+///
+/// A pak has no SQL engine to compile the filter, hence this evaluation. The destructuring has
+/// no `..`, so that a new constraint breaks the build instead of being ignored.
+///
+/// # Errors
+///
+/// Returns `MemoryError::Internal` for a temporal mode that names no valid time to test:
+/// [`TemporalFilter::Active`] is the default, and a forgotten valid time must not list
+/// superseded facts.
+fn admits(visible: &FactFilter, fact: &Fact) -> Result<bool> {
+    let FactFilter {
+        fact_type,
+        scope_ids,
+        ids,
+        temporal,
+        pinned,
+        metadata,
+    } = visible;
+    let valid = match *temporal {
+        TemporalFilter::AsOf(at) => {
+            fact.t_valid.is_none_or(|start| start <= at)
+                && fact.t_invalid.is_none_or(|end| end > at)
+        }
+        TemporalFilter::InPeriod { start, end } => {
+            start < end
+                && fact.t_valid.is_none_or(|from| from < end)
+                && fact.t_invalid.is_none_or(|to| to > start)
+        }
+        other => {
+            return Err(MemoryError::Internal(format!(
+                "{other:?} names no valid time to search archives at"
+            )));
+        }
+    };
+    Ok(valid
+        && scope_ids
+            .as_ref()
+            .is_none_or(|s| s.contains(&fact.scope_id))
+        && ids.as_ref().is_none_or(|s| s.contains(&fact.id))
+        && fact_type.is_none_or(|t| t == fact.fact_type)
+        && pinned.is_none_or(|p| p == fact.is_pinned)
+        && metadata.iter().all(|p| p.holds(&fact.metadata)))
+}
+
 /// Consider `fact` at `score` for retention in the bounded min-heap, keeping at
 /// most `limit` elements.
 ///
@@ -264,12 +284,7 @@ pub(crate) fn search_archives(
 /// retains nothing. Tie-break among equal scores at the eviction boundary is
 /// heap-order (unspecified) — the documented semantic change from the old stable
 /// sort-then-truncate (#342).
-fn push_bounded(
-    heap: &mut BinaryHeap<MinScored>,
-    fact: &me_types::types::Fact,
-    score: f64,
-    limit: usize,
-) {
+fn push_bounded(heap: &mut BinaryHeap<MinScored>, fact: &Fact, score: f64, limit: usize) {
     if limit == 0 {
         return;
     }
@@ -284,7 +299,7 @@ fn push_bounded(
 }
 
 /// Build a retained [`SearchResult`] (clones the fact — see [`push_bounded`]).
-fn make_result(fact: &me_types::types::Fact, score: f64) -> SearchResult {
+fn make_result(fact: &Fact, score: f64) -> SearchResult {
     SearchResult {
         fact: fact.clone(),
         score,
@@ -299,9 +314,9 @@ mod tests {
     use super::*;
     use crate::pak::write_pak_and_hash;
     use crate::types::{ArchivePak, CURRENT_PAK_VERSION};
+    use me_types::types::FactType;
     use me_types::types::Timestamp;
     use me_types::types::archive::ARCHIVE_SCHEMA_VERSION;
-    use me_types::types::{Fact, FactType};
 
     /// Build a minimal `Fact` for archive-search fixtures.
     ///
@@ -335,6 +350,11 @@ mod tests {
     /// The identity `model` names; every fixture pak records `identity("a")`.
     fn identity(model: &str) -> EmbeddingFingerprint {
         EmbeddingFingerprint::new(model, "test", 3)
+    }
+
+    /// The filter of an unscoped query with no valid time of its own.
+    fn now() -> FactFilter {
+        FactFilter::new().temporal(TemporalFilter::AsOf(Timestamp::now()))
     }
 
     /// Wrap facts into an `ArchivePak` with current versions, recorded under `identity("a")`.
@@ -397,8 +417,15 @@ mod tests {
         let entry = write_entry(dir.path(), "a.pak", &pak);
 
         let query = MemoryQuery::new().text("brown");
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert_eq!(out.paks_scanned, 1);
         assert_eq!(out.results.len(), 1);
@@ -419,8 +446,15 @@ mod tests {
         let entry = write_entry(dir.path(), "vec.pak", &pak);
 
         let query = MemoryQuery::new().embedding(vec![1.0, 0.0]);
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         // Orthogonal fact has cos == 0.0 which is not > 0.0, so it does not match.
         assert_eq!(out.results.len(), 1);
@@ -437,8 +471,15 @@ mod tests {
         // Query embedding has a different length than the fact embedding, so the
         // vector branch is skipped; with no text either, nothing matches.
         let query = MemoryQuery::new().embedding(vec![1.0, 0.0, 0.0]);
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert!(out.results.is_empty());
     }
@@ -457,73 +498,156 @@ mod tests {
         let query = MemoryQuery::new()
             .text("matching")
             .embedding(vec![1.0, 0.0]);
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert_eq!(out.results.len(), 1);
         // 1.0 (text) + 1.0 (cosine) == 2.0.
         assert!((out.results[0].score - 2.0).abs() < 1e-6);
     }
 
-    // --- Match-all fallback (no text, no embedding) ---
-
+    /// Live search answers nothing to a blank text; every content contains the empty string.
     #[test]
-    fn no_query_matches_all_facts() {
+    fn a_blank_text_matches_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pak = pak_with(vec![
-            fact(1, "a", FactType::Episodic, vec![]),
-            fact(2, "b", FactType::Semantic, vec![]),
+            fact(1, "two  words", FactType::Episodic, vec![1.0, 0.0]),
+            fact(2, "more  words", FactType::Episodic, vec![0.0, 1.0]),
         ]);
-        let entry = write_entry(dir.path(), "all.pak", &pak);
-
-        let query = MemoryQuery::new();
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
-
-        assert_eq!(out.results.len(), 2);
-        assert!(out.results.iter().all(|r| (r.score - 1.0).abs() < 1e-6));
+        let entries = [write_entry(dir.path(), "blank.pak", &pak)];
+        let active = identity("a");
+        let found = |query: &MemoryQuery| -> Vec<i64> {
+            search_archives(dir.path(), &entries, query, &now(), 10, Some(&active))
+                .expect("search")
+                .results
+                .iter()
+                .map(|r| r.fact.id)
+                .collect()
+        };
+        for blank in ["", "  "] {
+            let query = MemoryQuery::new().text(blank);
+            assert_eq!(found(&query), [0_i64; 0], "{blank:?}");
+            assert_eq!(
+                found(&query.embedding(vec![1.0, 0.0])),
+                [1],
+                "{blank:?} and a vector"
+            );
+        }
+        assert_eq!(found(&MemoryQuery::new()), [0_i64; 0], "no search input");
     }
 
-    // --- Fact-type filter ---
+    // --- Visibility (#1244) ---
 
+    /// A hidden fact is refused before it is scored: behind the bounded heap, the five below
+    /// would take the only place and the answer would be empty.
     #[test]
-    fn fact_type_filter_excludes_other_types() {
+    fn hidden_facts_never_take_a_visible_facts_place() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let pak = pak_with(vec![
-            fact(1, "ep", FactType::Episodic, vec![]),
-            fact(2, "se", FactType::Semantic, vec![]),
-            fact(3, "pr", FactType::Procedural, vec![]),
-        ]);
-        let entry = write_entry(dir.path(), "types.pak", &pak);
+        let hidden = (2..=6).map(|id| Fact {
+            scope_id: 2,
+            ..fact(id, "kestrel", FactType::Episodic, vec![1.0, 0.0])
+        });
+        let seen = fact(1, "kestrel", FactType::Episodic, vec![0.0, 1.0]);
+        let pak = pak_with(hidden.chain([seen]).collect());
+        let entry = write_entry(dir.path(), "scopes.pak", &pak);
 
-        let query = MemoryQuery::new().fact_type(FactType::Semantic);
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
+        let query = MemoryQuery::new().text("kestrel").embedding(vec![1.0, 0.0]);
+        let visible = now().scope_ids([1]);
+        let active = identity("a");
+        let out = search_archives(dir.path(), &[entry], &query, &visible, 1, Some(&active))
             .expect("search");
-
-        assert_eq!(out.results.len(), 1);
-        assert_eq!(out.results[0].fact.id, 2);
-        assert_eq!(out.results[0].fact.fact_type, FactType::Semantic);
-    }
-
-    #[test]
-    fn metadata_predicates_filter_archived_facts() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut summary = fact(1, "kestrel summary", FactType::Episodic, vec![]);
-        summary.metadata = serde_json::json!({ "capture": "compaction_summary" });
-        let message = fact(2, "kestrel message", FactType::Episodic, vec![]);
-        let pak = pak_with(vec![summary, message]);
-        let entry = write_entry(dir.path(), "kinds.pak", &pak);
-
-        let mut query = MemoryQuery::new().text("kestrel");
-        query.metadata = vec![me_types::types::MetadataPredicate::KeyNotEquals(
-            "capture".to_owned(),
-            serde_json::json!("compaction_summary"),
-        )];
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
-
         let ids: Vec<i64> = out.results.iter().map(|r| r.fact.id).collect();
-        assert_eq!(ids, [2]);
+        assert_eq!(ids, [1]);
+    }
+
+    #[test]
+    fn each_dimension_admits_only_what_it_names() {
+        use me_types::types::{Duration, MetadataPredicate};
+
+        let at = Timestamp::now();
+        let (before, after) = (at - Duration::days(1), at + Duration::days(1));
+        let plain = || fact(1, "kestrel", FactType::Episodic, vec![]);
+        let valid = |t_valid, t_invalid| Fact {
+            t_valid,
+            t_invalid,
+            ..plain()
+        };
+        let as_of = || FactFilter::new().temporal(TemporalFilter::AsOf(at));
+        let period =
+            |start, end| FactFilter::new().temporal(TemporalFilter::InPeriod { start, end });
+        let keyed = MetadataPredicate::KeyPresent("k".to_owned());
+        for (name, filter, fact, want) in [
+            ("no constraint", as_of(), plain(), true),
+            ("its scope", as_of().scope_ids([1]), plain(), true),
+            ("another scope", as_of().scope_ids([2]), plain(), false),
+            ("no scope", as_of().scope_ids([]), plain(), false),
+            ("its id", as_of().ids([1]), plain(), true),
+            ("no id", as_of().ids([]), plain(), false),
+            (
+                "its type",
+                as_of().fact_type(FactType::Episodic),
+                plain(),
+                true,
+            ),
+            (
+                "another type",
+                as_of().fact_type(FactType::Semantic),
+                plain(),
+                false,
+            ),
+            ("pinned only", as_of().pinned(true), plain(), false),
+            ("unpinned only", as_of().pinned(false), plain(), true),
+            ("metadata", as_of().with_metadata(keyed), plain(), false),
+            ("starts then", as_of(), valid(Some(at), None), true),
+            ("starts later", as_of(), valid(Some(after), None), false),
+            ("ends then", as_of(), valid(None, Some(at)), false),
+            ("ends later", as_of(), valid(None, Some(after)), true),
+            (
+                "inside a period",
+                period(before, after),
+                valid(Some(at), None),
+                true,
+            ),
+            (
+                "starts at its end",
+                period(before, at),
+                valid(Some(at), None),
+                false,
+            ),
+            (
+                "ends at its start",
+                period(at, after),
+                valid(None, Some(at)),
+                false,
+            ),
+            ("an empty period", period(at, at), plain(), false),
+            ("a reversed period", period(after, before), plain(), false),
+        ] {
+            assert_eq!(admits(&filter, &fact).expect(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_filter_without_a_valid_time_is_refused() {
+        let archived = fact(1, "kestrel", FactType::Episodic, vec![]);
+        for temporal in [
+            TemporalFilter::Active,
+            TemporalFilter::ValidDue(Timestamp::now()),
+            TemporalFilter::IncludeExpired,
+        ] {
+            let answer = admits(&FactFilter::new().temporal(temporal), &archived);
+            assert!(
+                matches!(answer, Err(MemoryError::Internal(_))),
+                "{temporal:?}"
+            );
+        }
     }
 
     // --- Path-traversal guard ---
@@ -561,9 +685,16 @@ mod tests {
             blake3_hash: String::new(),
         };
 
-        let query = MemoryQuery::new();
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let query = MemoryQuery::new().text("secret");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert_eq!(out.paks_scanned, 0, "traversal entry must not be read");
         assert!(out.results.is_empty());
@@ -595,11 +726,12 @@ mod tests {
             blake3_hash: String::new(),
         };
 
-        let query = MemoryQuery::new();
+        let query = MemoryQuery::new().text("here");
         let out = search_archives(
             dir.path(),
             &[present, absent],
             &query,
+            &now(),
             10,
             Some(&identity("a")),
         )
@@ -627,8 +759,15 @@ mod tests {
         );
 
         let query = MemoryQuery::new().text("apple");
-        let out = search_archives(dir.path(), &[e1, e2], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[e1, e2],
+            &query,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert_eq!(out.paks_scanned, 2);
         assert_eq!(out.results.len(), 2);
@@ -660,6 +799,7 @@ mod tests {
             dir.path(),
             std::slice::from_ref(&entry),
             &query,
+            &now(),
             10,
             Some(&identity("a")),
         )
@@ -669,8 +809,15 @@ mod tests {
         assert_eq!(order, vec![1, 3, 2], "descending by cosine score");
 
         // limit < candidates: keep the top-2 highest-scored only.
-        let capped =
-            search_archives(dir.path(), &[entry], &query, 2, Some(&identity("a"))).expect("search");
+        let capped = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            2,
+            Some(&identity("a")),
+        )
+        .expect("search");
         assert_eq!(capped.results.len(), 2);
         let capped_ids: Vec<i64> = capped.results.iter().map(|r| r.fact.id).collect();
         assert_eq!(capped_ids, vec![1, 3], "top-2 by score retained");
@@ -685,9 +832,16 @@ mod tests {
             &pak_with(vec![fact(1, "x", FactType::Episodic, vec![])]),
         );
 
-        let query = MemoryQuery::new();
-        let out =
-            search_archives(dir.path(), &[entry], &query, 0, Some(&identity("a"))).expect("search");
+        let query = MemoryQuery::new().text("x");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &now(),
+            0,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert!(out.results.is_empty());
         // The pak is still scanned even when limit == 0.
@@ -720,8 +874,15 @@ mod tests {
         );
 
         let query = MemoryQuery::new().text("apple");
-        let out = search_archives(dir.path(), &[e1, e2], &query, 2, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[e1, e2],
+            &query,
+            &now(),
+            2,
+            Some(&identity("a")),
+        )
+        .expect("search");
 
         assert_eq!(out.paks_scanned, 2);
         // Six candidates, but only `limit` retained.
@@ -753,29 +914,7 @@ mod tests {
         assert!(!is_within_archive_dir(r"C:\Windows\system32"));
     }
 
-    // --- entry_is_prunable: must NOT prune (no sound prune today, #387) ---
-
-    #[test]
-    fn no_entry_is_pruned_without_a_sound_filter() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pak = pak_with(vec![fact(42, "needle", FactType::Episodic, vec![])]);
-        let entry = write_entry(dir.path(), "prune.pak", &pak);
-
-        // A valid-time period query must NOT prune by t_created (unsound): the
-        // matching fact must still be found.
-        let now = Timestamp::now();
-        let query = MemoryQuery::new().text("needle").period(
-            now - me_types::types::Duration::days(365),
-            now + me_types::types::Duration::days(365),
-        );
-        assert!(!entry_is_prunable(&entry, &query));
-
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
-        assert_eq!(out.paks_scanned, 1);
-        assert_eq!(out.results.len(), 1);
-        assert_eq!(out.results[0].fact.id, 42);
-    }
+    // --- No prune on the manifest's t_created bounds (#387) ---
 
     #[test]
     fn t_created_outside_valid_time_window_is_not_pruned() {
@@ -783,9 +922,7 @@ mod tests {
         // the only temporal axis the manifest carries) lies WELL OUTSIDE the
         // query period, but whose *valid* time falls INSIDE it. Pruning a
         // `t_created` range against a valid-time window would silently drop this
-        // real match. The fixture in `no_entry_is_pruned_without_a_sound_filter`
-        // keeps `t_created = now` (inside the period), so it cannot expose such a
-        // prune — this case can, and asserts the fact is still found.
+        // real match.
         let dir = tempfile::tempdir().expect("tempdir");
         let now = Timestamp::now();
 
@@ -801,17 +938,22 @@ mod tests {
         // period, so any `t_created`-vs-period prune would skip this pak.
         assert!(entry.t_created_max < now - me_types::types::Duration::days(365));
 
-        let query = MemoryQuery::new().text("needle").period(
-            now - me_types::types::Duration::days(365),
-            now + me_types::types::Duration::days(365),
-        );
+        let year = me_types::types::Duration::days(365);
+        let visible = FactFilter::new().temporal(TemporalFilter::InPeriod {
+            start: now - year,
+            end: now + year,
+        });
+        let query = MemoryQuery::new().text("needle");
 
-        // No sound prune is expressible (#387), and pruning on the system-time
-        // axis against a valid-time window is unsound — the fact must survive.
-        assert!(!entry_is_prunable(&entry, &query));
-
-        let out = search_archives(dir.path(), &[entry], &query, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &[entry],
+            &query,
+            &visible,
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
         assert_eq!(
             out.paks_scanned, 1,
             "the pak must still be read, not pruned"
@@ -853,8 +995,15 @@ mod tests {
         }
         let by_vector = MemoryQuery::new().embedding(vec![1.0, 0.0, 0.0]);
 
-        let out = search_archives(dir.path(), &entries, &by_vector, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &entries,
+            &by_vector,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
         let found: Vec<&str> = out
             .results
             .iter()
@@ -867,7 +1016,8 @@ mod tests {
         );
         assert_eq!((out.paks_scanned, out.paks_unscored), (3, 2));
 
-        let out = search_archives(dir.path(), &entries, &by_vector, 10, None).expect("search");
+        let out =
+            search_archives(dir.path(), &entries, &by_vector, &now(), 10, None).expect("search");
         assert_eq!(
             out.results.len(),
             0,
@@ -876,8 +1026,15 @@ mod tests {
         assert_eq!(out.paks_unscored, 3);
 
         let by_text = MemoryQuery::new().text("fact");
-        let out = search_archives(dir.path(), &entries, &by_text, 10, Some(&identity("a")))
-            .expect("search");
+        let out = search_archives(
+            dir.path(),
+            &entries,
+            &by_text,
+            &now(),
+            10,
+            Some(&identity("a")),
+        )
+        .expect("search");
         assert_eq!(out.results.len(), 3, "text matching ignores the identity");
         assert_eq!(
             out.paks_unscored, 0,

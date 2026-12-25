@@ -1,25 +1,10 @@
 //! Query execution: `MemoryEngine::{query, execute_query}`'s bodies, extracted as free
 //! functions over [`MemoryCtx`] (Wave 2 #816 / S4, sub-PR 2).
 //!
-//! Moved from the facade's `engine/query.rs` verbatim except for one split: the
-//! `#[cfg(feature = "archive")]` archive-fallback augmentation in the original
-//! `execute_search_path` reached `MemoryEngine`-only state (`self.db_path`/`self.cold`,
-//! via `search_archives_fallback`) that `MemoryCtx` does not expose and that `me-query`
-//! has no dependency to reach (archive stays a facade concern). `execute_search_path`
-//! here ends where the original's archive block began; the facade's `execute_query`
-//! delegate applies that block as a post-step over the [`QueryResponse`] carried by
-//! [`QueryExecution::Executed`].
-//!
-//! The original enforced **two** guards on that block by its *position* inside
-//! `execute_search_path`: it ran only when (a) the query carried a search term
-//! (`has_search()`), and (b) scope resolution had **not** early-returned on a
-//! provided-but-missing scope (#117 — a missing scope yields no results, never an
-//! unscoped search). The carve re-expresses (a) as an explicit
-//! `query.has_search() && query.include_archives` check in the facade, and (b) via
-//! [`QueryExecution`]: a scope-miss returns [`QueryExecution::ScopeMissing`], on which
-//! the facade returns empty and skips the fallback. Without (b) the archive search —
-//! which is itself unscoped (it never filters on `query.scope`) — would leak
-//! cross-scope archived facts on a scope-miss, silently breaking the #117 contract.
+//! The archive fallback stays in the facade: it needs `MemoryEngine`-only state
+//! (`self.db_path`/`self.cold`) that `MemoryCtx` does not expose. [`QueryExecution`] hands the
+//! facade what it needs to add archived facts safely: the response, and the filter they must
+//! pass. A provided-but-missing scope (#117) carries neither.
 //!
 //! The reranker/result helper functions (`validate_reranker_output`,
 //! `fact_to_search_result`) lived in
@@ -187,28 +172,28 @@ pub async fn query(
     Ok(results)
 }
 
-/// Outcome of [`execute_query`], distinguishing a #117 scope-miss from an executed query.
+/// Outcome of [`execute_query`]: a run query with its filter, or a missing scope.
 ///
-/// A *provided-but-missing* scope must yield no results — and, critically, callers must
-/// **not** fall back to any *unscoped* augmentation (e.g. the facade's archive search),
-/// which would leak cross-scope facts. In the pre-carve engine this was enforced
-/// *structurally*: the scope-miss early-return preceded `execute_search_path`, inside which
-/// the archive block lived, so a scope-miss made the archive path unreachable. Splitting the
-/// query body (`me-query`) from the archive augmentation (facade) dissolved that structural
-/// guard, so the outcome is now carried explicitly in a type the caller cannot ignore
-/// (Wave 2 #816 / S4 — regression caught in sub-PR 2 review).
+/// A provided-but-missing scope yields **no results** (#117). [`ScopeMissing`] carries neither
+/// a [`QueryResponse`] nor a filter, so a caller cannot add archived facts on that path.
 ///
-/// The [`ScopeMissing`](QueryExecution::ScopeMissing) variant deliberately carries **no**
-/// [`QueryResponse`]: a caller physically cannot reach a response to augment on the
-/// scope-miss path, which is what makes the #117 contract un-bypassable at the type level.
+/// [`ScopeMissing`]: QueryExecution::ScopeMissing
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per query, taken apart by its caller at once: a box would buy nothing"
+)]
 #[derive(Debug)]
 pub enum QueryExecution {
-    /// A scope was provided but does not exist (#117). No results; the caller returns an
-    /// empty response and MUST skip any unscoped augmentation such as the archive fallback.
+    /// A scope was provided but does not exist (#117): the caller returns an empty response.
     ScopeMissing,
-    /// The query executed (unscoped, or a scope that resolved). Carries the response, which
-    /// the caller MAY augment (e.g. with archived facts).
-    Executed(QueryResponse),
+    /// The query executed (unscoped, or a scope that resolved).
+    Executed {
+        /// The live results, which the caller MAY augment (e.g. with archived facts).
+        response: QueryResponse,
+        /// What `query` admits, over the scope ids resolved for `response`: every fact the
+        /// caller adds must pass it.
+        visible: FactFilter,
+    },
 }
 
 /// Execute a composed query using the [`MemoryQuery`] builder.
@@ -220,9 +205,7 @@ pub enum QueryExecution {
 ///
 /// Returns a [`QueryExecution`]: [`Executed`](QueryExecution::Executed) with the response
 /// on a normal run, or [`ScopeMissing`](QueryExecution::ScopeMissing) when a scope was
-/// provided but does not exist (#117). Does not apply the archive-fallback augmentation
-/// (`MemoryQuery::include_archives`) — that stays a facade-only post-step over the
-/// [`Executed`](QueryExecution::Executed) response; see the module docs.
+/// provided but does not exist (#117).
 ///
 /// # Errors
 ///
@@ -268,37 +251,49 @@ where
 
     // --- Resolve scope ---
     // A provided-but-missing scope yields no results rather than an unscoped search
-    // (#117), AND — because the caller's archive fallback is itself unscoped — that
-    // fallback must be suppressed too. Signalled via `QueryExecution::ScopeMissing`.
+    // (#117), from the archives either: `QueryExecution::ScopeMissing`.
     let Some(scope_ids) = resolve_query_scope_ids(scope_tree, query.scope.as_ref()) else {
         return Ok(QueryExecution::ScopeMissing);
     };
 
     let valid_time = valid_time(query);
 
-    let limit = query.effective_limit();
+    let bounds = Bounds {
+        scope_ids: scope_ids.as_deref(),
+        valid_time,
+        limit: query.effective_limit(),
+    };
 
-    let scope_ids = scope_ids.as_deref();
     let response = if query.has_search() {
-        let bounds = Bounds {
-            scope_ids,
-            valid_time,
-            limit,
-        };
         execute_search_path(ctx, query, bounds, embedding, full_text).await?
     } else if let Some(embedding) = embedding.await {
         let query = query.clone().embedding(embedding);
         let none = std::future::ready(None);
-        let bounds = Bounds {
-            scope_ids,
-            valid_time,
-            limit,
-        };
         execute_search_path(ctx, &query, bounds, none, full_text).await?
     } else {
-        execute_store_path(ctx, query, scope_ids, valid_time, limit).await?
+        execute_store_path(ctx, query, bounds.scope_ids, valid_time, bounds.limit).await?
     };
-    Ok(QueryExecution::Executed(response))
+    Ok(QueryExecution::Executed {
+        response,
+        visible: visible_filter(query, scope_ids, valid_time),
+    })
+}
+
+/// Everything `query` admits but its minimum importance, which [`FactFilter`] does not carry.
+/// `ValidTime::Now` reads the clock here.
+fn visible_filter(
+    query: &MemoryQuery,
+    scope_ids: Option<Vec<i64>>,
+    valid_time: ValidTime,
+) -> FactFilter {
+    FactFilter {
+        fact_type: query.fact_type,
+        scope_ids,
+        pinned: query.pinned_only.then_some(true),
+        temporal: valid_time.temporal(),
+        metadata: query.metadata.clone(),
+        ..FactFilter::default()
+    }
 }
 
 /// The valid time `query` selects (validation already ran): its period, else its `valid_at`,
@@ -394,9 +389,6 @@ struct Bounds<'a> {
 /// search's internal overfetch serves its own temporal filter. The vector channel takes
 /// the embedding `embedding` yields, else the query's own (see [`execute_query`]), and
 /// `full_text` gets the full-text answer first under the same function's rule.
-///
-/// Ends where the facade's original archive-fallback block began — see the module
-/// docs.
 async fn execute_search_path<F, H>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
@@ -530,14 +522,7 @@ async fn execute_store_path(
     limit: usize,
 ) -> Result<QueryResponse> {
     // One backend read applies every predicate, valid time included, before the limit.
-    let filter = FactFilter {
-        fact_type: query.fact_type,
-        scope_ids: scope_ids.map(<[i64]>::to_vec),
-        pinned: query.pinned_only.then_some(true),
-        temporal: valid_time.temporal(),
-        metadata: query.metadata.clone(),
-        ..FactFilter::default()
-    };
+    let filter = visible_filter(query, scope_ids.map(<[i64]>::to_vec), valid_time);
     let facts = ctx
         .storage
         .list_filtered_facts_by_importance(&filter, query.min_importance_score, limit)

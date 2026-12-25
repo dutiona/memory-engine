@@ -56,8 +56,8 @@ impl MemoryEngine {
     /// `embedding` yields `Some(e)`, and for `query` as given when it yields `None`, archives
     /// included. Validation reads `query` as given, so an explicit
     /// [`SearchMode`](crate::types::search::SearchMode) needs its inputs on the query, and an
-    /// explicit `SearchMode::Fts` ignores the pending embedding everywhere, archive scoring
-    /// included (as it ignores the query's own embedding for fact search).
+    /// explicit `SearchMode::Fts` ignores the pending embedding and the query's own
+    /// everywhere, archive scoring included.
     ///
     /// # Errors
     ///
@@ -152,16 +152,9 @@ impl MemoryEngine {
             }
             embedding
         };
-        // #117: a provided-but-missing scope yields no results — and the archive fallback
-        // below (itself unscoped) MUST be skipped, or it would leak cross-scope archived
-        // facts. In the pre-carve engine this was guaranteed structurally (the scope-miss
-        // early-return preceded `execute_search_path`, where the archive block lived); the
-        // carve carries it explicitly via `QueryExecution::ScopeMissing`, which the `match`
-        // below cannot fall through — matching the base's empty-results behaviour exactly.
-        // `mut` is only exercised by the `#[cfg(feature = "archive")]` block —
-        // a `backend-sqlite`-only (archive-off) build never mutates `response`.
-        #[cfg_attr(not(feature = "archive"), allow(unused_mut))]
-        let mut response = match me_query::execute_query(
+        // `mut` and `visible` serve the archive fallback alone.
+        #[cfg_attr(not(feature = "archive"), allow(unused_mut, unused_variables))]
+        let (mut response, visible) = match me_query::execute_query(
             self.mem_ctx(),
             &self.scope_tree,
             query,
@@ -176,40 +169,31 @@ impl MemoryEngine {
                     diagnostics: QueryDiagnostics::default(),
                 });
             }
-            me_query::QueryExecution::Executed(response) => response,
+            me_query::QueryExecution::Executed { response, visible } => (response, visible),
         };
 
-        // Archive fallback (opt-in, best-effort) — kept in the facade (not moved to
-        // `me-query`, #816 / S4 sub-PR 2): `search_archives_fallback` reaches
-        // `MemoryEngine`-only state (`self.db_path`/`self.cold`) that `MemoryCtx`
-        // does not expose. Gated on the two conditions the original inline
-        // `execute_search_path` enforced structurally: (a) the search path was taken
-        // (text/embedding present) — re-guarded with `query.has_search()`; and (b) scope
-        // resolution did not scope-miss (#117) — guaranteed above by only reaching this
-        // point on the `Executed` arm.
+        // Archive fallback (opt-in, best-effort).
         #[cfg(feature = "archive")]
         let resolved = arrived.get().map(|e| query.clone().embedding(e.clone()));
         #[cfg(feature = "archive")]
         let query = resolved.as_ref().unwrap_or(query);
         #[cfg(feature = "archive")]
-        if query.has_search() && query.include_archives {
-            let limit = query.effective_limit();
-            match self.search_archives_fallback(query, limit).await {
+        let room = query
+            .effective_limit()
+            .saturating_sub(response.results.len());
+        #[cfg(feature = "archive")]
+        if query.has_search() && query.include_archives && room > 0 {
+            match self.search_archives_fallback(query, &visible, room).await {
                 Ok(Some(archive_results)) => {
                     response.diagnostics.archive_paks_scanned = archive_results.paks_scanned;
                     response.diagnostics.archive_paks_unscored = archive_results.paks_unscored;
                     response.diagnostics.archive_search_ms = archive_results.search_ms;
+                    // After the live results, never among them: the two scores share no scale.
                     response.results.extend(archive_results.results);
-                    response.results.sort_by(|a, b| {
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    response.results.truncate(limit);
+                    response.diagnostics.results_returned = response.results.len();
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    // Archive search is best-effort; silently skip on error.
                     tracing::warn!("archive search fallback failed: {e}");
                 }
             }

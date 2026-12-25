@@ -4,10 +4,8 @@
 //! Extracted from the facade in Wave 2 #816 / S4, sub-PR 3b. Two layers:
 //!
 //! - **The pure `.pak` primitive** ([`pak`], [`search`], [`types`]) — depends on
-//!   nothing but `me-types` (L0): `me_types::math::cosine_similarity`,
-//!   `me_types::error::*`, `me_types::types::*`,
-//!   `me_types::types::archive::ARCHIVE_SCHEMA_VERSION`. Zero backend coupling,
-//!   zero engine coupling.
+//!   `me-types` (L0) and on `me-storage`'s `FactFilter` vocabulary. Zero backend
+//!   coupling, zero engine coupling.
 //! - **The orchestration** ([`manage`]) — `MemoryEngine::{archive, list_archives,
 //!   verify_archives, search_archives_fallback}`'s bodies, extracted as free
 //!   functions over [`MemoryCtx`](me_storage::MemoryCtx) + the

@@ -108,7 +108,8 @@ impl MemoryEngine {
         Ok(crate::archive::verify_archives(&entries, &archive_dir))
     }
 
-    /// Search all archived `.pak` files for facts matching `query`.
+    /// Search all archived `.pak` files for facts matching `query` that pass `visible`, the
+    /// filter `me-query` answered `query` with.
     ///
     /// Returns `Ok(None)` when there is no file-backed engine, no archive
     /// directory, or no manifest entries — not an error, just nothing to search.
@@ -120,6 +121,7 @@ impl MemoryEngine {
     pub(crate) async fn search_archives_fallback(
         &self,
         query: &crate::search::MemoryQuery,
+        visible: &crate::storage::FactFilter,
         limit: usize,
     ) -> Result<Option<crate::archive::search::ArchiveSearchResult>> {
         let Ok(archive_dir) = self.archive_dir() else {
@@ -130,6 +132,7 @@ impl MemoryEngine {
             self.cold.as_ref(),
             &archive_dir,
             query,
+            visible,
             limit,
             active.as_ref(),
         )
@@ -583,39 +586,27 @@ mod tests {
         assert_eq!(result.pak_path, evil_path);
     }
 
-    /// #117 regression (Wave 2 #816 / S4 sub-PR 2): a *provided-but-missing* scope must
-    /// yield no results, and the unscoped archive fallback MUST be suppressed on that
-    /// scope-miss — otherwise it leaks archived facts from *all* scopes. Before the
-    /// `me-query` carve this was guaranteed structurally (the scope-miss early-return
-    /// preceded `execute_search_path`, where the archive block lived); the carve split
-    /// those two facts across the crate boundary, and this test pins the
-    /// `QueryExecution::ScopeMissing` guard that restores the behaviour.
-    ///
-    /// The positive control (an *unscoped* query returns the archived fact) proves the
-    /// archive fallback is live and text-matchable, so the scope-miss assertion below
-    /// cannot pass vacuously (the "verification theater" trap).
-    #[tokio::test]
-    async fn scope_miss_suppresses_unscoped_archive_fallback() {
-        use crate::search::MemoryQuery;
-
-        let dir = tempfile::tempdir().unwrap();
+    /// A file-backed engine holding `live` and `cold` (every one of them expired, then
+    /// archived into a pak).
+    async fn engine_with(
+        dir: &std::path::Path,
+        live: &[NewFact],
+        cold: &[NewFact],
+    ) -> MemoryEngine {
         let engine = MemoryEngine::builder(DIM)
-            .path(dir.path().join("scope_archive.db"))
+            .path(dir.join("fallback.db"))
             .build()
             .unwrap();
-
-        // Insert expired, non-pinned facts (scope_id = 1, the root) carrying a distinctive
-        // token, then archive them so they live only in the cold `.pak` + manifest.
-        let expired_at = Timestamp::now() - Duration::hours(1);
-        for i in 0..5 {
-            engine
-                .storage()
-                .insert_fact(&make_expired_fact(
-                    &format!("archivable-token fact {i}"),
-                    expired_at,
-                ))
-                .await
-                .unwrap();
+        engine
+            .storage()
+            .store_embedding_fingerprint(&crate::EmbeddingFingerprint::new("m", "test", DIM))
+            .await
+            .unwrap();
+        for scope in ["project-a", "project-b"] {
+            engine.ensure_scope_path(scope).await.unwrap();
+        }
+        for fact in live.iter().chain(cold) {
+            engine.storage().insert_fact(fact).await.unwrap();
         }
         let stats = engine
             .archive(&ArchivePolicy {
@@ -623,42 +614,219 @@ mod tests {
                 min_facts: 1,
             })
             .await
+            .unwrap()
             .unwrap();
-        assert!(
-            stats.is_some(),
-            "archival must have written a pak + manifest"
-        );
-        assert!(
-            !engine.list_archives().await.unwrap().is_empty(),
-            "manifest must be populated for the archive fallback to have anything to scan"
-        );
+        assert_eq!(stats.facts_archived, cold.len());
+        engine
+    }
 
-        // Positive control: an UNSCOPED query (scope resolves to `Some(None)`) with the
-        // archive fallback opted in returns the archived facts — proving the fallback is
-        // live and the token is matchable, so the scope-miss assertion is not vacuous.
-        let unscoped = MemoryQuery::new()
-            .text("archivable-token")
-            .include_archives();
-        let hit = engine.execute_query(&unscoped).await.unwrap();
-        assert!(
-            !hit.results.is_empty(),
-            "unscoped archive fallback must surface the archived facts (control)"
-        );
+    /// The contents of the live results and of the archived ones, each in answer order.
+    fn tiers(response: &crate::types::search::QueryResponse) -> (Vec<&str>, Vec<&str>) {
+        let of = |archived: bool| {
+            response
+                .results
+                .iter()
+                .filter(|r| (r.match_type == crate::MatchType::Archive) == archived)
+                .map(|r| r.fact.content.as_str())
+                .collect()
+        };
+        (of(false), of(true))
+    }
 
-        // Regression: the SAME query against a provided-but-missing scope must return
-        // empty — the #117 scope-miss guard suppresses the unscoped archive fallback
-        // (which itself never filters on `query.scope`). Before the fix this leaked the
-        // cross-scope archived facts.
-        let scoped_miss = MemoryQuery::new()
-            .text("archivable-token")
-            .scope_exact("does:not:exist")
+    /// #1244: a query scoped to one project never returns another project's archived fact, and one
+    /// scoped to a missing path returns none (#117).
+    #[tokio::test]
+    async fn a_scoped_query_leaves_out_another_projects_archived_facts() {
+        use crate::search::MemoryQuery;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The scope ids `engine_with` creates, in order, after the root (1).
+        let cold = |content: &str, scope_id| NewFact {
+            scope_id,
+            ..make_expired_fact(content, Timestamp::now() - Duration::hours(1))
+        };
+        let engine = engine_with(
+            dir.path(),
+            &[],
+            &[cold("kestrel of a", 2), cold("kestrel of b", 3)],
+        )
+        .await;
+        assert_eq!(engine.resolve_scope_path("project-a"), Some(2));
+        assert_eq!(engine.resolve_scope_path("project-b"), Some(3));
+
+        let query = || MemoryQuery::new().text("kestrel").include_archives();
+        for (query, want) in [
+            (query().scope_exact("project-a"), vec!["kestrel of a"]),
+            (query().scope_exact("project-b"), vec!["kestrel of b"]),
+            (query().scope_exact("missing"), vec![]),
+            (query(), vec!["kestrel of a", "kestrel of b"]),
+        ] {
+            let response = engine.execute_query(&query).await.unwrap();
+            let mut got = tiers(&response).1;
+            got.sort_unstable();
+            assert_eq!(got, want, "{:?}", query.scope);
+        }
+    }
+
+    /// #1244: an archived fact passes the filters its live twin passes, valid time included.
+    #[tokio::test]
+    async fn an_archived_fact_passes_the_filters_its_live_twin_passes() {
+        use crate::search::MemoryQuery;
+
+        let now = Timestamp::now();
+        let (past, soon) = (now - Duration::days(10), now + Duration::days(10));
+        let base = |content: &str| make_active_fact(content);
+        let facts = [
+            base("kestrel plain"),
+            NewFact {
+                t_invalid: Some(past),
+                ..base("kestrel ended")
+            },
+            NewFact {
+                t_valid: Some(soon),
+                ..base("kestrel planned")
+            },
+            NewFact {
+                base_importance: 0.9,
+                fact_type: FactType::Semantic,
+                ..base("kestrel weighty")
+            },
+        ];
+        let expired = facts.clone().map(|fact| NewFact {
+            t_expired: Some(now - Duration::hours(1)),
+            ..fact
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with(dir.path(), &facts, &expired).await;
+
+        let query = || MemoryQuery::new().text("kestrel").include_archives();
+        let all = [
+            "kestrel ended",
+            "kestrel plain",
+            "kestrel planned",
+            "kestrel weighty",
+        ];
+        for (name, query, want) in [
+            ("now", query(), &[all[1], all[3]][..]),
+            (
+                "valid at a past instant",
+                query().valid_at(past - Duration::days(1)),
+                &[all[0], all[1], all[3]],
+            ),
+            (
+                "valid at a future instant",
+                query().valid_at(soon + Duration::days(1)),
+                &[all[1], all[2], all[3]],
+            ),
+            (
+                "a period that ends where one fact starts",
+                query().period(past, soon),
+                &[all[1], all[3]],
+            ),
+            (
+                "a wide period",
+                query().period(past - Duration::days(1), soon + Duration::days(1)),
+                &all,
+            ),
+            ("importance", query().min_importance_score(0.8), &[all[3]]),
+            ("type", query().fact_type(FactType::Semantic), &[all[3]]),
+        ] {
+            let response = engine.execute_query(&query).await.unwrap();
+            let (mut live, mut cold) = tiers(&response);
+            live.sort_unstable();
+            cold.sort_unstable();
+            assert_eq!(live, want, "{name}: live");
+            assert_eq!(cold, want, "{name}: archived");
+        }
+    }
+
+    /// #1244: live results keep their own order and archived ones follow, within the limit.
+    #[tokio::test]
+    async fn archived_hits_follow_the_live_ranking_and_never_displace_it() {
+        use crate::search::MemoryQuery;
+        use crate::types::search::SearchMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = [
+            make_active_fact("kestrel and a long tail of other words that dilute the match"),
+            make_active_fact("kestrel kestrel kestrel"),
+            make_active_fact("kestrel with a few words"),
+        ];
+        let cold = ["kestrel cold one", "kestrel cold two"]
+            .map(|c| make_expired_fact(c, Timestamp::now() - Duration::hours(1)));
+        let engine = engine_with(dir.path(), &live, &cold).await;
+
+        let plain = MemoryQuery::new()
+            .text("kestrel")
+            .search_mode(SearchMode::Fts);
+        let ranked = engine.execute_query(&plain).await.unwrap();
+        let ranked = tiers(&ranked).0;
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0], "kestrel kestrel kestrel", "best BM25 first");
+
+        for limit in [2, 3, 4, 50] {
+            let query = plain.clone().limit(limit).include_archives();
+            let response = engine.execute_query(&query).await.unwrap();
+            let (got_live, got_cold) = tiers(&response);
+            assert_eq!(
+                got_live,
+                ranked[..limit.min(3)],
+                "limit {limit}: live order"
+            );
+            assert_eq!(
+                got_cold.len(),
+                limit.saturating_sub(3).min(2),
+                "limit {limit}: archived hits only fill the room left"
+            );
+            assert!(
+                response
+                    .results
+                    .iter()
+                    .skip(got_live.len())
+                    .all(|r| r.match_type == crate::MatchType::Archive),
+                "limit {limit}: archived hits come last"
+            );
+            assert_eq!(
+                response.diagnostics.results_returned,
+                response.results.len(),
+                "limit {limit}: the count covers both tiers"
+            );
+            assert_eq!(
+                response.diagnostics.archive_paks_scanned,
+                usize::from(limit > 3),
+                "limit {limit}: a full live answer reads no pak"
+            );
+        }
+    }
+
+    /// An explicit search mode leaves out the same channel for archived facts as for live ones.
+    #[tokio::test]
+    async fn an_explicit_mode_leaves_its_other_channel_out_of_the_archive_search() {
+        use crate::search::MemoryQuery;
+        use crate::types::search::SearchMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let expired = |content: &str, sign: f32| NewFact {
+            embedding: vec![sign; DIM],
+            ..make_expired_fact(content, Timestamp::now() - Duration::hours(1))
+        };
+        let engine = engine_with(
+            dir.path(),
+            &[],
+            &[expired("kestrel", -1.0), expired("same vector", 1.0)],
+        )
+        .await;
+        let both = MemoryQuery::new()
+            .text("kestrel")
+            .embedding(vec![1.0; DIM])
             .include_archives();
-        let missed = engine.execute_query(&scoped_miss).await.unwrap();
-        assert!(
-            missed.results.is_empty(),
-            "a provided-but-missing scope must yield no results — the unscoped archive \
-             fallback must be suppressed on a scope-miss (#117), got {} result(s)",
-            missed.results.len()
-        );
+        for (mode, want) in [
+            (SearchMode::Fts, "kestrel"),
+            (SearchMode::Vector, "same vector"),
+        ] {
+            let query = both.clone().search_mode(mode);
+            let response = engine.execute_query(&query).await.unwrap();
+            assert_eq!(tiers(&response).1, [want], "{mode:?}");
+        }
     }
 }

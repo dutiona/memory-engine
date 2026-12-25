@@ -22,7 +22,7 @@ use me_types::types::Timestamp;
 use parking_lot::RwLock;
 
 use me_index::MemoryGraph;
-use me_storage::{ArchiveCandidates, ColdStorage, MemoryCtx};
+use me_storage::{ArchiveCandidates, ColdStorage, FactFilter, MemoryCtx};
 use me_types::error::{ArchiveError, Result};
 use me_types::types::archive::ARCHIVE_SCHEMA_VERSION;
 use me_types::types::search::MemoryQuery;
@@ -234,7 +234,8 @@ pub fn verify_archives(
     results
 }
 
-/// Search all archived `.pak` files for facts matching `query`.
+/// Search all archived `.pak` files for facts matching `query` that pass `visible`, the filter
+/// the live search answered `query` under (its scope set, its valid time and the rest).
 ///
 /// `active` is the store's active embedding identity: only paks that record the same one
 /// have their vectors compared with the query's embedding (#1061).
@@ -248,10 +249,12 @@ pub fn verify_archives(
 ///
 /// Returns `MemoryError::Storage` on manifest read failure.
 /// Returns `MemoryError::Archive` on `.pak` I/O or decompression failure.
+/// Returns `MemoryError::Internal` for a `visible` that names no valid time.
 pub async fn search_archives_fallback(
     cold: &dyn ColdStorage,
     archive_dir: &Path,
     query: &MemoryQuery,
+    visible: &FactFilter,
     limit: usize,
     active: Option<&EmbeddingFingerprint>,
 ) -> Result<Option<ArchiveSearchResult>> {
@@ -259,7 +262,7 @@ pub async fn search_archives_fallback(
     if entries.is_empty() {
         return Ok(None);
     }
-    let result = search_archives(archive_dir, &entries, query, limit, active)?;
+    let result = search_archives(archive_dir, &entries, query, visible, limit, active)?;
     Ok(Some(result))
 }
 

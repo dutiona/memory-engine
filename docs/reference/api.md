@@ -117,14 +117,16 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `metadata: Vec<MetadataPredicate>` -- metadata predicates every result passes (an AND-list; `metadata(p)` appends
   one), applied by both search channels and the store-path listings.
 - `include_expired_probe: bool` -- also count expired facts matching the FTS query (one extra SQL count; needs `text`).
-- `include_archives: bool` -- also brute-force search the archived `.pak` files, merged and re-ranked by score; a slow
-  fallback (`archive` feature).
+- `include_archives: bool` -- also brute-force search the archived `.pak` files when the live results leave room under
+  the limit; a slow fallback (`archive` feature). Archived facts pass the query's own filters, valid time included, and
+  follow the live results in their own order.
 
 `SearchResult` fields:
 
 - `fact: Fact` -- the matched fact.
-- `score: f64` -- relevance score (search path) or `importance_score` (store path).
-- `match_type: MatchType` -- `Fts`, `Vector`, `Both`, or `ImportanceRank` (non-exhaustive).
+- `score: f64` -- relevance score (search path) or `importance_score` (store path); an archived fact's score has its own
+  scale.
+- `match_type: MatchType` -- `Fts`, `Vector`, `Both`, `ImportanceRank` or `Archive` (non-exhaustive).
 - `fts: Option<ChannelScore>` -- the full-text channel's `rank` (1 is its best) and raw `score`; `None` when it did not find the fact, and on the store and archive paths.
 - `vector: Option<ChannelScore>` -- the vector channel's `rank` and raw `score`, `None` under the same rule.
 
