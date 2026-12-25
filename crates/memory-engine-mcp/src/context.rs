@@ -21,9 +21,10 @@ pub use flight::Shared;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{OnceCell, oneshot, watch};
+use tokio::time::Instant;
 
 use axum::extract::{Extension, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -567,7 +568,6 @@ async fn beside<Q, R>(
     queue: impl Future<Output = Q>,
     retrieval: impl Future<Output = R>,
 ) -> (Option<Q>, Result<R, tokio::time::error::Elapsed>) {
-    let deadline = tokio::time::Instant::from_std(deadline);
     let (queue, retrieval) = tokio::join!(
         tokio::time::timeout_at(deadline, queue),
         tokio::time::timeout_at(deadline, retrieval),
@@ -590,7 +590,7 @@ async fn fly(
     )>,
 ) {
     let found = tokio::time::timeout_at(
-        deadline.into(),
+        deadline,
         // Boxed: the retrieval's future is too large to keep inline.
         Box::pin(retrieval.find(&homes.0, &homes.1, &progress)),
     )
@@ -1115,7 +1115,10 @@ impl Retrieval {
             };
         }
         let answer = embedder
-            .embed(seed.to_owned(), Instant::now() + CONTEXT_EMBED_LIMIT)
+            .embed(
+                seed.to_owned(),
+                (Instant::now() + CONTEXT_EMBED_LIMIT).into_std(),
+            )
             .await;
         if let Ok(vector) = &answer.vector {
             self.server.context.keep_vector(
@@ -1730,8 +1733,8 @@ mod tests {
         }
     }
 
-    /// A read over a temp-file store, a mock embedder answering after a delay, and a clock
-    /// started in the past, so the build deadline falls inside the test without a sleep.
+    /// Reads over a temp-file store and a mock embedder. A test of the build deadline moves the
+    /// clock itself, so what is ready at the deadline never depends on the machine (#1283).
     mod read {
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1756,17 +1759,13 @@ mod tests {
             dir: tempfile::TempDir,
         }
 
-        pub(super) async fn read_fixture(embed_delay: Duration) -> Fixture {
+        pub(super) async fn read_fixture() -> Fixture {
             let dir = tempfile::tempdir().unwrap();
             let embedder = MockServer::start().await;
             Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_delay(embed_delay)
-                        .set_body_json(
-                            json!({ "data": [{ "index": 0, "embedding": vec![0.25_f32; DIM] }] }),
-                        ),
-                )
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({ "data": [{ "index": 0, "embedding": vec![0.25_f32; DIM] }] }),
+                ))
                 .mount(&embedder)
                 .await;
             let url = format!("{}/v1/embeddings", embedder.uri());
@@ -1862,18 +1861,94 @@ mod tests {
 
             /// The one row's status, settings, candidates and items.
             pub(super) fn row(&self) -> (String, Value, Value, Value) {
+                let [row] = self.rows().try_into().unwrap();
+                row
+            }
+
+            /// Every row's status, settings, candidates and items.
+            pub(super) fn rows(&self) -> Vec<(String, Value, Value, Value)> {
                 let conn = rusqlite::Connection::open(self.dir.path().join("memory.db")).unwrap();
-                conn.query_row(
-                    "SELECT status, settings, candidates, items FROM recall_injections",
-                    [],
-                    |r| {
-                        let json = |i| -> rusqlite::Result<Value> {
-                            Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap())
-                        };
-                        Ok((r.get(0)?, json(1)?, json(2)?, json(3)?))
-                    },
-                )
+                let mut rows = conn
+                    .prepare("SELECT status, settings, candidates, items FROM recall_injections")
+                    .unwrap();
+                rows.query_map([], |r| {
+                    let json = |i| -> rusqlite::Result<Value> {
+                        Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap())
+                    };
+                    Ok((r.get(0)?, json(1)?, json(2)?, json(3)?))
+                })
                 .unwrap()
+                .map(Result::unwrap)
+                .collect()
+            }
+
+            /// Four starts of one Home at their build deadline: the answers. `stage` is the one
+            /// that has ended by then, and `meanwhile` runs between the two. The query embed is
+            /// still pending: it is held until the clock has passed the deadline, so a build that
+            /// was not cut there ends hybrid. The clock is paused, and tokio does not advance a
+            /// paused clock by itself while a blocking call runs, which the held embed is.
+            async fn burst_at_the_deadline(
+                &mut self,
+                stage: &str,
+                meanwhile: impl FnOnce(&Self),
+            ) -> Vec<Reply> {
+                let provider = Arc::clone(self.server.embedder.as_ref().unwrap().provider());
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let held = Mutex::new(held);
+                self.server.embedder = Some(Arc::new(QueryEmbedder::with_embed(
+                    provider,
+                    move |_, _| {
+                        let _ = held.lock().unwrap().recv();
+                        Ok(vec![0.25; DIM])
+                    },
+                )));
+                // The bodies were complete a second ago: the deadline comes before the embed's limit.
+                let spent = Duration::from_secs(1);
+                let reads: Vec<Read> = (0..4).map(|_| self.read(spent)).collect();
+                let marks: Vec<_> = reads.iter().map(|r| Arc::clone(&r.marks)).collect();
+                let starts: tokio::task::JoinSet<_> = reads.into_iter().map(finished).collect();
+                let hung = std::time::Instant::now() + Duration::from_secs(60);
+                while !marks.iter().any(|m| m.ended()[stage].is_u64()) {
+                    assert!(std::time::Instant::now() < hung, "{stage} never ended");
+                    tokio::task::yield_now().await;
+                }
+                meanwhile(self);
+                tokio::time::advance(BUILD_DEADLINE.saturating_sub(spent)).await;
+                drop(release);
+                starts.join_all().await
+            }
+
+            /// Each of a burst's `replies` was sent at the deadline with memory `id`, and logged
+            /// under `mode`; one flight served all four. The rows' settings, candidates and items.
+            fn assert_each_served(
+                &self,
+                replies: &[Reply],
+                id: i64,
+                mode: &str,
+            ) -> Vec<(Value, Value, Value)> {
+                let fallback = "memory: degraded (context lexical fallback)";
+                for reply in replies {
+                    let (status, block) = served(reply);
+                    assert_eq!(status, fallback);
+                    let line = format!("- memory {id} |");
+                    assert!(block.unwrap().contains(&line), "{block:?}");
+                }
+                let rows = self.rows();
+                assert_eq!(rows.len(), 4);
+                let at = json!(BUILD_DEADLINE.as_millis());
+                let joined = rows.iter().filter(|r| r.1["coalesced"] == true).count();
+                assert_eq!(joined, 3, "{rows:?}");
+                rows.into_iter()
+                    .map(|(status, settings, candidates, items)| {
+                        assert_eq!(status, fallback);
+                        assert_eq!(settings["mode"], mode, "{settings}");
+                        assert_eq!(settings["degraded"], LEXICAL_FALLBACK);
+                        assert!(settings["ended_ms"].get("build").is_none(), "{settings}");
+                        assert_eq!(settings["ended_ms"]["answered"], at, "{settings}");
+                        assert_eq!(items[0]["fact"], id);
+                        (settings, candidates, items)
+                    })
+                    .collect()
             }
         }
 
@@ -1892,66 +1967,49 @@ mod tests {
         }
 
         /// The acceptance case: the embed outlives the deadline, the full-text answers are ready.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_read_whose_vector_half_misses_the_deadline_serves_the_full_text_answers() {
-            let fixture = read_fixture(Duration::from_secs(3)).await;
+        #[tokio::test(start_paused = true)]
+        async fn a_burst_serves_the_full_text_ready_at_the_deadline() {
+            let mut fixture = read_fixture().await;
             let id = fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
-            let reply =
-                finished(fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200))))
-                    .await;
-            let (status, block) = served(&reply);
-            assert_eq!(status, "memory: degraded (context lexical fallback)");
-            assert!(
-                block.unwrap().contains(&format!("- memory {id} |")),
-                "{block:?}"
-            );
-            let (row_status, settings, _, items) = fixture.row();
-            assert_eq!(row_status, status);
-            assert_eq!(settings["mode"], "full-text only", "{settings}");
-            assert_eq!(settings["degraded"], LEXICAL_FALLBACK);
-            assert!(settings["ended_ms"]["full_text"].is_u64(), "{settings}");
-            assert!(settings["ended_ms"].get("build").is_none(), "{settings}");
-            assert_eq!(items[0]["fact"], id);
+            let replies = fixture.burst_at_the_deadline("full_text", |_| ()).await;
+            fixture.assert_each_served(&replies, id, "full-text only");
         }
 
         /// The searches miss the deadline; the seed is served.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_read_whose_searches_miss_the_deadline_serves_the_seed() {
-            let fixture = read_fixture(Duration::from_secs(3)).await;
+        #[tokio::test(start_paused = true)]
+        async fn a_burst_serves_the_seed_ready_at_the_deadline() {
+            let mut fixture = read_fixture().await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
-            let reply =
-                finished(fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200))))
-                    .await;
-            let (status, block) = served(&reply);
-            assert_eq!(status, "memory: degraded (context lexical fallback)");
-            assert!(
-                block.unwrap().contains(&format!("- memory {id} |")),
-                "{block:?}"
-            );
-            let (_, settings, candidates, items) = fixture.row();
-            assert_eq!(settings["mode"], "seed only", "{settings}");
-            assert_eq!(settings["degraded"], LEXICAL_FALLBACK);
-            assert_eq!(settings["seed"]["facts"], json!([id]));
-            assert_eq!(items[0]["fact"], id);
-            let candidate = &candidates[0];
-            assert_eq!(candidate["id"], id);
-            assert_eq!(candidate["rank"], 1);
-            assert_eq!(candidate["lanes"], json!(["seed"]));
-            assert_eq!(candidate["evidence"], "seed", "{candidate}");
-            for score in ["fused", "fts", "vector"] {
-                assert!(candidate[score].is_null(), "{candidate}");
+            let replies = fixture.burst_at_the_deadline("seed", |_| ()).await;
+            for (settings, candidates, _) in fixture.assert_each_served(&replies, id, "seed only") {
+                assert_eq!(settings["seed"]["facts"], json!([id]));
+                let candidate = &candidates[0];
+                assert_eq!(candidate["id"], id);
+                assert_eq!(candidate["rank"], 1);
+                assert_eq!(candidate["lanes"], json!(["seed"]));
+                assert_eq!(candidate["evidence"], "seed", "{candidate}");
+                for score in ["fused", "fts", "vector"] {
+                    assert!(candidate[score].is_null(), "{candidate}");
+                }
+                assert!(candidate.get("match_type").is_none(), "{candidate}");
             }
-            assert!(candidate.get("match_type").is_none(), "{candidate}");
         }
 
         /// Both tiers serve only what a full read would: no superseded, expired or foreign fact.
-        #[tokio::test(flavor = "multi_thread")]
+        #[tokio::test(start_paused = true)]
         async fn a_fallback_never_serves_a_superseded_invalid_or_out_of_scope_fact() {
             // The full-text answers, then the seed: a wordless seed leaves no full-text answer.
-            for kept_content in ["the kestrel nests on the cliff", WORDLESS] {
-                let fixture = read_fixture(Duration::from_secs(3)).await;
+            for (kept_content, stage, tier) in [
+                (
+                    "the kestrel nests on the cliff",
+                    "full_text",
+                    "full-text only",
+                ),
+                (WORDLESS, "seed", "seed only"),
+            ] {
+                let mut fixture = read_fixture().await;
                 let kept = fixture.seed(&fixture.home, kept_content).await;
                 let gone = fixture
                     .seed(&fixture.home, "the kestrel left the cliff")
@@ -1967,61 +2025,42 @@ mod tests {
                 let foreign = fixture
                     .seed("user:owner/project:elsewhere", "the kestrel of elsewhere")
                     .await;
-                let reply = finished(
-                    fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(200))),
-                )
-                .await;
-                let (status, _) = served(&reply);
-                assert_eq!(status, "memory: degraded (context lexical fallback)");
-                let (_, settings, _, items) = fixture.row();
-                let tier = if kept_content == WORDLESS {
-                    "seed only"
-                } else {
-                    "full-text only"
-                };
-                assert_eq!(settings["mode"], tier, "{settings}");
-                let shown: Vec<i64> = items
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|i| i["fact"].as_i64().unwrap())
-                    .collect();
-                assert!(shown.contains(&kept), "{settings}");
-                for refused in [gone, future, foreign] {
-                    assert!(!shown.contains(&refused), "{refused} in {shown:?}");
+                let replies = fixture.burst_at_the_deadline(stage, |_| ()).await;
+                for (settings, _, items) in fixture.assert_each_served(&replies, kept, tier) {
+                    for item in items.as_array().unwrap() {
+                        let shown = item["fact"].as_i64().unwrap();
+                        assert!(![gone, future, foreign].contains(&shown), "{settings}");
+                    }
                 }
             }
         }
 
         /// A memory forgotten after the seed was published makes the read abstain at its check.
-        #[tokio::test(flavor = "multi_thread")]
+        #[tokio::test(start_paused = true)]
         async fn a_fact_forgotten_after_publication_makes_the_read_abstain() {
-            // The deadline falls 400 ms from now, before the embed's own limit.
-            let fixture = read_fixture(Duration::from_secs(3)).await;
+            let mut fixture = read_fixture().await;
             let id = fixture.seed(&fixture.home, WORDLESS).await;
-            let read = fixture.read(BUILD_DEADLINE.saturating_sub(Duration::from_millis(400)));
-            let run = tokio::spawn(finished(read));
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            fixture.expire(id);
-            let reply = run.await.unwrap();
-            let (status, block) = served(&reply);
-            assert_eq!(status, "memory: degraded (context timed out)");
-            assert_eq!(block, Some(status));
-            let (row_status, settings, _, items) = fixture.row();
-            assert_eq!(row_status, status);
-            assert_eq!(items, json!([]));
-            let seed_ended = settings["ended_ms"]["seed"].as_u64();
-            assert!(
-                seed_ended.is_some_and(|ms| u128::from(ms) < BUILD_DEADLINE.as_millis() - 50),
-                "the seed was published before the forget: {settings}"
-            );
+            let replies = fixture
+                .burst_at_the_deadline("seed", |fixture| fixture.expire(id))
+                .await;
+            for reply in &replies {
+                let (status, block) = served(reply);
+                assert_eq!(status, "memory: degraded (context timed out)");
+                assert_eq!(block, Some(status));
+            }
+            let rows = fixture.rows();
+            assert_eq!(rows.len(), 4);
+            for (status, _, _, items) in rows {
+                assert_eq!(status, "memory: degraded (context timed out)");
+                assert_eq!(items, json!([]));
+            }
         }
 
         /// The keep-warm cycle reads the Homes with the newest work, through both channels, and
         /// leaves no trace: no embed, no row (#1228).
         #[tokio::test(flavor = "multi_thread")]
         async fn a_warm_cycle_reads_the_newest_homes_and_calls_no_embedder() {
-            let fixture = read_fixture(Duration::ZERO).await;
+            let fixture = read_fixture().await;
             let idle = warm::cycle(&fixture.server).await.unwrap();
             assert!(idle.homes.is_empty(), "an empty store has no Home");
 
@@ -2053,7 +2092,7 @@ mod tests {
         /// The handler gave up first: nobody saw the block, so its row is the timed-out one.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_reply_nobody_waits_for_logs_the_timed_out_row() {
-            let fixture = read_fixture(Duration::ZERO).await;
+            let fixture = read_fixture().await;
             fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
@@ -2072,7 +2111,7 @@ mod tests {
         /// served.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_forget_after_the_answer_keeps_the_row_it_served() {
-            let fixture = read_fixture(Duration::ZERO).await;
+            let fixture = read_fixture().await;
             let id = fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
@@ -2100,7 +2139,7 @@ mod tests {
         /// session: when it cannot run, nothing is served and nothing is logged.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_failed_check_never_serves_a_block() {
-            let fixture = read_fixture(Duration::ZERO).await;
+            let fixture = read_fixture().await;
             fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;
@@ -2118,7 +2157,7 @@ mod tests {
         /// An event logged between a read's first lookup and its answer gets no second block.
         #[tokio::test(flavor = "multi_thread")]
         async fn an_event_already_logged_gets_the_status_line_alone() {
-            let fixture = read_fixture(Duration::ZERO).await;
+            let fixture = read_fixture().await;
             fixture
                 .seed(&fixture.home, "the kestrel nests on the cliff")
                 .await;

@@ -1139,55 +1139,6 @@ impl TestServer {
     /// channel's lasts `floor`: measured, never a fixed count. Each copy matches every word, so a
     /// many-word fact makes the lexical channel slow and leaves the vector channel's scan cheap.
     pub fn slow_scans(&self, template: i64, floor: Duration) -> Duration {
-        self.copy_until(template, floor, |conn, scope, content| {
-            let mut words: Vec<String> = content
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .map(|w| format!("\"{}\"", w.to_lowercase()))
-                .collect();
-            words.dedup();
-            let found = conn
-                .prepare(
-                    "SELECT facts_fts.rowid, bm25(facts_fts) AS s FROM facts_fts \
-                     WHERE facts_fts MATCH ?1 AND +facts_fts.rowid IN \
-                       (SELECT id FROM facts INDEXED BY idx_facts_home \
-                         WHERE scope_id = ?2 AND t_expired IS NULL) \
-                     ORDER BY s LIMIT 60",
-                )
-                .unwrap()
-                .query_map(rusqlite::params![words.join(" OR "), scope], |_| Ok(()))
-                .unwrap()
-                .count();
-            assert_eq!(found, 60);
-        })
-    }
-
-    /// Make a vector search over the scope of fact `template` take at least `floor`, as
-    /// [`slow_scans`](Self::slow_scans) does for full text: the rows are read as the vector
-    /// channel reads them, without its scoring, so the real scan is no faster.
-    pub fn slow_vectors(&self, template: i64, floor: Duration) -> Duration {
-        self.copy_until(template, floor, |conn, scope, _| {
-            let read = conn
-                .prepare(
-                    "SELECT id, embedding FROM facts INDEXED BY idx_facts_home \
-                     WHERE length(embedding) > 0 AND scope_id = ?1 AND t_expired IS NULL",
-                )
-                .unwrap()
-                .query_map([scope], |r| r.get::<_, Vec<u8>>(1))
-                .unwrap()
-                .map(Result::unwrap)
-                .count();
-            assert!(read > 0);
-        })
-    }
-
-    /// Double the copies of fact `template` until `scan`, given its scope and text, lasts `floor`.
-    fn copy_until(
-        &self,
-        template: i64,
-        floor: Duration,
-        scan: impl Fn(&rusqlite::Connection, i64, &str),
-    ) -> Duration {
         let conn = rusqlite::Connection::open(self.db()).unwrap();
         let (content, scope): (String, i64) = conn
             .query_row(
@@ -1196,6 +1147,13 @@ impl TestServer {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        let mut words: Vec<String> = content
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{}\"", w.to_lowercase()))
+            .collect();
+        words.dedup();
+        let query = words.join(" OR ");
         let mut rows = 25_000_u64;
         loop {
             conn.execute(
@@ -1213,8 +1171,20 @@ impl TestServer {
             )
             .unwrap();
             let began = Instant::now();
-            scan(&conn, scope, &content);
+            let found = conn
+                .prepare(
+                    "SELECT facts_fts.rowid, bm25(facts_fts) AS s FROM facts_fts \
+                     WHERE facts_fts MATCH ?1 AND +facts_fts.rowid IN \
+                       (SELECT id FROM facts INDEXED BY idx_facts_home \
+                         WHERE scope_id = ?2 AND t_expired IS NULL) \
+                     ORDER BY s LIMIT 60",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![query, scope], |_| Ok(()))
+                .unwrap()
+                .count();
             let took = began.elapsed();
+            assert_eq!(found, 60);
             if took >= floor {
                 return took;
             }

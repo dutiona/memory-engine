@@ -7,12 +7,12 @@
 //! that found the slot taken would lose its vector search.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use memory_engine::error::MemoryError;
 use memory_engine::types::search::SearchMode;
 use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::{Marks, Progress, Retrieval, general_query};
 use crate::home::Home;
