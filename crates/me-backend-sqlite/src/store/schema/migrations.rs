@@ -708,7 +708,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(ma
 
 /// The Home index (#1228): each scope's active facts, newest work first (`t_valid` when it is
 /// earlier than the receipt), with the two columns a session start filters on, so that finding a
-/// Home's facts reads no fact row. One index, no data move; `downgrade_v20_to_v19.sql` undoes it.
+/// Home's facts reads no fact row. One index, no data move; `downgrade_v21_to_v19.sql` undoes it.
 pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v20 index, never the live DDL constant.
     tx.execute_batch(
@@ -716,6 +716,22 @@ pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
     ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC,
     fact_type, json_extract(metadata, '$.\"capture\"'))
     WHERE t_expired IS NULL;",
+    )
+    .map_err(StorageError::backend)?;
+    Ok(())
+}
+
+/// The full-text index follows a fact's text and id only (#1250): an update of any other column
+/// (a vector, a score, an expiry) no longer deletes and re-adds the whole text. One trigger
+/// replaced, no data move; `downgrade_v21_to_v19.sql` undoes it.
+pub(super) fn migrate_v20_to_v21(tx: &Transaction) -> Result<()> {
+    // Frozen snapshot of the v21 trigger, never the live DDL constant.
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS facts_fts_au;
+CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN
+    INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content);
+END;",
     )
     .map_err(StorageError::backend)?;
     Ok(())
