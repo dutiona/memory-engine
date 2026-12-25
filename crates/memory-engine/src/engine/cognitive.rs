@@ -152,6 +152,38 @@ impl MemoryEngine {
         stream.record(insight)
     }
 
+    /// The visibility class of the Home `home`, read as the user whose scope is `user` (ADR-0021
+    /// §1): what a class-scoped consolidation unit is given.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when a node does not exist, and `Conflict(ScopeLabel)` when the two do not make
+    /// a class: root, a scope that is no Home, another user's project.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.resolve_scope_path("user:alice").unwrap();
+    /// assert_eq!(engine.visibility_class(p, alice).await.unwrap().home(), p);
+    /// assert!(engine.visibility_class(1, alice).await.is_err()); // root is never a Home
+    /// # });
+    /// ```
+    pub async fn visibility_class(
+        &self,
+        home: i64,
+        user: i64,
+    ) -> Result<crate::types::VisibilityClass> {
+        self.ensure_open()?;
+        let home = self.storage.get_scope(home).await?;
+        let user = self.storage.get_scope(user).await?;
+        crate::types::VisibilityClass::of(&home, &user).map_err(|rule| {
+            MemoryError::Conflict(crate::error::ConflictError::ScopeLabel(rule.to_owned()))
+        })
+    }
+
     /// Run a `DreamCycle`, returning the **unapplied** delta-based [`CycleReport`](crate::cognitive::CycleReport).
     ///
     /// Builds a retrieve-before-reflect [`CycleContext`](crate::cognitive::CycleContext)

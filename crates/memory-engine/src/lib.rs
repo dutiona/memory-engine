@@ -311,7 +311,7 @@ pub use me_types::types::{
     OutcomeCounts, ParseActivityStatusError, PendingEmbedding, ProjectContext, PromoteOutcome,
     PromoteRequest, PromotionProvenance, PromotionResult, RecordActivityRequest,
     RecordActivityResult, RecordedEmbedding, RelationType, ScopeNode, ScopeQuery, ServedArtifact,
-    SessionCheckpoint, SessionFact, Summary,
+    SessionCheckpoint, SessionFact, Summary, VisibilityClass,
 };
 
 // Storage port — tight flat re-export of the umbrella + cross-cutting types only.
