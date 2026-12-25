@@ -1,13 +1,13 @@
 use rusqlite::Connection;
 
+use crate::search::FilterSql;
 use crate::search::vector::VectorResult;
 use me_types::error::Result;
-use me_types::types::FactType;
 
 /// Strategy for vector similarity search.
 ///
 /// Implementations provide a single `search` method with the same contract as
-/// `crate::search::vector::vector_search`.  The engine holds a boxed strategy
+/// `crate::search::vector::vector_search_filtered`.  The engine holds a boxed strategy
 /// and dispatches through it, allowing runtime selection between algorithms
 /// (analogous to introsort dispatching between quicksort / heapsort / insertion
 /// sort based on partition size).
@@ -18,7 +18,8 @@ use me_types::types::FactType;
 /// `Send + Sync` are required because `MemoryEngine` is shared
 /// across threads via `Arc`.
 pub trait VectorSearchStrategy: Send + Sync {
-    /// Search for the `limit` most similar facts to `query_embedding`.
+    /// Search for the `limit` most similar facts to `query_embedding` among those `filter`, over
+    /// bare column names, admits.
     ///
     /// # Errors
     ///
@@ -30,8 +31,7 @@ pub trait VectorSearchStrategy: Send + Sync {
         query_embedding: &[f32],
         embed_dim: usize,
         limit: usize,
-        fact_type: Option<&FactType>,
-        scope_ids: Option<&[i64]>,
+        filter: &FilterSql,
     ) -> Result<Vec<VectorResult>>;
 
     /// Human-readable name for logging and debug output.
