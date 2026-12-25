@@ -298,9 +298,9 @@ mcp_phase() {
 	run_claude plugin install memory-engine@memory-engine $_cfg >"$P/install.log" 2>&1
 }
 
-# mcp_run TURNS RESUME KB-QUERIES SERVERS (JSON each) [hook-events [lane=VALUE]]: real_mcp.py over this phase; SERVERS maps
-# each plugin server to the status its init event must show; hook-events adds --include-hook-events to the streams;
-# lane=VALUE declares that lane for the session between the first run and its --resume.
+# mcp_run TURNS RESUME KB-QUERIES SERVERS (JSON each) [hook-events [lane=VALUE|kept]]: real_mcp.py over this phase; SERVERS
+# maps each plugin server to the status its init event must show; hook-events adds --include-hook-events to the streams;
+# lane=VALUE declares that lane for the session between the first run and its --resume; kept adds the sessions of phase K.
 mcp_run() {
 	python3 -I -c '
 import json, sys
@@ -312,6 +312,7 @@ cfg["kb_port"] = int(cfg["kb_port"]) if cfg["kb_port"] else None
 cfg["add_dirs"] = [cfg.pop("add_dir")]
 cfg["turns"], cfg["resume"], cfg["kb_queries"], cfg["want_servers"] = (json.loads(a) for a in sys.argv[18:22])
 cfg["hook_events"] = sys.argv[22:23] == ["hook-events"]
+cfg["kept"] = "kept" in sys.argv[23:]
 cfg["lane"] = next((a[5:] for a in sys.argv[23:] if a.startswith("lane=")), "")
 tools = ["mcp__plugin_memory-engine_me__" + t for t in ("recall", "remember", "forget", "set_level")]
 tools += ["mcp__plugin_memory-engine_kb__" + t for t in ("search_index", "ingest_text", "ingest_url")]
@@ -376,6 +377,23 @@ print(json.dumps({"label": "S1", "prompt": "Call mcp__plugin_memory-engine_me__r
 mcheck "real: the session start and its --resume show ME's status line and block; every reserved event has its receipt" context
 mcheck "real: a lane declared before the --resume is on every event of the resumed session and on none before, and on no call record" lane
 check "real: the outbox and rejected/ are empty after the flush" empty_outbox
+
+# Phase K (#1228): ME only. The block a start keeps is what a start shows with ME down, and the model's own forget, matched
+# by the plugin's second PostToolUse hook, removes it.
+mcp_phase K physical no || {
+	printf 'not ok - phase K setup failed\n'
+	exit 1
+}
+mcp_run "[$(python3 -I -c '
+import json, sys
+print(json.dumps({"label": "K1", "prompt": "Call mcp__plugin_memory-engine_me__remember with content \"echo-%s is a fact of this test\". Call nothing else, then reply with the single word: done" % sys.argv[1],
+                  "expect": [["mcp__plugin_memory-engine_me__remember", "echo-" + sys.argv[1]]], "after": None}))' "$NONCE")]" null '[]' \
+	'{}' hook-events kept
+[ -s "$P/out/kept.json" ] || {
+	printf 'not ok - phase K did not complete: %s\n' "$(cat "$P/out/precondition" 2>/dev/null || tail -n 3 "$P/driver.log")"
+	exit 1
+}
+mcheck "real: a start with ME down shows the kept block, dated; after the model's forget it shows none" kept
 [ -n "$KB_BIN" ] || {
 	printf '# phases M and L skipped: ME_TEST_KB_DIR is not set\n# %d checks, %d not ok\n' "$N" "$BAD"
 	[ "$BAD" -eq 0 ]
