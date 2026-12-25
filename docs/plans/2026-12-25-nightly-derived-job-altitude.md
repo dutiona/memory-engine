@@ -1,8 +1,8 @@
-Plan SHA-256: bd61fe65793f4530dcbb67a50b6b71a7f73322eb4edd68557d9af6656e9b84fa
+Plan SHA-256: 3451cfde7667f3e298a9d0e1fe2c281749f263423f753bc5c905f8e1ac907c66
 
 # Altitude report
 
-- Plan: `docs/plans/2026-12-25-nightly-derived-job.md`, 455 lines, 41659 bytes, 10 top-level tasks (`grep -c '^- \[ \]'`, none inside a fence).
+- Plan: `docs/plans/2026-12-25-nightly-derived-job.md`, 457 lines, 41936 bytes, 10 top-level tasks (`grep -c '^- \[ \]'`, none inside a fence).
 - Fenced bodies: 15 lines (`awk` over the fence markers), in two places: the DDL of schema 22 (item 3, five lines of SQL that the migration must
   contain exactly) and the sample of `status` (item 9, the user-facing output the documentation must show). Neither is a complete product file.
   Signatures, the types of items 4 to 6 and the sorting table of item 6 are inline: they are decisions, not code.

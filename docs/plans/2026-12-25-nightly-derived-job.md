@@ -232,15 +232,17 @@ schema step), the readers behind `list` and `show`, and authentication, which it
   - First, its own commit: `near_pairs_of(class, config, members: &[FactId]) -> Result<NearPairs>`, in `me-consolidate`
     and on the facade, lists only the pairs with a member in `members`. `compute_near_pairs` gains `members:
     Option<&HashSet<FactId>>`: with a set, its outer loop walks the members only and its inner loop every memory, and
-    a pair of two members is taken once, by the member with the higher id. `near_pairs` passes `None` and stays what
-    it is. Red: `only_the_members_are_walked` (dedup.rs: 3 members among 100 memories give at most 3 × 99 inner
-    iterations, counted, and a pair of two members is listed once).
+    a pair of two members is taken once, by the member with the higher id. A memory is never paired with itself, and
+    `older` and `newer` go by id, whichever loop found the pair. `near_pairs` passes `None` and stays what it is.
+    Red: `only_the_members_are_walked` (dedup.rs: 3 members among 100 memories give at most 3 × 99 inner iterations,
+    counted; a pair of two members is listed once; no memory is paired with itself; the older member has the lower id).
     `cargo test -p me-consolidate --all-features near_pairs`
   - Change: `prepare_unit(class, run: Timestamp) -> Result<PreparedUnit>` (private fields, no constructor; `record()`
     reads it) runs `run_unit_cycle` with `DefaultDreamCycle::with_defaults()`, then, only if something was read,
     `near_pairs_of` over the memories it read, with the default configuration. It reads the members of the listed
-    pairs once (`get_facts`, filtered to the Home) for their text, kind, validity start and mark, and sorts what the
-    two calls gave, first match first:
+    pairs once (`get_facts`, filtered to the Home) for their text, kind, validity start and mark; a pair one of whose
+    members that read no longer finds (moved or retired since the listing) is dropped. It sorts what the two calls
+    gave, first match first:
 
     | Finding | Goes to | Ground |
     | --- | --- | --- |
