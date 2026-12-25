@@ -26,4 +26,5 @@ Key design decisions, documented as ADRs. Each records the context, decision, an
 0019-wisdom-substrate
 0020-harness-neutral-lifecycle-api
 0021-memory-scope-model
+0022-nightly-derived-job
 ```

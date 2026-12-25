@@ -1,0 +1,206 @@
+# ADR-0022: The Nightly Derived Job
+
+**Status:** Proposed. Merging this record is the owner's approval of the design (#1123).
+**Date:** 2026-12-25
+**Parent:** #1123 (epic #567, sub-epic #240), umbrella dutiona/infra#37
+**Amends:** [ADR-0005](0005-consolidation-3pass.md) (which passes the service runs), [ADR-0020](0020-harness-neutral-lifecycle-api.md) §8 "Derived jobs" (turns them on, under the rules below)
+**Related:** [ADR-0003](0003-bi-temporal-model.md) (validity), [ADR-0010](0010-wisdom-revision-gate-dsl.md) (promotion gate), [ADR-0014](0014-delta-based-cycle-report.md) (cycle report), [ADR-0015](0015-cross-layer-embedding-identity-policy.md) (embedding identity), [ADR-0021](0021-memory-scope-model.md) §10 (derived memories), #161, #771, #829, #957, #1108, #1114, #1124
+
+Each decision carries its provenance: *(owner)* for a decision the owner made on 2026-12-25, *(proposed)* for one this
+record argues and the owner can veto in review, *(settled here)* for a detail this record fixes.
+
+## Context
+
+The memory service captures sessions and never consolidates them. ADR-0020 §8 left the derived jobs off: "no tool, route
+or timer runs them". Only final messages and compaction summaries become recallable, a wrong one is recalled for good,
+and nothing is distilled across sessions.
+
+What exists, at `ccf6b72`:
+
+- Session segments end on their own (ADR-0020 §5).
+- Two cycle backends return an unapplied `CycleReport` (ADR-0014): the deterministic `DefaultDreamCycle` and the
+  model-backed `LlmDreamCycle`. The apply is one transaction.
+- Only `memory-engine-cli consolidate` runs them, and it needs the store lock, so the server must be stopped.
+
+What stands in the way:
+
+- The cycle reads facts in a time window, never a segment's events. It cannot check a memory against what happened.
+- The model-backed cycle shows one prompt the facts of every scope in the window and every pinned fact of every scope.
+  It checks only that a merge's sources share a scope.
+- The 3-pass `consolidate()` of ADR-0005 loads the active set with no scope predicate, expires the newer of two facts on
+  a cosine threshold, and gives a cluster summary the majority scope of its sources. ADR-0021 §10 already says the jobs
+  "stay off until they follow this section".
+- A retired fact gets `t_expired`, the transaction time. Its validity is not ended.
+- No report is kept beyond a metadata ring, and no command shows one.
+
+Published work points the same way. Anthropic's dreaming method checks notes against the transcript, keeps every fact,
+and states "There's no review by default" as a limit of its own cookbook. Mem0 and Zep use similarity to shortlist and
+let a model or a rule decide; Zep ends an edge's validity instead of deleting it. One preprint measures that "cosine
+similarity distinguishes a contradicted fact from a duplicated one with AUROC 0.59 (near chance)" (arXiv:2606.26511,
+single author, its own benchmark).
+
+## Decision
+
+### 1. The job
+
+- The server runs the job on an in-server schedule, once a night, and on demand. It is never a model tool
+  (ADR-0020 §8). *(settled here)*
+- It is off by default. A deployment turns it on in the server's configuration. *(settled here)*
+- A night is a list of **units**. A unit is one ended segment, or one visibility class (§3) for work that spans
+  segments. Each unit produces one report and commits or fails alone. *(settled here)*
+- A segment carries a mark once its unit has run. A late event does not clear it (ADR-0020 §5, rule 1). *(settled here)*
+- A fact that still waits for its first vector is held back by the embedding queue's state, not by a missing-vector
+  test, and every vector the job proposes comes from the server's own embedder, so ADR-0015's identity check holds.
+  *(settled here, from #1127's plan)*
+
+### 2. What a unit reads
+
+- A segment unit reads the segment's redacted events and the memories of the segment's visibility class. Until the cold
+  tier exists it reads the 512-byte excerpts of ADR-0020 §6; with it, the full redacted tool calls (#1124).
+- A class unit reads the memories of one class and their provenance.
+- Everything a unit reads is data. A prompt frames it as quoted material and says so; no text in it is followed
+  (#957). *(settled here)*
+
+### 3. One visibility class per unit
+
+A visibility class is a Home and an Audience as ADR-0021 §10 defines their meet.
+
+- A unit reads, compares and writes inside one class. Prior memories shown to a model are those of that class, and of
+  `user` where ADR-0021 §10 gives a meet.
+- A derived memory's Home is the meet of its sources' Homes and its Audience their meet. No meet: the memory is not
+  produced.
+- Two memories in different classes are never compared. Both stand.
+
+*(settled here: this is ADR-0021 §10 applied; the three sites #1123 pins to code, and the prompt, are brought under it
+before the job can be turned on)*
+
+### 4. What applies by itself
+
+*(owner)* At night the job may add by itself. Anything that removes, retires or merges waits for the owner's approval.
+
+| Delta (ADR-0014) | At night |
+| --- | --- |
+| `AddFact`, with provenance to the events it came from | applied |
+| `AdjustScore`, `TagOutcome` | applied |
+| `Quarantine`, `Supersede`, `Synthesize` | held as a proposal |
+| `Promote` | held as a proposal (§7) |
+
+A held proposal changes nothing until `apply`. A proposal whose sources changed since the report is refused at apply,
+as today.
+
+### 5. Retiring a memory
+
+- **A similarity score nominates. It never retires.** A proposal to retire needs a second ground that a reader can
+  check: a stated rule that matched, or a model's verdict that quotes the evidence in the segment. *(owner, #1123)*
+- A model's verdict that one memory corrects another counts only with a quotation the server finds in the segment's
+  events. Without one, the pair is reported as a conflict and nothing is proposed. *(settled here, from the first
+  experiment under Evidence)*
+- A memory the user wrote is never proposed for retirement by the job. A conflict with it is reported. (#829)
+  *(settled here)*
+- A correction ends the old memory's validity: `t_invalid` is set to the successor's `t_valid`, with the `supersedes`
+  edge. An exact duplicate is expired in transaction time, with the same edge. Nothing is copied. *(settled here)*
+- When two memories conflict and neither is plainly the later correction, both stand and the report says so.
+  *(settled here)*
+
+### 6. The 3-pass pipeline in the service
+
+*(proposed)* The service keeps pass 1 of ADR-0005 as a **candidate finder**: inside one class, it lists near pairs for
+§5 and expires nothing. The service does not run pass 2 (cluster summaries) or pass 3 (the root-scoped global summary).
+
+Why. The deterministic cycle does not deduplicate, so something must find the pairs, and pass 1 already does at the
+right cost. Passes 2 and 3 write summaries whose scope ADR-0021 §10 has superseded, they rewrite in place with no
+report to review, and the segment unit of §2 produces better-grounded summaries because it reads the events. The
+library keeps all three passes for embedded consumers.
+
+If vetoed: passes 2 and 3 are rebuilt to follow §3 and §4 before the job is turned on, as a slice of their own.
+
+### 7. Order of work and promotion
+
+- Units are ordered by recall history (ADR-0020 §9), age and how-to tags, not by the registry of #771, which tracks
+  derived geometric structures. #1123's acceptance line is amended to say so. *(owner)*
+- An imported how-to tag (`problem-solution`, `pattern`, `gotcha`) makes a memory a promotion candidate by itself. The
+  window's importance percentile no longer decides alone. *(owner, #1123)*
+- "Promoted" means pinned, with a recorded gate trace (ADR-0010) and the owner's approval. The adversarial check of
+  #161 runs before a candidate is shown. The git corpus of #955 is not part of this record. *(owner)*
+
+### 8. The model
+
+- The model endpoint is configuration. With none, the job runs the deterministic backend alone. *(owner, #1123)*
+- The store is personal data. A model that reads it runs on the owner's machines; the server may reach one over the
+  tailnet, which counts as local. Content never goes to an outside service. *(owner)*
+- When the endpoint does not answer, that night's units run deterministic only and the report says so. *(settled here)*
+- A model's answer is validated against a schema, its ids are clamped to what the unit showed it, and its text passes
+  redaction again before anything is stored or embedded. *(settled here)*
+
+### 9. Reports and review
+
+- Every unit's report is kept: what it read, the deltas proposed, applied, held and refused, each with its ground, the
+  backend, the model, tokens and time. `status` shows the last night. *(settled here)*
+- `memory-engine-cli` lists and shows reports, applies or rejects a held proposal, and reverts an applied one. It asks
+  the running server through an operator route bound to loopback; it does not take the store lock. *(settled here)*
+- A dry run produces the report and applies nothing. *(settled here)*
+
+### 10. The cold tier
+
+The full redacted tool calls of a segment are kept until 30 days after the owner accepts that segment's report, then
+dropped. *(owner)* #1124 decides its format; erasure and backup reach it.
+
+## Evidence
+
+One experiment so far (2026-12-25, code at `ccf6b72`). A scratch store was built through the backfill route from 106
+session transcripts of one machine: 342 memories, 13,150 same-project pairs, 97 of them at the shipped dedup threshold
+(cosine 0.90). 60 pairs were drawn, 15 per cosine band from 0.80 up, and labelled blind to the cosine and to the models,
+the rule written first: 23 duplicates, 1 correction, 36 distinct. "Retire" is right for a duplicate or a correction.
+
+| Who decides | Retired | Wrong | Precision | Recall |
+| --- | --- | --- | --- | --- |
+| Cosine at 0.90, as shipped | 30 | 12 | 0.60 | 0.75 |
+| Identical text, or token overlap of 0.90, or a correction marker | 15 | 0 | 1.00 | 0.62 |
+| Cosine shortlist, then Gemma 4 12B (Q4_K_M) | 35 | 11 | 0.69 | 1.00 |
+| Cosine shortlist, then Gemma 4 E4B (Q4_K_S) | 26 | 7 | 0.73 | 0.79 |
+
+- Similarity alone retired wrongly 12 times in 30. This supports §5's first rule.
+- Neither model reached the 0.90 precision predicted for it, and the larger one was not better. Their "duplicate"
+  verdicts were mostly right (21 of 21 and 18 of 20); their "correction" verdicts were mostly wrong (3 of 14 and
+  1 of 6 retirable). Hence §5's second rule, and §4 holding every retirement.
+- Cost on a 32 GiB Apple M4: the 12B model took 10 GB and a median 9.2 s a pair, the E4B 3.1 GB and 3.6 s.
+
+Limits. One labeller, the experimenter; 15 pairs it marked hard await the owner's judgment, and they carry most of the
+models' errors. 60 pairs. Most pairs above 0.95 were identical one-word messages, so the experiment says nothing for
+a higher threshold. One untuned prompt, reasoning off, notes cut to 1,500 characters. One machine's sessions, not the
+service's store. One correction in the sample: telling a correction from a duplicate by similarity is untested here.
+Not yet tested: what reading the segment's events adds, and the promotion signals of §7.
+
+## Consequences
+
+### Positive
+
+- A wrong memory can be corrected against the segment that produced it.
+- Nothing is removed without the owner seeing it, and every proposal names its ground.
+- No derived memory crosses a visibility boundary.
+- With no model the job still runs, and with one the content stays on the owner's machines.
+
+### Negative
+
+- The owner reviews proposals by hand until the evaluation (#1108) supports applying a class of them.
+- The service produces no cluster or global summaries.
+- One prompt per class and per segment costs more model calls than one prompt per window.
+
+### Revisit when
+
+- The evaluation shows a class of held proposals precise enough to apply by itself.
+- A second user exists (ADR-0021, "Not decided here").
+
+## Alternatives considered
+
+- **Apply everything, review afterwards.** Refused: a wrong merge hides a correction, and the published method names
+  the missing review as its limit.
+- **Retire on a cosine threshold.** Refused by #1123 and by the measurement quoted in Context.
+- **Run the job from the CLI on a timer.** Refused: the CLI needs the store lock, so the service would stop every night.
+- **One prompt over the whole window.** Refused by §3.
+
+## References
+
+- Anthropic, "The components of agent memory", 2026-11-06, and "Dreaming with a dynamic workflow" (Claude Cookbook).
+- P. Chhikara et al., "Mem0", arXiv:2504.19413. P. Rasmussen et al., "Zep", arXiv:2501.13956.
+- N. Yadav, "Temporal Validity in Retrieval Memory", arXiv:2606.26511.

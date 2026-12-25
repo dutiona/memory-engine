@@ -2,7 +2,7 @@
 
 **Status:** Accepted; amended 2026-11-22 (dutiona/memory-engine#1089: the decay prune is renamed prune)
 **Date:** 2026-03-10
-**Amended by:** [ADR-0021](0021-memory-scope-model.md) (in the memory service, passes 2 and 3 summarize only within one visibility meet of their sources, never across the entire store)
+**Amended by:** [ADR-0021](0021-memory-scope-model.md) (in the memory service, passes 2 and 3 summarize only within one visibility meet of their sources, never across the entire store); [ADR-0022](0022-nightly-derived-job.md) (the memory service runs pass 1 as a candidate finder that expires nothing, and does not run passes 2 and 3)
 
 ## Context
 
