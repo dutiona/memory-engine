@@ -174,6 +174,45 @@ async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
     );
 }
 
+/// The bytes a cut result showed are in the record, since the passage cannot be worked out again
+/// once its rule changes (#1245).
+#[tokio::test]
+async fn a_cut_result_is_logged_with_the_bytes_shown() {
+    let server = TestServer::start().await;
+    let short = server
+        .seed(Some("unscoped:laptop"), "kestrel", json!({}))
+        .await;
+    let recall = async |query: &str| {
+        let reply = server
+            .tool("laptop", "recall", json!({ "query": query }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        (reply.json(), server.records().pop().unwrap().1)
+    };
+    let (_, record) = recall("kestrel").await;
+    assert_eq!(record["settings"]["caps"]["item_bytes"], 3_000);
+    assert!(record.get("cut").is_none(), "{record}");
+
+    let content = format!("{0}kestrel {0}", "lorem ipsum ".repeat(1_000));
+    let long = server
+        .seed(Some("unscoped:laptop"), &content, json!({}))
+        .await;
+    let (answer, record) = recall("kestrel").await;
+    let results = answer["results"].as_array().unwrap();
+    let part = &results.iter().find(|r| r["id"] == long).unwrap()["truncated"];
+    assert_eq!(
+        record["cut"],
+        json!([{ "id": long, "from": part["from"], "to": part["to"] }])
+    );
+    assert!(
+        record["fact_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(short))
+    );
+    assert!(!record.to_string().contains("lorem"), "{record}");
+}
+
 /// The switch-on ratio counts searches: reading by id what a search found is not another one (#1245).
 #[tokio::test]
 async fn a_read_by_id_is_not_a_model_initiated_recall() {

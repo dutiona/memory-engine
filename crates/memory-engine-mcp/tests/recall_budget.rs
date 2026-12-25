@@ -172,3 +172,101 @@ async fn query_and_id_are_exclusive() {
         json!({ "from": 1, "to": 3, "size": 3 })
     );
 }
+
+/// `size` bytes of words that no query here holds, with `sentence` at `at`.
+fn planted(size: usize, sentence: &str, at: usize) -> String {
+    let filler = "lorem ipsum dolor ".repeat(size.div_ceil(18));
+    let text = format!(
+        "{}. {sentence}. {}",
+        &filler[..at],
+        &filler[at..size - sentence.len() - 4]
+    );
+    assert_eq!(text.len(), size);
+    text
+}
+
+/// #1245's acceptance: ten large memories make one bounded answer, each showing the passage that
+/// matched. It also prints the measure the issue asks for: evidence found per 1,000 tokens.
+#[tokio::test]
+async fn large_memories_answer_within_the_budget() {
+    let server = TestServer::start().await;
+    let mut memories = std::collections::HashMap::new();
+    for i in 0..10_usize {
+        // `remember`'s largest memory, then nine of the size of production's largest.
+        let size = if i == 0 { 1 << 20 } else { 89_426 };
+        let sentence = format!("Finding {i}: the kestrel nests on ledge number {i}");
+        let at = [0, size / 2, size - 100][i % 3];
+        let content = planted(size, &sentence, at);
+        let id = server.seed(Some(PROJECT_HOME), &content, json!({})).await;
+        memories.insert(id, (sentence, content));
+    }
+    let reply = recall(
+        &server,
+        json!({ "query": "where does the kestrel nest?", "project": PROJECT_KEY }),
+    )
+    .await;
+    assert!(!reply.is_error, "{reply:?}");
+    let answer = reply.json();
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(results.len(), 10);
+    let (mut shown, mut full, mut found) = (0, 0, 0);
+    for result in results {
+        let id = result["id"].as_i64().unwrap();
+        let (sentence, content) = &memories[&id];
+        let text = result["content"].as_str().unwrap();
+        assert!(text.len() <= 3_000, "{}", text.len());
+        assert!(text.contains(sentence.as_str()), "{sentence:?}: {text}");
+        let part = &result["truncated"];
+        let at = |key: &str| usize::try_from(part[key].as_u64().unwrap()).unwrap();
+        assert_eq!(part["size"], content.len());
+        assert_eq!(&content[at("from")..at("to")], text);
+        // The call the cut names, sent as it is, reads the memory from its start.
+        assert_eq!(part["recall"], json!({ "id": id, "project": PROJECT_KEY }));
+        let read = only(&recall(&server, part["recall"].clone()).await);
+        assert_eq!(read["truncated"]["from"], 0);
+        assert!(content.starts_with(read["content"].as_str().unwrap()));
+        shown += text.len();
+        full += content.len();
+        found += 1;
+    }
+    assert!(shown <= 30_000, "{shown}");
+    let per_1000_tokens = |bytes: usize| {
+        f64::from(found) * 1_000.0 / (f64::from(u32::try_from(bytes).unwrap()) / 4.0)
+    };
+    println!(
+        "evidence per 1,000 tokens (bytes / 4): {found} of 10 sentences in {full} bytes = {:.3} \
+         before, {found} of 10 in {shown} bytes = {:.3} after",
+        per_1000_tokens(full),
+        per_1000_tokens(shown),
+    );
+}
+
+#[tokio::test]
+async fn a_memory_of_3000_bytes_is_unchanged() {
+    let server = TestServer::start().await;
+    let whole = planted(3_000, "a kestrel", 1_500);
+    let id = server
+        .seed(Some(BUCKET), &whole, json!({ "machine": "laptop" }))
+        .await;
+    let answer = recall(&server, json!({ "query": "kestrel" })).await.json();
+    let result = &answer["results"][0];
+    assert_eq!(
+        *result,
+        json!({
+            "id": id, "kind": "remembered", "scope": "unscoped", "date": result["date"],
+            "machine": "laptop", "content": whole,
+        })
+    );
+
+    let longer = planted(3_001, "a merlin", 1_500);
+    server.seed(Some(BUCKET), &longer, json!({})).await;
+    let answer = recall(&server, json!({ "query": "merlin" })).await.json();
+    let cut = answer["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["truncated"].is_object())
+        .expect("3,001 bytes are cut");
+    assert_eq!(cut["truncated"]["size"], 3_001);
+    assert_eq!(cut["content"].as_str().unwrap().len(), 3_000);
+}
