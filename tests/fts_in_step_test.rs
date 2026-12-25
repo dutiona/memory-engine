@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use me_traits::test_util::MockEmbedder;
 use memory_engine::engine::EngineConfig;
 use memory_engine::error::Result;
 use memory_engine::inspect_types::DumpFormat;
@@ -15,27 +16,14 @@ use memory_engine::types::{
     AddFactRequest, ConsolidationProposal, Duration, EraseTarget, EventType, Fact, FactType,
     ForgetOutcome, MergeGroup, NewEvent, NewFact, Timestamp, UnforgetOutcome,
 };
-use memory_engine::{
-    ArchivePolicy, BootstrapConfig, EmbeddingFingerprint, LlmDreamCycle, MemoryEngine,
-};
+use memory_engine::{ArchivePolicy, BootstrapConfig, LlmDreamCycle, MemoryEngine};
 
 const DIM: usize = 4;
 const HOME: &str = "unscoped:laptop";
 const SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
 
-struct Embedder;
-
-impl EmbeddingProvider for Embedder {
-    fn embed(&self, _text: &str) -> Result<Vec<f32>> {
-        Ok(vec![0.5; DIM])
-    }
-    fn fingerprint(&self) -> EmbeddingFingerprint {
-        EmbeddingFingerprint::new("mock", "test", DIM)
-    }
-}
-
 fn embedder() -> Arc<dyn EmbeddingProvider> {
-    Arc::new(Embedder)
+    Arc::new(MockEmbedder::new(DIM))
 }
 
 struct Updates;

@@ -225,9 +225,7 @@ With the server stopped:
 sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v21_to_v19.sql
 ```
 
-Exit 0 means done, any other exit that nothing changed. Keep `-bail`: without it `sqlite3` goes on after a failed statement
-and can commit a store without its trigger. The file also rebuilds the full-text index, so a fault in it does not outlive the
-rollback.
+The file says what its exit code means, why `-bail` stays, and why it also rebuilds the full-text index.
 
 **The full-text index and its table.** `facts_fts` holds no text of its own, so a write to `facts` that its triggers cannot
 see (`SET rowid`, `INSERT OR REPLACE` over an existing row, a table rebuild) must rebuild it in the same transaction. The
