@@ -107,9 +107,11 @@ flush_fg() {
 	PATH=$RB /bin/sh "$HB" flush </dev/null >"$C/fout" 2>&1
 }
 
+# settle: wait until no hook of the case runs. macOS's pgrep misses a process in the middle of an exec, as a detached flush
+# is when it starts, so only two misses in a row mean none.
 settle() {
 	_i=0
-	while pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1; do
+	while pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1 || pgrep -f "$C/plugin/libexec/me-hook" >/dev/null 2>&1; do
 		_i=$((_i + 1))
 		[ "$_i" -lt 100 ] || fail "flushers still running after 10 s"
 		sleep 0.1
