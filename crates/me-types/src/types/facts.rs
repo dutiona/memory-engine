@@ -243,6 +243,66 @@ impl Fact {
     }
 }
 
+/// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
+///
+/// `recall` shows it to the model, and a consolidation unit retires only what was captured
+/// (ADR-0022 §5). It trusts the stored metadata: no tool of the memory service lets a client set
+/// it, while an embedded caller can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    Remembered,
+    FinalMessage,
+    CompactionSummary,
+}
+
+impl MemoryKind {
+    /// The kind `fact` was stored as. An unknown `capture` marker counts as remembered, the kind
+    /// that nothing retires.
+    #[must_use]
+    pub fn of(fact: &Fact) -> Self {
+        match fact
+            .metadata
+            .get("capture")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("final_message") => Self::FinalMessage,
+            Some("compaction_summary") => Self::CompactionSummary,
+            _ => Self::Remembered,
+        }
+    }
+
+    /// The name the model and the recall log read.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Remembered => "remembered",
+            Self::FinalMessage => "final message",
+            Self::CompactionSummary => "compaction summary",
+        }
+    }
+
+    /// Whether the service captured the memory from a session, so that the user did not write it.
+    ///
+    /// The `dream_cycle` mark says nothing here: a cycle stamps it on every memory it processes,
+    /// the user's included.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use me_types::types::MemoryKind;
+    ///
+    /// assert!(MemoryKind::FinalMessage.is_captured());
+    /// assert!(!MemoryKind::Remembered.is_captured());
+    /// ```
+    #[must_use]
+    pub const fn is_captured(self) -> bool {
+        match self {
+            Self::FinalMessage | Self::CompactionSummary => true,
+            Self::Remembered => false,
+        }
+    }
+}
+
 /// A graph edge between two facts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
@@ -634,6 +694,36 @@ mod tests {
         assert_eq!(ConsolidationLevel::Local.to_string(), "local");
         assert_eq!(ConsolidationLevel::Cluster.to_string(), "cluster");
         assert_eq!(ConsolidationLevel::Global.to_string(), "global");
+    }
+
+    #[test]
+    fn only_a_known_capture_marker_is_captured() {
+        use serde_json::json;
+        let kind = |metadata: serde_json::Value| {
+            let new = NewFact::builder("m", Vec::new(), FactType::Episodic)
+                .metadata(metadata)
+                .build();
+            MemoryKind::of(&Fact::from_new_for_arbiter(&new))
+        };
+        for (marker, want) in [
+            ("final_message", MemoryKind::FinalMessage),
+            ("compaction_summary", MemoryKind::CompactionSummary),
+        ] {
+            assert_eq!(kind(json!({ "capture": marker })), want);
+            assert!(want.is_captured());
+        }
+        for metadata in [
+            json!({}),
+            json!(null),
+            json!({ "machine": "laptop" }),
+            json!({ "capture": null }),
+            json!({ "capture": 1 }),
+            json!({ "capture": "a_later_marker" }),
+            json!({ "dream_cycle": { "cycle_id": 0 } }),
+            json!({ "source": "claude-mem", "memory_type": "observation" }),
+        ] {
+            assert!(!kind(metadata.clone()).is_captured(), "{metadata}");
+        }
     }
 
     // --- FactType FromStr (canonical string parse, shared by CLI + MCP) ---

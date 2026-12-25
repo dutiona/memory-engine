@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use memory_engine::types::FactType;
+use memory_engine::types::{FactType, MemoryKind};
 use memory_engine_mcp::adapters::Slice;
 use memory_engine_mcp::adapters::claude_code::{claude_mem, claude_memory};
 use rusqlite::Connection;
@@ -521,6 +521,14 @@ async fn a_plugin_store_imports_as_if_captured_live() {
             facts.iter().all(|f| f.fact_type == FactType::Episodic),
             "{kind}"
         );
+        // claude-mem's own notes carry no capture marker, so nothing retires them; claude-memory's
+        // stops go through the capture route (ADR-0022 §5, #1277).
+        let want = if kind == "claude-mem" {
+            MemoryKind::Remembered
+        } else {
+            MemoryKind::FinalMessage
+        };
+        assert!(facts.iter().all(|f| MemoryKind::of(f) == want), "{kind}");
         let skipped = |reason: &str| total(&writes, &["census", "skipped", reason]);
         if kind == "claude-mem" {
             assert_eq!(
