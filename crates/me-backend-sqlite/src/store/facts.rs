@@ -1469,15 +1469,15 @@ impl<'a> FactStore<'a> {
         limit: usize,
         exclude: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Fact>> {
-        let filter = FilterSql::active("", None, (!scope_ids.is_empty()).then_some(scope_ids))?;
-        self.list_by_importance_filter(Some(min_score), limit, exclude, &filter)
+        let mut filter = FilterSql::active("", None, (!scope_ids.is_empty()).then_some(scope_ids))?;
+        filter.where_clause.push_str(" AND importance_score >= ?");
+        filter.params.push(Box::new(min_score));
+        self.list_by_importance_filter(limit, exclude, &filter)
     }
 
-    /// Facts `filter` admits, minus `exclude`, with `importance_score >= min_score` when one
-    /// is given, by descending importance, at most `limit`.
+    /// Facts `filter` admits, minus `exclude`, by descending importance, at most `limit`.
     pub(crate) fn list_by_importance_filter(
         &self,
-        min_score: Option<f64>,
         limit: usize,
         exclude: &std::collections::HashSet<i64>,
         filter: &FilterSql,
@@ -1485,28 +1485,18 @@ impl<'a> FactStore<'a> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let exclude = serde_json::to_string(&exclude.iter().copied().collect::<Vec<_>>())
             .expect("serialize exclude_ids");
-        let floor = if min_score.is_some() {
-            "AND importance_score >= ?"
-        } else {
-            ""
-        };
         let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts{} WHERE ({}) {floor}
+            "SELECT {FACT_COLUMNS} FROM facts{} WHERE ({})
                AND id NOT IN (SELECT value FROM json_each(?))
              ORDER BY importance_score DESC, id LIMIT ?",
             filter.home_index(),
             filter.where_clause,
         );
-        let params: Vec<&dyn rusqlite::ToSql> = min_score
-            .as_ref()
-            .map(|m| m as &dyn rusqlite::ToSql)
-            .into_iter()
-            .chain([&exclude as &dyn rusqlite::ToSql, &limit])
-            .collect();
+        let tail: [&dyn rusqlite::ToSql; 2] = [&exclude, &limit];
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
         let rows = stmt
             .query_map(
-                rusqlite::params_from_iter(filter.bind_refs().chain(params)),
+                rusqlite::params_from_iter(filter.bind_refs().chain(tail)),
                 |row| row_to_fact(row, self.embed_dim),
             )
             .map_err(StorageError::backend)?;

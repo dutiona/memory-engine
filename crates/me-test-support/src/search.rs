@@ -4,8 +4,9 @@
 //! wrong-dim→error, expired-count, and positive *membership*). Score/order *parity*
 //! is backend-native and stays per-backend golden in `src/storage/sqlite/`.
 
-use me_storage::FactFilter;
+use me_storage::{FactFilter, TemporalFilter};
 use me_types::error::MemoryError;
+use me_types::types::{Duration, NewFact, Timestamp};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{DIM, new_fact, seed_facts};
@@ -89,4 +90,72 @@ pub async fn vector_returns_seeded_fact<F: ConformanceBackend>(f: &F) {
         "[{}] vector_search must return the seeded fact (membership)",
         f.name()
     );
+}
+
+/// Each channel applies its whole filter before it keeps `k` facts, and `get_facts` admits the
+/// same ones (#1243): four refused facts share the text and the vector of the one admitted, so
+/// they can fill every place under any ranker.
+pub async fn channels_fill_k_with_admitted_facts<F: ConformanceBackend>(f: &F) {
+    let t = Timestamp::now();
+    let (before, after) = (t - Duration::days(1), t + Duration::days(1));
+    let plain = || new_fact("kestrel over the ridge");
+    let valid = |t_valid, t_invalid| NewFact {
+        t_valid,
+        t_invalid,
+        ..plain()
+    };
+    let scored = |base_importance| NewFact {
+        base_importance,
+        ..plain()
+    };
+    let pinned = |is_pinned| NewFact {
+        is_pinned,
+        ..plain()
+    };
+    let period = TemporalFilter::InPeriod {
+        start: t,
+        end: after,
+    };
+    for (name, filter, refused, admitted) in [
+        (
+            "valid at an instant",
+            FactFilter::new().temporal(TemporalFilter::AsOf(t)),
+            [valid(None, Some(t)), valid(Some(after), None)],
+            valid(Some(t), None),
+        ),
+        (
+            "valid in a period",
+            FactFilter::new().temporal(period),
+            [valid(Some(before), Some(t)), valid(Some(after), None)],
+            valid(Some(t), Some(after)),
+        ),
+        (
+            "pinned",
+            FactFilter::new().pinned(true),
+            [pinned(false), pinned(false)],
+            pinned(true),
+        ),
+        (
+            "minimum importance",
+            FactFilter::new().min_importance(0.5),
+            [scored(0.4), scored(0.4)],
+            scored(0.5),
+        ),
+    ] {
+        let be = f.make().await;
+        let [one, other] = refused;
+        let ids = seed_facts(&be, &[one.clone(), other.clone(), one, other, admitted]).await;
+        let want = ids[4];
+        for filter in [filter.clone(), filter.scope_ids([1])] {
+            let lexical = be.lexical_search("kestrel", &filter, 1).await;
+            let vector = be.vector_search(&[0.1_f32; DIM], &filter, 1).await;
+            for (channel, hits) in [("lexical", lexical), ("vector", vector)] {
+                let got: Vec<i64> = hits.expect(channel).into_iter().map(|(id, _)| id).collect();
+                assert_eq!(got, [want], "[{}] {channel}, {name}, {filter:?}", f.name());
+            }
+            let read = be.get_facts(&ids, &filter).await.expect("get_facts");
+            let got: Vec<i64> = read.into_keys().collect();
+            assert_eq!(got, [want], "[{}] get_facts, {name}, {filter:?}", f.name());
+        }
+    }
 }

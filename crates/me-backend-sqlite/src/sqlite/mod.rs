@@ -255,6 +255,7 @@ impl SqliteBackend {
         let filter_compatible = filter.temporal == TemporalFilter::Active
             && filter.ids.is_none()
             && filter.pinned.is_none()
+            && filter.min_importance.is_none()
             && filter.metadata.is_empty();
         if !filter_compatible {
             return false;

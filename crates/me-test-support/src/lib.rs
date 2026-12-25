@@ -138,6 +138,7 @@ macro_rules! all_behaviors_into {
             search_lexical_count_expired_only_expired => search::lexical_count_expired_counts_only_expired,
             search_lexical_returns_matching_fact => search::lexical_returns_matching_fact,
             search_vector_returns_seeded_fact => search::vector_returns_seeded_fact,
+            search_channels_fill_k_with_admitted_facts => search::channels_fill_k_with_admitted_facts,
             forget_is_not_found_outside_its_homes => retraction::forget_is_not_found_outside_its_homes,
             forget_ends_validity_and_writes_the_tombstone => retraction::forget_ends_validity_and_writes_the_tombstone,
             forget_retracts_active_copies_in_its_homes_only => retraction::forget_retracts_active_copies_in_its_homes_only,

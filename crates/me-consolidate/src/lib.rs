@@ -82,7 +82,7 @@ async fn near_pairs_capped(
         .temporal(TemporalFilter::AsOf(Timestamp::now()));
     let facts = ctx
         .storage
-        .list_filtered_facts_by_importance(&filter, None, max_facts + 1)
+        .list_filtered_facts_by_importance(&filter, max_facts + 1)
         .await?;
     // Counted before those without a vector are left out: the limit has already cut the list.
     if facts.len() > max_facts {

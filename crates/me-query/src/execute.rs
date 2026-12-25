@@ -279,7 +279,7 @@ where
     })
 }
 
-/// Everything `query` admits but its minimum importance, which [`FactFilter`] does not carry.
+/// Everything `query` admits.
 /// `ValidTime::Now` reads the clock here.
 fn visible_filter(
     query: &MemoryQuery,
@@ -290,6 +290,7 @@ fn visible_filter(
         fact_type: query.fact_type,
         scope_ids,
         pinned: query.pinned_only.then_some(true),
+        min_importance: query.min_importance_score,
         temporal: valid_time.temporal(),
         metadata: query.metadata.clone(),
         ..FactFilter::default()
@@ -525,7 +526,7 @@ async fn execute_store_path(
     let filter = visible_filter(query, scope_ids.map(<[i64]>::to_vec), valid_time);
     let facts = ctx
         .storage
-        .list_filtered_facts_by_importance(&filter, query.min_importance_score, limit)
+        .list_filtered_facts_by_importance(&filter, limit)
         .await?;
     let candidates_before_filter = facts.len();
 

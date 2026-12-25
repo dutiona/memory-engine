@@ -192,8 +192,8 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
-    /// The facts `filter` admits, with `importance_score >= min_score` when one is given, by
-    /// descending importance, every predicate (valid time included) applied before `limit`.
+    /// The facts `filter` admits, by descending importance, every predicate (valid time and
+    /// minimum importance included) applied before `limit`.
     ///
     /// # Errors
     /// Returns a storage error if the listing fails, and `ConflictError::QueryValidation`
@@ -201,7 +201,6 @@ pub trait FactGraph: Send + Sync {
     async fn list_filtered_facts_by_importance(
         &self,
         filter: &FactFilter,
-        min_score: Option<f64>,
         limit: usize,
     ) -> Result<Vec<Fact>>;
     /// List active pinned facts, ordered by `importance_score` DESC, capped at

@@ -915,16 +915,16 @@ pub async fn filtered_by_importance_applies_its_filter_before_the_limit<F: Confo
         unreachable!("three facts seeded")
     };
     let listed = async |temporal: TemporalFilter, min_score: Option<f64>, limit: usize| {
-        be.list_filtered_facts_by_importance(
-            &FactFilter::new().temporal(temporal),
-            min_score,
-            limit,
-        )
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|fact| fact.id)
-        .collect::<Vec<_>>()
+        let filter = FactFilter {
+            min_importance: min_score,
+            ..FactFilter::new().temporal(temporal)
+        };
+        be.list_filtered_facts_by_importance(&filter, limit)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|fact| fact.id)
+            .collect::<Vec<_>>()
     };
 
     assert_eq!(

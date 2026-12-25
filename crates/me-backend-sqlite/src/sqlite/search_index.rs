@@ -334,15 +334,18 @@ mod tests {
                 2 => serde_json::json!({"dream_cycle": 1}),
                 _ => serde_json::json!({}),
             };
-            f.t_valid = (i % 6 == 0).then(|| now + me_types::types::Duration::hours(i - 20));
+            f.base_importance = if i % 10 < 5 { 0.2 } else { 0.8 };
+            // In every scope: a start or an end, before now or after it.
+            f.t_valid = (i % 8 == 2).then(|| now + me_types::types::Duration::hours(i - 24));
+            f.t_invalid = (i % 8 == 5).then(|| now + me_types::types::Duration::hours(i - 23));
             store.insert(&f).unwrap();
         }
         drop(c);
         pool
     }
 
-    /// Every shape a filter takes: each temporal variant, scope list, ID list, type, pin and
-    /// metadata predicate with each other.
+    /// Every shape a filter takes: each temporal variant, scope list, ID list, type, pin,
+    /// minimum importance and metadata predicate with each other.
     fn filter_shapes(now: Timestamp) -> Vec<FactFilter> {
         use me_storage::{MetadataPredicate, TemporalFilter};
         use me_types::types::Duration;
@@ -391,6 +394,7 @@ mod tests {
             Box::new(|f| f.fact_type(FactType::Semantic)),
         ]);
         cross(vec![Box::new(|f| f), Box::new(|f| f.pinned(true))]);
+        cross(vec![Box::new(|f| f), Box::new(|f| f.min_importance(0.5))]);
         cross(vec![
             Box::new(|f| f),
             Box::new(move |f| f.with_metadata(no_summary.clone())),
@@ -439,22 +443,20 @@ mod tests {
                 .collect();
             assert_eq!(vector, expected, "vector, {filter:?}");
 
-            for floor in [None, Some(0.1)] {
-                let listing = be
-                    .list_filtered_facts_by_importance(&filter, floor, 7)
-                    .await
-                    .unwrap();
-                let expected = FactStore::new(&pool.read().unwrap(), DIM)
-                    .list_by_importance_filter(floor, 7, &HashSet::new(), &plain(""))
-                    .unwrap();
-                let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
-                    facts.iter().map(|f| f.id).collect()
-                };
-                assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
-            }
+            let listing = be
+                .list_filtered_facts_by_importance(&filter, 7)
+                .await
+                .unwrap();
+            let expected = FactStore::new(&pool.read().unwrap(), DIM)
+                .list_by_importance_filter(7, &HashSet::new(), &plain(""))
+                .unwrap();
+            let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
+                facts.iter().map(|f| f.id).collect()
+            };
+            assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
         }
-        // Two temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 3 metadata.
-        assert_eq!(by_home, 2 * 4 * 12, "the index served the shapes it can");
+        // Two temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 2 floors × 3 metadata.
+        assert_eq!(by_home, 2 * 4 * 24, "the index served the shapes it can");
     }
 
     /// Finding a Home's full-text matches reads the Home index and the full-text index, never a
