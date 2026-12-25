@@ -79,6 +79,44 @@ impl MemoryEngine {
         }
         Ok(stats)
     }
+
+    /// List the near pairs of one visibility class, newest memories first: what
+    /// [`consolidate`](Self::consolidate) would call duplicates there, and expire. This expires
+    /// nothing (ADR-0022 §5 and §6): a memory copied with one number corrected is as near as a
+    /// plain duplicate.
+    ///
+    /// Only `config.dedup_threshold` is used. Pinned memories, those whose validity ended and
+    /// those still waiting for their vector are not compared.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Conflict` if `config` fails validation, or a storage error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::{ConsolidationConfig, MemoryEngine};
+    ///
+    /// let engine = MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let near = engine.near_pairs(class, &ConsolidationConfig::default()).await.unwrap();
+    /// for pair in &near.pairs {
+    ///     println!("{} and {}: {:.2}", pair.older, pair.newer, pair.similarity);
+    /// }
+    /// assert!(near.complete);
+    /// # });
+    /// ```
+    pub async fn near_pairs(
+        &self,
+        class: crate::types::VisibilityClass,
+        config: &ConsolidationConfig,
+    ) -> Result<crate::types::consolidation::NearPairs> {
+        me_consolidate::near_pairs(self.mem_ctx(), class, config).await
+    }
 }
 
 /// The caller's generator with its summaries scrubbed before consolidation embeds and stores

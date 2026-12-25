@@ -7,7 +7,7 @@ use std::time::Instant;
 use memory_engine::MemoryQuery;
 use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::search::{ChannelScore, RRF_K, SearchResult};
-use memory_engine::types::{Fact, Timestamp};
+use memory_engine::types::{Fact, MemoryKind, Timestamp};
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -383,33 +383,6 @@ pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 pub fn fts_terms(query: &str) -> Option<String> {
     let terms: Vec<String> = words(query).map(|w| format!("\"{w}\"")).collect();
     (!terms.is_empty()).then(|| terms.join(" OR "))
-}
-
-/// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryKind {
-    Remembered,
-    FinalMessage,
-    CompactionSummary,
-}
-
-impl MemoryKind {
-    pub fn of(fact: &Fact) -> Self {
-        match fact.metadata.get("capture").and_then(Value::as_str) {
-            Some("final_message") => Self::FinalMessage,
-            Some("compaction_summary") => Self::CompactionSummary,
-            _ => Self::Remembered,
-        }
-    }
-
-    /// The name the model and the recall log read.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Remembered => "remembered",
-            Self::FinalMessage => "final message",
-            Self::CompactionSummary => "compaction summary",
-        }
-    }
 }
 
 /// One result: the memory's provenance and the `shown` bytes of its text. When these are not all of

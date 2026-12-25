@@ -11,6 +11,7 @@ use me_backend_sqlite::store::facts::FactStore;
 #[cfg(test)]
 use me_types::error::{Result, StorageError};
 use me_types::math::cosine_similarity;
+use me_types::types::consolidation::{NearPair, NearPairs};
 use me_types::types::{Fact, FactId};
 
 /// Floating-point tolerance for the dedup similarity comparison.
@@ -46,6 +47,53 @@ enum DedupOutcome {
         /// Number of active facts that tripped the cap.
         active_count: usize,
     },
+}
+
+/// The similarity of two facts, when it is *at least* `threshold`, compared with a small
+/// floating-point tolerance.
+///
+/// The naive `similarity >= threshold` is unreliable at `threshold = 1.0`: the f32 cosine of
+/// *identical* vectors is `1.0` only in exact arithmetic — it rounds to `1.0 ± ε` (e.g.
+/// `0.99999994` for `[1, 1, 3]`), so a bare `>=` would non-deterministically miss exact
+/// duplicates. Subtracting [`DEDUP_SIMILARITY_EPSILON`] absorbs that noise in both directions, so
+/// `dedup_threshold = 1.0` reliably finds exact (and within-noise) duplicates without folding in
+/// genuinely distinct facts.
+fn near(a: &Fact, b: &Fact, threshold: f32) -> Option<f32> {
+    let similarity = cosine_similarity(&a.embedding, &b.embedding);
+    (similarity >= threshold - DEDUP_SIMILARITY_EPSILON).then_some(similarity)
+}
+
+/// The near pairs of `facts`, newest first and at most `max_pairs` of them: pass 1 as a candidate
+/// finder, which decides nothing (ADR-0022 §6).
+///
+/// `facts` holds unpinned facts, as pass 1 compares: a promoted copy has the vector of its source.
+/// Those without a vector are left out.
+pub fn compute_near_pairs(mut facts: Vec<Fact>, threshold: f32, max_pairs: usize) -> NearPairs {
+    facts.retain(|fact| !fact.embedding.is_empty());
+    facts.sort_unstable_by_key(|fact| std::cmp::Reverse(fact.id));
+    let mut pairs = Vec::new();
+    for (i, newer) in facts.iter().enumerate() {
+        for older in &facts[i + 1..] {
+            let Some(similarity) = near(newer, older, threshold) else {
+                continue;
+            };
+            if pairs.len() == max_pairs {
+                return NearPairs {
+                    pairs,
+                    complete: false,
+                };
+            }
+            pairs.push(NearPair {
+                older: older.id,
+                newer: newer.id,
+                similarity,
+            });
+        }
+    }
+    NearPairs {
+        pairs,
+        complete: true,
+    }
 }
 
 /// `Expiry` and `DedupComputed` live in `me-types` as pure data; re-exported here so
@@ -113,17 +161,7 @@ pub(super) fn compute_dedup(
                 continue; // skip pinned candidates too
             }
 
-            let similarity = cosine_similarity(&new_fact.embedding, &candidate.embedding);
-            // Two facts are duplicates when they are *at least* as similar as the
-            // threshold, compared with a small floating-point tolerance. The naive
-            // `similarity >= threshold` is unreliable at `threshold = 1.0`: the f32
-            // cosine of *identical* vectors is `1.0` only in exact arithmetic — it
-            // rounds to `1.0 ± ε` (e.g. `0.99999994` for `[1, 1, 3]`), so a bare
-            // `>=` would non-deterministically miss exact duplicates. Subtracting
-            // `DEDUP_SIMILARITY_EPSILON` absorbs that noise in both directions, so
-            // `dedup_threshold = 1.0` reliably merges exact (and within-noise)
-            // duplicates without folding in genuinely distinct facts.
-            if similarity >= threshold - DEDUP_SIMILARITY_EPSILON {
+            if near(new_fact, candidate, threshold).is_some() {
                 // Expire the lower-importance fact. Tie-break: higher id (newer) expires.
                 let expire_id = choose_expiry(
                     new_fact.base_importance,
@@ -316,6 +354,44 @@ mod tests {
         let conn = open_memory().unwrap();
         init_schema(&conn).unwrap();
         (conn, 4)
+    }
+
+    fn vectors(list: &[&[f32]]) -> Vec<Fact> {
+        (1..)
+            .zip(list)
+            .map(|(id, vector)| {
+                let new = NewFact::builder("m", vector.to_vec(), FactType::Episodic).build();
+                let mut fact = Fact::from_new_for_arbiter(&new);
+                fact.id = id;
+                fact
+            })
+            .collect()
+    }
+
+    fn ids(found: &NearPairs) -> Vec<(FactId, FactId)> {
+        found.pairs.iter().map(|p| (p.older, p.newer)).collect()
+    }
+
+    #[test]
+    fn near_pairs_list_each_pair_once_newest_first() {
+        let facts = vectors(&[&[1.0, 0.0], &[0.0, 1.0], &[1.0, 0.05], &[1.0, 0.0], &[]]);
+        let found = compute_near_pairs(facts, 0.9, NO_CAP);
+        assert_eq!(ids(&found), [(3, 4), (1, 4), (1, 3)]);
+        assert!(found.complete);
+        assert!((found.pairs[1].similarity - 1.0).abs() < 1e-6);
+        assert!(found.pairs[0].similarity < 1.0);
+
+        // The tolerance of pass 1: identical vectors are near at 1.0 whatever the rounding.
+        let identical = vectors(&[&[1.0, 1.0, 3.0], &[1.0, 1.0, 3.0]]);
+        assert_eq!(ids(&compute_near_pairs(identical, 1.0, NO_CAP)), [(1, 2)]);
+    }
+
+    #[test]
+    fn near_pairs_stop_at_a_cap_and_say_so() {
+        let same = || vectors(&[[1.0, 0.0].as_slice(); 3]);
+        let cut = compute_near_pairs(same(), 0.9, 2);
+        assert_eq!((ids(&cut), cut.complete), (vec![(2, 3), (1, 3)], false));
+        assert!(compute_near_pairs(same(), 0.9, 3).complete, "exactly three");
     }
 
     /// Load the active facts and run `local_dedup` over them — the orchestrator now

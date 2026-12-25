@@ -35,7 +35,7 @@ use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::{ChannelScore, SearchResult};
-use memory_engine::types::{EmbedQueueStatus, Fact, FactType};
+use memory_engine::types::{EmbedQueueStatus, Fact, FactType, MemoryKind};
 use memory_engine::{MemoryQuery, QueryResponse};
 use serde_json::{Value, json};
 
@@ -46,7 +46,7 @@ use crate::home::Home;
 use crate::lifecycle::{Admitted, admit, status_of};
 use crate::project::ProjectFacts;
 use crate::server::MemoryMcpServer;
-use crate::tools::recall::{MemoryKind, fts_terms, settings_log};
+use crate::tools::recall::{fts_terms, settings_log};
 
 /// Candidates per search.
 const CANDIDATES: usize = 20;

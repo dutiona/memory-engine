@@ -99,6 +99,14 @@ const GATED: &[(&str, &str)] = &[
         "run_dream_cycle_guarded",
         "tests/dream_cycle_test.rs (applies its report)",
     ),
+    (
+        "run_unit_cycle",
+        "a_unit_report_goes_through_the_cycle_gate (applies its report)",
+    ),
+    (
+        "apply_unit_report",
+        "a_unit_report_goes_through_the_cycle_gate",
+    ),
     ("consolidate", "consolidation_summaries_are_redacted"),
     (
         "impl:DreamCtx for EngineDreamCtx::consolidate",
@@ -130,6 +138,8 @@ const EXEMPT: &[(&str, &str)] = &[
     ("embeddings_waiting", "a read: no write"),
     ("newest_facts", "a read: no write"),
     ("recent_homes", "a read: no write"),
+    ("visibility_class", "a read: no write"),
+    ("near_pairs", "a read: no write"),
     ("newest_facts_where", "a read: no write"),
     ("link_session_facts", "edges between existing facts"),
     ("expire_edge", "no text"),
@@ -1234,6 +1244,47 @@ async fn two_facts(store: &Store, recorder: &Arc<Recorder>) {
             .await
             .unwrap();
     }
+}
+
+/// A unit's report takes the same gate as a whole-store one (#1277).
+#[tokio::test]
+async fn a_unit_report_goes_through_the_cycle_gate() {
+    let c = Canaries::new();
+    let store = Store::new();
+    let recorder = Arc::new(Recorder::default());
+    let home = "user:alice/project:p";
+    for content in ["one", "two"] {
+        let request = AddFactRequest {
+            content: content.into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some(home.into()),
+            opts: Some(AddFactOptions {
+                metadata: Some(json!({ "capture": "final_message" })),
+                ..AddFactOptions::default()
+            }),
+        };
+        let embedder = Arc::new(RecordingEmbedder(Arc::clone(&recorder)));
+        store
+            .engine
+            .add_fact(&request, embedder, None)
+            .await
+            .unwrap();
+    }
+    let raw = LlmDreamCycle::new(
+        Arc::new(Merges(c.text())),
+        Arc::new(RecordingEmbedder(Arc::clone(&recorder))),
+    );
+    let id = |path| store.engine.resolve_scope_path(path).unwrap();
+    let class = store
+        .engine
+        .visibility_class(id(home), id("user:alice"))
+        .await
+        .unwrap();
+    let unit = store.engine.run_unit_cycle(class, &raw).await.unwrap();
+    assert_eq!(unit.report().deltas.len(), 1);
+    let applied = store.engine.apply_unit_report(&unit).await.unwrap();
+    assert_eq!((applied.blocked, applied.synthesized), (1, 0));
 }
 
 #[tokio::test]

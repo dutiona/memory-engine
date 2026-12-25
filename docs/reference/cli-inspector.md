@@ -438,6 +438,13 @@ memory-engine-cli --format json consolidate \
   --embed-url http://localhost:11434/v1/embeddings --embed-model nomic-embed-text
 ```
 
+**For embedded stores only.** The command reads the whole store and applies its report at once,
+retirements included. On the memory service's store that would mix the memories of different
+projects, so a store the service has written is refused, before a migration or a model call (#1277).
+The sign is an event of source `mcp` or a row in `lifecycle_receipts`, not the scope labels; a program
+that writes through the library's capture API (`record_lifecycle_event`, `import_backfill`) counts as
+the service.
+
 Opens the database **writable**, runs the chosen consolidation backend through the
 #209 caller-write guard (`run_dream_cycle_guarded`), applies the resulting report, and
 prints a machine-readable JSON result:

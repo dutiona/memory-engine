@@ -14,8 +14,8 @@ use parking_lot::RwLock;
 use me_index::{EdgeData, MemoryGraph};
 use me_storage::{MemoryCtx, UpcasterRegistry};
 use me_types::error::Result;
-use me_types::types::RelationType;
 use me_types::types::cycle_report::{ApplyResult, CycleReport};
+use me_types::types::{RelationType, VisibilityClass};
 
 /// Validate and apply a [`CycleReport`] atomically.
 ///
@@ -48,6 +48,25 @@ pub async fn apply_cycle_report(
     upcaster_registry: &UpcasterRegistry,
     report: &CycleReport,
 ) -> Result<ApplyResult> {
+    apply_in(ctx, graph, upcaster_registry, None, report).await
+}
+
+/// [`apply_cycle_report`], inside one visibility class when `class` names one (ADR-0022 §3): the
+/// report is then refused whole when it touches a fact of another Home or retires a memory the
+/// user wrote.
+///
+/// # Errors
+///
+/// As [`apply_cycle_report`], and with a class
+/// [`CycleError::OutsideClass`](me_types::error::CycleError::OutsideClass) or
+/// [`CycleError::UserWritten`](me_types::error::CycleError::UserWritten).
+pub async fn apply_in(
+    ctx: MemoryCtx<'_>,
+    graph: &RwLock<MemoryGraph>,
+    upcaster_registry: &UpcasterRegistry,
+    class: Option<VisibilityClass>,
+    report: &CycleReport,
+) -> Result<ApplyResult> {
     ctx.ensure_open()?;
     // Fail fast on a read-only engine before validating + applying the deltas (#972,
     // uniform across every write primitive). This is the apply path `run_dream_cycle`
@@ -57,7 +76,7 @@ pub async fn apply_cycle_report(
     ctx.ensure_writable()?;
     let (result, supersede_edges, _expired_ids, _to_index) = ctx
         .storage
-        .apply_cycle_deltas_atomic(report, ctx.embed_dim, upcaster_registry)
+        .apply_cycle_deltas_atomic(report, ctx.embed_dim, upcaster_registry, class)
         .await?;
 
     // Mirror supersede edges into the in-memory graph. The port read is already

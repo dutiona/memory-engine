@@ -29,9 +29,39 @@ flowchart LR
 `apply_cycle_report`. This split is what lets a consumer gate promotion on review.
 
 **Off in the server (ADR-0020 §8).** The memory service runs no derived job: no MCP tool,
-route or timer runs the dream cycle. Run it with `memory-engine-cli consolidate --backend
-dream-cycle` (the CLI's dream-cycle command), with the server stopped. See
+route or timer runs the dream cycle. `memory-engine-cli consolidate --backend dream-cycle` runs it
+over a whole embedded store and refuses the service's own, which holds the memories of many
+projects: those are for the class-scoped unit below. See
 [MCP Server → Derived jobs](../reference/mcp-server.md#derived-jobs-off-in-the-server).
+
+## One visibility class at a time (#1277)
+
+`run_dream_cycle` reads every scope. A store whose scopes are Homes (ADR-0021: the user, a project,
+a machine's bucket) needs a cycle that stays inside one of them. That is a **unit** (ADR-0022 §3):
+
+```rust
+let class = engine.visibility_class(project_scope_id, user_scope_id).await?;
+let unit = engine.run_unit_cycle(class, &DefaultDreamCycle::with_defaults()).await?;
+// ... show `unit.report()` to whoever decides ...
+let applied = engine.apply_unit_report(&unit).await?;
+```
+
+Any `DreamCycle` runs in a unit, unchanged. What differs is what it can reach:
+
+- **It is shown** the valid memories of the Home that no cycle has processed yet, since the
+  beginning: the `dream_cycle` mark alone leaves out the others. `prior_wisdom()` holds the pinned
+  memories of the Home and, as context, of the user. `prior_reports()` is empty.
+- **It may call** `list_undreamt_in_period` and `outcome_counts_batch`, both limited to the Home.
+  The other seven methods of the bag are refused with `CycleError::UnitCapability`.
+- **It never proposes to retire what the user wrote.** Only a captured memory (a final message or a
+  compaction summary, `MemoryKind::is_captured`) may be quarantined, superseded or merged away. Any
+  other such delta is taken out of the report, with a log line.
+
+`apply_unit_report` checks again, in the write. It refuses the whole report, with nothing written,
+when a fact it names is not filed at the Home (`CycleError::OutsideClass`), as when it was moved
+since the run: run the unit again. A `Promote` is filed at the Home, not at root. The store-wide
+window, history and caller-write cursor are neither read nor moved. It applies every delta it is
+given, retirements of captured memories included: calling it is the approval.
 
 ## Caller-write deferral (#209)
 

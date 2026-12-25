@@ -152,6 +152,38 @@ impl MemoryEngine {
         stream.record(insight)
     }
 
+    /// The visibility class of the Home `home`, read as the user whose scope is `user` (ADR-0021
+    /// §1): what a class-scoped consolidation unit is given.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when a node does not exist, and `Conflict(ScopeLabel)` when the two do not make
+    /// a class: root, a scope that is no Home, another user's project.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.resolve_scope_path("user:alice").unwrap();
+    /// assert_eq!(engine.visibility_class(p, alice).await.unwrap().home(), p);
+    /// assert!(engine.visibility_class(1, alice).await.is_err()); // root is never a Home
+    /// # });
+    /// ```
+    pub async fn visibility_class(
+        &self,
+        home: i64,
+        user: i64,
+    ) -> Result<crate::types::VisibilityClass> {
+        self.ensure_open()?;
+        let home = self.storage.get_scope(home).await?;
+        let user = self.storage.get_scope(user).await?;
+        crate::types::VisibilityClass::of(&home, &user).map_err(|rule| {
+            MemoryError::Conflict(crate::error::ConflictError::ScopeLabel(rule.to_owned()))
+        })
+    }
+
     /// Run a `DreamCycle`, returning the **unapplied** delta-based [`CycleReport`](crate::cognitive::CycleReport).
     ///
     /// Builds a retrieve-before-reflect [`CycleContext`](crate::cognitive::CycleContext)
@@ -262,6 +294,65 @@ impl MemoryEngine {
             .await
     }
 
+    /// Run a `DreamCycle` over the memories of one visibility class (ADR-0022 §3), returning its
+    /// **unapplied** report; [`Self::apply_unit_report`] applies it.
+    ///
+    /// The cycle is shown the valid memories of the class's Home that no cycle has processed yet,
+    /// and the pinned memories of the Home and of the user. It cannot reach the rest of the store:
+    /// the other methods of its context are refused with
+    /// [`CycleError::UnitCapability`](crate::error::CycleError::UnitCapability). A delta that would
+    /// retire a memory the user wrote is taken out of the report (ADR-0022 §5).
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::ReadOnly` if the engine is read-only, or a store or cycle error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{DefaultDreamCycle, MemoryEngine, MemoryError};
+    ///
+    /// tokio::runtime::Runtime::new().unwrap().block_on(async {
+    ///     let engine = MemoryEngine::builder(4).build()?;
+    ///     let p = engine.ensure_scope_path("user:alice/project:p").await?;
+    ///     let alice = engine.ensure_scope_path("user:alice").await?;
+    ///     let class = engine.visibility_class(p, alice).await?;
+    ///
+    ///     let unit = engine.run_unit_cycle(class, &DefaultDreamCycle::with_defaults()).await?;
+    ///     // ... show `unit.report()` to whoever decides ...
+    ///     let applied = engine.apply_unit_report(&unit).await?;
+    ///     assert_eq!(applied.promoted, 0); // the project holds nothing yet
+    ///     Ok::<(), MemoryError>(())
+    /// })
+    /// .unwrap();
+    /// ```
+    pub async fn run_unit_cycle(
+        &self,
+        class: crate::types::VisibilityClass,
+        cycle: &dyn DreamCycle,
+    ) -> Result<crate::cognitive::UnitReport> {
+        crate::cognitive::run_unit_cycle(self.mem_ctx(), class, cycle).await
+    }
+
+    /// Validate and apply the report of one unit atomically, inside its class.
+    ///
+    /// It applies all of the report, the retirements of captured memories included: calling it is
+    /// the approval. As [`Self::apply_cycle_report`], redaction included (#1024), except that a
+    /// promotion is filed at the unit's Home and the store-wide cycle window and history are left
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_cycle_report`], and, with nothing written,
+    /// [`CycleError::OutsideClass`](crate::error::CycleError::OutsideClass) when a fact the report
+    /// names is not filed at the Home, or no longer: run the unit again.
+    pub async fn apply_unit_report(
+        &self,
+        unit: &crate::cognitive::UnitReport,
+    ) -> Result<crate::cognitive::ApplyResult> {
+        self.apply_gated(unit.report(), Some(unit.class())).await
+    }
+
     /// Validate and apply a [`CycleReport`](crate::cognitive::CycleReport) atomically.
     ///
     /// The full validation + delta dispatch + dream-marking + watermark/history update
@@ -295,6 +386,16 @@ impl MemoryEngine {
         &self,
         report: &crate::cognitive::CycleReport,
     ) -> Result<crate::cognitive::ApplyResult> {
+        self.apply_gated(report, None).await
+    }
+
+    /// The redaction gate and the apply that [`Self::apply_cycle_report`] and
+    /// [`Self::apply_unit_report`] share.
+    async fn apply_gated(
+        &self,
+        report: &crate::cognitive::CycleReport,
+        class: Option<crate::types::VisibilityClass>,
+    ) -> Result<crate::cognitive::ApplyResult> {
         use crate::limits::check_str_size;
         self.ensure_writable()?;
         // #1024: a delta whose embedded text redaction would change carries a vector of a
@@ -324,7 +425,7 @@ impl MemoryEngine {
         let mut blocked = 0;
         let mut deltas = Vec::with_capacity(report.deltas.len());
         for delta in &report.deltas {
-            match self.gate_delta(delta, &mut found).await? {
+            match self.gate_delta(delta, class, &mut found).await? {
                 Some(delta) => deltas.push(delta),
                 None => blocked += 1,
             }
@@ -335,10 +436,11 @@ impl MemoryEngine {
             metadata,
             embedding_fingerprint: report.embedding_fingerprint.clone(),
         };
-        let mut result = crate::cognitive::apply_cycle_report(
+        let mut result = crate::cognitive::apply_in(
             self.mem_ctx(),
             &self.graph,
             &self.upcaster_registry,
+            class,
             &report,
         )
         .await?;
@@ -347,12 +449,27 @@ impl MemoryEngine {
         Ok(result)
     }
 
+    /// The stored fact a delta names, for the gate to judge what the delta would make of it. With a
+    /// class, a fact of another Home is not read: the apply refuses the report that names it.
+    async fn judged(
+        &self,
+        id: i64,
+        class: Option<crate::types::VisibilityClass>,
+    ) -> Result<Option<Fact>> {
+        let Some(class) = class else {
+            return Ok(self.storage.get_fact(id).await.ok());
+        };
+        let own = crate::storage::FactFilter::new().scope_ids([class.home()]);
+        Ok(self.storage.get_facts(&[id], &own).await?.remove(&id))
+    }
+
     /// One delta of a cycle report as the apply may write it (#1024), or `None` when it is
     /// skipped and counted as blocked. Raw bounds are checked before it is copied or scanned;
     /// `found` gains the findings of text that will be written.
     async fn gate_delta(
         &self,
         delta: &crate::cognitive::CycleDelta,
+        class: Option<crate::types::VisibilityClass>,
         found: &mut u64,
     ) -> Result<Option<crate::cognitive::CycleDelta>> {
         use crate::cognitive::CycleDelta;
@@ -395,7 +512,7 @@ impl MemoryEngine {
                 // stamp, so it may take a fact already at the limit a few dozen bytes past it.
                 let quarantine =
                     |reason: &str| serde_json::json!({ "reason": reason, "at": LONGEST_RFC3339 });
-                if let Ok(fact) = self.storage.get_fact(*fact_id).await {
+                if let Some(fact) = self.judged(*fact_id, class).await? {
                     let fits = |reason: &str| {
                         check_json_size(
                             &merged(&fact.metadata, "quarantine", quarantine(reason)),
@@ -437,7 +554,7 @@ impl MemoryEngine {
                 // A promotion copies its source row with the provenance merged into its
                 // metadata: one that would overflow it is skipped as blocked. One whose text
                 // is forgotten is blocked when the report applies (#1023) and writes nothing.
-                let source = self.storage.get_fact(*fact_id).await.ok();
+                let source = self.judged(*fact_id, class).await?;
                 if let Some(source) = &source {
                     let provenance_value = serde_json::to_value(&provenance)
                         .map_err(|e| MemoryError::Internal(format!("serialize provenance: {e}")))?;

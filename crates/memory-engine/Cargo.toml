@@ -158,6 +158,10 @@ name = "dream_cycle_test"
 path = "../../tests/dream_cycle_test.rs"
 
 [[test]]
+name = "visibility_class_test"
+path = "../../tests/visibility_class_test.rs"
+
+[[test]]
 name = "inspect_test"
 path = "../../tests/inspect_test.rs"
 

@@ -943,8 +943,9 @@ podman exec <container> memory-engine-cli --db <db> status
 ### Derived jobs: off in the server
 
 Consolidation, the dream cycle, applying a cycle report and the insight flush are off (ADR-0020 §8): no tool, route or
-timer runs them, and the crate's `clippy.toml` refuses any server code path that calls them. Run consolidation with
-`memory-engine-cli consolidate`, the server stopped. The server has no summary generator: a `--summary-*` flag or a
+timer runs them, and the crate's `clippy.toml` refuses any server code path that calls them, the class-scoped forms
+included (`near_pairs`, `run_unit_cycle`, `apply_unit_report`, #1277). `memory-engine-cli consolidate` is no substitute: it
+works across the whole store and refuses one this server has written. The nightly job is dutiona/memory-engine#1123. The server has no summary generator: a `--summary-*` flag or a
 `[summary]` section refuses to start.
 
 ### Architecture

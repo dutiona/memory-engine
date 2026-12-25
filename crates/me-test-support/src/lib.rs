@@ -83,6 +83,8 @@ macro_rules! all_behaviors_into {
             resolve_conflict_atomic_rollback_leaves_old => atomic::resolve_conflict_atomic_rollback_leaves_old_active,
             prune_atomic_rollback => atomic::prune_atomic_rollback,
             apply_cycle_deltas_atomic_rollback => atomic::apply_cycle_deltas_atomic_rollback,
+            apply_cycle_deltas_atomic_stays_in_its_class => atomic::apply_cycle_deltas_atomic_stays_in_its_class,
+            apply_cycle_deltas_atomic_files_at_its_home => atomic::apply_cycle_deltas_atomic_files_at_its_home,
             as_of_returns_historical_excludes_expired => graph::as_of_returns_historical_excludes_expired,
             active_excludes_expired => graph::active_excludes_expired,
             include_expired_surfaces_soft_deleted => graph::include_expired_surfaces_soft_deleted,

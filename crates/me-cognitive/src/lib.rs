@@ -102,11 +102,12 @@ mod context;
 mod dbscan;
 mod default_impl;
 mod llm_impl;
+mod unit;
 
 #[cfg(test)]
 mod test_support;
 
-pub use apply::apply_cycle_report;
+pub use apply::{apply_cycle_report, apply_in};
 pub use cognitive::{
     CALLER_WRITE_CURSOR, INSIGHT_MARKER_KEY, run_dream_cycle, run_dream_cycle_guarded,
 };
@@ -117,3 +118,4 @@ pub use me_types::types::cycle_report::{
     ApplyResult, CycleDelta, CycleMetadata, CycleOutcome, CycleReport, IMPORTANCE_STEP,
     IdentityOutput, MAX_ADJUSTMENT, SkipReason, TimeWindow,
 };
+pub use unit::{UnitReport, run_unit_cycle};

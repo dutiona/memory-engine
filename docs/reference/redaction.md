@@ -109,7 +109,7 @@ redaction would change the text the vector was computed from: `add_fact_precompu
 and `DreamCtx::promote`. A clean write still succeeds, so the precomputed-vector API stays open; its metadata and
 provenance, which are not embedded, are scrubbed.
 
-**Cycle deltas.** `apply_cycle_report` skips an `AddFact` or `Synthesize` delta whose text is not clean and counts it
+**Cycle deltas.** `apply_cycle_report`, and `apply_unit_report` through the same gate, skips an `AddFact` or `Synthesize` delta whose text is not clean and counts it
 in `ApplyResult.blocked`, like a tombstone-blocked delta (#1023): the window is still marked, so a deterministic
 proposer cannot livelock on it. Quarantine reasons, promotion provenance, the report's own `method_version` (kept in
 the cycle history) and every metadata leaf are scrubbed. Every raw bound is checked before a delta is read: an

@@ -6,6 +6,8 @@
 //! prints a machine-readable result (deltas, wall time, and — for the LLM backend —
 //! the call/token counts).
 //!
+//! It is for embedded stores: a store the memory service has written is refused (#1277).
+//!
 //! - `--backend dream-cycle` (default): the shipped pure-Rust `DefaultDreamCycle`.
 //! - `--backend llm`: an `LlmDreamCycle` driven by an HTTP `DeltaProposer` (Ollama
 //!   `/api/generate`) plus an HTTP embedder (the backend embeds its own summaries).
@@ -22,7 +24,9 @@ use memory_engine::{
 use memory_engine_embed::{HttpDeltaProposer, ProposerStats};
 
 use crate::commands::embedding_args::EmbeddingArgs;
-use crate::db::{open_engine_writable, open_engine_writable_with_embedder};
+use crate::db::{
+    ensure_store_exists, lock_store, open_locked, open_locked_with_embedder, written_by_the_service,
+};
 use crate::output::OutputFormat;
 
 /// Upper bound on #209 drain retries. `consolidate` is a manual force-consolidate, so a
@@ -136,17 +140,25 @@ async fn run_llm(
 }
 
 pub async fn run(db: &Path, args: &ConsolidateArgs, format: OutputFormat) -> anyhow::Result<()> {
+    ensure_store_exists(db)?;
+    let lock = lock_store(db)?;
+    // ADR-0022 §3 and §4.
+    anyhow::ensure!(
+        !written_by_the_service(db)?,
+        "this store belongs to the memory service: `consolidate` works across the whole store, and \
+         would mix the memories of different projects and retire some without review. The \
+         service's own nightly job, dutiona/memory-engine#1123, will do it one project at a time"
+    );
     // The LLM backend's summary embedder is built before the open, which declares its identity:
     // the apply would refuse a foreign embedder's summaries (#1062), so a store that records
     // another identity is refused read-only, before it migrates and before the LLM is called
     // (#1132). A store with no identity yet accepts it and is refused by the apply (#613).
     let (mut engine, embedder) = match args.backend {
-        BackendArg::DreamCycle => (open_engine_writable(db)?, None),
+        BackendArg::DreamCycle => (open_locked(db, lock)?, None),
         BackendArg::Llm => {
             require(args.llm_url.as_ref(), "--llm-url")?;
             require(args.llm_model.as_ref(), "--llm-model")?;
-            let (engine, embedder) =
-                open_engine_writable_with_embedder(db, None, &args.embed).await?;
+            let (engine, embedder) = open_locked_with_embedder(db, lock, None, &args.embed).await?;
             (engine, Some(embedder))
         }
     };

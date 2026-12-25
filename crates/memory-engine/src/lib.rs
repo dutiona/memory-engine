@@ -306,12 +306,12 @@ pub use me_types::types::{
     Activity, ActivityStatus, AddFactOptions, AddFactRequest, ClassifierInput, ConsolidationLevel,
     ConsolidationProposal, DreamCycleConfig, Edge, EmbedQueueStatus, EmbeddingFingerprint, Event,
     EventFilter, EventType, Fact, FactId, FactScoringRow, FactType, Insight, LineageId,
-    LineageRecord, LineageSnapshotEntry, MergeGroup, NewActivity, NewEdge, NewEvent, NewFact,
-    NewFactBuilder, NewLineageRecord, NewSummary, NextEmbedding, Outcome, OutcomeClass,
+    LineageRecord, LineageSnapshotEntry, MemoryKind, MergeGroup, NewActivity, NewEdge, NewEvent,
+    NewFact, NewFactBuilder, NewLineageRecord, NewSummary, NextEmbedding, Outcome, OutcomeClass,
     OutcomeCounts, ParseActivityStatusError, PendingEmbedding, ProjectContext, PromoteOutcome,
     PromoteRequest, PromotionProvenance, PromotionResult, RecordActivityRequest,
     RecordActivityResult, RecordedEmbedding, RelationType, ScopeNode, ScopeQuery, ServedArtifact,
-    SessionCheckpoint, SessionFact, Summary,
+    SessionCheckpoint, SessionFact, Summary, VisibilityClass,
 };
 
 // Storage port — tight flat re-export of the umbrella + cross-cutting types only.
@@ -333,7 +333,7 @@ pub use storage::{
 pub use cognitive::{
     ApplyResult, CycleContext, CycleDelta, CycleMetadata, CycleOutcome, CycleReport,
     DefaultDreamCycle, IMPORTANCE_STEP, INSIGHT_MARKER_KEY, IdentityOutput, LlmDreamCycle,
-    MAX_ADJUSTMENT, SkipReason, TimeWindow,
+    MAX_ADJUSTMENT, SkipReason, TimeWindow, UnitReport,
 };
 
 /// Fuzz-only seam (`--cfg fuzzing`, set only by `cargo fuzz`).
