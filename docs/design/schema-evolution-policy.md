@@ -229,9 +229,9 @@ The file says what its exit code means, why `-bail` stays, and why it also rebui
 
 **The full-text index and its table.** `facts_fts` holds no text of its own, so a write to `facts` that its triggers cannot
 see (`SET rowid`, `INSERT OR REPLACE` over an existing row, a table rebuild) must rebuild it in the same transaction. The
-first statement below compares the two and fails with "database disk image is malformed" when they differ;
-`PRAGMA integrity_check`, and the same command without the rank, do not look at `facts`. It reads every text, so run it on
-a copy. The second one repairs:
+first statement below compares the two and fails when they differ ("checksum mismatch for table", or "database disk image
+is malformed"); `PRAGMA integrity_check`, and the same command without the rank, do not look at `facts`. It reads every
+text, so run it on a copy. The second one repairs:
 
 ```sql
 INSERT INTO facts_fts(facts_fts, rank) VALUES('integrity-check', 1);
