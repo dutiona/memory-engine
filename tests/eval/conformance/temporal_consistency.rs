@@ -360,13 +360,13 @@ async fn period_answers_alike_in_all_four_modes() {
     }
 }
 
-/// A period search still finds its fact when higher-ranked candidates fall outside the
-/// period: the widened candidate pool holds them all (#1242, decision 7).
+/// A period search still finds its fact when any number of higher-ranked ones fall outside the
+/// period (#1243).
 #[tokio::test]
 async fn period_search_survives_out_of_period_attrition() {
     let engine = eval_engine();
     let (start, end) = (at("2026-02-01T00:00:00Z"), at("2026-04-01T00:00:00Z"));
-    for n in ["one", "two", "three", "four", "five"] {
+    for n in 0..12 {
         valid_fact(
             &engine,
             &format!("kestrel kestrel kestrel nest {n}"),

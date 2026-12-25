@@ -128,8 +128,8 @@ pub(crate) struct Channels {
     /// Milliseconds the vector channel's own call took after the embedding arrived,
     /// never the wait for it; `None` when it did not run.
     pub(crate) vector_ms: Option<u64>,
-    /// The filter both channels ran under; hydration reads their candidates under it, narrowed
-    /// to the search's valid time.
+    /// The whole filter both channels ran under; hydration reads their candidates under it again,
+    /// with the search's valid time read anew.
     pub(crate) filter: FactFilter,
 }
 
@@ -138,8 +138,8 @@ fn millis_since(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The valid time a search's hydration admits; the backend compiles it with the rest of the
-/// visibility filter (ADR-0021 §5).
+/// The valid time a search admits, in its channels and at hydration; the backend compiles it with
+/// the rest of the visibility filter (ADR-0021 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValidTime {
     /// Valid at the instant the read is built: the default, so future-dated facts stay hidden.
@@ -161,22 +161,13 @@ impl ValidTime {
     }
 }
 
-/// The filter both channels honor (exactly `fact_type` + `scope_ids` + Active + the query's
-/// metadata predicates, the SQL-level predicates) and the candidate count each fetches.
-pub(crate) fn channel_bounds(
-    query: &SearchQuery,
-    scope_ids: Option<&[i64]>,
-) -> (FactFilter, usize) {
-    let effective_target = query.rerank_depth.unwrap_or(query.limit).max(query.limit);
-    let overfetch = effective_target.saturating_mul(3).max(effective_target);
-    let filter = FactFilter {
-        fact_type: query.fact_type,
-        scope_ids: scope_ids.map(<[i64]>::to_vec),
-        temporal: TemporalFilter::Active,
-        metadata: query.metadata.clone(),
-        ..FactFilter::default()
-    };
-    (filter, overfetch)
+/// How many admitted facts each channel ranks: more than the limit, for the fusion to choose from.
+pub(crate) fn channel_depth(query: &SearchQuery) -> usize {
+    query
+        .rerank_depth
+        .unwrap_or(query.limit)
+        .max(query.limit)
+        .saturating_mul(3)
 }
 
 /// Run the lexical channel over `text` and, at once, the vector channel over the embedding
@@ -255,8 +246,8 @@ where
 }
 
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
-/// the channels' filter narrowed to `valid_time`, and assemble the results. `ValidTime::Now`
-/// is read on the line before that read, after any embedding wait.
+/// the channels' filter, and assemble the results. `ValidTime::Now` is read again on the line
+/// before that read, after any embedding wait.
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
@@ -314,13 +305,14 @@ pub(crate) async fn fuse_and_fetch(
 ///
 /// # Consistency
 ///
-/// Candidates come from the channel reads; their facts from one later hydration read, after any
-/// embedding wait, under the channels' own filter (scope set, fact type, `t_expired IS NULL`),
-/// compiled by the backend. That read is the visibility consistency point: a fact moved out of the
-/// scope set, forgotten, expired or erased after a channel saw it is dropped. A later candidate
-/// takes its slot when the overfetch holds one; otherwise a raced search returns fewer than its
-/// limit. Valid time is part of that hydration filter: `query.valid_at`, else the instant the read
-/// is built. A write committed after the
+/// Each channel ranks only facts the query admits (scope set, fact type, metadata, not expired,
+/// valid at `query.valid_at`, else at the instant the channels start): refused facts, however many
+/// outrank the others, take no place. Their facts come from one later hydration read, after any
+/// embedding wait, under the same filter, compiled by the backend. That read is the visibility
+/// consistency point: a fact moved out of the scope set, forgotten, expired or erased after a
+/// channel saw it, or whose valid time ended meanwhile, is dropped. A later candidate takes its
+/// slot when the channels ranked one; otherwise a raced search returns fewer than its limit. A fact
+/// that starts to be valid during the wait is not a candidate. A write committed after the
 /// hydration read is ordered after this search.
 ///
 /// # Errors
@@ -331,7 +323,14 @@ pub async fn port_hybrid_search(
     query: &SearchQuery,
     scope_ids: Option<&[i64]>,
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
-    let (filter, overfetch) = channel_bounds(query, scope_ids);
+    let valid_time = query.valid_at.map_or(ValidTime::Now, ValidTime::At);
+    let filter = FactFilter {
+        fact_type: query.fact_type,
+        scope_ids: scope_ids.map(<[i64]>::to_vec),
+        temporal: valid_time.temporal(),
+        metadata: query.metadata.clone(),
+        ..FactFilter::default()
+    };
     let text = matches!(query.mode, SearchMode::Fts | SearchMode::Hybrid)
         .then_some(query.text.as_deref())
         .flatten();
@@ -343,10 +342,9 @@ pub async fn port_hybrid_search(
         text,
         std::future::ready(embedding),
         &filter,
-        overfetch,
+        channel_depth(query),
     )
     .await?;
-    let valid_time = query.valid_at.map_or(ValidTime::Now, ValidTime::At);
     fuse_and_fetch(storage, query, channels, valid_time).await
 }
 
@@ -523,7 +521,7 @@ mod tests {
     /// Like [`new_fact`], but lets a fixture carry explicit valid-time bounds.
     ///
     /// `new_fact`/`new_fact_with_type` hardcode `t_valid: None, t_invalid: None`, so
-    /// the hydration filter's valid time is never exercised by the
+    /// the filter's valid time is never exercised by the
     /// other tests above (the `Timestamp::now()` cutoff never excludes a `None`-bounded
     /// fact). This override is the seam the bi-temporal tests need to drive a fact
     /// that is future-dated (`t_valid > cutoff`) or already invalidated
@@ -689,11 +687,9 @@ mod tests {
         assert_eq!(results[0].fact.fact_type, FactType::Semantic);
     }
 
-    // --- bi-temporal hydration-filter tests (#325, #1242) ---
+    // --- bi-temporal filter tests (#325, #1242, #1243) ---
     //
-    // The valid time in the hydration filter (the only place `port_hybrid_search`
-    // enforces valid-time semantics) is otherwise never
-    // exercised by the tests above: every other fixture is `t_valid: None,
+    // The valid time of the search's filter is otherwise never exercised by the tests above: every other fixture is `t_valid: None,
     // t_invalid: None`, so the `Timestamp::now()` cutoff never excludes anything.
     // `make_fact_temporal` supplies the explicit bounds these three branches need.
 
@@ -784,19 +780,13 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_search_present_survives_overfetch_attrition() {
-        // Overfetch boundary: the source queries widen to `overfetch =
-        // effective_target * 3` candidates, and the hydration filter's valid time
-        // applies *after* that widening. Seed many more than `3 * limit` future/stale
-        // facts (all excluded at hydration) plus one present (valid) fact; the
-        // present fact must still surface. This pins that the hydration filter and
-        // the overfetch widening interact correctly when nearly every fetched
-        // candidate is filtered out — the survivor is not lost to attrition.
+        // Each channel keeps `3 * limit` candidates. Twenty future or ended facts, more than
+        // that, outrank the one present fact in both channels: its text is the longest, and
+        // equal vectors rank by age. It must be found all the same (#1243).
         let storage = seeded_storage().await;
         let future = Timestamp::now() + me_types::types::Duration::hours(1);
         let past = Timestamp::now() - me_types::types::Duration::hours(1);
 
-        // limit = 3 ⇒ overfetch = 9; seed 20 excluded candidates (> 3 * limit)
-        // so the hydration filter would empty the pool without the present fact.
         for i in 0..10 {
             storage
                 .insert_fact(&make_fact_temporal(
@@ -818,16 +808,21 @@ mod tests {
                 .unwrap();
         }
         storage
-            .insert_fact(&new_fact("present rust fact", vec![1.0, 0.0, 0.0, 0.0]))
+            .insert_fact(&new_fact(
+                "present rust fact plus two words",
+                vec![1.0, 0.0, 0.0, 0.0],
+            ))
             .await
             .unwrap();
 
-        let query = SearchQuery::new(SearchMode::Fts, 3).text("rust");
-
-        let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
-        // Every future/stale candidate is filtered out; only the present one survives.
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].fact.content, "present rust fact");
+        for mode in [SearchMode::Fts, SearchMode::Vector, SearchMode::Hybrid] {
+            let query = SearchQuery::new(mode, 3)
+                .text("rust")
+                .embedding(vec![1.0, 0.0, 0.0, 0.0]);
+            let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+            let found: Vec<&str> = results.iter().map(|r| r.fact.content.as_str()).collect();
+            assert_eq!(found, ["present rust fact plus two words"], "{mode:?}");
+        }
     }
 
     // --- rerank_depth widening tests (#480) ---
@@ -963,9 +958,9 @@ mod tests {
         use me_types::types::search::{SearchMode, SearchQuery};
         use me_types::types::{Duration, ForgetOutcome, Timestamp};
 
-        use super::super::{ValidTime, channel_bounds, fuse_and_fetch, search_channels};
+        use super::super::{ValidTime, channel_depth, fuse_and_fetch, search_channels};
         use super::{new_fact, seeded_storage};
-        use me_storage::StorageBackend;
+        use me_storage::{FactFilter, StorageBackend, TemporalFilter};
 
         /// The store, its Home, the target and control ids, and the query pinned at `cutoff`,
         /// whose channels already ranked both facts.
@@ -996,13 +991,15 @@ mod tests {
             let query = SearchQuery::new(SearchMode::Fts, 10)
                 .text("kestrel")
                 .valid_at(cutoff);
-            let (filter, k) = channel_bounds(&query, Some(&[home]));
+            let filter = FactFilter::new()
+                .scope_ids([home])
+                .temporal(TemporalFilter::AsOf(cutoff));
             let channels = search_channels(
                 &*storage,
                 Some("kestrel"),
                 std::future::ready(None),
                 &filter,
-                k,
+                channel_depth(&query),
             )
             .await
             .unwrap();

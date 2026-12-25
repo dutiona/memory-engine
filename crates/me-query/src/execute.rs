@@ -28,7 +28,7 @@ use me_types::types::search::{
 };
 
 use crate::hybrid::{
-    Channels, ValidTime, channel_bounds, fuse_and_fetch, port_hybrid_search, search_channels_then,
+    Channels, ValidTime, channel_depth, fuse_and_fetch, port_hybrid_search, search_channels_then,
 };
 
 /// Resolve a query's optional scope into concrete scope IDs.
@@ -384,12 +384,11 @@ struct Bounds<'a> {
     limit: usize,
 }
 
-/// Search path: the hybrid search's channels and fusion, then post-filter.
+/// Search path: the hybrid search's channels, under the query's whole filter, and their fusion.
 ///
-/// When a post-filter is active, widen the returned candidate pool. Hybrid
-/// search's internal overfetch serves its own temporal filter. The vector channel takes
-/// the embedding `embedding` yields, else the query's own (see [`execute_query`]), and
-/// `full_text` gets the full-text answer first under the same function's rule.
+/// The vector channel takes the embedding `embedding` yields, else the query's own (see
+/// [`execute_query`]), and `full_text` gets the full-text answer first under the same function's
+/// rule.
 async fn execute_search_path<F, H>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
@@ -410,15 +409,6 @@ where
 
     // The mode is known once the embedding is: provisional until then.
     let mut search_query = SearchQuery::new(SearchMode::Fts, limit);
-    // Widen the pool for what is filtered after the channels' top-k: the hydration filter's
-    // period (the channels stay on `t_expired IS NULL`) and the post-filters below.
-    if query.has_period() || query.min_importance_score.is_some() || query.pinned_only {
-        search_query.rerank_depth = Some(limit.saturating_mul(3));
-    }
-    search_query.text = query.text.clone();
-    search_query.fact_type = query.fact_type;
-    search_query.scope = query.scope.clone();
-    search_query.metadata = query.metadata.clone();
 
     // Each channel runs unless an explicit mode leaves it out; an explicit full-text mode
     // never polls the pending embedding.
@@ -436,7 +426,8 @@ where
             embedding.await.or(own)
         }
     };
-    let (filter, overfetch) = channel_bounds(&search_query, scope_ids);
+    let filter = visible_filter(query, scope_ids.map(<[i64]>::to_vec), valid_time);
+    let depth = channel_depth(&search_query);
     let storage = &**ctx.storage;
     let mut text_query = search_query.clone();
     text_query.mode = infer_search_mode(explicit, true, false);
@@ -455,44 +446,30 @@ where
         };
         let (results, diagnostics) =
             fuse_and_fetch(storage, &text_query, channels, valid_time).await?;
-        let answer = post_filter(ctx, query, scope_ids, limit, results, diagnostics).await?;
+        let answer = with_expired_probe(ctx, query, scope_ids, results, diagnostics).await?;
         full_text(answer.clone());
         Ok(Some(answer))
     };
     let (channels, handed) =
-        search_channels_then(storage, text, embedding, &filter, overfetch, handover).await?;
+        search_channels_then(storage, text, embedding, &filter, depth, handover).await?;
     if let Some(answer) = handed.filter(|_| !channels.embedded) {
         return Ok(answer);
     }
     search_query.mode = infer_search_mode(explicit, query.text.is_some(), channels.embedded);
     let (results, diagnostics) =
         fuse_and_fetch(storage, &search_query, channels, valid_time).await?;
-    post_filter(ctx, query, scope_ids, limit, results, diagnostics).await
+    with_expired_probe(ctx, query, scope_ids, results, diagnostics).await
 }
 
-/// The search path's post-filters, limit and expired-facts probe, one function for the
-/// full-text answer handed over first and for the final one, so the two cannot drift.
-async fn post_filter(
+/// The search path's answer with its expired-facts probe, one function for the full-text answer
+/// handed over first and for the final one, so the two cannot drift.
+async fn with_expired_probe(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,
     scope_ids: Option<&[i64]>,
-    limit: usize,
-    mut results: Vec<SearchResult>,
+    results: Vec<SearchResult>,
     mut diagnostics: QueryDiagnostics,
 ) -> Result<QueryResponse> {
-    // Post-filter by importance score
-    if let Some(min_score) = query.min_importance_score {
-        results.retain(|r| r.fact.importance_score >= min_score);
-    }
-
-    // Post-filter by pinned
-    if query.pinned_only {
-        results.retain(|r| r.fact.is_pinned);
-    }
-
-    results.truncate(limit);
-    diagnostics.results_returned = results.len();
-
     // Expired-facts probe (opt-in, FTS-only). Vector-only queries leave
     // `expired_matches` as None (documented limitation).
     if query.include_expired_probe
