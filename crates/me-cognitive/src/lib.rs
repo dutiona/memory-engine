@@ -106,7 +106,7 @@ mod llm_impl;
 #[cfg(test)]
 mod test_support;
 
-pub use apply::apply_cycle_report;
+pub use apply::{apply_cycle_report, apply_unit_deltas};
 pub use cognitive::{
     CALLER_WRITE_CURSOR, INSIGHT_MARKER_KEY, run_dream_cycle, run_dream_cycle_guarded,
 };

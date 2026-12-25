@@ -173,6 +173,7 @@ impl ConsolidationStore for SqliteBackend {
         report: &me_types::types::cycle_report::CycleReport,
         embed_dim: usize,
         upcaster_registry: &crate::store::upcaster::UpcasterRegistry,
+        class: Option<me_types::types::VisibilityClass>,
     ) -> Result<(
         me_types::types::cycle_report::ApplyResult,
         Vec<(i64, i64, i64)>,
@@ -189,7 +190,8 @@ impl ConsolidationStore for SqliteBackend {
         use me_types::error::{CycleError, MemoryError};
         use me_types::types::cycle_report::{ApplyResult, CycleDelta, IMPORTANCE_STEP};
         use me_types::types::{
-            EventType, NewEdge, NewEvent, NewLineageRecord, PromotionProvenance, RelationType,
+            EventType, MemoryKind, NewEdge, NewEvent, NewLineageRecord, PromotionProvenance,
+            RelationType,
         };
 
         // Config keys — local copies of the private consts in engine/cycle/apply.rs.
@@ -232,11 +234,32 @@ impl ConsolidationStore for SqliteBackend {
                     let require_fact =
                         |id: i64, missing: CycleError| -> Result<me_types::types::Fact> {
                             match store.get(id) {
+                                // Every id a report names passes here (#1277).
+                                Ok(f) if class.is_some_and(|c| c.home() != f.scope_id) => {
+                                    Err(MemoryError::Cycle(CycleError::OutsideClass {
+                                        fact_id: Some(id),
+                                    }))
+                                }
                                 Ok(f) => Ok(f),
                                 Err(MemoryError::NotFound(_)) => Err(MemoryError::Cycle(missing)),
                                 Err(e) => Err(e),
                             }
                         };
+
+                    let ensure_home = |new_fact: &me_types::types::NewFact| -> Result<()> {
+                        if class.is_some_and(|c| c.home() != new_fact.scope_id) {
+                            return Err(MemoryError::Cycle(CycleError::OutsideClass {
+                                fact_id: None,
+                            }));
+                        }
+                        Ok(())
+                    };
+                    let ensure_retirable = |f: &me_types::types::Fact| -> Result<()> {
+                        if class.is_some() && !MemoryKind::of(f).is_captured() {
+                            return Err(MemoryError::Cycle(CycleError::UserWritten(f.id)));
+                        }
+                        Ok(())
+                    };
 
                     let mut expired_in_report: std::collections::HashSet<i64> =
                         std::collections::HashSet::new();
@@ -244,6 +267,7 @@ impl ConsolidationStore for SqliteBackend {
                     for delta in &report.deltas {
                         match delta {
                             CycleDelta::AddFact(nf) => {
+                                ensure_home(nf)?;
                                 // validate_new_fact equivalent
                                 if nf.embedding.len() != embed_dim {
                                     return Err(MemoryError::EmbeddingDimension {
@@ -283,6 +307,7 @@ impl ConsolidationStore for SqliteBackend {
                             }
                             CycleDelta::Quarantine { fact_id, .. } => {
                                 let f = require_fact(*fact_id, CycleError::UnknownFact(*fact_id))?;
+                                ensure_retirable(&f)?;
                                 ensure_active(&f, &expired_in_report)?;
                                 expired_in_report.insert(*fact_id);
                             }
@@ -296,6 +321,7 @@ impl ConsolidationStore for SqliteBackend {
                             CycleDelta::Supersede { old_id, new_id } => {
                                 let old =
                                     require_fact(*old_id, CycleError::SupersedeMissing(*old_id))?;
+                                ensure_retirable(&old)?;
                                 ensure_active(&old, &expired_in_report)?;
                                 let new =
                                     require_fact(*new_id, CycleError::SupersedeMissing(*new_id))?;
@@ -303,6 +329,7 @@ impl ConsolidationStore for SqliteBackend {
                                 expired_in_report.insert(*old_id);
                             }
                             CycleDelta::Synthesize { sources, new_fact } => {
+                                ensure_home(new_fact)?;
                                 // validate_new_fact equivalent
                                 if new_fact.embedding.len() != embed_dim {
                                     return Err(MemoryError::EmbeddingDimension {
@@ -335,6 +362,7 @@ impl ConsolidationStore for SqliteBackend {
                                 }
                                 for src in sources {
                                     let f = require_fact(*src, CycleError::UnknownFact(*src))?;
+                                    ensure_retirable(&f)?;
                                     ensure_active(&f, &expired_in_report)?;
                                     expired_in_report.insert(*src);
                                 }
@@ -472,7 +500,8 @@ impl ConsolidationStore for SqliteBackend {
                                 access_count: 0,
                                 last_accessed: now,
                                 metadata,
-                                scope_id: 1, // root — see Promote blocker note above
+                                // Root without a class: see the Promote blocker note above.
+                                scope_id: class.map_or(1, |c| c.home()),
                                 is_pinned: true,
                             };
                             let promoted_id =
@@ -596,25 +625,28 @@ impl ConsolidationStore for SqliteBackend {
                     )?;
                 }
 
-                set_config(
-                    &tx,
-                    LAST_DREAM_CYCLE_AT,
-                    &report.metadata.time_window.end.to_rfc3339(),
-                )?;
+                // The window start and the history are the whole store's: a class leaves them alone.
+                if class.is_none() {
+                    set_config(
+                        &tx,
+                        LAST_DREAM_CYCLE_AT,
+                        &report.metadata.time_window.end.to_rfc3339(),
+                    )?;
 
-                // Append the cycle history in the same transaction.
-                {
-                    let mut history: Vec<me_types::types::cycle_report::CycleMetadata> =
-                        match get_config(&tx, DREAM_CYCLE_HISTORY)? {
-                            Some(s) => serde_json::from_str(&s)?,
-                            None => Vec::new(),
-                        };
-                    history.push(report.metadata);
-                    let len = history.len();
-                    if len > DREAM_CYCLE_HISTORY_MAX {
-                        history.drain(0..len - DREAM_CYCLE_HISTORY_MAX);
+                    // Append the cycle history in the same transaction.
+                    {
+                        let mut history: Vec<me_types::types::cycle_report::CycleMetadata> =
+                            match get_config(&tx, DREAM_CYCLE_HISTORY)? {
+                                Some(s) => serde_json::from_str(&s)?,
+                                None => Vec::new(),
+                            };
+                        history.push(report.metadata);
+                        let len = history.len();
+                        if len > DREAM_CYCLE_HISTORY_MAX {
+                            history.drain(0..len - DREAM_CYCLE_HISTORY_MAX);
+                        }
+                        set_config(&tx, DREAM_CYCLE_HISTORY, &serde_json::to_string(&history)?)?;
                     }
-                    set_config(&tx, DREAM_CYCLE_HISTORY, &serde_json::to_string(&history)?)?;
                 }
 
                 tx.commit().map_err(StorageError::backend)?;
@@ -1140,7 +1172,7 @@ mod tests {
 
         let registry = crate::store::upcaster::UpcasterRegistry::new();
         let err = be
-            .apply_cycle_deltas_atomic(&report, DIM, &registry)
+            .apply_cycle_deltas_atomic(&report, DIM, &registry, None)
             .await
             .unwrap_err();
         assert!(
@@ -1270,6 +1302,7 @@ mod tests {
                 ]),
                 DIM,
                 &UpcasterRegistry::new(),
+                None,
             )
             .await
             .unwrap();

@@ -237,7 +237,7 @@ pub async fn apply_cycle_deltas_atomic_rollback<F: ConformanceBackend>(f: &F) {
     };
     let registry = me_storage::UpcasterRegistry::new();
     let err = be
-        .apply_cycle_deltas_atomic(&report, DIM, &registry)
+        .apply_cycle_deltas_atomic(&report, DIM, &registry, None)
         .await
         .expect_err("apply must fault on the dropped config write");
     // Targeted reads of the non-dropped tables (config is gone): the Quarantine must
@@ -273,6 +273,222 @@ pub async fn apply_cycle_deltas_atomic_rollback<F: ConformanceBackend>(f: &F) {
         "[{}] apply_cycle rollback must leak no event row",
         f.name()
     );
+}
+
+/// `apply_cycle_deltas_atomic` with a class refuses, store unchanged, every report that names a
+/// fact of another Home, the user's included, files a new one elsewhere or retires a memory the
+/// user wrote; a report of its own Home applies there and leaves the store-wide cycle state.
+pub async fn apply_cycle_deltas_atomic_stays_in_its_class<F: ConformanceBackend>(f: &F) {
+    use me_types::error::{CycleError, MemoryError};
+    use me_types::types::cycle_report::{
+        CycleDelta, CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
+    };
+    use me_types::types::{FactType, Outcome, PromotionProvenance, VisibilityClass};
+
+    let be = f.make().await;
+    let mut homes = Vec::new();
+    for path in ["user:alice", "user:alice/project:p", "user:alice/project:q"] {
+        homes.push(be.ensure_scope_path(path).await.expect("ensure Home"));
+    }
+    let (user, p, q) = (homes[0], homes[1], homes[2]);
+    let class = VisibilityClass::of(
+        &be.get_scope(p).await.expect("P"),
+        &be.get_scope(user).await.expect("the user"),
+    )
+    .expect("a class");
+    let at = |scope_id: i64, content: &str, captured: bool| {
+        let mut fact = new_fact(content);
+        fact.scope_id = scope_id;
+        if captured {
+            fact.metadata = serde_json::json!({ "capture": "final_message" });
+        }
+        fact
+    };
+    let ids = seed_facts(
+        &be,
+        &[
+            at(p, "own a", true),
+            at(p, "own b", true),
+            at(p, "own c", true),
+            at(p, "remembered", false),
+            at(q, "of another project", true),
+            at(user, "of the user", true),
+        ],
+    )
+    .await;
+    let [own_a, own_b, own_c, remembered, of_q, of_user] = ids[..] else {
+        panic!("six facts")
+    };
+
+    let start: Timestamp = "2026-06-16T00:00:00Z".parse().expect("parse start");
+    let provenance = || PromotionProvenance {
+        source_count: 1,
+        session_count: 1,
+        date_range_start: start,
+        date_range_end: start,
+        confidence: 0.9,
+        method_version: "conformance".into(),
+        representative_ids: Vec::new(),
+    };
+    let new_at = |scope_id: i64| {
+        NewFact::builder("derived", vec![0.1_f32; DIM], FactType::Semantic)
+            .scope_id(scope_id)
+            .build()
+    };
+    let merge = |sources: Vec<i64>, scope_id: i64| CycleDelta::Synthesize {
+        sources,
+        new_fact: new_at(scope_id),
+    };
+    let quarantine = |fact_id: i64| CycleDelta::Quarantine {
+        fact_id,
+        reason: "conformance".into(),
+    };
+    let report = |deltas: Vec<CycleDelta>, processed_ids: Vec<i64>| CycleReport {
+        deltas,
+        identity: IdentityOutput::empty(),
+        metadata: CycleMetadata {
+            cycle_id: 0,
+            ran_at: start,
+            time_window: TimeWindow { start, end: start },
+            facts_selected: processed_ids.len(),
+            method_version: "conformance".into(),
+            processed_ids,
+        },
+        embedding_fingerprint: Some(Box::new(super::fixtures::fingerprint())),
+    };
+    let registry = me_storage::UpcasterRegistry::new();
+
+    let mut refused = Vec::new();
+    for foreign in [of_q, of_user] {
+        for delta in [
+            CycleDelta::AdjustScore {
+                fact_id: foreign,
+                adjustment: 1,
+            },
+            quarantine(foreign),
+            CycleDelta::Promote {
+                fact_id: foreign,
+                provenance: provenance(),
+            },
+            CycleDelta::TagOutcome {
+                fact_id: foreign,
+                outcome: Outcome::Positive,
+            },
+            CycleDelta::Supersede {
+                old_id: foreign,
+                new_id: own_a,
+            },
+            CycleDelta::Supersede {
+                old_id: own_a,
+                new_id: foreign,
+            },
+            merge(vec![own_a, foreign], p),
+        ] {
+            refused.push((report(vec![delta], Vec::new()), Some(foreign)));
+        }
+        refused.push((report(Vec::new(), vec![own_a, foreign]), Some(foreign)));
+    }
+    for elsewhere in [1, q, user] {
+        refused.push((
+            report(vec![CycleDelta::AddFact(new_at(elsewhere))], Vec::new()),
+            None,
+        ));
+        refused.push((
+            report(vec![merge(vec![own_a], elsewhere)], Vec::new()),
+            None,
+        ));
+    }
+    let before = snapshot(&be).await;
+    for (report, fact) in &refused {
+        // A valid delta comes with it: the whole report is refused, not the foreign part.
+        let mut report = report.clone();
+        report.deltas.insert(
+            0,
+            CycleDelta::AdjustScore {
+                fact_id: own_b,
+                adjustment: 1,
+            },
+        );
+        let err = be
+            .apply_cycle_deltas_atomic(&report, DIM, &registry, Some(class))
+            .await
+            .expect_err("a report that leaves its class");
+        assert!(
+            matches!(&err, MemoryError::Cycle(CycleError::OutsideClass { fact_id }) if fact_id == fact),
+            "[{}] {:?}: {err:?}",
+            f.name(),
+            report.deltas
+        );
+    }
+    for delta in [
+        quarantine(remembered),
+        CycleDelta::Supersede {
+            old_id: remembered,
+            new_id: own_a,
+        },
+        merge(vec![own_a, remembered], p),
+    ] {
+        let err = be
+            .apply_cycle_deltas_atomic(
+                &report(vec![delta.clone()], Vec::new()),
+                DIM,
+                &registry,
+                Some(class),
+            )
+            .await
+            .expect_err("the user's memory is never retired");
+        assert!(
+            matches!(&err, MemoryError::Cycle(CycleError::UserWritten(id)) if *id == remembered),
+            "[{}] {delta:?}: {err:?}",
+            f.name()
+        );
+    }
+    assert_eq!(
+        before,
+        snapshot(&be).await,
+        "[{}] a refused report writes nothing",
+        f.name()
+    );
+
+    let own = report(
+        vec![
+            CycleDelta::Promote {
+                fact_id: own_a,
+                provenance: provenance(),
+            },
+            quarantine(own_b),
+            merge(vec![own_c], p),
+            CycleDelta::AdjustScore {
+                fact_id: remembered,
+                adjustment: 1,
+            },
+        ],
+        vec![own_a, own_b, own_c, remembered],
+    );
+    let (result, ..) = be
+        .apply_cycle_deltas_atomic(&own, DIM, &registry, Some(class))
+        .await
+        .expect("a report of its own Home");
+    for id in [result.promoted_fact_ids[0], result.synthesized_fact_ids[0]] {
+        let derived = be.get_fact(id).await.expect("derived fact");
+        assert_eq!(derived.scope_id, p, "[{}] filed at the Home", f.name());
+    }
+    for id in [own_a, own_b, own_c, remembered] {
+        let fact = be.get_fact(id).await.expect("processed fact");
+        assert!(
+            fact.metadata.get("dream_cycle").is_some(),
+            "[{}] fact {id} is marked",
+            f.name()
+        );
+    }
+    for key in ["last_dream_cycle_at", "dream_cycle_history"] {
+        assert_eq!(
+            be.get_config(key).await.expect("get_config"),
+            None,
+            "[{}] {key}",
+            f.name()
+        );
+    }
 }
 
 /// `insert_event_at` whose event insert fails ⇒ `Err`, store identical: no new path.

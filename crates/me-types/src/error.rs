@@ -393,6 +393,22 @@ pub enum CycleError {
     /// is `None`: a vector of unknown identity cannot be checked against the store's.
     #[error("cycle report carries a vector but declares no embedding identity (ADR-0015 §3)")]
     UndeclaredEmbedding,
+
+    /// A report applied inside one [`VisibilityClass`](crate::types::VisibilityClass) names a fact
+    /// filed at another Home, moved there since the cycle ran perhaps, or would file a new one
+    /// there (`fact_id` is then `None`).
+    #[error("cycle report leaves its visibility class: {}", .fact_id.map_or_else(
+        || "a new fact is filed elsewhere".to_owned(),
+        |id| format!("fact {id} is filed elsewhere"),
+    ))]
+    OutsideClass {
+        fact_id: Option<crate::types::FactId>,
+    },
+
+    /// A report applied inside one visibility class would retire a memory the service did not
+    /// capture: the user wrote it (ADR-0022 §5).
+    #[error("fact {0} was not captured, so no cycle may retire it")]
+    UserWritten(crate::types::FactId),
 }
 
 /// A failure that originates **at the pluggable-storage seam** and cannot be

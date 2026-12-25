@@ -95,6 +95,23 @@ pub trait ConsolidationStore: Send + Sync {
     /// store is refused (#613) and a declaration that differs from the store's identity is
     /// refused with `MemoryError::EmbeddingModelMismatch`, before any delta writes.
     ///
+    /// ## Inside one visibility class (ADR-0022 §3 and §5, #1277)
+    ///
+    /// With `class`, the report may only touch the class's Home. The whole report is refused,
+    /// and nothing is written, when
+    ///
+    /// - a delta or `processed_ids` names a fact filed elsewhere, or a new fact would be
+    ///   (`CycleError::OutsideClass`), which covers a fact moved since the cycle ran;
+    /// - a `Quarantine`, a `Supersede` or a `Synthesize` would retire a memory that was not
+    ///   captured (`CycleError::UserWritten`).
+    ///
+    /// A `Promote` files its copy at the Home instead of at root, and the store-wide
+    /// `last_dream_cycle_at` and `dream_cycle_history` stay as they are. The processed facts are
+    /// marked as without a class: that mark alone keeps the next run from taking them again.
+    ///
+    /// The checks and the writes must see one state. `SQLite` has it from its single write
+    /// connection; a backend with concurrent writers must check inside the transaction.
+    ///
     /// ## Contract
     ///
     /// `Ok ⟹ all sub-ops committed; Err ⟹ store byte-identical (tx rolled back)`.
@@ -123,6 +140,7 @@ pub trait ConsolidationStore: Send + Sync {
         report: &me_types::types::cycle_report::CycleReport,
         embed_dim: usize,
         upcaster_registry: &crate::upcaster::UpcasterRegistry,
+        class: Option<me_types::types::VisibilityClass>,
     ) -> Result<(
         me_types::types::cycle_report::ApplyResult,
         Vec<(i64, i64, i64)>,
