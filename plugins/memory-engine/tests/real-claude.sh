@@ -395,7 +395,7 @@ if [ -e "$P/out/precondition" ] || [ ! -s "$P/out/export.json" ]; then
 	exit 1
 fi
 mcheck "real: ME and KB refuse a request without a token, and a rotated-out token, and take the current one" auth
-mcheck "real: the init events list exactly the me and kb servers, connected, and the seven tools" tools
+mcheck "real: the init events list exactly the me and kb servers, connected, and their tools" tools
 mcheck "real: every scripted MCP call answered without error, each ME answer opening with its call line" calls
 mcheck "real: every hook event and every MCP call record has the hooks' key, physical root and dev root" key
 mcheck "real: after restarting ME and KB, recall and search_index find what the session filed" restart

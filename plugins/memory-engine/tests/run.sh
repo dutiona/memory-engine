@@ -251,25 +251,26 @@ os.makedirs(os.path.join(sys.argv[1], "cut", "a"), exist_ok=True)
 	for m; do [ ! -e "$m" ] || fail "a helper ran code from a path: $m"; done
 }
 
-# The skill names exactly the seven tools of the manifest's servers, and the README no other tool-level name.
+# The skill and the README name exactly the tools of the manifest's servers, judge_query included, which
+# knowledge-base serves since 0.2.0-rc.4.
 t_skill() {
 	py '
 import json, re, sys
 plugin, skill_path, readme = sys.argv[1:4]
 servers = json.load(open(plugin))["mcpServers"]
-approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "ingest_text", "ingest_url")}
+approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "judge_query", "ingest_text", "ingest_url")}
 assert set(servers) == set(approved), sorted(servers)
-seven = {"mcp__plugin_memory-engine_%s__%s" % (k, t) for k, tools in approved.items() for t in tools}
+tools = {"mcp__plugin_memory-engine_%s__%s" % (k, t) for k, names in approved.items() for t in names}
 skill = open(skill_path).read()
 front = re.match(r"---\nname: memory\ndescription: \S.*\n---\n", skill)
 assert front, skill[:200]
 named = set(re.findall(r"mcp__[A-Za-z0-9_-]+", skill))
-assert named == seven, sorted(named ^ seven)
+assert named == tools, sorted(named ^ tools)
 for banned in ("mcp__memory-engine__", "memory_", "memory-engine-cli"):
     assert banned not in skill, banned
 assert "Pruning and deletion are never yours" in skill
 names = set(re.findall(r"mcp__plugin_memory-engine_[a-z]+__[a-z_]+", open(readme).read()))
-assert names <= seven, sorted(names - seven)
+assert names == tools, sorted(names ^ tools)
 ' "$PLUGIN/.claude-plugin/plugin.json" "$PLUGIN/skills/memory/SKILL.md" "$PLUGIN/README.md" ||
 		fail "the skill or the README names a tool the servers do not serve"
 }

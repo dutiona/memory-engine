@@ -97,13 +97,14 @@ The plugin declares two HTTP MCP servers: `me` (memory-engine, at `<me_url>/mcp`
 `<kb_url>/mcp`). Claude Code shows them as `plugin:memory-engine:me` and `plugin:memory-engine:kb`. The skill
 `skills/memory/SKILL.md` tells the model when to use them.
 
-The model gets seven tools:
+The model gets seven tools, and `judge_query` too once the knowledge base serves it (since its 0.2.0-rc.4):
 
 - `mcp__plugin_memory-engine_me__recall`
 - `mcp__plugin_memory-engine_me__remember`
 - `mcp__plugin_memory-engine_me__forget`
 - `mcp__plugin_memory-engine_me__set_level`
 - `mcp__plugin_memory-engine_kb__search_index`
+- `mcp__plugin_memory-engine_kb__judge_query`
 - `mcp__plugin_memory-engine_kb__ingest_text`
 - `mcp__plugin_memory-engine_kb__ingest_url`
 
