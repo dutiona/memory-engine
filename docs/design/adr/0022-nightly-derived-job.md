@@ -139,6 +139,8 @@ library keeps all three passes for embedded consumers.
 
 ### 8. The model
 
+- **The job runs without a model for now.** Three readers were tried, and none earned its place (Evidence). *(owner,
+  2026-12-25)* The rules below hold for the day one does.
 - The model endpoint is configuration. With none, the job runs the deterministic backend alone. *(owner, #1123)*
 - The store is personal data. A model that reads it runs on the owner's machines; the server may reach one over the
   tailnet, which counts as local. Content never goes to an outside service. *(owner)*
@@ -153,6 +155,9 @@ library keeps all three passes for embedded consumers.
 - `memory-engine-cli` lists and shows reports, applies or rejects a held proposal, and reverts an applied one. It asks
   the running server through an operator route bound to loopback; it does not take the store lock. *(settled here)*
 - A dry run produces the report and applies nothing. *(settled here)*
+- The report flags each segment that ended without a summary: it went on after its last stored final message, or ended
+  on an error (a spend limit, a crash). Nothing distilled such a session, so it is where a memory is most likely to be
+  lost, and what a model reader would be tried on first. *(owner, 2026-12-25)*
 
 ### 10. The cold tier
 
@@ -162,7 +167,7 @@ promise of ADR-0020 §6 (512 bytes); that amendment is #1124's (owner, 2026-11-2
 
 ## Evidence
 
-One experiment so far (2026-12-25, code at `ccf6b72`). A scratch store was built through the backfill route from 106
+The first of three experiments (2026-12-25, code at `ccf6b72`). A scratch store was built through the backfill route from 106
 session transcripts of one machine: 342 memories, 13,150 same-project pairs, 97 of them at the shipped dedup threshold
 (cosine 0.90). 60 pairs were drawn, 15 per cosine band from 0.80 up, and labelled blind to the cosine and to the models,
 the rule written first: 23 duplicates, 1 correction, 36 distinct. "Retire" is right for a duplicate or a correction.
@@ -211,8 +216,23 @@ Limits of the second experiment. 20 segments; tool input and output were the 512
 cold tier of §10 may change the result; one untuned prompt, reasoning off; final messages written by a strong model
 already hold what a small reader extracts; 6 real and 8 synthetic corrections.
 
-What this means for the slices that follow. The model-backed segment reader of §2 has no evidence yet: it is built only
-after a reader shows a gain, with full tool output, a tuned prompt or a stronger local model. Which segments are worth
+A third experiment (same day, same 20 segments) asked whether the readers were at fault. With the owner's agreement for this one
+test, Claude Haiku 5.5 read the redacted segments. Two Claude judges labelled the items without knowing the reader. The rule, fixed before the
+runs: a valid item in at least 5 of 20 segments, with at most half as many wrong ones.
+
+- **Same input and prompt as before:** a valid item in 4 segments, 1 wrong item. Fails by one segment.
+- **The whole segment and one better prompt:** a valid item in 9 segments, 11 valid and 10 wrong of 37. Fails on wrong items.
+- **Use.** Of 13 distinct valid finds, both judges expected a session of the following week to use 2, and one judge 4 more.
+- **Sessions cut off.** 2 of the 20 segments ended on a spend limit before any summary. They gave 4 of the 13 finds.
+- **Cost.** About 24,000 input and 2,800 output tokens a segment: 0.05 dollars on a median day of December, 1.50 on the busiest.
+
+Limits of the third experiment. The limits of the second hold. The better prompt changed three things at once. Both judges are Claude
+models. "Would use it" is an opinion, not a measured recall.
+
+What this means for the slices that follow. The zero of the second experiment came from the local readers, not from the
+sessions; a stronger reader finds something, too little and too imprecise to build on yet. The model-backed segment
+reader of §2 is built only after a reader shows a gain, tried first on the segments §9 flags, with quotations or event
+identifiers the server checks. Which segments are worth
 reading at all is a question for the job's ordering (§7). Not yet tested: the promotion signals of §7.
 
 ## Consequences
