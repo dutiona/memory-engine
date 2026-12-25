@@ -94,11 +94,13 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
     } else {
         preds.join(" AND ")
     };
-    // `ValidDue` and `InPeriod` keep the plans they have: no session start or recall reads them.
-    let active = matches!(
-        filter.temporal,
-        TemporalFilter::Active | TemporalFilter::AsOf(_)
-    );
+    // `ValidDue` keeps the plan it has: no search reads it. An empty period renders `0`, which does
+    // not imply the index's own `t_expired IS NULL`.
+    let active = match filter.temporal {
+        TemporalFilter::Active | TemporalFilter::AsOf(_) => true,
+        TemporalFilter::InPeriod { start, end } => start < end,
+        _ => false,
+    };
     Ok(FilterSql {
         where_clause,
         params,

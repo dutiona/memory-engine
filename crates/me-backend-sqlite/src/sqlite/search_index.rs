@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use super::{SqliteBackend, convert};
 use crate::search::{fts_count_expired, fts_search_filtered, vector_search_filtered};
-use me_storage::{FactFilter, SearchIndex};
+use me_storage::{FactFilter, SearchIndex, TemporalFilter};
 use me_types::error::Result;
 use me_types::types::FactType;
 
@@ -33,11 +33,24 @@ impl SearchIndex for SqliteBackend {
         let filter = filter.clone();
         let query = query.to_owned();
         self.block_read(move |c| {
-            let fsql = convert::build_filter_sql(&filter, "f.")?;
-            Ok(fts_search_filtered(c, &query, k, &fsql)?
-                .into_iter()
-                .map(|r| (r.fact_id, r.score))
-                .collect())
+            let whole = convert::build_filter_sql(&filter, "f.")?;
+            // The part of the filter the Home index answers finds the matches; the whole filter
+            // is then tested on the ranked facts. `home` MUST clear every field that index does
+            // not hold: one left in reads every fact of the Homes at each session start (#1243).
+            // Metadata stays: the index holds the one key a session start names.
+            let home = FactFilter {
+                temporal: TemporalFilter::Active,
+                pinned: None,
+                min_importance: None,
+                ..filter.clone()
+            };
+            let found = if whole.by_home && home != filter {
+                let home = convert::build_filter_sql(&home, "f.")?;
+                fts_search_filtered(c, &query, k, &home, Some(&whole))
+            } else {
+                fts_search_filtered(c, &query, k, &whole, None)
+            };
+            Ok(found?.into_iter().map(|r| (r.fact_id, r.score)).collect())
         })
         .await
     }
@@ -233,8 +246,17 @@ mod tests {
     #[tokio::test]
     async fn lexical_malformed_query_is_empty_not_error() {
         let pool = seeded(&[fact("some content", [0.1; DIM], false)]);
-        let got = backend(pool)
+        let be = backend(pool);
+        let got = be
             .lexical_search("\"unbalanced", &FactFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(got, []);
+        let scoped = FactFilter::new()
+            .scope_ids([1])
+            .temporal(me_storage::TemporalFilter::AsOf(Timestamp::now()));
+        let got = be
+            .lexical_search("\"unbalanced", &scoped, 10)
             .await
             .unwrap();
         assert_eq!(got, []);
@@ -430,7 +452,7 @@ mod tests {
 
             let text = be.lexical_search(TEXT, &filter, 7).await.unwrap();
             let expected =
-                fts_search_filtered(&pool.read().unwrap(), TEXT, 7, &plain("f.")).unwrap();
+                fts_search_filtered(&pool.read().unwrap(), TEXT, 7, &plain("f."), None).unwrap();
             let expected: Vec<_> = expected.iter().map(|r| (r.fact_id, r.score)).collect();
             assert_eq!(text, expected, "full text, {filter:?}");
 
@@ -455,8 +477,8 @@ mod tests {
             };
             assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
         }
-        // Two temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 2 floors × 3 metadata.
-        assert_eq!(by_home, 2 * 4 * 24, "the index served the shapes it can");
+        // Three temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 2 floors × 3 metadata.
+        assert_eq!(by_home, 3 * 4 * 24, "the index served the shapes it can");
     }
 
     /// Finding a Home's full-text matches reads the Home index and the full-text index, never a
@@ -465,7 +487,7 @@ mod tests {
     /// cannot survive. A path in the filter that stops matching the index's fails here too.
     #[tokio::test]
     async fn a_home_full_text_search_reads_no_fact_row() {
-        use me_storage::MetadataPredicate;
+        use me_storage::{MetadataPredicate, TemporalFilter};
 
         let pool = homes();
         let be = backend(Arc::clone(&pool));
@@ -486,6 +508,13 @@ mod tests {
         for filter in &filters {
             before.push(search(filter.clone()).await.unwrap());
         }
+        // What the index does not hold is tested on the ranked facts, never to find them (#1243).
+        let on_the_row = filters[0]
+            .clone()
+            .temporal(TemporalFilter::AsOf(Timestamp::now()))
+            .pinned(true)
+            .min_importance(0.1);
+        before.push(search(on_the_row.clone()).await.unwrap());
         assert!(before.iter().all(|found| !found.is_empty()));
 
         pool.write()
@@ -502,6 +531,7 @@ mod tests {
         for (filter, before) in filters.iter().zip(before) {
             assert_eq!(search(filter.clone()).await.unwrap(), before);
         }
+        assert_eq!(search(on_the_row).await.unwrap(), []);
         let unscoped = search(FactFilter::new()).await;
         assert!(
             unscoped.is_err() || unscoped.is_ok_and(|found| found.is_empty()),

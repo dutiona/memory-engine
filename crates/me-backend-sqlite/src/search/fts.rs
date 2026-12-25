@@ -42,7 +42,7 @@ pub fn fts_search(
     scope_ids: Option<&[i64]>,
 ) -> Result<Vec<FtsResult>> {
     let filter = FilterSql::active("f.", fact_type, scope_ids)?;
-    fts_search_filtered(conn, query, limit, &filter)
+    fts_search_filtered(conn, query, limit, &filter, None)
 }
 
 /// Search the FTS5 index, applying a pre-rendered [`FilterSql`] fragment.
@@ -52,6 +52,11 @@ pub fn fts_search(
 /// `pinned`/`metadata` translation (#684). The fragment's `?` placeholders bind
 /// between the `MATCH` query and the trailing `LIMIT`, so the parameter order is
 /// `[query, ..filter, limit]`.
+///
+/// `row_test` is a second fragment, over the alias `f` too, for what `filter` could only find by
+/// reading facts: it runs on the ranked facts one at a time, best first, until `limit` pass. The
+/// answer is that of one filter holding both; the facts read are those kept and those refused
+/// above them (#1243).
 ///
 /// A query string FTS5 rejects matches nothing and returns an empty vec.
 ///
@@ -64,8 +69,10 @@ pub fn fts_search_filtered(
     query: &str,
     limit: usize,
     filter: &FilterSql,
+    row_test: Option<&FilterSql>,
 ) -> Result<Vec<FtsResult>> {
     let clause = &filter.where_clause;
+    let cut = if row_test.is_none() { "LIMIT ?" } else { "" };
     let sql = if filter.by_home {
         // The filter runs on the Home index before any match touches `facts`: a query of common
         // words matches most of the store. The unary `+` keeps FTS5 driving; without it SQLite runs
@@ -76,7 +83,7 @@ pub fn fts_search_filtered(
              WHERE facts_fts MATCH ? \
                AND +facts_fts.rowid IN \
                  (SELECT f.id FROM facts AS f{} WHERE {clause}) \
-             ORDER BY score, facts_fts.rowid LIMIT ?",
+             ORDER BY score, facts_fts.rowid {cut}",
             filter.home_index()
         )
     } else {
@@ -86,19 +93,19 @@ pub fn fts_search_filtered(
              JOIN facts AS f ON f.id = facts_fts.rowid \
              WHERE facts_fts MATCH ? \
                AND {clause} \
-             ORDER BY score, f.id LIMIT ?"
+             ORDER BY score, f.id {cut}"
         )
     };
     let mut stmt = conn.prepare(&sql).map_err(StorageError::backend)?;
 
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     // Param order mirrors the `?` order in the SQL above: MATCH query first, then
-    // the filter fragment's binds, then LIMIT.
+    // the filter fragment's binds, then LIMIT when there is one.
     let query_param: Box<dyn ToSql> = Box::new(query.to_string());
     let limit_param: Box<dyn ToSql> = Box::new(limit_i64);
     let bound = std::iter::once(query_param.as_ref())
         .chain(filter.bind_refs())
-        .chain(std::iter::once(limit_param.as_ref()));
+        .chain(row_test.is_none().then_some(limit_param.as_ref()));
 
     // `query_map` only binds: FTS5 parses the MATCH string when the statement first
     // steps, so a rejected query surfaces as the first row's error, like a fault.
@@ -109,8 +116,38 @@ pub fn fts_search_filtered(
                 score: row.get(1)?,
             })
         })
-        .and_then(Iterator::collect);
+        .and_then(|ranked| match row_test {
+            Some(row_test) => first_admitted(conn, ranked, row_test, limit),
+            None => ranked.collect(),
+        });
     rows.or_else(|e| no_match_or_fault(conn, query, e, Vec::new()))
+}
+
+/// The first `limit` of the `ranked` facts that pass `row_test`, reading no fact beyond them. The
+/// ranking statement stays open meanwhile, so both read one snapshot.
+fn first_admitted(
+    conn: &Connection,
+    mut ranked: impl Iterator<Item = rusqlite::Result<FtsResult>>,
+    row_test: &FilterSql,
+    limit: usize,
+) -> rusqlite::Result<Vec<FtsResult>> {
+    let mut admits = conn.prepare(&format!(
+        "SELECT 1 FROM facts AS f WHERE f.id = ? AND ({})",
+        row_test.where_clause
+    ))?;
+    let mut kept = Vec::new();
+    while kept.len() < limit
+        && let Some(fact) = ranked.next()
+    {
+        let fact = fact?;
+        let id: &dyn ToSql = &fact.fact_id;
+        if admits.exists(params_from_iter(
+            std::iter::once(id).chain(row_test.bind_refs()),
+        ))? {
+            kept.push(fact);
+        }
+    }
+    Ok(kept)
 }
 
 /// Classify a failed MATCH query: `no_match` when FTS5 rejected the query string, a
@@ -665,7 +702,37 @@ mod tests {
             by_home: false,
         };
         assert!(is_storage_error(&fts_search_filtered(
-            &conn, "Rust", 10, &filter
+            &conn, "Rust", 10, &filter, None
         )));
+    }
+
+    /// The row test reads the ranked facts one at a time, no further than the last one kept
+    /// (#1243): the second-ranked fact cannot be read, and only a search that needs it fails.
+    #[test]
+    fn the_row_test_stops_at_the_limit() {
+        let conn = setup();
+        let store = FactStore::new(&conn, DIM);
+        let first = store.insert(&make_fact("Rust language")).unwrap();
+        let second = store.insert(&make_fact("Rust language")).unwrap();
+        conn.execute_batch("DROP INDEX idx_facts_home; PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        conn.execute("UPDATE facts SET metadata = '{' WHERE id = ?1", [second])
+            .unwrap();
+
+        let filter = FilterSql {
+            where_clause: "f.t_expired IS NULL".into(),
+            params: vec![],
+            by_home: false,
+        };
+        let row_test = FilterSql {
+            where_clause: "json_extract(f.metadata, ?) IS NULL".into(),
+            params: vec![Box::new("$.k".to_string())],
+            by_home: false,
+        };
+        let search = |limit| fts_search_filtered(&conn, "Rust", limit, &filter, Some(&row_test));
+        assert_eq!(search(0).unwrap(), []);
+        let found: Vec<i64> = search(1).unwrap().iter().map(|r| r.fact_id).collect();
+        assert_eq!(found, [first]);
+        assert!(is_storage_error(&search(2)));
     }
 }
