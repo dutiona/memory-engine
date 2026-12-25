@@ -472,10 +472,23 @@ impl FactGraph for SqliteBackend {
         scope_ids: &[i64],
         limit: usize,
         exclude_ids: &HashSet<i64>,
-        metadata: &[MetadataPredicate],
     ) -> Result<Vec<Fact>> {
         let scope_ids = scope_ids.to_vec();
         let exclude_ids = exclude_ids.clone();
+        let dim = self.embed_dim;
+        self.block_read(move |c| {
+            FactStore::new(c, dim).list_by_scopes_recent(&scope_ids, limit, &exclude_ids)
+        })
+        .await
+    }
+
+    // READ
+    async fn list_newest_facts_in_home(
+        &self,
+        scope_id: i64,
+        limit: usize,
+        metadata: &[MetadataPredicate],
+    ) -> Result<Vec<Fact>> {
         let filter = FactFilter {
             metadata: metadata.to_vec(),
             ..FactFilter::default()
@@ -483,14 +496,16 @@ impl FactGraph for SqliteBackend {
         let dim = self.embed_dim;
         self.block_read(move |c| {
             let filter = build_filter_sql(&filter, "")?;
-            FactStore::new(c, dim).list_by_scopes_recent_where(
-                &scope_ids,
-                limit,
-                &exclude_ids,
-                &filter,
-            )
+            FactStore::new(c, dim).list_newest_in_home(scope_id, limit, &filter)
         })
         .await
+    }
+
+    // READ
+    async fn list_scopes_by_newest_work(&self, limit: usize) -> Result<Vec<i64>> {
+        let dim = self.embed_dim;
+        self.block_read(move |c| FactStore::new(c, dim).list_scopes_by_newest_work(limit))
+            .await
     }
 
     // READ
@@ -1521,7 +1536,7 @@ mod tests {
         };
         let be = backend(Arc::clone(&pool));
         let got = be
-            .list_facts_by_scopes_recent(&[], 10, &HashSet::new(), &[])
+            .list_facts_by_scopes_recent(&[], 10, &HashSet::new())
             .await
             .unwrap();
         // Both oracle and backend should return 0 (empty = NO scopes).

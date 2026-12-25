@@ -65,15 +65,30 @@ pub fn fts_search_filtered(
     limit: usize,
     filter: &FilterSql,
 ) -> Result<Vec<FtsResult>> {
-    let sql = format!(
-        "SELECT f.id, bm25(facts_fts) AS score \
-         FROM facts_fts \
-         JOIN facts AS f ON f.id = facts_fts.rowid \
-         WHERE facts_fts MATCH ? \
-           AND {} \
-         ORDER BY score LIMIT ?",
-        filter.where_clause
-    );
+    let clause = &filter.where_clause;
+    let sql = if filter.by_home {
+        // The filter runs on the Home index before any match touches `facts`: a query of common
+        // words matches most of the store. The unary `+` keeps FTS5 driving; without it SQLite runs
+        // the MATCH once per id of the list, seconds instead of milliseconds.
+        format!(
+            "SELECT facts_fts.rowid, bm25(facts_fts) AS score \
+             FROM facts_fts \
+             WHERE facts_fts MATCH ? \
+               AND +facts_fts.rowid IN \
+                 (SELECT f.id FROM facts AS f{} WHERE {clause}) \
+             ORDER BY score, facts_fts.rowid LIMIT ?",
+            filter.home_index()
+        )
+    } else {
+        format!(
+            "SELECT f.id, bm25(facts_fts) AS score \
+             FROM facts_fts \
+             JOIN facts AS f ON f.id = facts_fts.rowid \
+             WHERE facts_fts MATCH ? \
+               AND {clause} \
+             ORDER BY score, f.id LIMIT ?"
+        )
+    };
     let mut stmt = conn.prepare(&sql).map_err(StorageError::backend)?;
 
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -635,8 +650,9 @@ mod tests {
         let store = FactStore::new(&conn, DIM);
         let id = store.insert(&make_fact("Rust language")).unwrap();
         // CHECK(json_valid(metadata)) rejects a plain UPDATE; bypass it to simulate
-        // on-disk tampering or a writer without the constraint.
-        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+        // on-disk tampering or a writer without the constraint. The Home index evaluates the
+        // JSON too, so it goes first.
+        conn.execute_batch("DROP INDEX idx_facts_home; PRAGMA ignore_check_constraints = ON")
             .unwrap();
         conn.execute("UPDATE facts SET metadata = '{' WHERE id = ?1", [id])
             .unwrap();
@@ -646,6 +662,7 @@ mod tests {
         let filter = FilterSql {
             where_clause: "json_extract(f.metadata, ?) IS NOT NULL".into(),
             params: vec![Box::new("$.k".to_string())],
+            by_home: false,
         };
         assert!(is_storage_error(&fts_search_filtered(
             &conn, "Rust", 10, &filter

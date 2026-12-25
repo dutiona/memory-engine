@@ -112,13 +112,20 @@ struct Setup {
 /// Every port handed out by [`closed_port`], held for the life of the test binary.
 static HELD_PORTS: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
 
-/// A loopback port where connections are refused and that no parallel test can take: a socket bound and never
-/// listening refuses every connection and keeps the port (a dropped listener's port can be taken at once).
-pub fn closed_port() -> u16 {
+/// A loopback port where connections are refused, with the socket that keeps any parallel test from taking it: one bound
+/// and never listening refuses every connection (a dropped listener's port can be taken at once). macOS leaves a
+/// connection to such a socket unanswered instead, so there the port is freed and there is no socket.
+fn refusing_port() -> (u16, Option<tokio::net::TcpSocket>) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
-    HELD_PORTS.lock().unwrap().push(socket);
+    (port, cfg!(not(target_os = "macos")).then_some(socket))
+}
+
+/// A [`refusing_port`] held for the life of the test binary.
+pub fn closed_port() -> u16 {
+    let (port, socket) = refusing_port();
+    HELD_PORTS.lock().unwrap().extend(socket);
     port
 }
 
@@ -388,6 +395,8 @@ pub struct Context {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Option<Value>,
+    /// The second line, which only a client that asks for a block to keep gets.
+    pub kept: Option<String>,
 }
 
 impl Context {
@@ -449,7 +458,8 @@ pub struct TestServer {
     denylist: Option<Vec<String>>,
     /// Bound, not listening: connections are refused and no other bind can take the port until
     /// [`bring_embedder_up`](Self::bring_embedder_up) listens on it.
-    closed: Option<tokio::net::TcpSocket>,
+    /// No socket on macOS: see [`refusing_port`].
+    closed: Option<(u16, Option<tokio::net::TcpSocket>)>,
     /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
     _first: Option<FirstHold>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -603,19 +613,10 @@ impl TestServer {
                 .mount(&embedder)
                 .await;
         }
-        let closed = setup.unreachable.then(|| {
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            socket
-        });
+        let closed = setup.unreachable.then(refusing_port);
         let endpoint = closed.as_ref().map_or_else(
             || format!("{}/v1/embeddings", embedder.uri()),
-            |socket| {
-                format!(
-                    "http://127.0.0.1:{}/v1/embeddings",
-                    socket.local_addr().unwrap().port()
-                )
-            },
+            |(port, _)| format!("http://127.0.0.1:{port}/v1/embeddings"),
         );
         let (first_endpoint, first) = first_url_endpoint(setup.first_url).await;
         let db = dir.path().join("memory.db");
@@ -752,10 +753,16 @@ impl TestServer {
     /// Open the closed port of [`start_unreachable`](Self::start_unreachable): a mock embedder
     /// answering every embed with a vector listens there from now on.
     pub async fn bring_embedder_up(&mut self) {
-        let socket = self
+        let (port, socket) = self
             .closed
             .take()
             .expect("the server was started unreachable");
+        let socket = socket.unwrap_or_else(|| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(([127, 0, 0, 1], port).into()).unwrap();
+            socket
+        });
         let listener = socket.listen(1024).unwrap().into_std().unwrap();
         self.embedder = MockServer::builder().listener(listener).start().await;
         Mock::given(method("POST"))
@@ -1060,11 +1067,14 @@ impl TestServer {
             .headers()
             .get("content-type")
             .map(|v| v.to_str().unwrap().to_owned());
-        let bytes = response.bytes().await.unwrap();
+        let text = response.text().await.unwrap();
+        let mut lines = text.split('\n');
+        let output = lines.next().filter(|line| !line.is_empty());
         Context {
             status,
             content_type,
-            body: (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap()),
+            body: output.map(|line| serde_json::from_str(line).unwrap()),
+            kept: lines.next().map(str::to_owned),
         }
     }
 
@@ -1129,19 +1139,63 @@ impl TestServer {
     /// channel's lasts `floor`: measured, never a fixed count. Each copy matches every word, so a
     /// many-word fact makes the lexical channel slow and leaves the vector channel's scan cheap.
     pub fn slow_scans(&self, template: i64, floor: Duration) -> Duration {
+        self.copy_until(template, floor, |conn, scope, content| {
+            let mut words: Vec<String> = content
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| format!("\"{}\"", w.to_lowercase()))
+                .collect();
+            words.dedup();
+            let found = conn
+                .prepare(
+                    "SELECT facts_fts.rowid, bm25(facts_fts) AS s FROM facts_fts \
+                     WHERE facts_fts MATCH ?1 AND +facts_fts.rowid IN \
+                       (SELECT id FROM facts INDEXED BY idx_facts_home \
+                         WHERE scope_id = ?2 AND t_expired IS NULL) \
+                     ORDER BY s LIMIT 60",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![words.join(" OR "), scope], |_| Ok(()))
+                .unwrap()
+                .count();
+            assert_eq!(found, 60);
+        })
+    }
+
+    /// Make a vector search over the scope of fact `template` take at least `floor`, as
+    /// [`slow_scans`](Self::slow_scans) does for full text: the rows are read as the vector
+    /// channel reads them, without its scoring, so the real scan is no faster.
+    pub fn slow_vectors(&self, template: i64, floor: Duration) -> Duration {
+        self.copy_until(template, floor, |conn, scope, _| {
+            let read = conn
+                .prepare(
+                    "SELECT id, embedding FROM facts INDEXED BY idx_facts_home \
+                     WHERE length(embedding) > 0 AND scope_id = ?1 AND t_expired IS NULL",
+                )
+                .unwrap()
+                .query_map([scope], |r| r.get::<_, Vec<u8>>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .count();
+            assert!(read > 0);
+        })
+    }
+
+    /// Double the copies of fact `template` until `scan`, given its scope and text, lasts `floor`.
+    fn copy_until(
+        &self,
+        template: i64,
+        floor: Duration,
+        scan: impl Fn(&rusqlite::Connection, i64, &str),
+    ) -> Duration {
         let conn = rusqlite::Connection::open(self.db()).unwrap();
-        let content: String = conn
-            .query_row("SELECT content FROM facts WHERE id = ?1", [template], |r| {
-                r.get(0)
-            })
+        let (content, scope): (String, i64) = conn
+            .query_row(
+                "SELECT content, scope_id FROM facts WHERE id = ?1",
+                [template],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
-        let mut words: Vec<String> = content
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(|w| format!("\"{}\"", w.to_lowercase()))
-            .collect();
-        words.dedup();
-        let query = words.join(" OR ");
         let mut rows = 25_000_u64;
         loop {
             conn.execute(
@@ -1158,27 +1212,9 @@ impl TestServer {
                 [template],
             )
             .unwrap();
-            let scope: i64 = conn
-                .query_row(
-                    "SELECT scope_id FROM facts WHERE id = ?1",
-                    [template],
-                    |r| r.get(0),
-                )
-                .unwrap();
             let began = Instant::now();
-            let found = conn
-                .prepare(
-                    "SELECT f.id, bm25(facts_fts) AS s FROM facts_fts \
-                     JOIN facts AS f ON f.id = facts_fts.rowid \
-                     WHERE facts_fts MATCH ?1 AND f.scope_id = ?2 AND f.t_expired IS NULL \
-                     ORDER BY s LIMIT 60",
-                )
-                .unwrap()
-                .query_map(rusqlite::params![query, scope], |_| Ok(()))
-                .unwrap()
-                .count();
+            scan(&conn, scope, &content);
             let took = began.elapsed();
-            assert_eq!(found, 60);
             if took >= floor {
                 return took;
             }

@@ -944,7 +944,7 @@ mod tests {
 
         proptest! {
             /// A faithfully written snapshot roundtrips to identical data for
-            /// arbitrary field values (including i64::MIN/MAX and random counts).
+            /// arbitrary field values (including `i64::MIN`/`MAX` and random counts).
             #[test]
             fn write_load_roundtrip((header, payload, dim) in arb_snapshot()) {
                 let dir = tempfile::tempdir().unwrap();

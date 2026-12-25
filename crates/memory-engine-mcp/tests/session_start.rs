@@ -54,7 +54,21 @@ struct Row {
     status: String,
 }
 
-fn injections(server: &TestServer) -> Vec<Row> {
+/// The recall log's injections once `n` are written: a read's row follows its answer (#1228).
+async fn injections(server: &TestServer, n: usize) -> Vec<Row> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let rows = logged(server);
+        if rows.len() >= n {
+            assert_eq!(rows.len(), n, "one row per first read: {rows:?}");
+            return rows;
+        }
+        assert!(Instant::now() < deadline, "{n} rows are written: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn logged(server: &TestServer) -> Vec<Row> {
     let conn = rusqlite::Connection::open(server.db()).unwrap();
     let mut stmt = conn
         .prepare(
@@ -116,7 +130,7 @@ async fn an_empty_store_says_nothing_relevant() {
         Some("memory: OK, nothing relevant")
     );
     assert_eq!(
-        injections(&server)[0].status,
+        injections(&server, 1).await[0].status,
         "memory: OK, nothing relevant"
     );
 }
@@ -161,7 +175,7 @@ async fn an_embed_past_recalls_limit_still_gives_a_hybrid_answer() {
         "{}",
         answer.status_line()
     );
-    assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
+    assert_eq!(injections(&server, 1).await[0].settings["mode"], "hybrid");
 }
 
 #[tokio::test]
@@ -193,7 +207,7 @@ async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
         "the captured final message"
     );
 
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "full-text only");
     assert_eq!(row.settings["degraded"], "embedder slow");
     assert!(
@@ -342,7 +356,11 @@ async fn a_keyless_session_reads_its_bucket_and_user() {
         !block.contains("desktop bucket") && !block.contains("a project"),
         "{block}"
     );
-    assert_eq!(injections(&server)[0].project_key, None, "no project key");
+    assert_eq!(
+        injections(&server, 1).await[0].project_key,
+        None,
+        "no project key"
+    );
 }
 
 #[tokio::test]
@@ -355,9 +373,43 @@ async fn a_second_read_gets_the_status_line_alone() {
     assert_eq!(second.status, 200);
     assert!(second.block().is_none(), "no hookSpecificOutput");
     assert_eq!(second.body.as_ref().unwrap().as_object().unwrap().len(), 1);
-    assert_eq!(injections(&server).len(), 1, "the first read's row stands");
+    injections(&server, 1).await;
     let other_machine = server.read_context("desktop", &start(), None).await;
     assert!(other_machine.block().is_some(), "the key is per machine");
+}
+
+/// A client that keeps its last good block (#1228) asks for it with a header, and gets a second
+/// line; the first is the hook output any client gets.
+#[tokio::test]
+async fn a_client_that_asks_gets_a_block_to_keep() {
+    let server = TestServer::start().await;
+    let asking = |id: &str| {
+        start()
+            .header("ME-Keep-Block", "1")
+            .header("ME-Event-Id", id)
+    };
+    let empty = server.read_context("laptop", &asking("empty"), None).await;
+    assert_eq!(empty.kept.as_deref(), Some("none"));
+
+    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
+    let answer = server.read_context("laptop", &asking("asked"), None).await;
+    let kept = answer.kept.as_deref().unwrap();
+    let shown: Value = serde_json::from_str(&format!("{{\"systemMessage\":\"x\"{kept}")).unwrap();
+    let shown = shown["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        shown.split_once('\n').unwrap().1,
+        answer.block().unwrap().split_once('\n').unwrap().1,
+        "the same memories, under a line that dates them"
+    );
+
+    let again = server.read_context("laptop", &asking("asked"), None).await;
+    assert_eq!(again.kept, None, "a repeated read has nothing to keep");
+    let plain = start().header("ME-Event-Id", "plain");
+    let plain = server.read_context("laptop", &plain, None).await;
+    assert_eq!(plain.kept, None, "no header, no second line");
+    assert_eq!(plain.body, answer.body, "the first line is the same");
 }
 
 #[tokio::test]
@@ -434,7 +486,7 @@ async fn an_admission_failure_is_never_answered_200() {
         took < Duration::from_millis(300),
         "the refusal must not wait for retrieval: {took:?}"
     );
-    assert!(injections(&server).is_empty(), "nothing was logged");
+    assert!(logged(&server).is_empty(), "nothing was logged");
 }
 
 #[tokio::test]
@@ -451,9 +503,7 @@ async fn the_injection_holds_the_recall_log() {
     }
     let fixture = start();
     let answer = server.read_context("laptop", &fixture, None).await;
-    let rows = injections(&server);
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(
         (row.machine.as_str(), row.event_id.as_str()),
         ("laptop", fixture.id())
@@ -491,13 +541,13 @@ async fn the_injection_holds_the_recall_log() {
         .collect();
     assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
     assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
-    // The write took the store's lock after the row was built and inside the budget (#1266).
-    let lock = ended["lock"]
+    // The answer left after the row was built, and inside the budget.
+    let answered = ended["answered"]
         .as_u64()
-        .unwrap_or_else(|| panic!("lock: {ended}"));
+        .unwrap_or_else(|| panic!("answered: {ended}"));
     let budget = settings["caps"]["budget_ms"].as_u64().unwrap();
     assert!(
-        row.duration_ms <= lock && lock <= budget,
+        row.duration_ms <= answered && answered <= budget,
         "{ended} {}",
         row.duration_ms
     );
@@ -536,7 +586,7 @@ async fn the_route_redacts_the_session_start_with_the_server_denylist() {
 
     let answer = server.read_context("laptop", &fixture, None).await;
     assert_eq!(answer.status, 200);
-    let source = injections(&server)[0].source.clone().unwrap();
+    let source = injections(&server, 1).await[0].source.clone().unwrap();
     assert!(
         !source.contains(literal),
         "the row leaks the denylisted literal: {source}"
@@ -623,7 +673,7 @@ async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
     );
 
     let spans = item_spans(block);
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.block_bytes, block.len());
     let items = row.items.as_array().unwrap();
     assert_eq!(items[0]["position"], 1, "no item fit the block");
@@ -670,7 +720,7 @@ async fn a_cut_inside_a_placeholder_drops_the_partial_marker() {
         block.len()
     );
     let spans = item_spans(block);
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.block_bytes, block.len());
     let items = row.items.as_array().unwrap();
     assert_eq!(items.len(), 1, "the item did not render: {block}");
@@ -702,7 +752,11 @@ async fn a_short_fact_ending_in_a_bracket_is_shown_untouched() {
     assert_eq!(answer.status, 200);
     let block = answer.block().unwrap();
     assert_eq!(
-        injections(&server)[0].items.as_array().unwrap().len(),
+        injections(&server, 1).await[0]
+            .items
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "the item did not render: {block}"
     );
@@ -725,6 +779,8 @@ async fn a_completed_stop_names_the_injection_when_its_segment_ends() {
             .block()
             .is_some()
     );
+    // The row follows the answer; uptake links only a row it holds when the segment ends.
+    injections(&server, 1).await;
     for (fixture, outcome) in [
         (begin, "stored"),
         (event("stop", "ev-stop", 10, 1), "stored"),
@@ -755,25 +811,10 @@ fn lock_the_store(server: &TestServer) -> rusqlite::Connection {
     conn
 }
 
-/// Wait for read 1's task to write its row once the lock is gone, and return it. The budget is
-/// well past the slow-commit trigger's measured burn, so a runner that sized that burn near its
-/// floor still has room to finish the insert.
-async fn row_after_release(server: &TestServer) -> Row {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while injections(server).is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "read 1's task never wrote its row"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut rows = injections(server);
-    assert_eq!(rows.len(), 1);
-    rows.remove(0)
-}
-
+/// #1228: another connection holds the store's write lock, as a long transaction would, and the
+/// start gets its memories all the same: its row waits for the lock, the session does not.
 #[tokio::test]
-async fn a_blocked_store_answers_within_the_budget() {
+async fn a_locked_store_still_serves_its_block() {
     let server = TestServer::start().await;
     server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
     let lock = lock_the_store(&server);
@@ -783,107 +824,17 @@ async fn a_blocked_store_answers_within_the_budget() {
     let took = began.elapsed();
     assert!(took < ANSWER, "{took:?}");
     assert_eq!(answer.status, 200);
-    let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
+    let expected = "memory: OK; outbox 0 queued, 1 parked";
     assert_eq!(answer.status_line(), expected);
-    assert_eq!(
-        answer.block(),
-        Some(expected),
-        "the block is the status line alone"
-    );
+    let block = answer.block().unwrap();
+    assert!(block.contains("kestrel"), "{block}");
+    assert!(logged(&server).is_empty(), "the lock is still held");
     lock.execute_batch("ROLLBACK").unwrap();
 
-    // The log holds what was served: the timed-out status, and no candidate or item, though
-    // retrieval had found the seeded memory.
-    let row = row_after_release(&server).await;
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.status, expected);
-    assert_eq!(row.items, json!([]));
-    assert_eq!(row.candidates, json!([]));
-    assert_eq!(row.settings["degraded"], "context timed out");
-    assert!(
-        row.settings["ended_ms"]["build"].is_u64(),
-        "the build finished; only the answer was late: {}",
-        row.settings["ended_ms"]
-    );
-    assert_eq!(row.block_bytes, expected.len());
-    // The late row is stamped too: its write took the lock once the test let go of it, past the
-    // budget (#1266).
-    let lock = row.settings["ended_ms"]["lock"].as_u64().unwrap();
-    assert!(
-        lock > row.settings["caps"]["budget_ms"].as_u64().unwrap(),
-        "{}",
-        row.settings["ended_ms"]
-    );
-}
-
-/// A recursive CTE of `rows` iterations: the CPU a slow WAL checkpoint or fsync would spend.
-fn burn(rows: u64) -> String {
-    format!(
-        "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 \
-         FROM c WHERE x < {rows}) SELECT x FROM c)"
-    )
-}
-
-/// The rows whose burn lasts at least `floor` on this machine, measured rather than fixed: one
-/// row count is a fraction of the budget on a fast runner and minutes on a slow one, which fails
-/// this test as a flake instead of a defect.
-fn rows_over(server: &TestServer, floor: Duration) -> u64 {
-    let conn = rusqlite::Connection::open(server.db()).unwrap();
-    let mut rows = 1_000_000;
-    loop {
-        let began = Instant::now();
-        let counted: i64 = conn.query_row(&burn(rows), [], |r| r.get(0)).unwrap();
-        assert_eq!(counted, i64::try_from(rows).unwrap());
-        if began.elapsed() >= floor {
-            return rows;
-        }
-        rows *= 2;
-    }
-}
-
-/// Make the next `recall_injections` insert burn `rows` iterations after the read task has
-/// claimed its block, as a slow WAL checkpoint or fsync would. A trigger runs after the `serve`
-/// decision and before the commit, so it lands exactly in the window the deadline must not wait
-/// for.
-fn slow_commit(rows: u64) -> String {
-    format!(
-        "CREATE TRIGGER slow_injection AFTER INSERT ON recall_injections BEGIN {}; END",
-        burn(rows)
-    )
-}
-
-#[tokio::test]
-async fn a_slow_commit_after_the_served_claim_still_answers_within_the_budget() {
-    let server = TestServer::start().await;
-    server.seed(Some(PROJECT_HOME), "kestrel", json!({})).await;
-    // The trigger must outlast the budget on any runner; three budgets of measured CPU
-    // leave the deadline no chance to see the commit, whatever the machine.
-    server.sql(&slow_commit(rows_over(
-        &server,
-        Duration::from_millis(3 * BUDGET_MS),
-    )));
-
-    let began = Instant::now();
-    let answer = server.read_context("laptop", &start(), Some((0, 1))).await;
-    let took = began.elapsed();
-    let expected = "memory: degraded (context timed out); outbox 0 queued, 1 parked";
-    assert!(took < ANSWER, "{took:?}");
-    assert_eq!(answer.status, 200);
-    assert_eq!(answer.status_line(), expected);
-    assert_eq!(
-        answer.block(),
-        Some(expected),
-        "the block is the status line alone"
-    );
-
-    // The task had claimed its block before the deadline, so the row it commits is that block:
-    // logged and never seen (ADR-0020 section 9), never an answer past the budget.
-    let row = row_after_release(&server).await;
-    assert_eq!(row.status, "memory: OK; outbox 0 queued, 1 parked");
-    assert!(
-        !row.items.as_array().unwrap().is_empty(),
-        "the row records the block nobody saw"
-    );
-    assert!(row.block_bytes > expected.len());
+    assert_eq!(row.items.as_array().unwrap().len(), 1);
+    assert_eq!(row.block_bytes, block.len());
 }
 
 /// One read connection, held by start A's slow searches: start B, of another Home, still
@@ -920,12 +871,7 @@ async fn a_start_behind_busy_reads_answers_by_the_deadline() {
     });
     assert_eq!(b_answer.status, 200);
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while injections(&server).len() < 2 {
-        assert!(Instant::now() < deadline, "both rows are written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let rows = injections(&server);
+    let rows = injections(&server, 2).await;
     for row in &rows {
         let held = row.settings["ended_ms"]["held"].as_u64().unwrap();
         assert!(held <= 350, "held {held} in {}", row.settings);
@@ -948,19 +894,19 @@ async fn an_overlapping_retry_gets_the_status_line_alone() {
 
     let first = server.read_context("laptop", &start(), None).await;
     assert!(
-        first.block().is_some(),
-        "read 1 timed out and answered the status line"
+        first.block().unwrap().contains("kestrel"),
+        "read 1 is served"
     );
     let second = server.read_context("laptop", &start(), None).await;
     assert_eq!(second.status, 200);
     assert!(
         second.block().is_none(),
-        "read 2 overlaps read 1's task: no block"
+        "read 1's task still waits to write its row: no second block"
     );
 
     lock.execute_batch("ROLLBACK").unwrap();
-    let row = row_after_release(&server).await;
-    assert!(row.status.contains("context timed out"), "{}", row.status);
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(row.status, "memory: OK");
 }
 
 #[tokio::test]
@@ -986,7 +932,7 @@ async fn a_second_read_after_the_first_is_the_status_line_alone_even_when_the_st
         "a held key is answered before any retrieval or embed"
     );
     lock.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(injections(&server).len(), 1);
+    injections(&server, 1).await;
 }
 
 #[tokio::test]
@@ -1001,7 +947,7 @@ async fn an_empty_home_lists_the_user_level_by_importance() {
         .await;
     let answer = server.read_context("laptop", &start(), None).await;
     assert!(answer.block().unwrap().contains("user level"), "{answer:?}");
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert_eq!(row.candidates.as_array().unwrap().len(), 1);
@@ -1114,7 +1060,7 @@ async fn an_unrelated_neighbour_is_left_out() {
     let server = TestServer::start().await;
     let (seed, older, user) = neighbours(&server).await;
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "hybrid");
     assert_eq!(offered(row), seed, "the seed's memories alone");
     for id in &seed {
@@ -1142,7 +1088,7 @@ async fn a_neighbour_above_the_floor_is_offered() {
         )
         .await;
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     let mut expected = seed;
     expected.push(close);
     expected.sort_unstable();
@@ -1182,7 +1128,7 @@ async fn unembedded(document: ResponseTemplate) -> (TestServer, i64) {
 async fn a_waiting_memory_with_a_full_text_match_is_offered_and_a_refused_one_is_not() {
     let (server, waiting) = unembedded(ResponseTemplate::new(503)).await;
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "hybrid");
     assert_eq!(candidate(row, waiting)["evidence"], "pending");
     assert!(offered(row).contains(&waiting));
@@ -1194,7 +1140,7 @@ async fn a_waiting_memory_with_a_full_text_match_is_offered_and_a_refused_one_is
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     let entry = candidate(row, refused);
     assert_eq!(entry["left_out"], "no evidence", "{entry}");
     assert!(entry["evidence"].is_null(), "{entry}");
@@ -1276,7 +1222,7 @@ async fn chatter_and_summaries_neither_seed_nor_fill_the_block() {
 
     let answer = server.read_context("laptop", &start(), None).await;
     let block = answer.block().unwrap();
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
 
     // The seed holds the two newest memories that carry a fact, never the acknowledgements.
     assert_eq!(
@@ -1361,7 +1307,7 @@ async fn compaction_summaries_never_reach_ranking() {
             .await;
     }
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     let candidates = row.candidates.as_array().unwrap();
     assert!(
         candidates.iter().all(|c| c["kind"] != "compaction summary"),
@@ -1402,7 +1348,7 @@ async fn sub_floor_messages_take_no_general_slot() {
         );
     }
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     for id in &eligible {
         assert_eq!(candidate(row, *id)["left_out"], Value::Null, "{id}");
     }
@@ -1456,7 +1402,7 @@ async fn captured_chatter_cannot_crowd_remembered_memories_out_of_the_candidates
 
     let answer = server.read_context("laptop", &start(), None).await;
     assert!(answer.block().is_some(), "{answer:?}");
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     // The durable lane holds every note; since summaries never reach ranking and the general
     // lane reads 60 deep, the general lane may hold them too (#1237).
     for id in &notes {
@@ -1501,7 +1447,7 @@ async fn the_seed_logs_only_the_memories_its_text_holds() {
 
     server.read_context("laptop", &start(), None).await;
     assert_eq!(
-        injections(&server)[0].settings["seed"]["facts"],
+        injections(&server, 1).await[0].settings["seed"]["facts"],
         json!([newest])
     );
 }
@@ -1529,7 +1475,7 @@ async fn an_own_home_of_chatter_alone_lists_both_homes() {
         .await;
     let answer = server.read_context("laptop", &start(), None).await;
     let block = answer.block().unwrap();
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert!(block.contains("user level"), "{block}");
@@ -1587,7 +1533,7 @@ async fn a_store_of_ineligible_memories_still_finds_the_eligible_seed_in_time() 
             .await;
     }
     let answer = server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     eligible.reverse();
     assert_eq!(row.settings["seed"]["facts"], json!(eligible));
     assert!(
@@ -1625,7 +1571,7 @@ async fn a_seed_cut_by_the_cap_is_logged() {
             .await;
     }
     server.read_context("laptop", &start(), None).await;
-    let row = &injections(&server)[0];
+    let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["seed"]["capped"], true, "{}", row.settings);
     assert_eq!(row.settings["seed"]["scanned"], 1_024, "{}", row.settings);
     assert_eq!(row.settings["seed"]["facts"], json!([]), "{}", row.settings);
@@ -1656,7 +1602,7 @@ async fn a_read_embeds_its_seed_once() {
     let before = posts().await;
     server.read_context("laptop", &start(), None).await;
     assert_eq!(posts().await, before + 1, "both lanes share one embed");
-    assert_eq!(injections(&server)[0].settings["mode"], "hybrid");
+    assert_eq!(injections(&server, 1).await[0].settings["mode"], "hybrid");
 }
 
 /// The embed POSTs the mock embedder has received.
@@ -1692,7 +1638,7 @@ async fn a_repeat_start_embeds_zero_times() {
         before + 1,
         "the vector was reused"
     );
-    let rows = injections(&server);
+    let rows = injections(&server, 2).await;
     let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
     assert_eq!(second.settings["embed"], "cached", "{}", second.settings);
     assert_eq!(second.settings["mode"], "hybrid", "{}", second.settings);
@@ -1719,7 +1665,7 @@ async fn a_new_memory_changes_the_seed_and_embeds_again() {
         before + 2,
         "the new seed was embedded"
     );
-    let rows = injections(&server);
+    let rows = injections(&server, 2).await;
     let second = rows.iter().find(|r| r.event_id == "start-2").unwrap();
     assert_eq!(second.settings["embed"], "sent", "{}", second.settings);
 }
@@ -1767,8 +1713,7 @@ async fn concurrent_starts_of_one_home_share_one_retrieval_inside_the_deadline()
         1,
         "one embed"
     );
-    let rows = injections(&server);
-    assert_eq!(rows.len(), 8);
+    let rows = injections(&server, 8).await;
     assert!(
         rows.iter().all(|r| r.settings["mode"] == "hybrid"),
         "{rows:?}"
@@ -1813,8 +1758,7 @@ async fn concurrent_starts_of_distinct_homes_answer_inside_the_deadline() {
             answer.status_line()
         );
     }
-    let rows = injections(&server);
-    assert_eq!(rows.len(), 4);
+    let rows = injections(&server, 4).await;
     let sent = rows
         .iter()
         .filter(|r| r.settings["embed"] == "sent")
@@ -1886,7 +1830,7 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
             ));
         },
     );
-    let rows = injections(&server);
+    let rows = injections(&server, 2).await;
     let joiner_row = rows.iter().find(|r| r.event_id == "joiner").unwrap();
     assert_eq!(
         joiner_row.settings["coalesced"], true,
@@ -1912,17 +1856,13 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
 enum Ready {
     /// The seed's memories: both full-text lanes are slowed past the budget.
     Seed,
-    /// Both lanes' full-text answers: the vector scan is slowed past the budget.
+    /// Both lanes' full-text answers: a slow embed, then a slow vector scan, cross the deadline.
     FullText,
 }
 
-/// #1266: four coalesced starts of one Home whose recall-log commits queue behind a slowed write
-/// lock, about 50 ms of measured CPU each (production's burst left its writes 200+ ms in the
-/// queue), with `ready` ready at the build deadline. It waits for all four rows whatever the
-/// answers were and prints them, with one commit's burn, for the share's measurement.
-async fn burst_behind_a_slow_write_lock(
-    ready: Ready,
-) -> (Vec<(common::Context, Duration)>, Vec<Row>) {
+/// #1266: four coalesced starts of one Home that reach their build deadline with `ready` ready: the
+/// answers and all four rows.
+async fn burst_at_the_deadline(ready: Ready) -> (Vec<(common::Context, Duration)>, Vec<Row>) {
     let server = std::sync::Arc::new(TestServer::start().await);
     let template = match ready {
         Ready::Seed => {
@@ -1945,8 +1885,7 @@ async fn burst_behind_a_slow_write_lock(
                     json!({}),
                 )
                 .await;
-            // Words the seed does not share: the copies leave both full-text lanes fast, while
-            // their vectors keep the brute-force vector scan running past the deadline.
+            // Words the seed does not share: the copies leave both full-text lanes fast.
             server
                 .seed(
                     Some("user:alice"),
@@ -1956,44 +1895,23 @@ async fn burst_behind_a_slow_write_lock(
                 .await
         }
     };
-    server.slow_scans(template, Duration::from_millis(BUILD_MS + 250));
-    // `rows_over` starts at a million rows, already several times 50 ms on a fast machine: scale
-    // one measured burn down instead, as the burn is linear in its rows.
-    // Scoped: a connection held across the awaits below would make this future `!Send`.
-    let (rows, burn_ms) = {
-        let conn = rusqlite::Connection::open(server.db()).unwrap();
-        let timed = |rows: u64| {
-            let began = Instant::now();
-            conn.query_row(&burn(rows), [], |r| r.get::<_, i64>(0))
-                .unwrap();
-            began.elapsed()
-        };
-        let rows = u64::try_from(50_000_000 / timed(1_000_000).as_millis().max(1)).unwrap();
-        let burn_ms = timed(rows).as_millis();
-        (rows, burn_ms)
-    };
-    server.sql(&slow_commit(rows));
-
+    match ready {
+        Ready::Seed => {
+            server.slow_scans(template, Duration::from_millis(BUILD_MS + 250));
+        }
+        Ready::FullText => {
+            // Inside the context build's embed limit, so the cause is the deadline's.
+            let embed_ms = CONTEXT_EMBED_MS - 500;
+            let query = an_embedding().set_delay(Duration::from_millis(embed_ms));
+            server.mount_embedder(query, an_embedding()).await;
+            server.slow_vectors(template, Duration::from_millis(BUILD_MS + 250 - embed_ms));
+        }
+    }
     let fixtures = (0..4)
         .map(|i| start().header("ME-Event-Id", &format!("start-{i}")))
         .collect();
     let answers = concurrent_starts(&server, fixtures).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while injections(&server).len() < 4 {
-        assert!(Instant::now() < deadline, "all four rows are written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let rows = injections(&server);
-    for row in &rows {
-        eprintln!(
-            "#1266 {ready:?} burn_ms={burn_ms} event={} mode={} duration_ms={} build_ms={} ended_ms={}",
-            row.event_id,
-            row.settings["mode"],
-            row.duration_ms,
-            row.settings["caps"]["build_ms"],
-            row.settings["ended_ms"],
-        );
-    }
+    let rows = injections(&server, 4).await;
     (answers, rows)
 }
 
@@ -2018,14 +1936,14 @@ fn assert_each_start_served(answers: &[(common::Context, Duration)], rows: &[Row
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_behind_a_slow_write_lock_serves_the_seed_ready_at_the_deadline() {
-    let (answers, rows) = burst_behind_a_slow_write_lock(Ready::Seed).await;
+async fn a_burst_serves_the_seed_ready_at_the_deadline() {
+    let (answers, rows) = burst_at_the_deadline(Ready::Seed).await;
     assert_each_start_served(&answers, &rows, "seed only");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_behind_a_slow_write_lock_serves_the_full_text_ready_at_the_deadline() {
-    let (answers, rows) = burst_behind_a_slow_write_lock(Ready::FullText).await;
+async fn a_burst_serves_the_full_text_ready_at_the_deadline() {
+    let (answers, rows) = burst_at_the_deadline(Ready::FullText).await;
     // `full_text` is the leading read's mark: the one flight's two lanes ended before its cut.
     let marked: Vec<u64> = rows
         .iter()
@@ -2068,12 +1986,7 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
     let b = keyless(start()).header("ME-Event-Id", "start-b");
     let b_answer = server.read_context("laptop", &b, None).await;
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while injections(&server).len() < 2 {
-        assert!(Instant::now() < deadline, "both rows are written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let rows = injections(&server);
+    let rows = injections(&server, 2).await;
     let a_row = rows.iter().find(|r| r.event_id == "start-a").unwrap();
     let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
     // The tripwire: A's build was cut at its deadline while its scan still ran. Were it not, a
@@ -2091,19 +2004,4 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
         "{}",
         b_answer.status_line()
     );
-}
-
-/// #1266's measurement of the post-deadline phase: both bursts, every row printed, no
-/// served-mode assertion that could cut a run short. Run on a quiet host (the plan's item 5).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "#1266's measurement: run on a quiet host"]
-async fn measure_the_post_deadline_phase() {
-    for ready in [Ready::Seed, Ready::FullText] {
-        let (_, rows) = burst_behind_a_slow_write_lock(ready).await;
-        assert_eq!(rows.len(), 4);
-        assert!(
-            rows.iter().all(|r| r.settings["ended_ms"]["lock"].is_u64()),
-            "{rows:?}"
-        );
-    }
 }

@@ -117,7 +117,8 @@ pub fn vector_search_filtered(
     }
 
     let sql = format!(
-        "SELECT id, embedding FROM facts WHERE {HAS_VECTOR} AND ({})",
+        "SELECT id, embedding FROM facts{} WHERE {HAS_VECTOR} AND ({})",
+        filter.home_index(),
         filter.where_clause
     );
     let mut stmt = conn.prepare(&sql).map_err(StorageError::backend)?;
@@ -153,20 +154,19 @@ pub fn vector_search_filtered(
         });
     }
 
-    // Partial sort: O(N) partition then sort only top `limit` elements
-    if scored.len() > limit {
-        scored.select_nth_unstable_by(limit, |a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scored.truncate(limit);
-    }
-    scored.sort_by(|a, b| {
+    // Ties go to the older fact: the scan's order must not decide them, as it depends on the index.
+    let by_rank = |a: &VectorResult, b: &VectorResult| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-    });
+            .then(a.fact_id.cmp(&b.fact_id))
+    };
+    // Partial sort: O(N) partition then sort only top `limit` elements
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, by_rank);
+        scored.truncate(limit);
+    }
+    scored.sort_by(by_rank);
     Ok(scored)
 }
 

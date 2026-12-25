@@ -13,11 +13,14 @@ static HELD: Mutex<Vec<TcpSocket>> = Mutex::new(Vec::new());
 ///
 /// Bind a listener, read its port, drop it: another test's server may bind the freed port before this
 /// one connects, and the "refused" connection is then answered. A socket that is bound and never
-/// listens refuses every connection and keeps the port, so it is held until the process ends.
+/// listens refuses every connection and keeps the port, so it is held until the process ends. macOS
+/// leaves a connection to such a socket unanswered instead, so there the port is freed.
 pub fn closed_port() -> u16 {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
-    HELD.lock().unwrap().push(socket);
+    if cfg!(not(target_os = "macos")) {
+        HELD.lock().unwrap().push(socket);
+    }
     port
 }

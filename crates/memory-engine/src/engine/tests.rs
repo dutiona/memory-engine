@@ -6949,6 +6949,59 @@ async fn newest_facts_where_widens_past_the_facts_the_caller_refuses() {
     );
 }
 
+/// #1249: a delivery that arrives hours late ranks at the time of its work, not of its receipt,
+/// and a fact valid only later ranks at its receipt and stays out until then.
+#[tokio::test]
+async fn newest_facts_rank_by_when_the_work_happened() {
+    use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};
+
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let now = Timestamp::now();
+    let ago = |hours| now - Duration::hours(hours);
+    for (content, received, valid) in [
+        ("three hours ago", ago(3), None),
+        ("five hours ago, delivered late", ago(1), Some(ago(5))),
+        ("four hours ago, on time", ago(4), Some(ago(4))),
+        ("due tomorrow", ago(2), Some(now + Duration::hours(24))),
+        (
+            "two and a half hours ago",
+            now - Duration::minutes(150),
+            None,
+        ),
+    ] {
+        engine
+            .add_fact_deferred(&AddFactRequest {
+                content: content.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some("user:a/project:p".into()),
+                opts: Some(AddFactOptions {
+                    t_created: Some(received),
+                    t_valid: valid,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+    }
+    let newest: Vec<String> = engine
+        .newest_facts("user:a/project:p", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(
+        newest,
+        [
+            "two and a half hours ago",
+            "three hours ago",
+            "four hours ago, on time",
+            "five hours ago, delivered late",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn newest_facts_where_says_when_its_cap_cut_the_search() {
     use crate::types::{AddFactOptions, AddFactRequest, Duration, FactType, Timestamp};

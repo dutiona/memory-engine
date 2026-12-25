@@ -1491,9 +1491,10 @@ impl<'a> FactStore<'a> {
             ""
         };
         let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) {floor}
+            "SELECT {FACT_COLUMNS} FROM facts{} WHERE ({}) {floor}
                AND id NOT IN (SELECT value FROM json_each(?))
-             ORDER BY importance_score DESC LIMIT ?",
+             ORDER BY importance_score DESC, id LIMIT ?",
+            filter.home_index(),
             filter.where_clause,
         );
         let params: Vec<&dyn rusqlite::ToSql> = min_score
@@ -1592,29 +1593,6 @@ impl<'a> FactStore<'a> {
         limit: usize,
         exclude_ids: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Fact>> {
-        let everything = FilterSql {
-            where_clause: "1".to_owned(),
-            params: Vec::new(),
-        };
-        self.list_by_scopes_recent_where(scope_ids, limit, exclude_ids, &everything)
-    }
-
-    /// [`Self::list_by_scopes_recent`], keeping only the facts `filter` accepts before the limit.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::list_by_scopes_recent`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `MemoryError::Storage` on query failure.
-    pub(crate) fn list_by_scopes_recent_where(
-        &self,
-        scope_ids: &[i64],
-        limit: usize,
-        exclude_ids: &std::collections::HashSet<i64>,
-        filter: &FilterSql,
-    ) -> Result<Vec<Fact>> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let scope_json = serde_json::to_string(scope_ids).expect("serialize scope_ids");
         let exclude_json = serde_json::to_string(&exclude_ids.iter().copied().collect::<Vec<_>>())
@@ -1627,22 +1605,83 @@ impl<'a> FactStore<'a> {
              WHERE t_expired IS NULL
                AND scope_id IN (SELECT value FROM json_each(?))
                AND id NOT IN (SELECT value FROM json_each(?))
-               AND ({})
              ORDER BY t_created DESC
-             LIMIT ?",
-                filter.where_clause
+             LIMIT ?"
             ))
             .map_err(StorageError::backend)?;
-        let head: [&dyn rusqlite::ToSql; 2] = [&scope_json, &exclude_json];
+        let rows = stmt
+            .query_map(params![scope_json, exclude_json, limit_i64], |row| {
+                row_to_fact(row, dim)
+            })
+            .map_err(StorageError::backend)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::backend(e).into())
+    }
+
+    /// The SQL of [`Self::list_newest_in_home`]. One scope by `=`: an `IN` list would sort the whole
+    /// Home. The order is `idx_facts_home`'s own expression, so the read stops at the limit.
+    fn newest_in_home_sql(filter: &FilterSql) -> String {
+        format!(
+            "SELECT {FACT_COLUMNS} FROM facts INDEXED BY idx_facts_home
+             WHERE t_expired IS NULL AND scope_id = ? AND ({})
+             ORDER BY min(coalesce(t_valid, t_created), t_created) DESC
+             LIMIT ?",
+            filter.where_clause
+        )
+    }
+
+    /// The active facts of one scope that `filter` accepts, by when their work happened, newest
+    /// first: `t_valid` when it is earlier than the receipt (a delayed delivery, #1249), else
+    /// `t_created`, so a fact valid only later never comes first for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    pub(crate) fn list_newest_in_home(
+        &self,
+        scope_id: i64,
+        limit: usize,
+        filter: &FilterSql,
+    ) -> Result<Vec<Fact>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(&Self::newest_in_home_sql(filter))
+            .map_err(StorageError::backend)?;
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(
-                    head.into_iter()
+                    std::iter::once(&scope_id as &dyn rusqlite::ToSql)
                         .chain(filter.bind_refs())
-                        .chain(std::iter::once(&limit_i64 as &dyn rusqlite::ToSql)),
+                        .chain(std::iter::once(&limit as &dyn rusqlite::ToSql)),
                 ),
-                |row| row_to_fact(row, dim),
+                |row| row_to_fact(row, self.embed_dim),
             )
+            .map_err(StorageError::backend)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::backend(e).into())
+    }
+
+    /// The scopes that hold active facts, the one with the newest work first, at most `limit`. It
+    /// reads `idx_facts_home` alone, no fact.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    pub(crate) fn list_scopes_by_newest_work(&self, limit: usize) -> Result<Vec<i64>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT scope_id FROM facts INDEXED BY idx_facts_home
+                 WHERE t_expired IS NULL
+                 GROUP BY scope_id
+                 ORDER BY max(min(coalesce(t_valid, t_created), t_created)) DESC, scope_id
+                 LIMIT ?1",
+            )
+            .map_err(StorageError::backend)?;
+        let rows = stmt
+            .query_map([limit], |r| r.get(0))
             .map_err(StorageError::backend)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| StorageError::backend(e).into())
@@ -4606,6 +4645,30 @@ mod tests {
             .map(|f| f.id)
             .collect();
         assert_eq!(top1, vec![newest_id], "LIMIT 1 keeps the newest");
+    }
+
+    /// The seed of a session start: one Home by when the work happened, stopping at the limit
+    /// instead of sorting the Home, which on a cold store reads every fact of it (#1228).
+    #[test]
+    fn the_seed_reads_the_home_index_without_a_sort() {
+        let conn = setup();
+        let filter = FilterSql::active("", None, None).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                FactStore::newest_in_home_sql(&filter)
+            ))
+            .unwrap()
+            .query_map(params![1, 3], |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("idx_facts_home (scope_id=?)")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
     }
 
     /// `list_by_scopes_recent` excludes expired facts (active-only contract).

@@ -20,13 +20,15 @@
 //! | `KeyAbsent(k)`         | `json_type(metadata, ?) IS NULL`                         |
 //! | `KeyPresent(k)`        | `json_extract(metadata, ?) IS NOT NULL`                  |
 //! | `KeyEquals(k, v)`      | `json_extract(metadata, ?) = ?`                          |
+//! | `KeyNotEquals(k, v)`   | `json_extract(metadata, '$."k"') IS NOT ?`               |
 //!
 //! Timestamps bind as RFC3339 strings — the on-disk encoding (`facts.rs` writes
 //! `to_rfc3339()`), so lexicographic `<=`/`>` ordering is correct for years
 //! 0000-9999. Past 9999 the year gains a `+` sign and sorts before every stored
 //! instant, so a valid-time instant outside that range is refused, never bound. The JSON path
 //! (`$.k`) binds as a **parameter**, not interpolated, closing the injection seam
-//! the store left open for its trusted-literal callers.
+//! the store left open for its trusted-literal callers. `KeyNotEquals` alone writes the path of an
+//! `[A-Za-z0-9_]+` key into the SQL, because an expression index matches nothing else.
 
 use rusqlite::ToSql;
 use serde_json::Value;
@@ -87,9 +89,15 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
     } else {
         preds.join(" AND ")
     };
+    // `ValidDue` and `InPeriod` keep the plans they have: no session start or recall reads them.
+    let active = matches!(
+        filter.temporal,
+        TemporalFilter::Active | TemporalFilter::AsOf(_)
+    );
     Ok(FilterSql {
         where_clause,
         params,
+        by_home: active && filter.scope_ids.is_some() && filter.ids.is_none(),
     })
 }
 
@@ -232,11 +240,19 @@ fn push_metadata(
             params.push(Box::new(json_path(key)));
         }
         MetadataPredicate::KeyNotEquals(key, value) => {
-            preds.push(format!(
-                "(json_type({prefix}metadata, ?) IS NULL OR json_extract({prefix}metadata, ?) IS NOT ?)"
-            ));
-            params.push(Box::new(json_path(key)));
-            params.push(Box::new(json_path(key)));
+            // `IS NOT` is null-safe, so an absent key passes. The module doc says why a plain key's
+            // path is written out.
+            let plain =
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if plain {
+                preds.push(format!(
+                    "json_extract({prefix}metadata, '{}') IS NOT ?",
+                    json_path(key)
+                ));
+            } else {
+                preds.push(format!("json_extract({prefix}metadata, ?) IS NOT ?"));
+                params.push(Box::new(json_path(key)));
+            }
             params.push(value_to_sql(value)?);
         }
     }
@@ -439,19 +455,42 @@ mod tests {
         ));
         let sql = build_filter_sql(&f, "f.").unwrap();
         assert!(
-            sql.where_clause.contains(
-                "(json_type(f.metadata, ?) IS NULL OR json_extract(f.metadata, ?) IS NOT ?)"
-            ),
+            sql.where_clause
+                .contains(r#"json_extract(f.metadata, '$."capture"') IS NOT ?"#),
             "got: {}",
             sql.where_clause
         );
-        // Both paths and the value are bound.
-        assert_eq!(sql.params.len(), 3);
+        // The path is in the SQL, as in the index; the value is bound.
+        assert_eq!(sql.params.len(), 1);
         let kept = |metadata: &str| matches(&f, metadata);
         assert!(kept("{}"), "an absent key passes");
         assert!(kept(r#"{"capture":"final_message"}"#));
         assert!(kept(r#"{"capture":null}"#), "a JSON null is not the value");
         assert!(!kept(r#"{"capture":"compaction_summary"}"#));
+    }
+
+    /// A key that is not a plain identifier never reaches the SQL text, quotes included.
+    #[test]
+    fn key_not_equals_binds_the_path_of_an_unusual_key() {
+        for key in ["user-id", "it's", "a\"b", "", "é"] {
+            let f = FactFilter::new().with_metadata(MetadataPredicate::KeyNotEquals(
+                key.into(),
+                serde_json::json!("x"),
+            ));
+            let sql = build_filter_sql(&f, "").unwrap();
+            assert!(
+                sql.where_clause
+                    .ends_with("json_extract(metadata, ?) IS NOT ?"),
+                "{key:?}: {}",
+                sql.where_clause
+            );
+            assert_eq!(sql.params.len(), 2, "{key:?}");
+            assert!(matches(&f, "{}"), "{key:?}");
+            assert!(
+                !matches(&f, &serde_json::json!({ key: "x" }).to_string()),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

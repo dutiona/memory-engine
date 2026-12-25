@@ -5,29 +5,9 @@ use async_trait::async_trait;
 use me_types::types::Timestamp;
 
 use me_types::error::Result;
-use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
-
-/// The row [`Lifecycle::record_injection_or`] writes instead of its first when `serve` answers
-/// false.
-pub struct Otherwise {
-    /// The row written when `serve` answers false.
-    pub row: Injection,
-    /// Called once, after the write lock is held and before anything is written: `true` writes
-    /// the first row, `false` this one.
-    pub serve: Box<dyn FnOnce() -> bool + Send>,
-    /// Called once under the write lock, after the decision, whichever row is written (served,
-    /// otherwise, or the stale abstain): the store records its answer, in milliseconds, as the
-    /// row's `settings.ended_ms.lock` (ADR-0020 §9), when `settings` is an object whose
-    /// `ended_ms` is absent or an object, as every session-start row's is. Any other shape is
-    /// written unchanged, never refused: the row records what was served. A number, so nothing it
-    /// returns bypasses the row's redaction.
-    pub locked: Box<dyn FnOnce() -> u64 + Send>,
-    /// The facts the first row serves. Under the write lock, before `serve`, each must still be
-    /// unexpired and valid at that moment; if one is not, `serve` is never called and this row is
-    /// written. The forget and supersede writers take the same lock, so the check is the read's
-    /// linearization point (#1237).
-    pub facts: Vec<i64>,
-}
+use me_types::types::lifecycle::{
+    Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
+};
 
 /// Idempotent delivery of harness events.
 ///
@@ -114,16 +94,6 @@ pub trait Lifecycle: Send + Sync {
     /// `Ok ⟹ committed whole; Err ⟹ store unchanged`.
     async fn record_injection(&self, injection: &Injection) -> Result<bool>;
 
-    /// [`record_injection`](Self::record_injection) with a decision taken under the write lock:
-    /// the lock is taken first, then `otherwise.serve` is called, and its answer picks the row
-    /// written. A caller whose answer was settled while it waited for the lock writes the row
-    /// that matches it.
-    async fn record_injection_or(
-        &self,
-        injection: &Injection,
-        otherwise: Otherwise,
-    ) -> Result<bool>;
-
     /// The earliest tool capture, by order key, that a receipt links to each call touched by
     /// `rows`, as `(call row, tool row)` pairs in call-row order: only a capture whose payload
     /// carries no verified link of its own (a *legacy* link, written before the capture kept it).
@@ -134,6 +104,14 @@ pub trait Lifecycle: Send + Sync {
     /// or not its capture is in `rows`.
     async fn legacy_call_links(&self, machine: &str, rows: &[i64]) -> Result<Vec<(i64, i64)>>;
 
-    /// Whether `(machine, event_id)` already has an injection row.
-    async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool>;
+    /// Whether `(machine, event_id)` already has an injection row, and how many of `facts` no
+    /// longer hold (expired, not valid now, or absent; a repeated ID counts once). Both come from
+    /// one snapshot, taken without the write lock: it is the session-start read's linearization
+    /// point (ADR-0020 section 10), so a forget committed before it is seen.
+    async fn injection_standing(
+        &self,
+        machine: &str,
+        event_id: &str,
+        facts: &[i64],
+    ) -> Result<InjectionStanding>;
 }

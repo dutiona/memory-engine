@@ -130,7 +130,7 @@ impl SchemaManager for PgBackend {
         self.with_client(|client| async move {
             load_fingerprint(&client)
                 .await?
-                .map_or_else(|| Ok(()), |stored| stored.ensure_matches(&candidate))
+                .map_or(Ok(()), |stored| stored.ensure_matches(&candidate))
         })
         .await
     }

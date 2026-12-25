@@ -64,6 +64,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | ------------------- | ------------------------------------------------------------- | ----------------------------------------------------- |
 | `get_fact`          | `async (&self, id: i64) -> Result<Fact>`                            | Retrieve a fact by ID. Returns `NotFound` if missing. |
 | `list_active_facts` | `async (&self, limit: Option<usize>) -> Result<Vec<Fact>>`          | List non-expired facts; `Some(n)` pushes SQL `LIMIT`. |
+| `recent_homes`      | `async (&self, n: usize) -> Result<Vec<String>>`                    | The scopes that hold active facts, as paths, the one with the newest work first (#1228). |
 | `list_summaries`    | `async (&self, level: &ConsolidationLevel) -> Result<Vec<Summary>>` | List summaries filtered by consolidation level.       |
 
 ### Scopes
@@ -188,6 +189,7 @@ The server's `POST /lifecycle/events` route applies one neutral record per harne
 | ------ | --------- | ----------- |
 | `record_lifecycle_event` | `async (&self, delivery: &Delivery, body: Result<NeutralRecord, BodyFault>, denylist: &[String]) -> Result<Recorded>` | Apply one delivery under the capture contract, its content redacted with `denylist` too (never an identifier; `&[]` for signatures only, #1121), in one transaction with its `(machine, event ID)` receipt. A held key answers `Duplicate` or `Collision` and writes nothing; an unparseable body (`BodyFault::Parse`) is held as metadata only (`Quarantined`); an unmappable one, a refused identifier or a record off the engine's invariants is `Refused` and leaves no key; a record the capture contract does not keep (ADR-0020 §6, a task notification) is `Skipped` with its reason, leaves no key, and the store raises that reason's skip total (#1171); otherwise the event, its activity, the memory a main final message or compaction summary becomes (queued for its vector) and its segment step commit together (`Stored`). `ReadOnly` on a read-only engine; `Storage(Unavailable)` when the store cannot take the write now. |
 | `end_idle_segments` | `async (&self, now: Timestamp) -> Result<usize>` | End every open segment whose session the server has heard nothing of for 30 minutes before `now`; returns how many ended. |
+| `injection_standing` | `async (&self, machine: &str, event_id: &str, facts: &[i64]) -> Result<InjectionStanding>` | From one snapshot, whether a session start already has its recall-log row (`held`) and how many of the `facts` about to be served no longer hold (`stale`): what a start checks just before it answers (#1228). |
 | `read_quarantined` | `(db: &Path) -> Result<u64>` (free function) | The quarantine records held, through one read-only SQLite connection: builds no engine, takes no lock, never migrates. |
 | `read_capture_skips` | `(db: &Path) -> Result<BTreeMap<String, u64>>` (free function) | The capture skips held, by reason (#1171), read the same way: store-wide, and it survives `erase --machine`; it counts skipped deliveries. |
 

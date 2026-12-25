@@ -304,6 +304,209 @@ mod tests {
         );
     }
 
+    /// Facts in two Homes and a third scope, tied and untied, of every kind the filters tell apart.
+    fn homes() -> Arc<ConnectionPool> {
+        let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
+        let c = pool.write();
+        c.execute_batch(
+            "INSERT INTO scopes (id, parent_id, label, depth)
+             VALUES (2, 1, 'a', 1), (3, 1, 'b', 1), (4, 1, 'empty', 1);",
+        )
+        .unwrap();
+        let store = FactStore::new(&c, DIM);
+        let now = Timestamp::now();
+        for i in 0..48_i64 {
+            // Two texts and two vectors, so most scores tie.
+            let (text, vector) = if i % 2 == 0 {
+                ("Rust kestrel", [1.0, 0.0, 0.0, 0.0])
+            } else {
+                ("Rust", [1.0, 1.0, 0.0, 0.0])
+            };
+            let mut f = fact(text, vector, i % 11 == 0);
+            f.scope_id = 1 + i % 3;
+            f.is_pinned = i % 5 == 0;
+            if i % 7 == 0 {
+                f.fact_type = FactType::Semantic;
+            }
+            f.metadata = match i % 4 {
+                0 => serde_json::json!({"capture": "compaction_summary"}),
+                1 => serde_json::json!({"capture": "final_message"}),
+                2 => serde_json::json!({"dream_cycle": 1}),
+                _ => serde_json::json!({}),
+            };
+            f.t_valid = (i % 6 == 0).then(|| now + me_types::types::Duration::hours(i - 20));
+            store.insert(&f).unwrap();
+        }
+        drop(c);
+        pool
+    }
+
+    /// Every shape a filter takes: each temporal variant, scope list, ID list, type, pin and
+    /// metadata predicate with each other.
+    fn filter_shapes(now: Timestamp) -> Vec<FactFilter> {
+        use me_storage::{MetadataPredicate, TemporalFilter};
+        use me_types::types::Duration;
+
+        let (start, end) = (now - Duration::hours(3), now + Duration::hours(3));
+        let no_summary = MetadataPredicate::KeyNotEquals(
+            "capture".into(),
+            serde_json::json!("compaction_summary"),
+        );
+        let undreamt = MetadataPredicate::KeyAbsent("dream_cycle".into());
+        let mut shapes = vec![FactFilter::new()];
+        let mut cross = |variants: Vec<Box<dyn Fn(FactFilter) -> FactFilter>>| {
+            shapes = shapes
+                .iter()
+                .flat_map(|shape| variants.iter().map(|variant| variant(shape.clone())))
+                .collect();
+        };
+        cross(
+            [
+                TemporalFilter::Active,
+                TemporalFilter::IncludeExpired,
+                TemporalFilter::AsOf(now),
+                TemporalFilter::ValidDue(now),
+                TemporalFilter::InPeriod { start, end },
+                TemporalFilter::InPeriod {
+                    start: end,
+                    end: start,
+                },
+            ]
+            .map(|t| -> Box<dyn Fn(FactFilter) -> FactFilter> { Box::new(move |f| f.temporal(t)) })
+            .into(),
+        );
+        cross(vec![
+            Box::new(|f| f),
+            Box::new(|f| f.scope_ids(vec![])),
+            Box::new(|f| f.scope_ids(vec![2])),
+            Box::new(|f| f.scope_ids(vec![4])),
+            Box::new(|f| f.scope_ids(vec![2, 3])),
+        ]);
+        cross(vec![
+            Box::new(|f| f),
+            Box::new(|f| f.ids((1..20).collect::<Vec<i64>>())),
+        ]);
+        cross(vec![
+            Box::new(|f| f),
+            Box::new(|f| f.fact_type(FactType::Semantic)),
+        ]);
+        cross(vec![Box::new(|f| f), Box::new(|f| f.pinned(true))]);
+        cross(vec![
+            Box::new(|f| f),
+            Box::new(move |f| f.with_metadata(no_summary.clone())),
+            Box::new(move |f| f.with_metadata(undreamt.clone())),
+        ]);
+        shapes
+    }
+
+    /// The Home index changes how a filter finds its facts, never which or in what order: every
+    /// shape answers as the same query without it, and none is refused because `INDEXED BY` names
+    /// an index its filter cannot use (#1228).
+    #[tokio::test]
+    async fn every_filter_shape_answers_as_without_the_index() {
+        use super::super::convert::build_filter_sql;
+        use crate::search::fts::fts_search_filtered;
+        use crate::search::vector::vector_search_filtered;
+        use me_storage::FactGraph;
+        use std::collections::HashSet;
+
+        const TEXT: &str = "Rust OR kestrel";
+        const VECTOR: [f32; DIM] = [1.0, 0.5, 0.0, 0.0];
+        let pool = homes();
+        let be = backend(Arc::clone(&pool));
+        let mut by_home = 0;
+        for filter in filter_shapes(Timestamp::now()) {
+            // The same filter, told not to use the index.
+            let plain = |prefix| {
+                let mut sql = build_filter_sql(&filter, prefix).unwrap();
+                sql.by_home = false;
+                sql
+            };
+            by_home += usize::from(build_filter_sql(&filter, "").unwrap().by_home);
+
+            let text = be.lexical_search(TEXT, &filter, 7).await.unwrap();
+            let expected =
+                fts_search_filtered(&pool.read().unwrap(), TEXT, 7, &plain("f.")).unwrap();
+            let expected: Vec<_> = expected.iter().map(|r| (r.fact_id, r.score)).collect();
+            assert_eq!(text, expected, "full text, {filter:?}");
+
+            let vector = be.vector_search(&VECTOR, &filter, 7).await.unwrap();
+            let expected =
+                vector_search_filtered(&pool.read().unwrap(), &VECTOR, DIM, 7, &plain("")).unwrap();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|r| (r.fact_id, f64::from(r.score)))
+                .collect();
+            assert_eq!(vector, expected, "vector, {filter:?}");
+
+            for floor in [None, Some(0.1)] {
+                let listing = be
+                    .list_filtered_facts_by_importance(&filter, floor, 7)
+                    .await
+                    .unwrap();
+                let expected = FactStore::new(&pool.read().unwrap(), DIM)
+                    .list_by_importance_filter(floor, 7, &HashSet::new(), &plain(""))
+                    .unwrap();
+                let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
+                    facts.iter().map(|f| f.id).collect()
+                };
+                assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
+            }
+        }
+        // Two temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 3 metadata.
+        assert_eq!(by_home, 2 * 4 * 12, "the index served the shapes it can");
+    }
+
+    /// Finding a Home's full-text matches reads the Home index and the full-text index, never a
+    /// fact: on a cold store each fact row costs a disk read, and common words match most of them
+    /// (#1228). Proved by pointing `facts` at an empty table, which a query that reads a fact
+    /// cannot survive. A path in the filter that stops matching the index's fails here too.
+    #[tokio::test]
+    async fn a_home_full_text_search_reads_no_fact_row() {
+        use me_storage::MetadataPredicate;
+
+        let pool = homes();
+        let be = backend(Arc::clone(&pool));
+        let filters = [None, Some(FactType::Semantic)].map(|fact_type| FactFilter {
+            fact_type,
+            scope_ids: Some(vec![2, 3]),
+            metadata: vec![MetadataPredicate::KeyNotEquals(
+                "capture".into(),
+                serde_json::json!("compaction_summary"),
+            )],
+            ..FactFilter::new()
+        });
+        let search = |filter: FactFilter| {
+            let be = &be;
+            async move { be.lexical_search("Rust OR kestrel", &filter, 60).await }
+        };
+        let mut before = Vec::new();
+        for filter in &filters {
+            before.push(search(filter.clone()).await.unwrap());
+        }
+        assert!(before.iter().all(|found| !found.is_empty()));
+
+        pool.write()
+            .execute_batch(
+                "CREATE TABLE hollow AS SELECT * FROM facts LIMIT 0;
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET rootpage =
+                     (SELECT rootpage FROM sqlite_master WHERE name = 'hollow')
+                  WHERE name = 'facts';
+                 PRAGMA writable_schema = RESET;",
+            )
+            .unwrap();
+
+        for (filter, before) in filters.iter().zip(before) {
+            assert_eq!(search(filter.clone()).await.unwrap(), before);
+        }
+        let unscoped = search(FactFilter::new()).await;
+        assert!(
+            unscoped.is_err() || unscoped.is_ok_and(|found| found.is_empty()),
+            "the swap hides the facts from a search that reads them"
+        );
+    }
+
     #[tokio::test]
     async fn count_expired_parity() {
         let pool = seeded(&[

@@ -66,6 +66,8 @@ pub async fn serve(
         Arc::clone(&engine),
         Arc::clone(&in_flight),
     ));
+    // No fence: it writes nothing, and a stop aborts it with the rest of the set.
+    drain.spawn(crate::context::warm::run(server.clone()));
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let serving = axum::serve(listener, router(server, tokens, allowed_hosts))
         .with_graceful_shutdown(async move {

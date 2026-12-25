@@ -1,6 +1,6 @@
 //! The harness-neutral lifecycle record and ADR-0020 §5's segment rule.
 //!
-//! A harness adapter turns one hook body into one [`NeutralRecord`](crate::types::lifecycle::NeutralRecord);
+//! A harness adapter turns one hook body into one [`NeutralRecord`];
 //! the engine applies it. Nothing here names a tool or a harness field (ADR-0020 §1).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -797,6 +797,16 @@ pub struct Injection {
     pub block_bytes: u64,
     /// The status line the read answered.
     pub status: String,
+}
+
+/// What a session-start read must know at the moment it answers (ADR-0020 section 10), read from
+/// one snapshot of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectionStanding {
+    /// Whether the start already has its injection row: an earlier read of it was answered.
+    pub held: bool,
+    /// How many of the facts about to be served are expired, not valid now, or gone.
+    pub stale: usize,
 }
 
 /// The state of a segment that [`step`] needs.

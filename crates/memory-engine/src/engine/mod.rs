@@ -919,7 +919,9 @@ impl MemoryEngine {
         self.storage.get_fact(id).await
     }
 
-    /// The newest active facts filed at exactly the scope `scope_path`, newest first, at most `n`.
+    /// The newest active facts filed at exactly the scope `scope_path`, at most `n`, by when their
+    /// work happened: the earlier of `t_valid` and `t_created`, latest first, so a delivery that
+    /// arrives late does not pass for new work.
     ///
     /// The read is of that one node: neither its ancestors nor its descendants. A fact that is
     /// not valid yet, or no longer, is left out, as the search path leaves it out, and the read
@@ -995,12 +997,7 @@ impl MemoryEngine {
         loop {
             let rows = self
                 .storage
-                .list_facts_by_scopes_recent(
-                    &[scope_id],
-                    limit,
-                    &std::collections::HashSet::new(),
-                    metadata,
-                )
+                .list_newest_facts_in_home(scope_id, limit, metadata)
                 .await?;
             let read_out = rows.len() < limit;
             let scanned = rows.len();
@@ -1022,6 +1019,32 @@ impl MemoryEngine {
             }
             limit = limit.saturating_mul(4).min(CAP);
         }
+    }
+
+    /// The scopes that hold active facts, as paths, at most `n`: the one with the newest work first,
+    /// ranked as [`newest_facts`](Self::newest_facts) ranks facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// assert!(engine.recent_homes(8).await?.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn recent_homes(&self, n: usize) -> Result<Vec<String>> {
+        self.ensure_open()?;
+        let scopes = self.storage.list_scopes_by_newest_work(n).await?;
+        let tree = self.scope_tree.read();
+        Ok(scopes
+            .into_iter()
+            .filter_map(|scope| tree.path_for_id(scope))
+            .collect())
     }
 
     /// List active (non-expired) facts, optionally limited.

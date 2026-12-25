@@ -203,8 +203,8 @@ printf 'Authorization: Bearer %s\n' "$(cat /path/to/token)" | curl -sS -H @- \
 ### Shutdown and health
 
 SIGTERM or SIGINT stops accepting connections, gives open connections 5 s to finish, waits for every tool call,
-lifecycle event and backfill upload already started, stops the embedding drain and the idle-segment sweep, flushes the `<db>.snapshot` sidecar and exits 0. The drain and the sweep stop at the
-same fence as the tool calls: a settle or a sweep in progress commits first and none starts after it. A lifecycle event that
+lifecycle event and backfill upload already started and for the row of every session start already answered, stops the embedding drain and the idle-segment sweep, flushes the `<db>.snapshot` sidecar and exits 0. The drain and the sweep stop at the
+same fence as the tool calls: a settle or a sweep in progress commits first and none starts after it. The keep-warm read is dropped where it stands. A lifecycle event that
 arrives once the stop has begun is answered 503 before it touches the store, and its client retries; one already
 being applied runs to its commit, even if its client hung up. An embed call still in
 flight is abandoned, its item untouched and retried at the next start; the process never waits for that call. A stop timeout shorter than the slowest call
@@ -616,22 +616,21 @@ candidate.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 2,500 ms and its query embed 2,000 ms; the
 handler has 3,000 ms, which leaves 100 ms under ADR-0020's 3,100 ms for the answer's own transport, and keeps the last
-500 ms for settling, the block and the recall-log write (#1266 and #1270, measured under a burst of starts behind a
-slow write lock). The budget is generous on purpose (#1270): an answer ready early returns at once. A retrieval that reaches 2,500 ms
+500 ms for settling, the block and its check. The budget is generous on purpose (#1270): an answer ready early returns at once. A retrieval that reaches 2,500 ms
 before its fused answer serves
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
 scores and the lane `seed`). With nothing ready, or past the handler's 3,000 ms, the block is the status line alone,
-`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. Every served memory is checked again
-when the row commits: one gone stale makes the read abstain with `context timed out`. `settings.embed` says whether the
-query embed was `sent`, found the one embed slot `busy`, or reused the Home's vector (`cached`). At its deadline the handler answers that line
-whatever the read task is doing, so no answer outlives the budget; the task keeps the shutdown fence and its claim and
-goes on. If the task had not yet decided to serve under the store's write lock, the handler's decision makes it write
-the timed-out row that matches the answer. If it had claimed `SERVED` but not yet committed, the answer is still the
-status line, and the row it later holds carries a block the session never saw (ADR-0020 §9), which the plan's Risk 4
-accepts. A block is answered only after its row commits, so no session receives a block the log does not hold. When a
-timer fires late, as on a loaded host, the clock decides (#1266): a `SERVED` claim stands only if the clock was under
-3,000 ms after it was taken, and the handler answers a block only if the clock is under 3,000 ms when it returns.
+`memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. `settings.embed` says whether the
+query embed was `sent`, found the one embed slot `busy`, or reused the Home's vector (`cached`).
+
+**Answer, then log.** Just before it answers, a read checks in one snapshot of the store that the start has no row yet and
+that every memory it is about to serve still holds: one gone stale makes it abstain with `context timed out`, and a check
+that fails serves nothing. The recall-log row is written after the answer, so a session never waits for the store's write
+lock (#1228); the read's task keeps the shutdown fence and its claim on the event until then. The row matches the answer:
+a block handed over in time is answered, however late the host wakes the handler, and a reply that came after the
+handler's deadline, or after the client hung up, logs the timed-out row. A row that cannot be written is an error in the
+server's log, never in the answer.
 
 The row classification:
 
@@ -642,6 +641,22 @@ The row classification:
 | full-text answers at the deadline | `full-text only` | `context lexical fallback` |
 | seed at the deadline | `seed only` | `context lexical fallback` |
 | nothing ready, or a memory gone stale | `timed out` | `context timed out` |
+
+**A block to keep.** A read with the header `ME-Keep-Block: 1` gets a second line after the JSON object, for a client that
+shows its last good block when a later start gets no usable answer. The line is one of:
+
+| Second line | When | The client |
+|---|---|---|
+| `,"hookSpecificOutput":{"additionalContext":"memory: the server gave no usable answer to this start. These memories were recalled at 2026-12-25T14:10:05Z; some may have been corrected or forgotten since.\nRecalled memories follow. ...","hookEventName":"SessionStart"}}` | the block holds memories | keeps the line in place of any other; to show it, prints `{"systemMessage":"<its own status line>"` followed by the line, unparsed |
+| `none` | the read finished and offered no memory | drops the block it kept |
+| `last` | the read answered `context timed out` | shows the block it kept, if any, instead of the first line |
+
+A repeated read has no second line, and neither has a read without the header.
+
+**Kept warm.** At its start and every five minutes, the server reads what a start would read for the 8 Homes with the
+newest work: the seed, one full-text search and one vector search each, one read at a time, no embedder call, nothing
+written (#1228). Without it a start after a quiet hour reads the store back from disk and has time for the seed alone.
+Each cycle logs its Homes, candidates and milliseconds at `info`; a long one read the disk.
 
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
 first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with
@@ -661,9 +676,8 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   1,024-row cap with eligible memories possibly left unread, which the server also logs). `ended_ms` records
   when each stage ended, in milliseconds after the body was complete: `held` (the repeated-read lookup), `queue`,
   `seed`, `embed` (when an embed was tried), `full_text` (both searches' full-text answers handed over) and `build`
-  (retrieval), and `lock`, when the row's write held the store's lock, on every row it writes (#1266): `lock −
-  duration_ms` is the time from the row's build to the lock (redaction, the blocking hop and the lock wait). The commit
-  follows the lock and is in no row; a served block whose commit ends past the budget is logged as a warning instead.
+  (retrieval), and `answered`, when the answer was handed over: absent when nobody waited for it any more. The row is
+  written after that, so a crash in between leaves a served start without a row.
   `seed`, `embed` and `full_text` are on the row of the read that led a shared retrieval only. Further
   keys: `caps.retrieved`, `embed` (`sent`, `busy` or `cached`) and `coalesced`. A stage that did not end is absent: a timed-out row
   without `build` ran out of retrieval time; one with `build` finished retrieval but answered after the handler's
@@ -676,7 +690,7 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   timed-out row has no seed and an empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
-  row is never rewritten; a stop that ended before any injection names none.
+  row is never rewritten; a stop that ended before any injection was logged names none.
 - A `recall` call's record in the event log carries, beside `fact_ids`, its redacted `query`, the `project_arg`, the two Homes it
   read (`scope`), the `settings` and the `results` with their per-channel ranks and scores. The session is the one of the
   captured tool result that names its call ID, through `lifecycle_receipts.call_event`.

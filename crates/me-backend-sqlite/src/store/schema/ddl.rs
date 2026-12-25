@@ -312,4 +312,5 @@ CREATE INDEX IF NOT EXISTS idx_lifecycle_segments_open ON lifecycle_segments(rec
 CREATE INDEX IF NOT EXISTS idx_lifecycle_segments_final_fact ON lifecycle_segments(final_fact);
 CREATE INDEX IF NOT EXISTS idx_events_mcp_call ON events((CASE WHEN json_valid(payload) THEN json_extract(payload, '$.call') END)) WHERE source = 'mcp';
 CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
+CREATE INDEX IF NOT EXISTS idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"')) WHERE t_expired IS NULL;
 ";
