@@ -63,7 +63,7 @@ Each migration runs inside a transaction. On failure, the transaction rolls back
 
 ### How to Add a Migration
 
-1. Write a `migrate_vN_to_vM(conn: &Connection) -> Result<()>` function with frozen DDL (do not reference live DDL constants).
+1. Write a `migrate_vN_to_vM(tx: &Transaction) -> Result<()>` function with frozen DDL (do not reference live DDL constants).
 2. Append `(migrate_vN_to_vM, needs_fk_disable)` to `MIGRATIONS`.
 3. Bump `CURRENT_SCHEMA_VERSION` to `M`.
 4. Update `TABLES_DDL` (and other live DDL constants) to reflect the new schema.
@@ -300,7 +300,7 @@ Upcasting must produce **semantically equivalent** results — the upcasted payl
 
 ### Schema Snapshot (insta)
 
-The `schema_v10_snapshot` test captures the complete DDL of a fresh database via a deterministic projection (sorted by type+name, whitespace-normalized). This snapshot:
+The `schema_v11_snapshot` test captures the complete DDL of a fresh database via a deterministic projection (sorted by type+name, whitespace-normalized). This snapshot:
 
 - Breaks when any DDL constant changes (catches unintentional schema drift).
 - Is version-controlled alongside the code.
