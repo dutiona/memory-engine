@@ -1213,74 +1213,23 @@ pub async fn an_injection_is_held_once<F: ConformanceBackend>(f: &F) {
     );
 }
 
-/// The row of `record_injection_or` follows the decision taken under the lock: the decision runs
-/// once, either answer writes one row, and `injection_held` sees it; a held key is not written
-/// again whatever the decision says.
-pub async fn an_injection_follows_its_decision<F: ConformanceBackend>(f: &F) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use me_storage::lifecycle::Otherwise;
-
+/// `injection_standing` sees a start's row once it is written, per machine, and counts a fact that
+/// does not hold.
+pub async fn an_injection_standing_sees_the_row<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let name = f.name();
-    assert!(
-        !be.injection_held("laptop", "s1").await.unwrap(),
-        "[{name}] free"
-    );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let decide = |answer: bool| {
-        let calls = Arc::clone(&calls);
-        Box::new(move || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            answer
-        }) as Box<dyn FnOnce() -> bool + Send>
-    };
-    let served = injection("laptop", "s1", "sess", key(0, 1, "s1"));
-    let mut late = served.clone();
-    "memory: degraded (context timed out)".clone_into(&mut late.status);
-    let written = be
-        .record_injection_or(
-            &served,
-            Otherwise {
-                row: late.clone(),
-                serve: decide(false),
-                locked: Box::new(|| 0),
-                facts: Vec::new(),
-            },
-        )
+    let free = be
+        .injection_standing("laptop", "s1", &[9_999])
         .await
         .unwrap();
-    assert!(written, "[{name}] the other row is written");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "[{name}] decided once");
-    assert!(
-        be.injection_held("laptop", "s1").await.unwrap(),
-        "[{name}] held"
-    );
-    let again = be
-        .record_injection_or(
-            &served,
-            Otherwise {
-                row: late,
-                serve: decide(true),
-                locked: Box::new(|| 0),
-                facts: Vec::new(),
-            },
-        )
+    assert!(!free.held, "[{name}] free");
+    assert_eq!(free.stale, 1, "[{name}] an absent fact does not hold");
+    be.record_injection(&injection("laptop", "s1", "sess", key(0, 1, "s1")))
         .await
         .unwrap();
-    assert!(!again, "[{name}] a held key is not written again");
-    let desktop = be
-        .record_injection_or(
-            &injection("desktop", "s1", "sess", key(0, 1, "s1")),
-            Otherwise {
-                row: served,
-                serve: decide(true),
-                locked: Box::new(|| 0),
-                facts: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(desktop, "[{name}] the key is per machine");
+    let held = be.injection_standing("laptop", "s1", &[]).await.unwrap();
+    assert!(held.held, "[{name}] held");
+    assert_eq!(held.stale, 0, "[{name}] nothing asked");
+    let other = be.injection_standing("desktop", "s1", &[]).await.unwrap();
+    assert!(!other.held, "[{name}] the key is per machine");
 }

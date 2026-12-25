@@ -79,23 +79,6 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
         "Lifecycle::record_injection"
     );
     assert_ro!(
-        be.record_injection_or(
-            &super::lifecycle::injection("laptop", "e1", "s", super::lifecycle::key(0, 1, "e1")),
-            me_storage::lifecycle::Otherwise {
-                row: super::lifecycle::injection(
-                    "laptop",
-                    "e1",
-                    "s",
-                    super::lifecycle::key(0, 1, "e1")
-                ),
-                serve: Box::new(|| true),
-                locked: Box::new(|| 0),
-                facts: Vec::new(),
-            },
-        ),
-        "Lifecycle::record_injection_or"
-    );
-    assert_ro!(
         be.record_deliveries(
             "laptop",
             Timestamp::now(),

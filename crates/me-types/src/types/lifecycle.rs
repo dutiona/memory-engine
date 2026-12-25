@@ -799,6 +799,16 @@ pub struct Injection {
     pub status: String,
 }
 
+/// What a session-start read must know at the moment it answers (ADR-0020 section 10), read from
+/// one snapshot of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectionStanding {
+    /// Whether the start already has its injection row: an earlier read of it was answered.
+    pub held: bool,
+    /// How many of the facts about to be served are expired, not valid now, or gone.
+    pub stale: usize,
+}
+
 /// The state of a segment that [`step`] needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentState {

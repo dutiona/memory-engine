@@ -7,8 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -17,8 +15,8 @@ use crate::limits::{LIFECYCLE_BODY_BYTES, MAX_PAYLOAD_BYTES};
 use crate::redact;
 use crate::types::lifecycle::{
     Actor, Applied, BodyFault, CaptureWrite, Content, Delivery, DeliveryWrite, IDLE, Injection,
-    Kind, NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome, TASK_NOTIFICATION,
-    ToolOutcome,
+    InjectionStanding, Kind, NeutralRecord, OrderKey, ParseClass, Recorded, StopOutcome,
+    TASK_NOTIFICATION, ToolOutcome,
 };
 use crate::types::{EventType, FactType, NewActivity, NewEvent, NewFact, OutcomeClass};
 
@@ -28,13 +26,6 @@ use super::{MemoryEngine, spawn_join_err};
 
 /// The longest session ID, in bytes.
 const MAX_SESSION_ID_BYTES: usize = 256;
-
-/// Which row [`MemoryEngine::record_injection_or`] chose under the store's write lock: unknown
-/// until `serve` runs, then the first row or the otherwise row. Still unknown after a write means
-/// `serve` was never asked because a served fact no longer held: the otherwise row was written.
-const CHOSE_UNKNOWN: u8 = 0;
-const CHOSE_FIRST: u8 = 1;
-const CHOSE_OTHERWISE: u8 = 2;
 
 /// What Claude Code writes a prompt for when one of its own background tasks finishes (#1171). Its
 /// spelling is undocumented (ADR-0020 §11, pinned by `a_task_notification_is_not_a_capture`), and it
@@ -309,142 +300,36 @@ impl MemoryEngine {
         Ok(written)
     }
 
-    /// [`record_injection`](Self::record_injection) with the row decided under the store's write
-    /// lock: once it is held, every fact of `facts` must still be unexpired and valid; then
-    /// `serve` is called, and `true` writes `injection`, `false` `otherwise`. A fact that no longer
-    /// holds writes `otherwise` without asking `serve`: that check, under the lock the forget and
-    /// supersede writers also take, is the read's linearization point (#1237). Both rows are
-    /// checked and redacted first. The session-start route uses it so that the row matches what
-    /// it answered when its deadline passed while it waited for the lock, and so that it never
-    /// serves a memory that went stale during the read. `locked` runs once under the store's
-    /// write lock, after the decision, and its answer is recorded as the written row's
-    /// `settings.ended_ms.lock`, in milliseconds, when the settings have that shape (see
-    /// `Otherwise::locked`).
-    ///
-    /// # Errors
-    ///
-    /// As [`record_injection`](Self::record_injection), for either row.
-    ///
-    /// # Examples
-    ///
-    /// `serve` answers under the store's write lock: `true` writes `injection`, `false` writes
-    /// `otherwise`, and only the written row's findings are counted.
-    ///
-    /// ```
-    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use memory_engine::types::lifecycle::{Injection, OrderKey};
-    ///
-    /// let dir = tempfile::tempdir().unwrap();
-    /// let db = dir.path().join("memory.db");
-    /// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
-    /// let now = memory_engine::types::Timestamp::now();
-    /// let row = |event_id: &str, status: &str, items: serde_json::Value| Injection {
-    ///     machine: "laptop".into(),
-    ///     event_id: event_id.into(),
-    ///     session_id: "s1".into(),
-    ///     source: None,
-    ///     project_key: None,
-    ///     start: OrderKey {
-    ///         time: now,
-    ///         seq: 1,
-    ///         event_id: event_id.into(),
-    ///     },
-    ///     read_at: now,
-    ///     duration_ms: 3,
-    ///     settings: serde_json::json!({}),
-    ///     candidates: serde_json::json!([]),
-    ///     items,
-    ///     block_bytes: 0,
-    ///     status: status.into(),
-    /// };
-    /// let served = row("e1", "memory: OK", serde_json::json!([]));
-    /// // What a read that gave up on its deadline logs: its item holds the denylisted literal.
-    /// let late = row(
-    ///     "e1",
-    ///     "memory: degraded (context timed out)",
-    ///     serde_json::json!(["acme-host"]),
-    /// );
-    /// let denylist = ["acme-host".to_owned()];
-    ///
-    /// // The read was served: `served` is written, and the declined row's finding is not counted.
-    /// assert!(engine
-    ///     .record_injection_or(&served, &late, Box::new(|| true), Box::new(|| 0), &[], &denylist)
-    ///     .await?);
-    /// // A second read gave up at its deadline: `late2` is written, its finding counted.
-    /// let served2 = row("e2", "memory: OK", serde_json::json!([]));
-    /// let late2 = row(
-    ///     "e2",
-    ///     "memory: degraded (context timed out)",
-    ///     serde_json::json!(["acme-host"]),
-    /// );
-    /// assert!(engine
-    ///     .record_injection_or(&served2, &late2, Box::new(|| false), Box::new(|| 0), &[], &denylist)
-    ///     .await?);
-    /// // A held key writes nothing, whichever row `serve` picks.
-    /// assert!(!engine
-    ///     .record_injection_or(&served, &late, Box::new(|| false), Box::new(|| 0), &[], &denylist)
-    ///     .await?);
-    /// engine.close().await?;
-    /// assert_eq!(memory_engine::read_redaction_counts(&db)?.redacted, 1);
-    /// # Ok::<(), memory_engine::MemoryError>(())
-    /// # }).unwrap();
-    /// ```
-    pub async fn record_injection_or(
-        &self,
-        injection: &Injection,
-        otherwise: &Injection,
-        serve: Box<dyn FnOnce() -> bool + Send>,
-        locked: Box<dyn FnOnce() -> u64 + Send>,
-        facts: &[i64],
-        denylist: &[String],
-    ) -> Result<bool> {
-        self.ensure_open()?;
-        self.ensure_writable()?;
-        let (row, found) = prepare_injection(injection, denylist)?;
-        let (other, other_found) = prepare_injection(otherwise, denylist)?;
-        // `serve` runs under the store's write lock and decides which row is written; record its
-        // answer so the redaction total is the written row's, never the declined row's.
-        let chosen = Arc::new(AtomicU8::new(CHOSE_UNKNOWN));
-        let decided = Arc::clone(&chosen);
-        let serve = Box::new(move || {
-            let answer = serve();
-            decided.store(
-                if answer { CHOSE_FIRST } else { CHOSE_OTHERWISE },
-                Ordering::SeqCst,
-            );
-            answer
-        });
-        let written = self
-            .storage
-            .record_injection_or(
-                &row,
-                me_storage::lifecycle::Otherwise {
-                    row: other,
-                    serve,
-                    locked,
-                    facts: facts.to_vec(),
-                },
-            )
-            .await?;
-        if written {
-            let found = match chosen.load(Ordering::SeqCst) {
-                CHOSE_FIRST => found,
-                // Neither chosen: a served memory went stale, which the store logged.
-                _ => other_found,
-            };
-            self.tally(found, 0).await;
-        }
-        Ok(written)
-    }
-
-    /// Whether the session start `(machine, event_id)` already has an injection row.
+    /// Whether the session start `(machine, event_id)` already has its injection row, and how many
+    /// of `facts` are expired, not valid now or gone, from one snapshot. A session-start read asks
+    /// just before it answers: that is its linearization point, so a memory forgotten earlier is
+    /// never served, and the row is written after the answer (ADR-0020 sections 9 and 10).
     ///
     /// # Errors
     ///
     /// `MemoryError::Storage` on a read failure.
-    pub async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool> {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// let standing = engine.injection_standing("laptop", "e1", &[7]).await?;
+    /// assert!(!standing.held, "no read of this start was logged");
+    /// assert_eq!(standing.stale, 1, "fact 7 does not exist");
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn injection_standing(
+        &self,
+        machine: &str,
+        event_id: &str,
+        facts: &[i64],
+    ) -> Result<InjectionStanding> {
         self.ensure_open()?;
-        self.storage.injection_held(machine, event_id).await
+        self.storage
+            .injection_standing(machine, event_id, facts)
+            .await
     }
 }
 

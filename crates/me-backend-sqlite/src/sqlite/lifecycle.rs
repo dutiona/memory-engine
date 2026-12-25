@@ -10,7 +10,9 @@ use super::SqliteBackend;
 use crate::store::lifecycle::{self, ReceiptKey};
 use me_storage::lifecycle::Lifecycle;
 use me_types::error::Result;
-use me_types::types::lifecycle::{Applied, Batch, BatchMode, DeliveryWrite, Injection, Keyed};
+use me_types::types::lifecycle::{
+    Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
+};
 
 #[async_trait]
 impl Lifecycle for SqliteBackend {
@@ -80,21 +82,16 @@ impl Lifecycle for SqliteBackend {
             .await
     }
 
-    // WRITE
-    async fn record_injection_or(
-        &self,
-        injection: &Injection,
-        otherwise: me_storage::lifecycle::Otherwise,
-    ) -> Result<bool> {
-        let injection = injection.clone();
-        self.block_write(move |c| lifecycle::record_injection_or(c, &injection, otherwise))
-            .await
-    }
-
     // READ
-    async fn injection_held(&self, machine: &str, event_id: &str) -> Result<bool> {
+    async fn injection_standing(
+        &self,
+        machine: &str,
+        event_id: &str,
+        facts: &[i64],
+    ) -> Result<InjectionStanding> {
         let (machine, event_id) = (machine.to_owned(), event_id.to_owned());
-        self.block_read(move |c| lifecycle::injection_held(c, &machine, &event_id))
+        let facts = facts.to_vec();
+        self.block_read(move |c| lifecycle::injection_standing(c, &machine, &event_id, &facts))
             .await
     }
 

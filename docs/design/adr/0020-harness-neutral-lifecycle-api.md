@@ -144,6 +144,27 @@ the full-text search both ended, and under host I/O load every start timed out
 - **The outbox count names stuck events only.** The hook counts events queued for two minutes or more: the event
   captured just before a start is still being delivered.
 
+### The #1228 amendment, second part
+
+After a quiet hour every session start still answered `context timed out`: the read of the Home's three newest memories
+scanned the whole store, whose pages, and the server's own memory, had left RAM. And a start whose memories were ready
+could still lose them while its row waited for the store's write lock
+([#1228](https://github.com/dutiona/memory-engine/issues/1228)):
+
+- **The answer comes first, its row second.** A read checks, in one snapshot of the store, that its start has no row yet
+  and that every memory it is about to serve still holds. It then answers, and writes the row after. That check, no longer
+  the commit (the #1237 amendment), is the linearization point: a forget committed before it is never served, and one
+  committed after it is the delivery window every read has. A check that fails serves nothing.
+- **What the log can miss.** A served block has no row when the server dies between the two, or when the write fails,
+  which is logged as an error. A row can name a memory forgotten after the check: it says what was served. An uptake
+  row names no injection when its segment ended before the start's row landed.
+- **The row matches the answer.** The reply is handed over once. A block handed over in time is answered even when a loaded
+  host wakes the handler late, so the last bound on a late block is the client's own timeout: turning ready memories into a
+  status line to keep a number is the failure this amendment ends. That relaxes the clock rule of the #1266 amendment. A
+  reply nobody waited for logs the timed-out row.
+- **A cold store is promised its seed.** A start that finds nothing in memory has time for its Home's newest memories,
+  served as `context lexical fallback`; the searches may miss the deadline.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -186,7 +207,7 @@ A neutral record has:
 | `POST /lifecycle/context` | Read the context for the lifecycle event in the body. Today it serves a session start only |
 
 - The read is a POST because it carries the hook input as its body.
-- **Requesting the context is a read, separate from recording the event** (owner's decision). The context route never records the event; the event arrives through the client's queue. The only thing the read writes is its recall-log entry (§9), keyed by the machine and the event ID; the first read wins, and its entry is never replaced. A client reads once per session-start event and never retries. A second read for the same event is answered with the status line alone and no block, so that no session can receive a block the log does not hold.
+- **Requesting the context is a read, separate from recording the event** (owner's decision). The context route never records the event; the event arrives through the client's queue. The only thing the read writes is its recall-log entry (§9), keyed by the machine and the event ID; the first read wins, and its entry is never replaced. The entry is written after the answer (the second #1228 amendment). A client reads once per session-start event and never retries. A second read for the same event is answered with the status line alone and no block, unless the first one's entry was lost with the server.
 - Both routes sit behind the same Bearer layer as the MCP route (#1018). No route is unauthenticated.
 - There is no version in the path and no version header. A later incompatible envelope adds an `ME-Envelope-Version` header, and its absence means this ADR's envelope. A version in the path would be wrong: queued events outlive a plugin upgrade, so a version has to travel with the event.
 - The backfill upload is a third authenticated route. Its path, limits and statuses belong to #1026; this ADR only requires the same Bearer layer and the same redaction.
@@ -499,7 +520,7 @@ Per-prompt recall stays off. Whether to switch it on is decided later, on data t
 
 An uptake row is a link, with no score. Final messages and injected items are kept in full, so the follow-up can score uptake with the method it validates.
 
-An injection records what the server served, not what the session saw. Normally the injection exists before any later event of its session, because the context read writes it inside the session-start hook. The exception is a read that was given up on: the session never received that block, a row may still name it, and the server's records cannot always tell, since a slow link looks like a normal read. The exception covers the server declining to wait past its own deadline as well as a client that gave up: a read that claimed its row just before the deadline but had not committed it answers the status line alone, and the block it logs is one the session never saw.
+An injection records what the server served, not what the session saw: a link can still drop a block that was answered. It is written after the answer, while the context read's task holds the server's shutdown fence, so it normally exists before any later event of its session, and a stop of the server waits for it. A read whose handler or client had stopped waiting logs the timed-out row, since nobody received its block.
 
 ### 10. SessionStart context and budgets
 
@@ -511,7 +532,7 @@ An injection records what the server served, not what the session saw. Normally 
 | SessionStart server budget | 3,100 ms from request to response (the #1270 amendment) | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
 | Client timeout on the context read | 4 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 4`, inside the hook's 8 s | The client's fallback line |
 
-500 ms is about four times the embedder's measured 95th percentile under load. The session start waits longer on purpose (the #1270 amendment): its fused answer is worth a few seconds at the start of a session. 4 s adds connection setup over a slow link to the server's 3,100 ms, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 2,500 ms and the write that records the row the last 500 ms of the handler's 3,000 (the #1266 and #1270 amendments, measured under concurrent starts); at the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its commit, answers `context timed out`.
+500 ms is about four times the embedder's measured 95th percentile under load. The session start waits longer on purpose (the #1270 amendment): its fused answer is worth a few seconds at the start of a session. 4 s adds connection setup over a slow link to the server's 3,100 ms, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 2,500 ms, and the last 500 ms of the handler's 3,000 are for choosing the block and checking it against the store; the row is written after the answer (the second #1228 amendment). At the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its check, answers `context timed out`.
 
 #### Output
 
@@ -568,7 +589,7 @@ age   = N ( "m" / "h" / "d" )
 - The outbox part appears when either count is not zero. The server folds in the counts the client sent.
 - The waiting part appears when the embedding queue is not empty. `OK` never takes it.
 - Degraded means that this read fell back to full-text search, that the embedding queue is paused, or that a context read served what was ready at its build deadline. It never means merely that items wait.
-- `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again when the row commits. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
+- `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again just before the answer. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
 - `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`); never on a timed-out read.
 - `age` uses the largest whole unit.
 - **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client prints a JSON object with `systemMessage` only. It picks one of four fixed templates and substitutes integers only (the status, the counts), so it never has to escape a string.

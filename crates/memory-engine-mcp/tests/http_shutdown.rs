@@ -5,7 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{DIM, TestServer};
+use common::{DIM, TestServer, fixture};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -141,4 +141,30 @@ async fn a_stalled_connection_does_not_hold_the_shutdown() {
     );
     assert!(server.snapshot_path().is_file());
     drop(stalled);
+}
+
+/// #1228: a start is answered before its row is written, so a stop in between must wait for the
+/// row, or every deploy would lose the log of the starts it just served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_waits_for_the_row_of_an_answered_start() {
+    let mut server = TestServer::start().await;
+    let lock = rusqlite::Connection::open(server.db()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = fixture("session-start-resume");
+    let answer = server.read_context("laptop", &start, None).await;
+    assert_eq!(answer.status, 200);
+    let db = server.db();
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        lock.execute_batch("ROLLBACK").unwrap();
+    });
+    server.stop().await;
+    release.await.unwrap();
+
+    let rows: i64 = rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM recall_injections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "the stop waited for the row");
 }

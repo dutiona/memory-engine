@@ -23,8 +23,9 @@ use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::EventType;
 use me_types::types::inspect::{LifecycleReceiptSnapshot, LifecycleSegmentSnapshot};
 use me_types::types::lifecycle::{
-    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Injection, Keyed, Kind,
-    LINKED_CALL_EVENT, MemoryWrite, OrderKey, SegmentState, Step, preview_digest, step,
+    Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Injection, InjectionStanding,
+    Keyed, Kind, LINKED_CALL_EVENT, MemoryWrite, OrderKey, SegmentState, Step, preview_digest,
+    step,
 };
 
 /// The idempotency key of one delivery, with the digest of its body and the time it arrived.
@@ -510,97 +511,42 @@ pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injectio
     insert_injection(conn, injection)
 }
 
-/// [`record_injection`] after taking the write lock (`BEGIN IMMEDIATE`) and asking `otherwise`
-/// which row to write: the answer is taken while the lock is held, so it cannot be stale.
-///
-/// # Errors
-///
-/// As [`record_injection`].
-pub(crate) fn record_injection_or(
-    conn: &rusqlite::Connection,
-    injection: &Injection,
-    otherwise: me_storage::lifecycle::Otherwise,
-) -> Result<bool> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
-    let me_storage::lifecycle::Otherwise {
-        row: other,
-        serve,
-        locked,
-        facts,
-    } = otherwise;
-    // `serve` is asked only once every served fact is known to hold.
-    let stale = stale_facts(&tx, &facts)?;
-    if stale > 0 {
-        tracing::warn!(
-            stale,
-            "memories of a context block went stale before its row committed; the read abstains"
-        );
-    }
-    let row = if stale == 0 && serve() {
-        injection
-    } else {
-        &other
-    };
-    let mut row = row.clone();
-    let at = locked();
-    if let Some(settings) = row.settings.as_object_mut() {
-        let ended = settings
-            .entry("ended_ms")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Some(ended) = ended.as_object_mut() {
-            ended.insert("lock".to_owned(), at.into());
-        }
-    }
-    let written = insert_injection(&tx, &row)?;
-    tx.commit().map_err(classify)?;
-    Ok(written)
-}
-
-/// How many facts of `ids` are expired or not valid now.
-fn stale_facts(tx: &Transaction<'_>, ids: &[i64]) -> Result<usize> {
-    let ids: BTreeSet<i64> = ids.iter().copied().collect();
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let list = format!(
-        "[{}]",
-        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
-    );
-    let now = Timestamp::now().to_rfc3339();
-    let holding: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM facts
-             WHERE id IN (SELECT value FROM json_each(?1))
-               AND t_expired IS NULL
-               AND (t_valid IS NULL OR t_valid <= ?2)
-               AND (t_invalid IS NULL OR t_invalid > ?2)",
-            params![list, now],
-            |r| r.get(0),
-        )
-        .map_err(classify)?;
-    Ok(ids
-        .len()
-        .saturating_sub(usize::try_from(holding).unwrap_or(0)))
-}
-
-/// Whether `(machine, event_id)` has an injection row.
+/// Whether `(machine, event_id)` has an injection row, and how many of `facts` are expired, not
+/// valid now or gone: one statement, so one snapshot.
 ///
 /// # Errors
 ///
 /// `Storage(Backend)` on a read failure.
-pub(crate) fn injection_held(
+pub(crate) fn injection_standing(
     conn: &rusqlite::Connection,
     machine: &str,
     event_id: &str,
-) -> Result<bool> {
-    let held: bool = conn
+    facts: &[i64],
+) -> Result<InjectionStanding> {
+    let facts: BTreeSet<i64> = facts.iter().copied().collect();
+    let (held, holding): (bool, i64) = conn
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM recall_injections WHERE machine = ?1 AND event_id = ?2)",
-            params![machine, event_id],
-            |r| r.get(0),
+            "SELECT EXISTS (SELECT 1 FROM recall_injections WHERE machine = ?1 AND event_id = ?2),
+                    (SELECT COUNT(*) FROM facts
+                      WHERE id IN (SELECT value FROM json_each(?3))
+                        AND t_expired IS NULL
+                        AND (t_valid IS NULL OR t_valid <= ?4)
+                        AND (t_invalid IS NULL OR t_invalid > ?4))",
+            params![
+                machine,
+                event_id,
+                serde_json::to_string(&facts)?,
+                Timestamp::now().to_rfc3339()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(classify)?;
-    Ok(held)
+    Ok(InjectionStanding {
+        held,
+        stale: facts
+            .len()
+            .saturating_sub(usize::try_from(holding).unwrap_or(0)),
+    })
 }
 
 fn insert_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
@@ -1735,159 +1681,47 @@ mod tests {
         }
     }
 
-    /// Record `e1` served over `facts`, with a timed-out row as the other; returns whether `serve`
-    /// was called and the status written.
-    fn record_over(h: &Harness, facts: Vec<i64>) -> (bool, String) {
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = std::sync::Arc::clone(&called);
-        let written = record_injection_or(
-            &h.conn,
-            &injection_row("e1", "memory: OK"),
-            me_storage::lifecycle::Otherwise {
-                row: injection_row("e1", "memory: degraded (context timed out)"),
-                serve: Box::new(move || {
-                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                    true
-                }),
-                locked: Box::new(|| 0),
-                facts,
-            },
-        )
-        .unwrap();
-        assert!(written);
-        let status = h
-            .conn
-            .query_row(
-                "SELECT status FROM recall_injections WHERE event_id = 'e1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        (called.load(std::sync::atomic::Ordering::SeqCst), status)
+    /// What a read about to serve `facts` for `e1` learns.
+    fn standing(h: &Harness, facts: &[i64]) -> (bool, usize) {
+        let standing = injection_standing(&h.conn, "laptop", "e1", facts).unwrap();
+        (standing.held, standing.stale)
     }
 
-    /// The `locked` callback stamps the settings of whichever row is written, under the write
-    /// lock: the served row when `serve` answers true, the otherwise row when a fact went stale.
+    /// Each way a memory can stop holding counts it as stale, once, and one that holds does not.
     #[test]
-    fn the_lock_stamp_lands_on_the_written_row() {
-        let stamp = |h: &Harness, facts: Vec<i64>| -> serde_json::Value {
-            let written = record_injection_or(
-                &h.conn,
-                &injection_row("e1", "memory: OK"),
-                me_storage::lifecycle::Otherwise {
-                    row: injection_row("e1", "memory: degraded (context timed out)"),
-                    serve: Box::new(|| true),
-                    locked: Box::new(|| 7),
-                    facts,
-                },
-            )
-            .unwrap();
-            assert!(written);
-            let text: String = h
-                .conn
-                .query_row(
-                    "SELECT settings FROM recall_injections WHERE event_id = 'e1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            serde_json::from_str(&text).unwrap()
-        };
-
-        let h = Harness::new();
-        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
-        let stamped = stamp(&h, vec![fact]);
-        assert_eq!(
-            stamped["ended_ms"]["lock"],
-            serde_json::json!(7),
-            "{stamped}"
-        );
-
-        let h = Harness::new();
-        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("gone")));
-        h.conn
-            .execute(
-                "UPDATE facts SET t_expired = ?1 WHERE id = ?2",
-                params![Timestamp::now().to_rfc3339(), fact],
-            )
-            .unwrap();
-        let stamped = stamp(&h, vec![fact]);
-        assert_eq!(
-            stamped["ended_ms"]["lock"],
-            serde_json::json!(7),
-            "{stamped}"
-        );
-    }
-
-    /// Settings of another shape are written unchanged: the stamp is skipped, the row is not.
-    #[test]
-    fn a_row_whose_settings_have_another_shape_is_written_unstamped() {
-        for settings in [json!([1]), json!({"ended_ms": "x"})] {
-            let h = Harness::new();
-            let mut row = injection_row("e1", "memory: OK");
-            row.settings = settings.clone();
-            let written = record_injection_or(
-                &h.conn,
-                &row,
-                me_storage::lifecycle::Otherwise {
-                    row: row.clone(),
-                    serve: Box::new(|| true),
-                    locked: Box::new(|| 7),
-                    facts: Vec::new(),
-                },
-            )
-            .unwrap();
-            assert!(written);
-            let text: String = h
-                .conn
-                .query_row(
-                    "SELECT settings FROM recall_injections WHERE event_id = 'e1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), settings);
-        }
-    }
-
-    #[test]
-    fn an_injection_whose_facts_hold_is_served() {
-        let h = Harness::new();
-        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
-        assert_eq!(record_over(&h, vec![fact]), (true, "memory: OK".to_owned()));
-    }
-
-    #[test]
-    fn an_injection_whose_fact_was_forgotten_writes_the_other_row() {
-        let h = Harness::new();
-        let fact = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("gone")));
-        h.conn
-            .execute(
-                "UPDATE facts SET t_expired = ?1 WHERE id = ?2",
-                params![Timestamp::now().to_rfc3339(), fact],
-            )
-            .unwrap();
-        assert_eq!(
-            record_over(&h, vec![fact]),
-            (false, "memory: degraded (context timed out)".to_owned())
-        );
-    }
-
-    #[test]
-    fn an_injection_whose_fact_turned_invalid_writes_the_other_row() {
+    fn a_standing_counts_the_facts_that_no_longer_hold() {
         let h = Harness::new();
         let kept = fact_of(&h.deliver("a", "s", 0, Kind::Stop, final_message("kept")));
-        let ended = fact_of(&h.deliver("b", "s", 10, Kind::Stop, final_message("ended")));
-        h.conn
-            .execute(
-                "UPDATE facts SET t_invalid = ?1 WHERE id = ?2",
-                params![t0().to_rfc3339(), ended],
-            )
-            .unwrap();
-        assert_eq!(
-            record_over(&h, vec![kept, ended]),
-            (false, "memory: degraded (context timed out)".to_owned())
-        );
+        let changed = |id: &str, column: &str, value: String| {
+            let fact = fact_of(&h.deliver(id, "s", 10, Kind::Stop, final_message(id)));
+            h.conn
+                .execute(
+                    &format!("UPDATE facts SET {column} = ?1 WHERE id = ?2"),
+                    params![value, fact],
+                )
+                .unwrap();
+            fact
+        };
+        let day = TimeDelta::days(1);
+        let forgotten = changed("b", "t_expired", Timestamp::now().to_rfc3339());
+        let ended = changed("c", "t_invalid", t0().to_rfc3339());
+        let future = changed("d", "t_valid", (Timestamp::now() + day).to_rfc3339());
+
+        assert_eq!(standing(&h, &[]), (false, 0));
+        assert_eq!(standing(&h, &[kept, kept]), (false, 0));
+        for stale in [forgotten, ended, future, 9_999] {
+            assert_eq!(standing(&h, &[kept, stale, stale]), (false, 1), "{stale}");
+        }
+        assert_eq!(standing(&h, &[forgotten, ended, future, 9_999]), (false, 4));
+    }
+
+    #[test]
+    fn a_standing_says_when_the_start_was_already_answered() {
+        let h = Harness::new();
+        record_injection(&h.conn, &injection_row("e1", "memory: OK")).unwrap();
+        assert_eq!(standing(&h, &[]), (true, 0));
+        let other = injection_standing(&h.conn, "desktop", "e1", &[]).unwrap();
+        assert!(!other.held, "the key is per machine");
     }
 
     /// `(stop event ID, injection event ID)` of every uptake row, in stop order.
