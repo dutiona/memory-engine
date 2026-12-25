@@ -174,6 +174,41 @@ async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
     );
 }
 
+/// The switch-on ratio counts searches: reading by id what a search found is not another one (#1245).
+#[tokio::test]
+async fn a_read_by_id_is_not_a_model_initiated_recall() {
+    use common::event;
+
+    let server = TestServer::start().await;
+    let id = server
+        .seed(Some("unscoped:laptop"), "kestrel", json!({}))
+        .await;
+    let prompt = server
+        .post_event("laptop", &event("user-prompt-submit", "p1", 0, 1))
+        .await;
+    assert!(prompt.is(204, Some("stored")), "{prompt:?}");
+    for (at, args, recalls) in [
+        (3, json!({ "query": "kestrel" }), 1),
+        (4, json!({ "id": id }), 1),
+        (5, json!({ "id": 999_999 }), 1),
+    ] {
+        let call = server.tool("laptop", "recall", args).await.call;
+        let linking = event("post-tool-use-mcp-me-recall", &format!("t{at}"), at, 1).json(|v| {
+            v["tool_response"] = json!([{ "type": "text", "text": format!("call {call}\n{{}}") }]);
+        });
+        let sent = server.post_event("laptop", &linking).await;
+        assert!(sent.is(204, Some("stored")), "{sent:?}");
+        let rows = documented_rows(&server);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].2, rows[0].3), (1, recalls), "after {at}");
+    }
+    assert_eq!(
+        server.number("SELECT count(*) FROM lifecycle_receipts WHERE call_event IS NOT NULL"),
+        3,
+        "every call is linked"
+    );
+}
+
 /// The documented query's rows: machine, session, main-agent prompts, model recalls.
 fn documented_rows(server: &common::TestServer) -> Vec<(String, String, i64, i64)> {
     let sql = include_str!("../../../docs/reference/recall-log.sql");

@@ -765,7 +765,8 @@ async fn tools_list_is_exactly_the_model_tools() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["recall", "remember", "forget", "set_level"]);
     for (tool, required) in tools.iter().zip([
-        json!(["query"]),
+        // Exactly one of `query` and `id`: the Claude API refuses a top-level `oneOf`.
+        Value::Null,
         json!(["content"]),
         json!(["id", "reason"]),
         json!(["id", "level"]),

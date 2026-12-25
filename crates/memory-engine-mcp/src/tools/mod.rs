@@ -18,6 +18,7 @@ use crate::home::{Home, User};
 use crate::project::{ProjectFacts, ProjectKey};
 
 mod forget;
+mod passage;
 mod placement;
 pub(crate) mod recall;
 mod remember;
@@ -130,21 +131,22 @@ pub(crate) async fn call_model_tool(
 /// missing id, so it reveals nothing (ADR-0020 §8).
 pub(crate) const NOT_FOUND: &str = "not found";
 
-/// ADR-0021 §5's by-ID authority for `set_level` (`forget` checks the same Homes inside its
-/// write): the fact and the Home that
-/// holds it when that Home is the session's own or the user level; `None` for anything else
-/// (root, another project, another bucket, a fact `recall` reached through `project`, a
-/// missing id). Liveness is the caller's.
-pub(crate) async fn owned_fact(
+/// The fact `id` and the one of `homes` that holds it; `None` for anything else (root, any other
+/// Home, a missing id). Liveness is the caller's. `homes` is the caller's authority: for
+/// `set_level`, ADR-0021 §5's by-ID one, the session's own Home and the user level, never a Home
+/// `recall` reached through `project` (`forget` checks the same two inside its write); for a
+/// `recall` by id, the two Homes a search reads.
+pub(crate) async fn fact_in(
     ctx: &CallContext<'_>,
     id: i64,
+    homes: [Home; 2],
 ) -> Result<Option<(memory_engine::types::Fact, Home)>, String> {
     let fact = match ctx.engine.get_fact(id).await {
         Ok(fact) => fact,
         Err(memory_engine::MemoryError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    Ok([ctx.own_home(), Home::User]
+    Ok(homes
         .into_iter()
         .find(|home| ctx.engine.resolve_scope_path(&home.path(ctx.user)) == Some(fact.scope_id))
         .map(|home| (fact, home)))
