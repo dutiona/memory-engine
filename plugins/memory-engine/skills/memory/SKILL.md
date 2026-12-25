@@ -12,7 +12,8 @@ documents. Both are shared by the user's sessions and machines.
 
 - **Recall** with `mcp__plugin_memory-engine_me__recall` before work that may repeat, extend or contradict earlier
   sessions, and before asking the user something they may already have answered. It reads this project and the
-  user level. Pass `project` only with a key a recall result showed, to read another project.
+  user level. Pass `project` only with a key a recall result showed, to read another project. A long memory comes cut:
+  to read it in full, call `recall` with the arguments in its `truncated.recall`. `recall` with an `id` reads that memory.
 - **Remember** with `mcp__plugin_memory-engine_me__remember` a durable decision with its reason, a preference of the
   user, or a non-obvious fact a later session needs: one self-contained statement per call. It files under this
   project; use `level: "user"` only for what holds in every project. Final messages and compaction summaries are
