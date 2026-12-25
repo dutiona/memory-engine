@@ -1,8 +1,8 @@
-Plan SHA-256: 9fd16be927174e82030e233c754b1fc6d05877d50393196e161a02f66514419e
+Plan SHA-256: af08b73335886cd8b6e5555bd0c82b462ecd8391688321c533d70d348db1b3b8
 
 # Altitude report
 
-- Plan: `docs/plans/2026-12-25-archive-fallback-visibility.md`, 107 lines, 13531 bytes, 6 top-level tasks (`grep -c '^- \[ \]'`, none inside a fence).
+- Plan: `docs/plans/2026-12-25-archive-fallback-visibility.md`, 107 lines, 13765 bytes, 6 top-level tasks (`grep -c '^- \[ \]'`, none inside a fence).
 - Fenced code: none. Signatures are inline.
 - Target surface: `me-archive` (3 files), `me-query` (2, one of them comments), the facade (2), `me-types` (2, docs only), `me-storage` (1, a comment), 1 doc page. Estimate, uncertain: 80 to 120 changed product lines, about 400 test lines added (250 of them written and red) and 100 removed.
 - No predecessor, no regeneration, no copied material.
