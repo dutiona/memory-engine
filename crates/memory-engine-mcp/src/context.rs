@@ -515,8 +515,9 @@ struct Read {
 
 /// A read's answer and the row that logs it.
 struct Built {
-    status: String,
     block: String,
+    /// The memories the block shows.
+    facts: Vec<i64>,
     row: Injection,
 }
 
@@ -779,30 +780,28 @@ impl Read {
         let refuse = |answer: oneshot::Sender<Reply>, error: &MemoryError| {
             let _ = answer.send(Reply::Status(status_of(error)));
         };
-        let built = match self.build().await {
+        let Built {
+            block,
+            facts,
+            mut row,
+        } = match self.build().await {
             Ok(built) => built,
             Err(error) => return refuse(answer, &error),
         };
-        let facts: Vec<i64> = built
-            .row
-            .items
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["fact"].as_i64())
-            .collect();
         // The read's linearization point (ADR-0020 section 10): a memory forgotten or superseded
         // before this snapshot is not served; one forgotten after it is the delivery window every
         // read has. A check that fails serves nothing.
-        let (machine, event_id) = (&built.row.machine, &built.row.event_id);
-        let standing = match engine.injection_standing(machine, event_id, &facts).await {
+        let standing = match engine
+            .injection_standing(&row.machine, &row.event_id, &facts)
+            .await
+        {
             Ok(standing) => standing,
             Err(error) => return refuse(answer, &error),
         };
         if standing.held {
             // Answered before, by a read this one's first lookup could not see.
             let _ = answer.send(Reply::Hook {
-                status: built.status,
+                status: row.status,
                 block: None,
             });
             return;
@@ -816,8 +815,8 @@ impl Read {
         let served = standing.stale == 0 && self.marks.start.elapsed() < BUDGET;
         let reply = if served {
             Reply::Hook {
-                status: built.status,
-                block: Some(built.block),
+                status: row.status.clone(),
+                block: Some(block),
             }
         } else {
             timed_out(self.counts)
@@ -826,7 +825,6 @@ impl Read {
         if answered {
             self.marks.end("answered");
         }
-        let mut row = built.row;
         if served && answered {
             row.settings["ended_ms"] = self.marks.ended();
         } else {
@@ -980,6 +978,7 @@ impl Read {
             }
         }
 
+        let facts = items.iter().filter_map(|i| i["fact"].as_i64()).collect();
         let (time, seq, event_id) = self.envelope_time.clone();
         let row = Injection {
             machine: self.machine.as_str().to_owned(),
@@ -998,9 +997,9 @@ impl Read {
             candidates,
             items: Value::Array(items),
             block_bytes: block.len() as u64,
-            status: status.clone(),
+            status,
         };
-        Ok(Built { status, block, row })
+        Ok(Built { block, facts, row })
     }
 
     /// The retrieval settings as run.

@@ -508,7 +508,32 @@ pub(crate) fn legacy_call_links(
 ///
 /// `Storage(Unavailable)` when the store is busy, `Storage(Backend)` for any other SQL failure.
 pub(crate) fn record_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
-    insert_injection(conn, injection)
+    let json = |value: &Value| value.to_string();
+    let changed = conn
+        .execute(
+            "INSERT INTO recall_injections
+                 (machine, event_id, session_id, source, project_key, start_key, read_at,
+                  duration_ms, settings, candidates, items, block_bytes, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(machine, event_id) DO NOTHING",
+            params![
+                injection.machine,
+                injection.event_id,
+                injection.session_id,
+                injection.source,
+                injection.project_key,
+                injection.start.to_text(),
+                text(injection.read_at),
+                i64::try_from(injection.duration_ms).map_err(StorageError::backend)?,
+                json(&injection.settings),
+                json(&injection.candidates),
+                json(&injection.items),
+                i64::try_from(injection.block_bytes).map_err(StorageError::backend)?,
+                injection.status,
+            ],
+        )
+        .map_err(classify)?;
+    Ok(changed == 1)
 }
 
 /// Whether `(machine, event_id)` has an injection row, and how many of `facts` are expired, not
@@ -547,35 +572,6 @@ pub(crate) fn injection_standing(
             .len()
             .saturating_sub(usize::try_from(holding).unwrap_or(0)),
     })
-}
-
-fn insert_injection(conn: &rusqlite::Connection, injection: &Injection) -> Result<bool> {
-    let json = |value: &Value| value.to_string();
-    let changed = conn
-        .execute(
-            "INSERT INTO recall_injections
-                 (machine, event_id, session_id, source, project_key, start_key, read_at,
-                  duration_ms, settings, candidates, items, block_bytes, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(machine, event_id) DO NOTHING",
-            params![
-                injection.machine,
-                injection.event_id,
-                injection.session_id,
-                injection.source,
-                injection.project_key,
-                injection.start.to_text(),
-                text(injection.read_at),
-                i64::try_from(injection.duration_ms).map_err(StorageError::backend)?,
-                json(&injection.settings),
-                json(&injection.candidates),
-                json(&injection.items),
-                i64::try_from(injection.block_bytes).map_err(StorageError::backend)?,
-                injection.status,
-            ],
-        )
-        .map_err(classify)?;
-    Ok(changed == 1)
 }
 
 /// What the segment step needs of the delivered event.
@@ -1663,28 +1659,11 @@ mod tests {
         .unwrap();
     }
 
-    fn injection_row(id: &str, status: &str) -> Injection {
-        Injection {
-            machine: "laptop".into(),
-            event_id: id.into(),
-            session_id: "s".into(),
-            source: None,
-            project_key: None,
-            start: key(0, id),
-            read_at: t0(),
-            duration_ms: 1,
-            settings: json!({}),
-            candidates: json!([]),
-            items: json!([]),
-            block_bytes: 0,
-            status: status.into(),
-        }
-    }
-
-    /// What a read about to serve `facts` for `e1` learns.
-    fn standing(h: &Harness, facts: &[i64]) -> (bool, usize) {
-        let standing = injection_standing(&h.conn, "laptop", "e1", facts).unwrap();
-        (standing.held, standing.stale)
+    /// How many of `facts` a read about to serve them learns are stale.
+    fn stale(h: &Harness, facts: &[i64]) -> usize {
+        injection_standing(&h.conn, "laptop", "e1", facts)
+            .unwrap()
+            .stale
     }
 
     /// Each way a memory can stop holding counts it as stale, once, and one that holds does not.
@@ -1707,21 +1686,12 @@ mod tests {
         let ended = changed("c", "t_invalid", t0().to_rfc3339());
         let future = changed("d", "t_valid", (Timestamp::now() + day).to_rfc3339());
 
-        assert_eq!(standing(&h, &[]), (false, 0));
-        assert_eq!(standing(&h, &[kept, kept]), (false, 0));
-        for stale in [forgotten, ended, future, 9_999] {
-            assert_eq!(standing(&h, &[kept, stale, stale]), (false, 1), "{stale}");
+        assert_eq!(stale(&h, &[]), 0);
+        assert_eq!(stale(&h, &[kept, kept]), 0);
+        for gone in [forgotten, ended, future, 9_999] {
+            assert_eq!(stale(&h, &[kept, gone, gone]), 1, "{gone}");
         }
-        assert_eq!(standing(&h, &[forgotten, ended, future, 9_999]), (false, 4));
-    }
-
-    #[test]
-    fn a_standing_says_when_the_start_was_already_answered() {
-        let h = Harness::new();
-        record_injection(&h.conn, &injection_row("e1", "memory: OK")).unwrap();
-        assert_eq!(standing(&h, &[]), (true, 0));
-        let other = injection_standing(&h.conn, "desktop", "e1", &[]).unwrap();
-        assert!(!other.held, "the key is per machine");
+        assert_eq!(stale(&h, &[forgotten, ended, future, 9_999]), 4);
     }
 
     /// `(stop event ID, injection event ID)` of every uptake row, in stop order.

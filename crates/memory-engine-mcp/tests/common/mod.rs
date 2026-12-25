@@ -112,16 +112,20 @@ struct Setup {
 /// Every port handed out by [`closed_port`], held for the life of the test binary.
 static HELD_PORTS: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
 
-/// A loopback port where connections are refused and that no parallel test can take: a socket bound and never
-/// listening refuses every connection and keeps the port (a dropped listener's port can be taken at once). macOS
-/// leaves a connection to such a socket unanswered instead, so there the port is freed.
-pub fn closed_port() -> u16 {
+/// A loopback port where connections are refused, with the socket that keeps any parallel test from taking it: one bound
+/// and never listening refuses every connection (a dropped listener's port can be taken at once). macOS leaves a
+/// connection to such a socket unanswered instead, so there the port is freed and there is no socket.
+fn refusing_port() -> (u16, Option<tokio::net::TcpSocket>) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
-    if cfg!(not(target_os = "macos")) {
-        HELD_PORTS.lock().unwrap().push(socket);
-    }
+    (port, cfg!(not(target_os = "macos")).then_some(socket))
+}
+
+/// A [`refusing_port`] held for the life of the test binary.
+pub fn closed_port() -> u16 {
+    let (port, socket) = refusing_port();
+    HELD_PORTS.lock().unwrap().extend(socket);
     port
 }
 
@@ -454,7 +458,7 @@ pub struct TestServer {
     denylist: Option<Vec<String>>,
     /// Bound, not listening: connections are refused and no other bind can take the port until
     /// [`bring_embedder_up`](Self::bring_embedder_up) listens on it.
-    /// No socket on macOS: see [`closed_port`].
+    /// No socket on macOS: see [`refusing_port`].
     closed: Option<(u16, Option<tokio::net::TcpSocket>)>,
     /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
     _first: Option<FirstHold>,
@@ -609,12 +613,7 @@ impl TestServer {
                 .mount(&embedder)
                 .await;
         }
-        let closed = setup.unreachable.then(|| {
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let port = socket.local_addr().unwrap().port();
-            (port, cfg!(not(target_os = "macos")).then_some(socket))
-        });
+        let closed = setup.unreachable.then(refusing_port);
         let endpoint = closed.as_ref().map_or_else(
             || format!("{}/v1/embeddings", embedder.uri()),
             |(port, _)| format!("http://127.0.0.1:{port}/v1/embeddings"),

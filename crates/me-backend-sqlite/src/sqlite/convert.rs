@@ -240,9 +240,8 @@ fn push_metadata(
             params.push(Box::new(json_path(key)));
         }
         MetadataPredicate::KeyNotEquals(key, value) => {
-            // `IS NOT` is null-safe, so an absent key passes. An index on the expression answers it
-            // only when the SQL holds the path itself (`idx_facts_home` has `capture`'s), so a plain
-            // key is written out; any other stays bound and never reaches the SQL text.
+            // `IS NOT` is null-safe, so an absent key passes. The module doc says why a plain key's
+            // path is written out.
             let plain =
                 !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             if plain {
