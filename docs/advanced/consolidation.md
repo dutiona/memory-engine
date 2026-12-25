@@ -62,6 +62,26 @@ Prior global summaries are deleted before the new one is created (idempotent).
 
 Returns 1 if a global summary was created, 0 if no clusters exist.
 
+## Near pairs of one visibility class (#1277)
+
+The pipeline above is for an embedded store. It reads every scope, expires on similarity, and files a
+cluster summary at the majority scope and the global one at root. The memory service runs none of
+its passes (ADR-0022 §6). It keeps pass 1 as a candidate finder:
+
+```rust
+let class = engine.visibility_class(project_scope_id, user_scope_id).await?;
+let near = engine.near_pairs(class, &ConsolidationConfig::default()).await?;
+for pair in &near.pairs {
+    println!("{} and {}: {:.2}", pair.older, pair.newer, pair.similarity);
+}
+```
+
+It compares the memories filed at one Home, at `dedup_threshold`, and writes nothing. A high
+similarity is a reason to look, never to retire: a memory copied with one number corrected sits at
+1.00 with the one it corrects. Pinned memories, those whose validity ended and those still waiting
+for their vector are left out. The pairs of the newest memories come first. `complete` is `false` when
+the Home holds more than 50,000 memories, and nothing was compared, or more than 50,000 pairs.
+
 ## Configuration
 
 ```rust

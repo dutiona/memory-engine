@@ -133,6 +133,10 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | Method        | Signature                                                                                                                                 | Description                                                                                                                                                                                                         |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `consolidate` | `async (&self, generator: Arc<dyn SummaryGenerator>, embedder: Arc<dyn EmbeddingProvider>, config: &ConsolidationConfig) -> Result<ConsolidationStats>` | Run three-pass consolidation: local dedup, cluster fusion, global integration. The generator produces summary text; the embedder projects it into the fact vector space. Rebuilds graph if duplicates were removed. |
+| `near_pairs` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig) -> Result<NearPairs>` | List the near pairs of one visibility class, newest memories first, and expire nothing (#1277). |
+| `visibility_class` | `async (&self, home: i64, user: i64) -> Result<VisibilityClass>` | The class of a Home (the user's scope, a project under it, a machine's bucket), checked against the stored scopes. |
+| `run_unit_cycle` | `async (&self, class: VisibilityClass, cycle: &dyn DreamCycle) -> Result<UnitReport>` | Run a dream cycle over one class and return its unapplied report ([dream cycle](../advanced/dream-cycle.md)). |
+| `apply_unit_report` | `async (&self, unit: &UnitReport) -> Result<ApplyResult>` | Apply a unit's report inside its class, or refuse it whole. |
 
 `ConsolidationConfig` fields:
 

@@ -159,9 +159,9 @@ pub fn ensure_store_exists(path: &Path) -> anyhow::Result<()> {
 /// the existing store.
 ///
 /// Used by every command that mutates a previously-embedded database, does not already know
-/// its embedding dimension and embeds nothing — e.g. `record-outcome` and `migrate`; `consolidate
-/// --backend dream-cycle` checks the store first, then uses [`open_locked`]. A command that embeds opens through
-/// [`open_engine_writable_with_embedder`]; `add-fact`, which knows its dimension from its
+/// its embedding dimension and embeds nothing — e.g. `record-outcome` and `migrate`.
+/// `consolidate` checks the store under the lock first, then uses [`open_locked`]. A command
+/// that embeds opens through [`open_engine_writable_with_embedder`]; `add-fact`, which knows its dimension from its
 /// input, uses [`open_engine_writable_with_dim`]. Sets `backup_dir` next to the
 /// database so any schema migration creates a WAL-safe backup first. The store lock is
 /// taken before the store is read at all.
