@@ -140,8 +140,7 @@ pub(crate) fn search_archives(
     let mut paks_unscored = 0usize;
 
     // An explicit mode leaves its other channel out, as in the live search. A blank text
-    // matches nothing there either, and every content would contain it here. The lowercased
-    // text is computed once; it is invariant across all facts.
+    // matches nothing there either, and every content would contain it here.
     let query_text_lower = query
         .text
         .as_ref()
@@ -356,15 +355,6 @@ mod tests {
     /// The filter of an unscoped query with no valid time of its own.
     fn now() -> FactFilter {
         FactFilter::new().temporal(TemporalFilter::AsOf(Timestamp::now()))
-    }
-
-    /// The filter of an unscoped query over the year before and the year after `at`.
-    fn year_around(at: Timestamp) -> FactFilter {
-        let year = me_types::types::Duration::days(365);
-        FactFilter::new().temporal(TemporalFilter::InPeriod {
-            start: at - year,
-            end: at + year,
-        })
     }
 
     /// Wrap facts into an `ArchivePak` with current versions, recorded under `identity("a")`.
@@ -948,13 +938,18 @@ mod tests {
         // period, so any `t_created`-vs-period prune would skip this pak.
         assert!(entry.t_created_max < now - me_types::types::Duration::days(365));
 
+        let year = me_types::types::Duration::days(365);
+        let visible = FactFilter::new().temporal(TemporalFilter::InPeriod {
+            start: now - year,
+            end: now + year,
+        });
         let query = MemoryQuery::new().text("needle");
 
         let out = search_archives(
             dir.path(),
             &[entry],
             &query,
-            &year_around(now),
+            &visible,
             10,
             Some(&identity("a")),
         )

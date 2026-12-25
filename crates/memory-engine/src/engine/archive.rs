@@ -586,79 +586,6 @@ mod tests {
         assert_eq!(result.pak_path, evil_path);
     }
 
-    /// #117 regression (Wave 2 #816 / S4 sub-PR 2): a *provided-but-missing* scope must
-    /// yield no results, archived ones included: `QueryExecution::ScopeMissing` leaves the
-    /// facade no filter to search the archives under.
-    ///
-    /// The positive control (an *unscoped* query returns the archived fact) proves the
-    /// archive fallback is live and text-matchable, so the scope-miss assertion below
-    /// cannot pass vacuously (the "verification theater" trap).
-    #[tokio::test]
-    async fn scope_miss_suppresses_unscoped_archive_fallback() {
-        use crate::search::MemoryQuery;
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine = MemoryEngine::builder(DIM)
-            .path(dir.path().join("scope_archive.db"))
-            .build()
-            .unwrap();
-
-        // Insert expired, non-pinned facts (scope_id = 1, the root) carrying a distinctive
-        // token, then archive them so they live only in the cold `.pak` + manifest.
-        let expired_at = Timestamp::now() - Duration::hours(1);
-        for i in 0..5 {
-            engine
-                .storage()
-                .insert_fact(&make_expired_fact(
-                    &format!("archivable-token fact {i}"),
-                    expired_at,
-                ))
-                .await
-                .unwrap();
-        }
-        let stats = engine
-            .archive(&ArchivePolicy {
-                expired_before: Timestamp::now() + Duration::hours(1),
-                min_facts: 1,
-            })
-            .await
-            .unwrap();
-        assert!(
-            stats.is_some(),
-            "archival must have written a pak + manifest"
-        );
-        assert!(
-            !engine.list_archives().await.unwrap().is_empty(),
-            "manifest must be populated for the archive fallback to have anything to scan"
-        );
-
-        // Positive control: an UNSCOPED query (scope resolves to `Some(None)`) with the
-        // archive fallback opted in returns the archived facts — proving the fallback is
-        // live and the token is matchable, so the scope-miss assertion is not vacuous.
-        let unscoped = MemoryQuery::new()
-            .text("archivable-token")
-            .include_archives();
-        let hit = engine.execute_query(&unscoped).await.unwrap();
-        assert!(
-            !hit.results.is_empty(),
-            "unscoped archive fallback must surface the archived facts (control)"
-        );
-
-        // Regression: the SAME query against a provided-but-missing scope must return
-        // empty: the #117 scope-miss guard suppresses the archive fallback.
-        let scoped_miss = MemoryQuery::new()
-            .text("archivable-token")
-            .scope_exact("does:not:exist")
-            .include_archives();
-        let missed = engine.execute_query(&scoped_miss).await.unwrap();
-        assert!(
-            missed.results.is_empty(),
-            "a provided-but-missing scope must yield no results, archived ones included \
-             (#117), got {} result(s)",
-            missed.results.len()
-        );
-    }
-
     /// A file-backed engine holding `live` and `cold` (every one of them expired, then
     /// archived into a pak).
     async fn engine_with(
@@ -706,7 +633,8 @@ mod tests {
         (of(false), of(true))
     }
 
-    /// #1244: a query scoped to one project never returns another project's archived fact.
+    /// #1244: a query scoped to one project never returns another project's archived fact, and one
+    /// scoped to a missing path returns none (#117).
     #[tokio::test]
     async fn a_scoped_query_leaves_out_another_projects_archived_facts() {
         use crate::search::MemoryQuery;
@@ -730,6 +658,7 @@ mod tests {
         for (query, want) in [
             (query().scope_exact("project-a"), vec!["kestrel of a"]),
             (query().scope_exact("project-b"), vec!["kestrel of b"]),
+            (query().scope_exact("missing"), vec![]),
             (query(), vec!["kestrel of a", "kestrel of b"]),
         ] {
             let response = engine.execute_query(&query).await.unwrap();

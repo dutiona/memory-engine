@@ -205,9 +205,7 @@ pub enum QueryExecution {
 ///
 /// Returns a [`QueryExecution`]: [`Executed`](QueryExecution::Executed) with the response
 /// on a normal run, or [`ScopeMissing`](QueryExecution::ScopeMissing) when a scope was
-/// provided but does not exist (#117). Does not apply the archive-fallback augmentation
-/// (`MemoryQuery::include_archives`) — that stays a facade-only post-step over the
-/// [`Executed`](QueryExecution::Executed) response; see the module docs.
+/// provided but does not exist (#117).
 ///
 /// # Errors
 ///
@@ -260,26 +258,20 @@ where
 
     let valid_time = valid_time(query);
 
-    let limit = query.effective_limit();
+    let bounds = Bounds {
+        scope_ids: scope_ids.as_deref(),
+        valid_time,
+        limit: query.effective_limit(),
+    };
 
     let response = if query.has_search() {
-        let bounds = Bounds {
-            scope_ids: scope_ids.as_deref(),
-            valid_time,
-            limit,
-        };
         execute_search_path(ctx, query, bounds, embedding, full_text).await?
     } else if let Some(embedding) = embedding.await {
         let query = query.clone().embedding(embedding);
         let none = std::future::ready(None);
-        let bounds = Bounds {
-            scope_ids: scope_ids.as_deref(),
-            valid_time,
-            limit,
-        };
         execute_search_path(ctx, &query, bounds, none, full_text).await?
     } else {
-        execute_store_path(ctx, query, scope_ids.as_deref(), valid_time, limit).await?
+        execute_store_path(ctx, query, bounds.scope_ids, valid_time, bounds.limit).await?
     };
     Ok(QueryExecution::Executed {
         response,
@@ -397,9 +389,6 @@ struct Bounds<'a> {
 /// search's internal overfetch serves its own temporal filter. The vector channel takes
 /// the embedding `embedding` yields, else the query's own (see [`execute_query`]), and
 /// `full_text` gets the full-text answer first under the same function's rule.
-///
-/// Ends where the facade's original archive-fallback block began — see the module
-/// docs.
 async fn execute_search_path<F, H>(
     ctx: MemoryCtx<'_>,
     query: &MemoryQuery,

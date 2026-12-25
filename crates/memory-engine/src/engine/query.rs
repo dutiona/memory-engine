@@ -152,9 +152,7 @@ impl MemoryEngine {
             }
             embedding
         };
-        // #117: a provided-but-missing scope yields no results, archived ones included:
-        // `QueryExecution::ScopeMissing` carries no filter to search archives under.
-        // `mut` and `visible` serve the `#[cfg(feature = "archive")]` block alone.
+        // `mut` and `visible` serve the archive fallback alone.
         #[cfg_attr(not(feature = "archive"), allow(unused_mut, unused_variables))]
         let (mut response, visible) = match me_query::execute_query(
             self.mem_ctx(),
@@ -174,9 +172,7 @@ impl MemoryEngine {
             me_query::QueryExecution::Executed { response, visible } => (response, visible),
         };
 
-        // Archive fallback (opt-in, best-effort). It lives in the facade because it needs
-        // `self.db_path` and `self.cold`, which `MemoryCtx` does not expose. It runs only for
-        // a query with a search input, under the filter the live search ran with.
+        // Archive fallback (opt-in, best-effort).
         #[cfg(feature = "archive")]
         let resolved = arrived.get().map(|e| query.clone().embedding(e.clone()));
         #[cfg(feature = "archive")]
@@ -198,7 +194,6 @@ impl MemoryEngine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    // Archive search is best-effort; silently skip on error.
                     tracing::warn!("archive search fallback failed: {e}");
                 }
             }
