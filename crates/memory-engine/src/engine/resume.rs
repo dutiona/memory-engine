@@ -97,7 +97,7 @@ impl MemoryEngine {
         // Tier 4: Scope-filtered recent
         let recent = self
             .storage
-            .list_facts_by_scopes_recent(&scope_ids, config.recent_cap, &seen, &[])
+            .list_facts_by_scopes_recent(&scope_ids, config.recent_cap, &seen)
             .await?;
 
         let mut ctx = ResumeContext {
