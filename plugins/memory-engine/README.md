@@ -59,8 +59,8 @@ outbox only on the server's acknowledgement.
 
 ### The kept block
 
-The hook keeps each project's last block of memories, and shows it when a later start gets no usable answer: `unreachable`,
-`error N`, or a server that ran out of time. The status line then dates it, and the block's first line tells the model that
+The hook keeps each project's last block of memories, and shows it when a later start's read gets no usable answer:
+`unreachable`, `error N`, or a server that ran out of time. The status line then dates it, and the block's first line tells the model that
 the memories may have been corrected or forgotten since:
 
 ```text

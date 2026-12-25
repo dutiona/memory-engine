@@ -1706,6 +1706,10 @@ t_kept_block_forget() {
 	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a block older than the forget"
 	flush_fg
 	eq "$(blocks)" 0 "blocks older than the forget after a flush"
+	# A missing directory does not cost the forget its time.
+	rm -rf "$O" "$S/forgot"
+	hook forgot <"$C/in"
+	[ -s "$S/forgot" ] || fail "the forget recorded no time"
 	# Without a state directory to write in, a forget still ends well and silent.
 	rm -rf "$S"
 	mkdir -p "${S%/*}"
@@ -1730,6 +1734,10 @@ t_kept_block_forget_race() {
 	kept_start "$C/r"
 	[ -e "$C/raced" ] || fail "the forget did not run"
 	eq "$(blocks)" 0 "blocks after a forget during the store"
+	# Two forgets at once, the first one slow: the time on record is not the older of the two.
+	wrap mv 'case $2 in */forgot) [ -e "'"$C"'/slow" ] || { : >"'"$C"'/slow"; PATH=/usr/bin:/bin; sleep 1.1; /bin/sh "'"$HB"'" forgot </dev/null; cat "$2" >"'"$C"'/second"; } ;; esac'
+	hook forgot <"$C/in"
+	[ "$(cat "$S/forgot")" -ge "$(cat "$C/second")" ] || fail "an older forget replaced the time of a newer one"
 	# A start after the forget keeps its block again.
 	sleep 1.1
 	keep "$C/r"
