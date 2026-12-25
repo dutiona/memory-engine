@@ -207,7 +207,7 @@ pub fn record_if_absent(
 /// Returns [`MemoryError::EmbeddingModelMismatch`] if an identity is recorded and
 /// `candidate` differs from it, or any [`load`] error.
 pub fn check_compatible(conn: &Connection, candidate: &EmbeddingFingerprint) -> Result<()> {
-    load(conn)?.map_or_else(|| Ok(()), |stored| stored.ensure_matches(candidate))
+    load(conn)?.map_or(Ok(()), |stored| stored.ensure_matches(candidate))
 }
 
 /// Require that a store has a recorded embedding identity before a **pre-computed-embedding** write.

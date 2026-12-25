@@ -265,7 +265,7 @@ mod tests {
     proptest::proptest! {
         /// Fuzz the snapshot-header peek (#433): arbitrary attacker-controlled
         /// bytes must never panic or hang — only ever Ok(dim) or a parse Err,
-        /// bounded by the MAX_HEADER_BYTES cap.
+        /// bounded by the `MAX_HEADER_BYTES` cap.
         #[test]
         fn peek_embed_dim_never_panics(
             data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)

@@ -1,6 +1,6 @@
 //! The harness-neutral lifecycle record and ADR-0020 §5's segment rule.
 //!
-//! A harness adapter turns one hook body into one [`NeutralRecord`](crate::types::lifecycle::NeutralRecord);
+//! A harness adapter turns one hook body into one [`NeutralRecord`];
 //! the engine applies it. Nothing here names a tool or a harness field (ADR-0020 §1).
 
 use std::collections::{BTreeMap, BTreeSet};
