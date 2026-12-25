@@ -113,12 +113,15 @@ struct Setup {
 static HELD_PORTS: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
 
 /// A loopback port where connections are refused and that no parallel test can take: a socket bound and never
-/// listening refuses every connection and keeps the port (a dropped listener's port can be taken at once).
+/// listening refuses every connection and keeps the port (a dropped listener's port can be taken at once). macOS
+/// leaves a connection to such a socket unanswered instead, so there the port is freed.
 pub fn closed_port() -> u16 {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
-    HELD_PORTS.lock().unwrap().push(socket);
+    if cfg!(not(target_os = "macos")) {
+        HELD_PORTS.lock().unwrap().push(socket);
+    }
     port
 }
 
@@ -449,7 +452,8 @@ pub struct TestServer {
     denylist: Option<Vec<String>>,
     /// Bound, not listening: connections are refused and no other bind can take the port until
     /// [`bring_embedder_up`](Self::bring_embedder_up) listens on it.
-    closed: Option<tokio::net::TcpSocket>,
+    /// No socket on macOS: see [`closed_port`].
+    closed: Option<(u16, Option<tokio::net::TcpSocket>)>,
     /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
     _first: Option<FirstHold>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -606,16 +610,12 @@ impl TestServer {
         let closed = setup.unreachable.then(|| {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            socket
+            let port = socket.local_addr().unwrap().port();
+            (port, cfg!(not(target_os = "macos")).then_some(socket))
         });
         let endpoint = closed.as_ref().map_or_else(
             || format!("{}/v1/embeddings", embedder.uri()),
-            |socket| {
-                format!(
-                    "http://127.0.0.1:{}/v1/embeddings",
-                    socket.local_addr().unwrap().port()
-                )
-            },
+            |(port, _)| format!("http://127.0.0.1:{port}/v1/embeddings"),
         );
         let (first_endpoint, first) = first_url_endpoint(setup.first_url).await;
         let db = dir.path().join("memory.db");
@@ -752,10 +752,16 @@ impl TestServer {
     /// Open the closed port of [`start_unreachable`](Self::start_unreachable): a mock embedder
     /// answering every embed with a vector listens there from now on.
     pub async fn bring_embedder_up(&mut self) {
-        let socket = self
+        let (port, socket) = self
             .closed
             .take()
             .expect("the server was started unreachable");
+        let socket = socket.unwrap_or_else(|| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(([127, 0, 0, 1], port).into()).unwrap();
+            socket
+        });
         let listener = socket.listen(1024).unwrap().into_std().unwrap();
         self.embedder = MockServer::builder().listener(listener).start().await;
         Mock::given(method("POST"))
