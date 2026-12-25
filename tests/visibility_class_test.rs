@@ -112,23 +112,13 @@ fn report_of(ctx: &dyn CycleCtx, window: &[Fact], deltas: Vec<CycleDelta>) -> Cy
     }
 }
 
-/// Merges `sources` into one memory filed at `scope_id`, whatever its window holds.
-struct Merger {
-    sources: Vec<i64>,
-    scope_id: i64,
-}
+/// Proposes these deltas, whatever its window holds.
+struct Proposes(Vec<CycleDelta>);
 #[async_trait::async_trait]
-impl DreamCycle for Merger {
+impl DreamCycle for Proposes {
     async fn run(&self, ctx: &dyn CycleCtx) -> Result<CycleReport> {
         let window = ctx.list_undreamt_in_period(ctx.time_window()).await?;
-        let new_fact = NewFact::builder("merged", vec![1.0, 0.0, 0.0, 0.0], FactType::Semantic)
-            .scope_id(self.scope_id)
-            .build();
-        let merge = CycleDelta::Synthesize {
-            sources: self.sources.clone(),
-            new_fact,
-        };
-        Ok(report_of(ctx, &window, vec![merge]))
+        Ok(report_of(ctx, &window, self.0.clone()))
     }
 }
 
@@ -373,11 +363,14 @@ async fn a_merge_group_that_straddles_classes_is_not_produced() {
     let engine = store().await;
     let p = add(&engine, P, "p memory", captured()).await;
     let q = add(&engine, Q, "q memory", captured()).await;
-    let merger = Merger {
+    let new_fact = NewFact::builder("merged", vec![1.0, 0.0, 0.0, 0.0], FactType::Semantic)
+        .scope_id(engine.resolve_scope_path(P).unwrap())
+        .build();
+    let merge = CycleDelta::Synthesize {
         sources: vec![p, q],
-        scope_id: engine.resolve_scope_path(P).unwrap(),
+        new_fact,
     };
-    let ran = run_unit(&engine, P, &merger).await;
+    let ran = run_unit(&engine, P, &Proposes(vec![merge])).await;
     let applied = apply_unit(&engine, &ran).await;
     assert!(stands(&engine, p).await && stands(&engine, q).await);
     assert_eq!(applied.unwrap().synthesized, 0);
@@ -412,6 +405,26 @@ async fn a_memory_moved_after_the_run_is_refused() {
     let before = engine.get_fact(id).await.unwrap();
     assert!(apply_unit(&engine, &ran).await.is_err());
     assert_eq!(engine.get_fact(id).await.unwrap(), before);
+}
+
+/// The redaction gate skips a promotion whose metadata would overflow, and counts it as blocked.
+/// It must not judge a memory of another Home so: the report is refused as any other that leaves
+/// its class.
+#[tokio::test]
+async fn an_oversized_promotion_of_another_home_is_refused_not_blocked() {
+    let engine = store().await;
+    let near_the_limit = AddFactOptions {
+        metadata: Some(json!({ "capture": "final_message", "pad": "x".repeat((1 << 20) - 100) })),
+        ..AddFactOptions::default()
+    };
+    let q = add(&engine, Q, "q memory", near_the_limit).await;
+    let promote = CycleDelta::Promote {
+        fact_id: q,
+        provenance: provenance(),
+    };
+    let ran = run_unit(&engine, P, &Proposes(vec![promote])).await;
+    let refused = apply_unit(&engine, &ran).await;
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 #[tokio::test]

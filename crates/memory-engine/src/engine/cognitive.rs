@@ -425,7 +425,7 @@ impl MemoryEngine {
         let mut blocked = 0;
         let mut deltas = Vec::with_capacity(report.deltas.len());
         for delta in &report.deltas {
-            match self.gate_delta(delta, &mut found).await? {
+            match self.gate_delta(delta, class, &mut found).await? {
                 Some(delta) => deltas.push(delta),
                 None => blocked += 1,
             }
@@ -448,12 +448,27 @@ impl MemoryEngine {
         Ok(result)
     }
 
+    /// The stored fact a delta names, for the gate to judge what the delta would make of it. With a
+    /// class, a fact of another Home is not read: the apply refuses the report that names it.
+    async fn judged(
+        &self,
+        id: i64,
+        class: Option<crate::types::VisibilityClass>,
+    ) -> Result<Option<Fact>> {
+        let Some(class) = class else {
+            return Ok(self.storage.get_fact(id).await.ok());
+        };
+        let own = crate::storage::FactFilter::new().scope_ids([class.home()]);
+        Ok(self.storage.get_facts(&[id], &own).await?.remove(&id))
+    }
+
     /// One delta of a cycle report as the apply may write it (#1024), or `None` when it is
     /// skipped and counted as blocked. Raw bounds are checked before it is copied or scanned;
     /// `found` gains the findings of text that will be written.
     async fn gate_delta(
         &self,
         delta: &crate::cognitive::CycleDelta,
+        class: Option<crate::types::VisibilityClass>,
         found: &mut u64,
     ) -> Result<Option<crate::cognitive::CycleDelta>> {
         use crate::cognitive::CycleDelta;
@@ -496,7 +511,7 @@ impl MemoryEngine {
                 // stamp, so it may take a fact already at the limit a few dozen bytes past it.
                 let quarantine =
                     |reason: &str| serde_json::json!({ "reason": reason, "at": LONGEST_RFC3339 });
-                if let Ok(fact) = self.storage.get_fact(*fact_id).await {
+                if let Some(fact) = self.judged(*fact_id, class).await? {
                     let fits = |reason: &str| {
                         check_json_size(
                             &merged(&fact.metadata, "quarantine", quarantine(reason)),
@@ -538,7 +553,7 @@ impl MemoryEngine {
                 // A promotion copies its source row with the provenance merged into its
                 // metadata: one that would overflow it is skipped as blocked. One whose text
                 // is forgotten is blocked when the report applies (#1023) and writes nothing.
-                let source = self.storage.get_fact(*fact_id).await.ok();
+                let source = self.judged(*fact_id, class).await?;
                 if let Some(source) = &source {
                     let provenance_value = serde_json::to_value(&provenance)
                         .map_err(|e| MemoryError::Internal(format!("serialize provenance: {e}")))?;
