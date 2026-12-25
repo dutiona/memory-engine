@@ -970,6 +970,19 @@ fn migrate_v2_to_v3_enforces_scope_fk() {
     );
 }
 
+/// Compare the full-text index with `facts`. Rank 1 is what reads the table: without it, and in
+/// `PRAGMA integrity_check`, an index that misses a changed text passes.
+fn check_text_index(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO facts_fts(facts_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )
+}
+
+fn assert_text_index_in_step(conn: &Connection) {
+    check_text_index(conn).expect("the full-text index is in step with facts");
+}
+
 #[test]
 fn migrate_v2_to_v3_preserves_fts() {
     let conn = open_memory().unwrap();
@@ -1007,6 +1020,7 @@ fn migrate_v2_to_v3_preserves_fts() {
         )
         .unwrap();
     assert_eq!(count, 1);
+    assert_text_index_in_step(&conn);
 }
 
 #[test]
@@ -1754,7 +1768,7 @@ CREATE TRIGGER facts_fts_ad AFTER DELETE ON facts BEGIN INSERT INTO facts_fts(fa
 CREATE TRIGGER facts_fts_ai AFTER INSERT ON facts BEGIN INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;
 
 -- trigger: facts_fts_au
-CREATE TRIGGER facts_fts_au AFTER UPDATE ON facts BEGIN INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;";
+CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;";
 
     assert_eq!(
         actual, expected,
@@ -3244,7 +3258,7 @@ fn fresh_vs_migrated_recall_log_converge() {
 /// release: the tests execute the documented file.
 fn simulate_v19(conn: &Connection) {
     init_schema(conn).unwrap();
-    conn.execute_batch(include_str!("downgrade_v20_to_v19.sql"))
+    conn.execute_batch(include_str!("downgrade_v21_to_v19.sql"))
         .unwrap();
 }
 
@@ -3291,34 +3305,96 @@ fn fresh_vs_migrated_home_index_converge() {
     assert_eq!(schema_objects(&fresh), schema_objects(&migrated));
 }
 
-/// The way back to the previous release keeps every row, adds and drops nothing but the index,
-/// and leaves a store the next upgrade migrates again.
-#[test]
-fn the_v20_downgrade_gives_back_v19_and_migrates_again() {
-    let conn = open_memory().unwrap();
-    init_schema(&conn).unwrap();
+// --- v20 → v21 (the full text is re-indexed only when it changes, #1250) ---
+
+/// The rows of the full-text index itself.
+fn text_index_rows(conn: &Connection) -> Vec<(i64, Vec<u8>)> {
+    conn.prepare("SELECT id, block FROM facts_fts_data ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+}
+
+fn insert_fact(conn: &Connection, content: &str) {
     conn.execute(
         "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, last_accessed)
-         VALUES ('kestrel', 'h', X'', 'episodic', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-        [],
+         VALUES (?1, 'h', X'', 'episodic', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [content],
     )
     .unwrap();
-    let mut before = schema_objects(&conn);
-    before.retain(|(name, _)| name != "idx_facts_home");
+}
 
-    for _ in 0..2 {
-        conn.execute_batch(include_str!("downgrade_v20_to_v19.sql"))
+#[test]
+fn only_a_text_or_id_update_touches_the_index() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    insert_fact(&conn, "kestrel");
+    insert_fact(&conn, "heron");
+
+    for (column, ..) in table_columns(&conn, "facts") {
+        let before = text_index_rows(&conn);
+        conn.execute(&format!("UPDATE facts SET {column} = {column}"), [])
+            .unwrap();
+        assert_eq!(
+            text_index_rows(&conn) != before,
+            ["id", "content"].contains(&column.as_str()),
+            "an update of facts.{column}"
+        );
+    }
+
+    conn.execute_batch(
+        "UPDATE facts SET content = 'osprey' WHERE content = 'kestrel';
+         UPDATE facts SET id = id + 100 WHERE content = 'heron';",
+    )
+    .unwrap();
+    assert_text_index_in_step(&conn);
+}
+
+/// The way back to the release that knows schema 19: whatever step the store is at, every row
+/// stays and the index matches again, even when it did not before; the next upgrade works.
+#[test]
+fn the_downgrade_gives_back_v19_and_migrates_again() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    insert_fact(&conn, "kestrel");
+
+    for version in ["21", "20", "19"] {
+        set_config(&conn, "schema_version", version).unwrap();
+        // A text changed behind the trigger's back.
+        conn.execute_batch(
+            "DROP TRIGGER facts_fts_au; UPDATE facts SET content = content || ' nest';",
+        )
+        .unwrap();
+        check_text_index(&conn).expect_err("the index is out of step");
+
+        conn.execute_batch(include_str!("downgrade_v21_to_v19.sql"))
             .unwrap();
         assert_eq!(
             get_config(&conn, "schema_version").unwrap().as_deref(),
             Some("19")
         );
-        assert_eq!(schema_objects(&conn), before);
+        assert_text_index_in_step(&conn);
+        assert!(!index_exists(&conn, "idx_facts_home"));
+        assert_eq!(
+            normalized_object_sql(&conn, "facts_fts_au"),
+            "CREATE TRIGGER facts_fts_au AFTER UPDATE ON facts BEGIN \
+             INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); \
+             INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END"
+        );
     }
+
+    let before = text_index_rows(&conn);
     migrate(&conn, None).unwrap();
-    assert!(index_exists(&conn, "idx_facts_home"));
-    let facts: i64 = conn
-        .query_row("SELECT COUNT(*) FROM facts", [], |r| r.get(0))
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    assert_eq!(text_index_rows(&conn), before);
+    assert_text_index_in_step(&conn);
+    let content: String = conn
+        .query_row("SELECT content FROM facts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(facts, 1);
+    assert_eq!(content, "kestrel nest nest nest");
 }

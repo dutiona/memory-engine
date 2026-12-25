@@ -542,9 +542,8 @@ async fn query_table_output_shows_temporal_columns() {
 
 /// Create a current-schema DB, then roll its recorded `schema_version` back one
 /// version to simulate a stale database. The on-disk schema is already current, but
-/// the newest migration is idempotent (v18→v19 creates its tables and index
-/// `IF NOT EXISTS`), so `migrate` re-applies it cleanly — exercising the
-/// version reading, pending computation, and exit codes.
+/// the newest migration step re-runs cleanly on it, so `migrate` re-applies it, exercising
+/// the version reading, pending computation, and exit codes.
 async fn create_stale_db() -> (TempDir, PathBuf) {
     let (dir, db_path) = create_test_db().await;
     let conn = rusqlite::Connection::open(&db_path).unwrap();

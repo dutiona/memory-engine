@@ -19,7 +19,7 @@ memory-engine tracks four independent version numbers:
 
 ## Forward-Only Migration Policy
 
-Migrations are forward-only. There is no rollback code.
+Migrations are forward-only. There is no rollback code in the library; a step may ship an SQL file with which an operator goes back.
 
 **Rationale:** For an embedded library where consumers control the upgrade timing, forward-only simplifies the migration framework and avoids the complexity of reversible DDL changes (which SQLite makes especially difficult since `ALTER TABLE` is limited). Pre-migration backup provides the safety net.
 
@@ -63,7 +63,7 @@ Each migration runs inside a transaction. On failure, the transaction rolls back
 
 ### How to Add a Migration
 
-1. Write a `migrate_vN_to_vM(conn: &Connection) -> Result<()>` function with frozen DDL (do not reference live DDL constants).
+1. Write a `migrate_vN_to_vM(tx: &Transaction) -> Result<()>` function with frozen DDL (do not reference live DDL constants).
 2. Append `(migrate_vN_to_vM, needs_fk_disable)` to `MIGRATIONS`.
 3. Bump `CURRENT_SCHEMA_VERSION` to `M`.
 4. Update `TABLES_DDL` (and other live DDL constants) to reflect the new schema.
@@ -210,10 +210,33 @@ longer reconstructs the prior version.
 happened, with the two columns a session start filters on, so that reading a Home's newest facts, or finding which
 full-text matches are the Home's, reads no fact row. The step reads every fact once, on top of the pre-migration copy.
 The oracles are `migrate_v19_to_v20_adds_the_home_index`, `fresh_vs_migrated_home_index_converge`, the goldens and
-`all_nine_indexes_created` = **43**. A v19 binary refuses a v20 store. Rolling an image back does not need the
-`memory.db.v19.bak`, which loses every event delivered since: with the server stopped, run
-`crates/me-backend-sqlite/src/store/schema/downgrade_v20_to_v19.sql` with `sqlite3` on the store. It drops the index and
-sets `schema_version` to 19, and `the_v20_downgrade_gives_back_v19_and_migrates_again` runs that file.
+`all_nine_indexes_created` = **43**. A v19 binary refuses a v20 store. Rolling an image back is one
+command for this step and the next, below.
+
+**v20→v21** (#1250) replaces one trigger, no data move: `facts_fts_au` fires `AFTER UPDATE OF id, content`, so storing a
+vector, a score or an expiry no longer deletes and re-adds the fact's whole text under the write lock. The oracles are
+`only_a_text_or_id_update_touches_the_index`, `the_downgrade_gives_back_v19_and_migrates_again`, the converge test above, the
+goldens and `tests/fts_in_step_test.rs`, which walks every way a fact's text enters, changes or leaves.
+
+Rolling an image back from 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered since.
+With the server stopped:
+
+```bash
+sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v21_to_v19.sql
+```
+
+The file says what its exit code means, why `-bail` stays, and why it also rebuilds the full-text index.
+
+**The full-text index and its table.** `facts_fts` holds no text of its own, so a write to `facts` that its triggers cannot
+see (`SET rowid`, `INSERT OR REPLACE` over an existing row, a table rebuild) must rebuild it in the same transaction. The
+first statement below compares the two and fails when they differ ("checksum mismatch for table", or "database disk image
+is malformed"); `PRAGMA integrity_check`, and the same command without the rank, do not look at `facts`. It reads every
+text, so run it on a copy. The second one repairs:
+
+```sql
+INSERT INTO facts_fts(facts_fts, rank) VALUES('integrity-check', 1);
+INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
+```
 
 ## Event Envelope Versioning
 
@@ -275,7 +298,7 @@ Upcasting must produce **semantically equivalent** results — the upcasted payl
 
 ### Schema Snapshot (insta)
 
-The `schema_v10_snapshot` test captures the complete DDL of a fresh database via a deterministic projection (sorted by type+name, whitespace-normalized). This snapshot:
+The `schema_v11_snapshot` test captures the complete DDL of a fresh database via a deterministic projection (sorted by type+name, whitespace-normalized). This snapshot:
 
 - Breaks when any DDL constant changes (catches unintentional schema drift).
 - Is version-controlled alongside the code.
