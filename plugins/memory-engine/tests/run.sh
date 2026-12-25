@@ -55,11 +55,13 @@ mkrbin() {
 	esac
 }
 
-# wrap NAME BODY: replace one utility of the case's PATH with a script; BODY runs before the real one and sees "$@".
+# wrap NAME BODY: replace one utility of the case's PATH with a script; BODY runs before the real one and sees "$@". The
+# real one gets the system's PATH: it can itself be a stand-in that looks for the next utility of its name (Claude Code's
+# rm guard), and would find this script.
 wrap() {
 	_real=$(command -v "$1")
 	rm -f "$RB/$1"
-	printf '#!/bin/sh\n%s\nexec %s "$@"\n' "$2" "$_real" >"$RB/$1"
+	printf '#!/bin/sh\n%s\nPATH=/usr/bin:/bin exec %s "$@"\n' "$2" "$_real" >"$RB/$1"
 	chmod 755 "$RB/$1"
 }
 
