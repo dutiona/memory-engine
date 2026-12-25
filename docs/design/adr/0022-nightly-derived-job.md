@@ -1,6 +1,6 @@
 # ADR-0022: The Nightly Derived Job
 
-**Status:** Proposed. Merging this record is the owner's approval of the design (#1123).
+**Status:** Accepted (owner, 2026-12-25, on #1275, §6 included).
 **Date:** 2026-12-25
 **Parent:** #1123 (epic #567, sub-epic #240), umbrella dutiona/infra#37
 **Amends:** [ADR-0005](0005-consolidation-3pass.md) (which passes the service runs), [ADR-0020](0020-harness-neutral-lifecycle-api.md) §8 "Derived jobs" (turns them on, under the rules below)
@@ -92,9 +92,11 @@ as today.
 
 - **A similarity score nominates. It never retires.** A proposal to retire needs a second ground that a reader can
   check: a stated rule that matched, or a model's verdict that quotes the evidence in the segment. *(owner, #1123)*
-- A model's verdict that one memory corrects another counts only with a quotation the server finds in the segment's
-  events. Without one, the pair is reported as a conflict and nothing is proposed. *(settled here, from the first
-  experiment under Evidence)*
+- A model's verdict that one memory corrects another counts only with evidence the server can check: the identifiers
+  of the segment's events it rests on, which the report shows beside the proposal. Without them, the pair is reported
+  as a conflict and nothing is proposed. A quotation the model copies is not such evidence. *(settled here; revised
+  after the second experiment under Evidence, which showed that a copied quotation neither makes a verdict right nor is
+  reliably reproduced)*
 - A memory the user wrote is never proposed for retirement by the job. A conflict with it is reported. (#829)
   *(settled here)*
 - A correction ends the old memory's validity: `t_invalid` is set to the successor's `t_valid`, with the `supersedes`
@@ -169,7 +171,31 @@ Limits. One labeller, the experimenter; 15 pairs it marked hard await the owner'
 models' errors. 60 pairs. Most pairs above 0.95 were identical one-word messages, so the experiment says nothing for
 a higher threshold. One untuned prompt, reasoning off, notes cut to 1,500 characters. One machine's sessions, not the
 service's store. One correction in the sample: telling a correction from a duplicate by similarity is untested here.
-Not yet tested: what reading the segment's events adds, and the promotion signals of §7.
+
+A second experiment (same day, same store and models) asked what reading a segment adds. The protocol, the selection
+rule and the judging rule were written before any output existed.
+
+- **Noise.** 98 of the 153 segments (64%) were not work by a mechanical rule (fewer than 10 tool events, no prompt, or
+  no stored memory of 400 characters). That store comes from a machine that runs many agent-harness probes.
+- **Reading the segment.** On 20 work segments, a reader given the stored memories and the events was compared with a
+  reader given the stored memories alone, each allowed two items with a verbatim quotation. Of 132 items, 55 quoted
+  text that was not found, 75 quoted a stored memory, and 2 drew on the events; neither of those 2 was a valid
+  enrichment. No reader found the one real correction the fixture held. The predicted gain (a valid item in at least
+  4 of 20 segments for the 12B model) was refuted: 0 of 20, for both models.
+- **Corrections.** 6 real corrections had a cosine of 0.49 to 0.86 with the memory they correct: the shipped threshold
+  would never see them. 8 synthetic ones (a memory copied with one number changed) all sat at 1.00, where the shipped
+  rule expires the newer memory, the corrected one (read in the code, not run).
+- **Quotations.** Asked for a verbatim quotation, the models still called 10 and 12 of 36 distinct pairs a correction,
+  and 7 and 8 of those quotations were found. On the 6 real corrections the quotation was found 2 times and 1 time.
+- **Model size.** The 12B model was better than the E4B on no measure, at 2.3 times the time and 10 GB against 3.1 GB.
+
+Limits of the second experiment. 20 segments; tool input and output were the 512-byte excerpts of ADR-0020 §6, and the
+cold tier of §10 may change the result; one untuned prompt, reasoning off; final messages written by a strong model
+already hold what a small reader extracts; 6 real and 8 synthetic corrections.
+
+What this means for the slices that follow. The model-backed segment reader of §2 has no evidence yet: it is built only
+after a reader shows a gain, with full tool output, a tuned prompt or a stronger local model. Which segments are worth
+reading at all is a question for the job's ordering (§7). Not yet tested: the promotion signals of §7.
 
 ## Consequences
 
