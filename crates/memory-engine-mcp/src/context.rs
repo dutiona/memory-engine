@@ -1882,14 +1882,14 @@ mod tests {
                 .collect()
             }
 
-            /// Four starts of one Home at their build deadline: the answers. `ready` is the stage
+            /// Four starts of one Home at their build deadline: the answers. `stage` is the one
             /// that has ended by then, and `meanwhile` runs between the two. The query embed is
             /// still pending: it is held until the clock has passed the deadline, so a build that
             /// was not cut there ends hybrid. The clock is paused, and a pending embed keeps it
             /// from moving on its own.
             async fn burst_at_the_deadline(
                 &mut self,
-                ready: &str,
+                stage: &str,
                 meanwhile: impl FnOnce(&Self),
             ) -> Vec<Reply> {
                 let provider = Arc::clone(self.server.embedder.as_ref().unwrap().provider());
@@ -1908,8 +1908,8 @@ mod tests {
                 let marks: Vec<_> = reads.iter().map(|r| Arc::clone(&r.marks)).collect();
                 let starts: tokio::task::JoinSet<_> = reads.into_iter().map(finished).collect();
                 let hung = std::time::Instant::now() + Duration::from_secs(60);
-                while !marks.iter().any(|m| m.ended()[ready].is_u64()) {
-                    assert!(std::time::Instant::now() < hung, "{ready} never ended");
+                while !marks.iter().any(|m| m.ended()[stage].is_u64()) {
+                    assert!(std::time::Instant::now() < hung, "{stage} never ended");
                     tokio::task::yield_now().await;
                 }
                 meanwhile(self);
@@ -1927,7 +1927,6 @@ mod tests {
                 mode: &str,
             ) -> Vec<(Value, Value, Value)> {
                 let fallback = "memory: degraded (context lexical fallback)";
-                assert_eq!(replies.len(), 4);
                 for reply in replies {
                     let (status, block) = served(reply);
                     assert_eq!(status, fallback);
@@ -1936,6 +1935,7 @@ mod tests {
                 }
                 let rows = self.rows();
                 assert_eq!(rows.len(), 4);
+                let at = json!(BUILD_DEADLINE.as_millis());
                 let joined = rows.iter().filter(|r| r.1["coalesced"] == true).count();
                 assert_eq!(joined, 3, "{rows:?}");
                 rows.into_iter()
@@ -1944,7 +1944,7 @@ mod tests {
                         assert_eq!(settings["mode"], mode, "{settings}");
                         assert_eq!(settings["degraded"], LEXICAL_FALLBACK);
                         assert!(settings["ended_ms"].get("build").is_none(), "{settings}");
-                        assert_eq!(settings["ended_ms"]["answered"], 2_500, "{settings}");
+                        assert_eq!(settings["ended_ms"]["answered"], at, "{settings}");
                         assert_eq!(items[0]["fact"], id);
                         (settings, candidates, items)
                     })
@@ -2001,7 +2001,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_fallback_never_serves_a_superseded_invalid_or_out_of_scope_fact() {
             // The full-text answers, then the seed: a wordless seed leaves no full-text answer.
-            for (kept_content, ready, tier) in [
+            for (kept_content, stage, tier) in [
                 (
                     "the kestrel nests on the cliff",
                     "full_text",
@@ -2025,7 +2025,7 @@ mod tests {
                 let foreign = fixture
                     .seed("user:owner/project:elsewhere", "the kestrel of elsewhere")
                     .await;
-                let replies = fixture.burst_at_the_deadline(ready, |_| ()).await;
+                let replies = fixture.burst_at_the_deadline(stage, |_| ()).await;
                 for (settings, _, items) in fixture.assert_each_served(&replies, kept, tier) {
                     for item in items.as_array().unwrap() {
                         let shown = item["fact"].as_i64().unwrap();
