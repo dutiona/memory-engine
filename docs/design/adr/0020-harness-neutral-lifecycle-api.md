@@ -163,7 +163,8 @@ could still lose them while its row waited for the store's write lock
   status line to keep a number is the failure this amendment ends. That relaxes the clock rule of the #1266 amendment. A
   reply nobody waited for logs the timed-out row.
 - **A cold store is promised its seed.** A start that finds nothing in memory has time for its Home's newest memories,
-  served as `context lexical fallback`; the searches may miss the deadline.
+  served as `context lexical fallback`; the searches may miss the deadline. So that this stays rare, the server reads
+  the recent Homes' retrieval again every few minutes, without the embedder (§6 allows one query embed at a time).
 - **A client can keep its last good block**, to show it, dated, when a later start gets no usable answer. It asks with
   `ME-Keep-Block: 1` (§3), and the answer then has a second line, which a client that never parses JSON stores or obeys as
   it is: memories to keep, `none` (forget the kept block) or `last` (show it now). The bytes are in

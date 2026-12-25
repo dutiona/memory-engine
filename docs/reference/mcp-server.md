@@ -204,7 +204,7 @@ printf 'Authorization: Bearer %s\n' "$(cat /path/to/token)" | curl -sS -H @- \
 
 SIGTERM or SIGINT stops accepting connections, gives open connections 5 s to finish, waits for every tool call,
 lifecycle event and backfill upload already started and for the row of every session start already answered, stops the embedding drain and the idle-segment sweep, flushes the `<db>.snapshot` sidecar and exits 0. The drain and the sweep stop at the
-same fence as the tool calls: a settle or a sweep in progress commits first and none starts after it. A lifecycle event that
+same fence as the tool calls: a settle or a sweep in progress commits first and none starts after it. The keep-warm read is dropped where it stands. A lifecycle event that
 arrives once the stop has begun is answered 503 before it touches the store, and its client retries; one already
 being applied runs to its commit, even if its client hung up. An embed call still in
 flight is abandoned, its item untouched and retried at the next start; the process never waits for that call. A stop timeout shorter than the slowest call
@@ -652,6 +652,11 @@ shows its last good block when a later start gets no usable answer. The line is 
 | `last` | the read answered `context timed out` | shows the block it kept, if any, instead of the first line |
 
 A repeated read has no second line, and neither has a read without the header.
+
+**Kept warm.** At its start and every five minutes, the server reads what a start would read for the 8 Homes with the
+newest work: the seed, one full-text search and one vector search each, one read at a time, no embedder call, nothing
+written (#1228). Without it a start after a quiet hour reads the store back from disk and has time for the seed alone.
+Each cycle logs its Homes, candidates and milliseconds at `info`; a long one read the disk.
 
 **A repeated read.** The first read of `(machine, event ID)` wins. A second read of the same event, whether it comes after the
 first (the row exists: no retrieval, no embed, no write) or while the first is still running, is answered with

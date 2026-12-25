@@ -1662,6 +1662,31 @@ impl<'a> FactStore<'a> {
             .map_err(|e| StorageError::backend(e).into())
     }
 
+    /// The scopes that hold active facts, the one with the newest work first, at most `limit`. It
+    /// reads `idx_facts_home` alone, no fact.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    pub(crate) fn list_scopes_by_newest_work(&self, limit: usize) -> Result<Vec<i64>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT scope_id FROM facts INDEXED BY idx_facts_home
+                 WHERE t_expired IS NULL
+                 GROUP BY scope_id
+                 ORDER BY max(min(coalesce(t_valid, t_created), t_created)) DESC, scope_id
+                 LIMIT ?1",
+            )
+            .map_err(StorageError::backend)?;
+        let rows = stmt
+            .query_map([limit], |r| r.get(0))
+            .map_err(StorageError::backend)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::backend(e).into())
+    }
+
     /// List active facts in `scope_ids` whose `metadata` JSON carries the top-level
     /// key `marker_key` with a non-null value, ordered by `t_created` DESC (newest
     /// first), capped at `limit`.

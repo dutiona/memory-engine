@@ -1021,6 +1021,32 @@ impl MemoryEngine {
         }
     }
 
+    /// The scopes that hold active facts, as paths, at most `n`: the one with the newest work first,
+    /// ranked as [`newest_facts`](Self::newest_facts) ranks facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on query failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// assert!(engine.recent_homes(8).await?.is_empty());
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn recent_homes(&self, n: usize) -> Result<Vec<String>> {
+        self.ensure_open()?;
+        let scopes = self.storage.list_scopes_by_newest_work(n).await?;
+        let tree = self.scope_tree.read();
+        Ok(scopes
+            .into_iter()
+            .filter_map(|scope| tree.path_for_id(scope))
+            .collect())
+    }
+
     /// List active (non-expired) facts, optionally limited.
     ///
     /// When `limit` is `Some(n)`, a SQL `LIMIT` clause avoids materializing

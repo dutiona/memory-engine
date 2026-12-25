@@ -502,6 +502,13 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
+    async fn list_scopes_by_newest_work(&self, limit: usize) -> Result<Vec<i64>> {
+        let dim = self.embed_dim;
+        self.block_read(move |c| FactStore::new(c, dim).list_scopes_by_newest_work(limit))
+            .await
+    }
+
+    // READ
     async fn list_active_facts_by_metadata_key_recent(
         &self,
         scope_ids: &[i64],

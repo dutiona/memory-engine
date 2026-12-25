@@ -12,6 +12,7 @@
 
 mod flight;
 mod select;
+pub mod warm;
 use select::{Evidence, ReadKind};
 
 use flight::Boarded;
@@ -1035,6 +1036,16 @@ impl Read {
     }
 }
 
+/// The general lane's query over the two Homes, before its text and its vector. Compaction summaries
+/// never reach ranking. The four-word floor is no SQL predicate, so the lane reads three times its
+/// slots and the offer takes its first eligible.
+fn general_query(own_path: &str, user_path: &str) -> MemoryQuery {
+    MemoryQuery::new()
+        .scope_exact_set([own_path.to_owned(), user_path.to_owned()])
+        .metadata(select::candidate_filter())
+        .limit(CANDIDATES * 3)
+}
+
 /// A retrieval: what a flight runs, or a read that cannot board one.
 struct Retrieval {
     server: MemoryMcpServer,
@@ -1132,12 +1143,7 @@ impl Retrieval {
         let (seed, seed_ids) = self.seed(own_path, progress).await?;
 
         let terms = fts_terms(&seed);
-        // Compaction summaries never reach ranking. The four-word floor is no SQL predicate, so
-        // the general lane reads three times its slots and the offer takes its first eligible.
-        let mut query = MemoryQuery::new()
-            .scope_exact_set([own_path.to_owned(), user_path.to_owned()])
-            .metadata(select::candidate_filter())
-            .limit(CANDIDATES * 3);
+        let mut query = general_query(own_path, user_path);
         if let Some(terms) = &terms {
             query = query.text(terms.clone());
         }
@@ -1747,7 +1753,7 @@ mod tests {
         pub(super) struct Fixture {
             pub(super) server: MemoryMcpServer,
             pub(super) home: String,
-            _embedder: MockServer,
+            embedder: MockServer,
             dir: tempfile::TempDir,
         }
 
@@ -1782,7 +1788,7 @@ mod tests {
             Fixture {
                 server,
                 home,
-                _embedder: embedder,
+                embedder,
                 dir,
             }
         }
@@ -2010,6 +2016,39 @@ mod tests {
                 seed_ended.is_some_and(|ms| u128::from(ms) < BUILD_DEADLINE.as_millis() - 50),
                 "the seed was published before the forget: {settings}"
             );
+        }
+
+        /// The keep-warm cycle reads the Homes with the newest work, through both channels, and
+        /// leaves no trace: no embed, no row (#1228).
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_warm_cycle_reads_the_newest_homes_and_calls_no_embedder() {
+            let fixture = read_fixture(Duration::ZERO).await;
+            let idle = warm::cycle(&fixture.server).await.unwrap();
+            assert!(idle.homes.is_empty(), "an empty store has no Home");
+
+            let home = |i: usize| format!("user:owner/project:p{i}");
+            for i in 0..10 {
+                fixture
+                    .seed(&home(i), "the kestrel nests on the cliff")
+                    .await;
+            }
+            // Old work delivered last does not make its Home a recent one.
+            let old = Timestamp::now() - memory_engine::types::Duration::days(30);
+            fixture
+                .seed_valid_from(&home(10), "the kestrel left", Some(old))
+                .await;
+
+            let warmed = warm::cycle(&fixture.server).await.unwrap();
+            let newest: Vec<String> = (2..10).rev().map(home).collect();
+            assert_eq!(warmed.homes, newest);
+            assert_eq!(warmed.candidates, 2 * newest.len(), "one per channel");
+            let embeds = fixture.embedder.received_requests().await.unwrap();
+            assert!(embeds.is_empty(), "{embeds:?}");
+            let rows: i64 = rusqlite::Connection::open(fixture.dir.path().join("memory.db"))
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM recall_injections", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0);
         }
 
         /// The handler gave up first: nobody saw the block, so its row is the timed-out one.

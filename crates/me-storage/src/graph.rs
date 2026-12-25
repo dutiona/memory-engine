@@ -244,6 +244,9 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         metadata: &[MetadataPredicate],
     ) -> Result<Vec<Fact>>;
+    /// The scopes that hold active facts, by their newest work (as
+    /// [`list_newest_facts_in_home`](Self::list_newest_facts_in_home) ranks it), at most `limit`.
+    async fn list_scopes_by_newest_work(&self, limit: usize) -> Result<Vec<i64>>;
     /// List active facts in `scope_ids` whose metadata has top-level `marker_key`
     /// (non-null), most-recent first. `scope_ids` empty = **no scopes** (see the
     /// trait-level scope-filtering contract).
