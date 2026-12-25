@@ -53,14 +53,16 @@ and `Quarantine` on negative outcomes has no accepted ground under §5, so it is
    `MAX_FACTS_FOR_DEDUP`, 50,000), once per unit, which is why a class gets one round per run. It is the long read of
    the night and the one the rehearsal watches. Its comparison is bounded: only pairs with a member the unit read are
    compared (256 times the Home's size), where `near_pairs` compares every two (27.7 million for that Home) and the job
-   would throw the rest away. `near_pairs_of` is `near_pairs` with that restriction, behind the same class guard.
+   would throw the rest away. `near_pairs_of` is `near_pairs` with that restriction, behind the same class guard; its
+   loop walks the members only, each against the Home.
    The outcome count must not read the event log: `count_outcome_signals_batch` filters `events` on `event_type`, which
    has no index, so step 22 adds a partial one.
 3. **How it is measured.** (a) A test holds a start in flight and shows that no step begins, and that a start arriving
    during a long read is answered while the read is dropped (the SQL path; the comparison is bounded above). (b) A query
    added to `docs/reference/recall-log.sql` reads from the recall log, for a run's window, the starts it overlapped,
-   how many were late (`context timed out` or `context lexical fallback`) and the worst `duration_ms`.
-   (c) Before the job is turned on in production, a rehearsal on the production disks (Rollout, step 3), read with that
+   how many were late (`context timed out` or `context lexical fallback`) and the worst `duration_ms`. The count is
+   approximate (a start that began before the window and was still being read is missed), which is enough to compare
+   a run with its baseline. (c) Before the job is turned on in production, a rehearsal on the production disks (Rollout, step 3), read with that
    query. **Pass:** no late start during a run that the run without the job does not also have, and a worst
    `duration_ms` under 2,500. No test in the repository stands in for a slow disk; the job ships off, so the rehearsal
    gates turning it on, not the merge.
@@ -80,8 +82,9 @@ and `Quarantine` on negative outcomes has no accepted ground under §5, so it is
    commit of the last of its Homes to succeed in the run. A segment with a memory still waiting in the embedding queue
    is left unmarked and counted. A memory the embedder refused for good has no vector: no unit reads it and it holds no
    segment back; it is the `failed` count `status` already shows for the embedding queue. A Home whose latest kept unit
-   was full or failed is taken again by the next run, besides the new segments. Limit, documented: memories in a Home
-   where no segment ever ends wait until one does.
+   was full or failed is taken again by the next run, besides the new segments. Limit, documented: a memory that
+   arrives in a Home with no pending segment and no backlog (an import, a late event, a tool-only client) waits until
+   a segment next ends there.
 7. **Segments without a summary.** Among the segment's main-agent `prompt`, `tool_use`, `stop` and `compact` events
    (the payload's `kind`, not `event_type`), take the last by order key. None: not flagged. A completed stop with a
    non-empty message, or a compact (it stored a summary): not flagged. A stop with outcome `api_error`: flagged `error`.
@@ -99,9 +102,10 @@ and `Quarantine` on negative outcomes has no accepted ground under §5, so it is
    stop is not caught up; unmarked segments are the queue, so it is late, never lost. Flags and variables only, as
    `--listen` has: production sets no TOML file, and an older release would refuse an unknown TOML section.
 10. **The way back.** One file, as today: `downgrade_v21_to_v19.sql` becomes `downgrade_v22_to_v19.sql`, takes a store
-    at 20, 21 or 22 back to 19, and fails on any other version. It keeps the column, the table and the new index:
-    releases at 19 and 21 name their columns and ignore the rest, and dropping the reports would lose the held
-    promotions for good, since their memories stay marked. A release at 21 then migrates the store forward itself.
+    at 20, 21 or 22 back to 19 (one at 19 is left as it is), and fails on any other version. It keeps the column, the
+    table and the two new indexes: releases at 19 and 21 name their columns and ignore the rest, and dropping the
+    reports would lose the held promotions for good, since their memories stay marked. A release at 21 then migrates
+    the store forward at its start, as it does any store at 19: its backup, the index of step 20, the trigger of 21.
 11. **`clippy.toml`.** No entry is removed. The server never calls the seven forbidden methods; it calls the facade's
     new `prepare_unit` and `commit_unit`, which are listed too and allowed in one function by `#[expect]`;
     `near_pairs_of` is listed and allowed nowhere.
@@ -152,21 +156,24 @@ schema step), the readers behind `list` and `show`, and authentication, which it
         home   INTEGER NOT NULL,
         report TEXT    NOT NULL CHECK(json_valid(report))
     );
+    CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
     CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
     ```
 
     `run` and `home` repeat two values of the report, so that the last run's rows and each Home's latest row are found
-    without parsing a report. No index: rows are read from the highest id down.
+    without parsing a report: the last run's rows are read from the highest id down, and the index gives each Home's
+    latest row without reading the table.
   - The way back, two commits. First a defect this step would make reachable: run on a store it does not know (22,
     today), the file drops `idx_facts_home`, widens the trigger, leaves the version where it was and exits 0. It now
-    fails, inside its transaction, unless `schema_version` is one it knows. Then the rename: it knows 22 too, leaves
-    the three new objects in place and says so in its header.
+    fails, inside its transaction, unless `schema_version` is one it knows (19, where it changes nothing, 20 or 21).
+    Then the rename: it knows 22 too, leaves the four new objects in place and says so in its header.
   - Red: `migrate_v21_to_v22_adds_the_mark_the_reports_and_the_index` (an ended segment written at 21 survives,
     unmarked); `fresh_vs_migrated_nightly_converge` (the altered table by `PRAGMA table_xinfo`);
     `the_outcome_count_reads_its_index` (`EXPLAIN QUERY PLAN` names `idx_events_outcome`);
     `the_way_back_refuses_a_schema_it_does_not_know` (nothing changed); `the_downgrade_gives_back_v19_and_migrates_again`
     extended (from 22, with a marked segment and a kept unit: after the file, a segment inserted with the v19 column
-    list, then the migration: mark and report intact). `all_nine_indexes_created` goes from 43 to 44.
+    list, then the migration: mark and report intact; its loop over 21, 20 and 19 stays). `all_nine_indexes_created`
+    goes from 43 to 45.
     `cargo test -p me-backend-sqlite --all-features schema`
   - Green: same command, the DDL goldens reviewed. Commits: `fix(storage): the downgrade refuses a schema it does not
     know`, `feat(storage): add schema 22, the nightly job's segment mark and kept reports`
@@ -199,18 +206,20 @@ schema step), the readers behind `list` and `show`, and authentication, which it
     class, never a message, which may quote a memory. Grounds are fixed phrases.
   - Change: `ConsolidationStore::commit_nightly_unit(class: VisibilityClass, record: &UnitRecord, embed_dim, registry)
     -> Result<i64>` owns the unit's single transaction. It refuses an applied delta that is not `applies_unreviewed`
-    (`NeedsApproval`), checks each named memory as `apply_cycle_deltas_atomic` does (active, filed at the class's Home:
-    `OutsideClass`), notes each `before`, applies `record.applied`, marks `record.read`, sets `dreamt_at` on each of
+    (`NeedsApproval`) or that names a memory outside `record.read`, checks each named memory as
+    `apply_cycle_deltas_atomic` does (active, filed at the class's Home: `OutsideClass`), notes each `before`, applies
+    `record.applied`, marks `record.read`, sets `dreamt_at` on each of
     `record.segments` (each update must change one ended, unmarked row) and inserts the row. `class` is not optional.
     It reuses the checks and the apply code of the two variants and `mark_dream_cycled`; if that needs a function
     moved out of `apply_cycle_deltas_atomic`, the move is its own commit and that method's behaviour does not change.
     It inherits none of the `AddFact`, `Promote` or retirement paths, writes neither `last_dream_cycle_at` nor
     `dream_cycle_history`, and notifies no index, since no vector changes.
     `ConsolidationStore::keep_failed_unit(&UnitRecord) -> Result<i64>` inserts the row alone: a unit can fail before
-    it has a class. `ConsolidationStore::nightly_backlog() -> Result<Vec<i64>>`: the Homes whose latest row says
-    `more` or `failed`.
+    it has a class. `ConsolidationStore::nightly_backlog() -> Result<Vec<i64>>`: the Homes whose latest row
+    (`idx_nightly_units_home`) says `more` or `failed`.
   - Red, in `sqlite/consolidation.rs`: `a_night_refuses_what_needs_approval` (a `Quarantine` among `applied`:
-    `NeedsApproval`, every table as it was); `a_unit_that_names_another_home_is_refused_whole`;
+    `NeedsApproval`, every table as it was); `a_delta_on_a_memory_the_unit_did_not_read_is_refused`;
+    `a_unit_that_names_another_home_is_refused_whole`;
     `a_unit_whose_report_cannot_be_kept_applies_nothing` (a trigger aborts the insert: no score, no mark);
     `an_applied_score_keeps_its_value_before` (a clamped one); `a_unit_that_read_nothing_still_marks_its_segments`;
     `the_backlog_is_each_homes_latest_full_or_failed_unit`. `cargo test -p me-backend-sqlite --all-features nightly`
@@ -221,13 +230,17 @@ schema step), the readers behind `list` and `show`, and authentication, which it
   `src/lib.rs`; `crates/me-consolidate/src/{lib.rs,pipeline/dedup.rs}`; new `tests/nightly_unit_test.rs`, registered
   under `[[test]]` in `crates/memory-engine/Cargo.toml`.
   - First, its own commit: `near_pairs_of(class, config, members: &[FactId]) -> Result<NearPairs>`, in `me-consolidate`
-    and on the facade, lists only the pairs with a member in `members` (`compute_near_pairs` skips a pair with none);
-    `near_pairs` becomes `near_pairs_of` over every memory. Red: `only_pairs_with_a_member_are_compared` (dedup.rs: 3
-    members among 100 memories give at most 3 × 99 comparisons). `cargo test -p me-consolidate --all-features near_pairs`
+    and on the facade, lists only the pairs with a member in `members`. `compute_near_pairs` gains `members:
+    Option<&HashSet<FactId>>`: with a set, its outer loop walks the members only and its inner loop every memory, and
+    a pair of two members is taken once, by the member with the higher id. `near_pairs` passes `None` and stays what
+    it is. Red: `only_the_members_are_walked` (dedup.rs: 3 members among 100 memories give at most 3 × 99 inner
+    iterations, counted, and a pair of two members is listed once).
+    `cargo test -p me-consolidate --all-features near_pairs`
   - Change: `prepare_unit(class, run: Timestamp) -> Result<PreparedUnit>` (private fields, no constructor; `record()`
     reads it) runs `run_unit_cycle` with `DefaultDreamCycle::with_defaults()`, then, only if something was read,
-    `near_pairs_of` over the memories it read, with the default configuration, and sorts what they gave, first match
-    first:
+    `near_pairs_of` over the memories it read, with the default configuration. It reads the members of the listed
+    pairs once (`get_facts`, filtered to the Home) for their text, kind, validity start and mark, and sorts what the
+    two calls gave, first match first:
 
     | Finding | Goes to | Ground |
     | --- | --- | --- |
@@ -273,7 +286,7 @@ schema step), the readers behind `list` and `show`, and authentication, which it
     repeated read makes none), lowered by its drop. `run_once(job, trigger, dry_run)`: list the pending segments;
     `segment_work` for each, skipping and counting those that wait; the set of Homes, theirs and `nightly_backlog()`'s,
     by scope id; per Home `visibility_class(home, user)`, `prepare_unit`, then `commit_unit` under `in_flight.read()`,
-    held for the commit alone. A unit that read nothing still commits. Each reading step runs in a spawned task that
+    held for the commit alone. A unit that read nothing still commits; a segment that waits is in no unit's `finished`. Each reading step runs in a spawned task that
     is aborted when a start arrives and begun again after `quiet()`; `quiet()` also comes before every step. An error
     or a panic becomes `fail_unit(.., error_class(&e))` and the run goes on; the unit's segments stay unmarked and its
     row says failed, so the next run takes its Home again. The last-run value is written at the start (`ended_at`
@@ -420,8 +433,9 @@ Mutants to run once by hand, each expected red, then reverted: pass no class to 
 4. **Turn it on:** set `MEMORY_MCP_NIGHTLY_AT` in dutiona/infra, restart, `nightly --dry-run`, read it, let the night
    run, read `status` next morning.
 5. **Turn it off:** remove the variable and restart. Marks, reports, held proposals and rescorings stay.
-6. **Roll the image back:** stop the server, run `downgrade_v22_to_v19.sql`, start the older image: a release at 21
-   migrates forward to its own schema. Nothing captured since the upgrade is lost.
+6. **Roll the image back:** stop the server, run `downgrade_v22_to_v19.sql`, start the older image. A release at 21
+   migrates forward at its start (its backup, then the index of step 20 over every fact), and its read-only commands
+   refuse the store until it has. Nothing captured since the upgrade is lost.
 
 ## Approving this plan also decides
 
@@ -436,3 +450,6 @@ Mutants to run once by hand, each expected red, then reverted: pass no class to 
    before `apply` joins it.
 5. **The hour** is his, set in dutiona/infra when he turns the job on: recommended 01:15 UTC, clear of the host's backups.
 6. **The window** for the rehearsal of Rollout step 3, without which the job is not turned on.
+7. **One way back.** Rolling back to the previous release goes through schema 19, so that release migrates again at its
+   start (its backup and one index, minutes on the production disks). The other choice is a second file that only
+   gives the version back from 22 to 21: an immediate rollback, and one more file and path to keep right.
