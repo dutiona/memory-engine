@@ -64,32 +64,21 @@ pub fn definition() -> Tool {
     )
 }
 
-/// The Home a result was found in, rendered for the model.
-struct Homes {
-    context_id: Option<i64>,
-    context_label: String,
-    user_id: Option<i64>,
-}
-
-impl Homes {
-    fn label(&self, fact: &Fact) -> Result<&str, String> {
-        if Some(fact.scope_id) == self.user_id {
-            Ok("user")
-        } else if Some(fact.scope_id) == self.context_id {
-            Ok(&self.context_label)
-        } else {
-            Err(format!("fact {} is outside the Homes read", fact.id))
-        }
-    }
-}
-
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
+    let by_id = args.get("id").is_some_and(|id| !id.is_null());
     match answer(ctx, args).await {
         Ok((body, detail)) => {
             super::record(ctx, call, "recall", detail, &ctx.bucket()).await?;
             Ok(body)
         }
-        Err(message) => super::refuse(ctx, call, "recall", message).await,
+        Err(message) => {
+            let mut detail = Map::new();
+            if by_id {
+                // `read` is what tells the recall log that this was no search.
+                detail.insert("read".to_owned(), json!({}));
+            }
+            super::refuse(ctx, call, "recall", detail, message).await
+        }
     }
 }
 
@@ -97,25 +86,16 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
 type Answer = (String, Map<String, Value>);
 
 async fn answer(ctx: &CallContext<'_>, args: Value) -> Result<Answer, String> {
-    match serde_json::from_value(args).map_err(|e| e.to_string())? {
-        Args {
-            query: Some(_),
-            id: None,
-            from: Some(_),
-            ..
-        } => Err("from goes with id, not with query".to_owned()),
-        Args {
-            query: Some(query),
-            id: None,
-            project,
-            ..
-        } => search(ctx, query, project).await,
-        Args {
-            query: None,
-            id: Some(id),
-            from,
-            project,
-        } => read(ctx, id, from.unwrap_or(0), project).await,
+    let Args {
+        query,
+        id,
+        from,
+        project,
+    } = serde_json::from_value(args).map_err(|e| e.to_string())?;
+    match (query, id) {
+        (Some(_), None) if from.is_some() => Err("from goes with id, not with query".to_owned()),
+        (Some(query), None) => search(ctx, query, project).await,
+        (None, Some(id)) => read(ctx, id, from.unwrap_or(0), project).await,
         _ => Err("give query or id, and not both".to_owned()),
     }
 }
@@ -252,16 +232,14 @@ async fn search(
     // fact holds, and the embedder never receives the secret.
     let query = memory_engine::redact::scrub(&query).map_err(|e| e.to_string())?;
 
-    let user_home = Home::User.path(ctx.user);
     let logged_query = query.clone();
-    let context = context_home(ctx, project.as_deref())?;
+    let homes = [context_home(ctx, project.as_deref())?, Home::User];
+    let scope = homes.each_ref().map(|home| home.path(ctx.user));
     let passage_query = query.clone();
-    let context_label = context.scope_label().to_owned();
-    let context = context.path(ctx.user);
 
     let terms = fts_terms(&query);
     let mut search_query = MemoryQuery::new()
-        .scope_exact_set([context.clone(), user_home.clone()])
+        .scope_exact_set(scope.clone())
         .limit(RESULTS);
     if let Some(terms) = &terms {
         search_query = search_query.text(terms.clone());
@@ -284,7 +262,7 @@ async fn search(
     detail.insert("query".to_owned(), logged_query.into());
     // Not `project`: the record's own provenance (the request's project facts) holds that key.
     detail.insert("project_arg".to_owned(), project.as_deref().into());
-    detail.insert("scope".to_owned(), json!([context, user_home]));
+    detail.insert("scope".to_owned(), json!(scope));
     detail.insert(
         "settings".to_owned(),
         settings_log(
@@ -300,11 +278,6 @@ async fn search(
         return Ok((answer.to_string(), detail));
     };
     let response = response.map_err(|e| e.to_string())?;
-    let homes = Homes {
-        context_id: ctx.engine.resolve_scope_path(&context),
-        context_label,
-        user_id: ctx.engine.resolve_scope_path(&user_home),
-    };
     detail.insert("results".to_owned(), results_log(&response.results));
     // Finding the passages is CPU work on the memories' whole texts.
     let shown = tokio::task::spawn_blocking(move || {
@@ -322,8 +295,10 @@ async fn search(
     let mut results = Vec::new();
     let mut cut = Vec::new();
     for (fact, shown) in &shown {
+        let home = super::holder(ctx, fact, &homes)
+            .ok_or_else(|| format!("fact {} is outside the Homes read", fact.id))?;
         let next = call_args(fact.id, None, project.as_deref());
-        results.push(shape(fact, homes.label(fact)?, shown.clone(), Some(next)));
+        results.push(shape(fact, home.scope_label(), shown.clone(), Some(next)));
         if shown.len() < fact.content.len() {
             cut.push(json!({ "id": fact.id, "from": shown.start, "to": shown.end }));
         }

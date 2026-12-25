@@ -43,7 +43,8 @@ pub fn live(fact: &Fact, now: Timestamp) -> bool {
 }
 
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
-    let refuse = |message: String| super::refuse(ctx, call, "set_level", message);
+    let refuse =
+        |message: String| super::refuse(ctx, call, "set_level", serde_json::Map::new(), message);
     let Args { id, level } = match serde_json::from_value(args) {
         Ok(args) => args,
         Err(e) => return refuse(e.to_string()).await,

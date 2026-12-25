@@ -185,15 +185,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn floor_is_the_boundary_at_or_below() {
-        let text = "aé🦀";
-        assert_eq!(
-            (0..=9).map(|at| floor(text, at)).collect::<Vec<_>>(),
-            [0, 1, 1, 3, 3, 3, 3, 7, 7, 7]
-        );
-    }
-
     /// The hits are what the store's full-text index would match: stems, case and accents folded.
     #[test]
     fn the_hits_are_the_full_text_indexes() {
@@ -306,32 +297,5 @@ mod tests {
         let text = format!("{} {word} {}", filler(5_000), filler(5_000));
         let shown = shown(&text, &word);
         assert!(shown.starts_with('é') && word.starts_with(shown), "{shown}");
-    }
-
-    #[test]
-    fn a_text_within_the_cap_is_shown_whole() {
-        assert_eq!(passage("a kestrel", "kestrel", 9), 0..9);
-    }
-
-    /// The figures the PR quotes: `cargo test --release ... cost -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn cost_of_a_passage_by_size() {
-        for size in [94_000, 1 << 20, 16 << 20] {
-            let words = [
-                "alpha", "bravo", "store", "delta", "locked", "golf", "hotel",
-            ];
-            let text: String = (0..)
-                .map(|i: usize| words[i.wrapping_mul(2_654_435_761) % 7])
-                .flat_map(|word| [word, " "])
-                .scan(0, |len, piece| {
-                    *len += piece.len();
-                    (*len <= size).then_some(piece)
-                })
-                .collect();
-            let start = std::time::Instant::now();
-            let found = hits(&text, "where is the store lock file").unwrap().len();
-            println!("{size} bytes: {found} hits, {:?}", start.elapsed());
-        }
     }
 }

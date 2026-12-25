@@ -36,7 +36,8 @@ pub fn definition() -> Tool {
 }
 
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
-    let refuse = |message: String| super::refuse(ctx, call, "forget", message);
+    let refuse =
+        |message: String| super::refuse(ctx, call, "forget", serde_json::Map::new(), message);
     let Args { id, reason } = match serde_json::from_value(args) {
         Ok(args) => args,
         Err(e) => return refuse(e.to_string()).await,

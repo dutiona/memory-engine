@@ -209,7 +209,7 @@ async fn large_memories_answer_within_the_budget() {
     let answer = reply.json();
     let results = answer["results"].as_array().unwrap();
     assert_eq!(results.len(), 10);
-    let (mut shown, mut full, mut found) = (0, 0, 0);
+    let (mut shown, mut full) = (0, 0);
     for result in results {
         let id = result["id"].as_i64().unwrap();
         let (sentence, content) = &memories[&id];
@@ -227,15 +227,12 @@ async fn large_memories_answer_within_the_budget() {
         assert!(content.starts_with(read["content"].as_str().unwrap()));
         shown += text.len();
         full += content.len();
-        found += 1;
     }
     assert!(shown <= 30_000, "{shown}");
-    let per_1000_tokens = |bytes: usize| {
-        f64::from(found) * 1_000.0 / (f64::from(u32::try_from(bytes).unwrap()) / 4.0)
-    };
+    let per_1000_tokens = |bytes: usize| 10.0 * 4_000.0 / f64::from(u32::try_from(bytes).unwrap());
     println!(
-        "evidence per 1,000 tokens (bytes / 4): {found} of 10 sentences in {full} bytes = {:.3} \
-         before, {found} of 10 in {shown} bytes = {:.3} after",
+        "10 of 10 sentences, per 1,000 tokens (bytes / 4): {:.3} in the {full} bytes of the \
+         memories, {:.3} in the {shown} bytes shown",
         per_1000_tokens(full),
         per_1000_tokens(shown),
     );

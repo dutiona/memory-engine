@@ -230,6 +230,8 @@ async fn a_read_by_id_is_not_a_model_initiated_recall() {
         (3, json!({ "query": "kestrel" }), 1),
         (4, json!({ "id": id }), 1),
         (5, json!({ "id": 999_999 }), 1),
+        (6, json!({ "id": id, "from": 1_000 }), 1),
+        (7, json!({ "id": id, "from": -1 }), 1),
     ] {
         let call = server.tool("laptop", "recall", args).await.call;
         let linking = event("post-tool-use-mcp-me-recall", &format!("t{at}"), at, 1).json(|v| {
@@ -243,7 +245,7 @@ async fn a_read_by_id_is_not_a_model_initiated_recall() {
     }
     assert_eq!(
         server.number("SELECT count(*) FROM lifecycle_receipts WHERE call_event IS NOT NULL"),
-        3,
+        5,
         "every call is linked"
     );
 }

@@ -446,7 +446,7 @@ machine (as the token file writes it, never redacted, so `erase --machine` finds
 {"call":"9f1c2b7a40d3e6f5","tool":"set_level","machine":"laptop","fact_ids":[412],"level":"user","from":"user:alice/project:github.com%2Fexample%2Fproject","to":"user:alice","project":{"facts":{"root":"/home/alice/perso/dev/project","dev_root":"/home/alice/perso/dev","origin_url":"github.com:example/project.git"},"dropped":{},"key":"github.com/example/project","rules":1}}
 ```
 
-`recall` adds `fact_ids` (the memories it showed), and a read by id `read`: `{"id":412,"from":0,"to":30000}`, without `to` when it answered `not found`; `remember` adds `level`; `forget` adds `fact_ids` (the requested id; the memories it
+`recall` adds `fact_ids` (the memories it showed), and a read by id `read`: `{"id":412,"from":0,"to":30000}`, without `to` when it answered `not found`, empty when it failed; `remember` adds `level`; `forget` adds `fact_ids` (the requested id; the memories it
 changed are those whose tombstone names the record); `set_level` adds `fact_ids` and `level`, and `from` and `to` when it moved the memory; a failure adds
 `error` instead: the message as answered, redacted, then cut to 512 bytes ([redaction](redaction.md)), with the
 userinfo of every URL it quotes removed first: in the scheme form (the
@@ -724,7 +724,7 @@ rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row na
 `export`/`import` does not carry the two tables; the file backups and the restore drill do.
 
 There is no report command. The log is read-only through the running container, for instance the model-initiated recalls
-against main-agent prompts per session. A recall is a search there: a read by id is not counted. The query counts the live cohort only: prompts that arrived through
+against main-agent prompts per session. The query counts the live cohort only: prompts that arrived through
 `POST /lifecycle/events` (`events.source = 'lifecycle'`). An imported prompt (source `backfill`, or a plugin store's kind)
 can never have a model-initiated recall, so counting it would make the switch-on ratio move with the volume of history
 imported rather than with behaviour. The query has no window: it covers every live session the store holds.

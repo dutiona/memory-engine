@@ -41,7 +41,9 @@ pub fn definition() -> Tool {
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
     let (content, level) = match validate(args) {
         Ok(valid) => valid,
-        Err(message) => return super::refuse(ctx, call, "remember", message).await,
+        Err(message) => {
+            return super::refuse(ctx, call, "remember", serde_json::Map::new(), message).await;
+        }
     };
     let target = ctx.home_at(level);
     let path = target.path(ctx.user);
