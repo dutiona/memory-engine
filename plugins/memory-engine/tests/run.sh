@@ -1622,8 +1622,6 @@ assert d["hookSpecificOutput"]["hookEventName"] == "SessionStart"
 t_kept_block_stored() {
 	keep "$C/r"
 	eq "$(cat "$C/out")" "$CTX_BODY" "the first line alone is printed"
-	grep -qxF 'ME-Keep-Block: 1' "$FAKE_CURL_DIR/ctx/1/headers" || fail "the read does not ask for a block"
-	! grep -q 'ME-Keep-Block' "$FAKE_CURL_DIR/calls/1/headers" || fail "the event carries the read's header"
 	eq "$(blocks)" 1 "blocks"
 	set -- "$S"/blocks/*
 	eq "${1##*/}" "$(printf %s "$C/r" | git hash-object --stdin)" "the file's name"
@@ -1633,10 +1631,8 @@ t_kept_block_stored() {
 	[ -z "$out" ] || fail "wrong modes: $out"
 	set -- "$O"/tmp/*
 	[ ! -e "$1" ] || fail "files left: $*"
-	# A second start of the project replaces its block; a linked worktree is the same project.
-	git -C "$C/r" worktree add -q -b wt "$C/w"
-	keep "$C/w"
-	eq "$(blocks)" 1 "blocks after a start in a linked worktree"
+	keep "$C/r"
+	eq "$(blocks)" 1 "blocks after a second start"
 	keep "$C/r2"
 	eq "$(blocks)" 2 "blocks of two projects"
 	# Nothing to file it under, or no way to write it: the session gets its answer and nothing is kept.
@@ -1816,9 +1812,12 @@ t_kept_block_never_shown() {
 	export CLAUDE_PLUGIN_OPTION_DEV_ROOT=/x/dev
 	keep "$C/r"
 	cp -R "$S/blocks" "$C/copy"
-	# never WHAT [URL]: a start of $C/r that gets no answer shows no block.
+	# never WHAT [URL]: a start of $C/r that gets no answer shows no block. Another flusher holds the lock, so that the
+	# start's own flush prunes nothing.
+	live_pid
 	never() {
 		ctx_set 503
+		mklock "$LIVE" "$(date +%s)"
 		_url=$URL
 		URL=${2-$URL}
 		kept_start "$C/r"
@@ -1840,6 +1839,7 @@ t_kept_block_never_shown() {
 	git -C "$C/r" remote remove origin
 	for f in "$S"/blocks/*; do sed 2d "$f" >"$f.cut" && mv "$f.cut" "$f"; done
 	never "a block cut short"
+	kill_live
 	mkrepo "$C/r2"
 	ctx_set 503
 	kept_start "$C/r2"

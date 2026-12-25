@@ -203,15 +203,6 @@ count_outbox() {
 	for _e in "$O"/rejected/[0-9]*; do [ -d "$_e" ] && P=$((P + 1)); done
 }
 
-# no_token_line: ADR-0020 §10's client-made state, as the hook output's systemMessage, from a fixed template.
-no_token_line() {
-	if [ "$Q" -eq 0 ] && [ "$P" -eq 0 ]; then
-		printf '{"systemMessage":"memory: no token file"}\n'
-	else
-		printf '{"systemMessage":"memory: no token file; outbox %d queued, %d parked"}\n' "$Q" "$P"
-	fi
-}
-
 abandon() {
 	rm -rf "$O/tmp/$$"
 	ctx_clean
@@ -230,7 +221,7 @@ ctx_clean() {
 # make the hook print two objects; CTX := 1 when the read can be made. The read uses copies, never the queued event, which
 # the detached flush may deliver and delete while the read runs. The copies are the event's header file plus the two outbox
 # counts (the queue before this hook's own event is published) and the request for a block to keep, and its body. A token
-# file that is unreadable or empty (the flush's own test) makes no read: no_token_line speaks. A failed copy makes none
+# file that is unreadable or empty (the flush's own test) makes no read: capture prints the line. A failed copy makes none
 # either, and says so: the session must still get a status line.
 ctx_prepare() {
 	CTX=
@@ -259,9 +250,8 @@ ctx_line() {
 
 # The kept block (#1228): blocks/<hash of the project root> holds the last good block of one project, for a later start the
 # server does not answer: a line "<epoch> <UTC time> <server> <project facts>" of the start that got it, then the answer's
-# second line as the server sent it, the rest of a hook output (docs/reference/mcp-server.md, A block to keep). It holds
-# memories, so it is shown dated, for 24 hours at most, and leaves at a forget, a rejected token or an answer with nothing
-# to offer.
+# second line as the server sent it, the rest of a hook output (docs/reference/mcp-server.md, A block to keep). ADR-0020 §12
+# has the rules.
 
 # kept_name: KF := the file of this project's block, KID := what must be the same at use. The branch is left out, because a
 # Home spans branches. Fails with no project and without git. The hash is taken from /, outside any repository, because a
@@ -269,7 +259,6 @@ ctx_line() {
 kept_name() {
 	[ -n "$F_OK" ] || return 1
 	KF=$(printf %s "$F_ROOT" | git -C / hash-object --stdin) || return 1
-	case $KF in '' | *[!0-9a-f]*) return 1 ;; esac
 	KF=$S/blocks/$KF
 	F_BRANCH=
 	KID=$URL$(fact_lines ' %s: %s')
@@ -297,7 +286,6 @@ kept_store() {
 # kept_show STATE: print this project's block under STATE; fails, with nothing printed, when there is none to show.
 kept_show() {
 	kept_name && now && { kept_live && IFS= read -r _kept; } <"$KF" && [ "$K_ID" = "$KID" ] || return 1
-	case $_kept in ',"hookSpecificOutput":{'*'}}') ;; *) return 1 ;; esac
 	ctx_line "$1, showing memories of $K_TM" "$_kept"
 }
 
@@ -322,7 +310,6 @@ ctx_failed() {
 # ctx_answer: print the answer and obey its second line. An answer without one (a server that does not know the request, a
 # repeated read), or with one this client does not know, is printed as it is.
 ctx_answer() {
-	_kept=
 	{
 		IFS= read -r _first
 		IFS= read -r _kept
@@ -434,7 +421,7 @@ capture() {
 		ctx_prepare
 	fi
 	mv "$_t" "$O/$_id" || abandon
-	[ "$SUB" = session-start ] && [ -z "$TOK" ] && no_token_line
+	[ "$SUB" = session-start ] && [ -z "$TOK" ] && ctx_line 'no token file'
 	# The stable copy the watcher runs; best effort, after publication, so that it never costs the event.
 	{ cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
 		{ heal && cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
