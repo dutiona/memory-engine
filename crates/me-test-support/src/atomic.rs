@@ -12,6 +12,9 @@
 use me_types::types::Timestamp;
 
 use me_types::error::MemoryError;
+use me_types::types::cycle_report::{
+    ApplyResult, CycleDelta, CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
+};
 use me_types::types::{EmbeddingFingerprint, FactType, NewFact};
 
 use super::factory::ConformanceBackend;
@@ -182,9 +185,6 @@ pub async fn prune_atomic_rollback<F: ConformanceBackend>(f: &F) {
 /// Injected by dropping `config` so the final `set_config(last_dream_cycle_at)` at the
 /// END of the transaction faults, AFTER all deltas have run.
 pub async fn apply_cycle_deltas_atomic_rollback<F: ConformanceBackend>(f: &F) {
-    use me_types::types::cycle_report::{
-        CycleDelta, CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
-    };
     use me_types::types::{Outcome, PromotionProvenance};
     let be = f.make().await;
     let ids = seed_facts(&be, &[new_fact("victim"), new_fact("promotable")]).await;
@@ -275,75 +275,74 @@ pub async fn apply_cycle_deltas_atomic_rollback<F: ConformanceBackend>(f: &F) {
     );
 }
 
-/// `apply_cycle_deltas_atomic` with a class refuses, store unchanged, every report that names a
-/// fact of another Home, the user's included, files a new one elsewhere or retires a memory the
-/// user wrote; a report of its own Home applies there and leaves the store-wide cycle state.
-pub async fn apply_cycle_deltas_atomic_stays_in_its_class<F: ConformanceBackend>(f: &F) {
-    use me_types::error::{CycleError, MemoryError};
-    use me_types::types::cycle_report::{
-        CycleDelta, CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
-    };
-    use me_types::types::{FactType, Outcome, PromotionProvenance, VisibilityClass};
+/// A store with facts of three Homes, and the class of the project P under test.
+struct Classed {
+    be: std::sync::Arc<dyn me_storage::StorageBackend>,
+    class: me_types::types::VisibilityClass,
+    /// The Homes of the user and of another project.
+    elsewhere: [i64; 2],
+    /// Captured memories of P, then one the user wrote there.
+    own: [i64; 3],
+    remembered: i64,
+    /// Captured memories of the other project and of the user.
+    foreign: [i64; 2],
+}
 
-    let be = f.make().await;
-    let mut homes = Vec::new();
-    for path in ["user:alice", "user:alice/project:p", "user:alice/project:q"] {
-        homes.push(be.ensure_scope_path(path).await.expect("ensure Home"));
-    }
-    let (user, p, q) = (homes[0], homes[1], homes[2]);
-    let class = VisibilityClass::of(
-        &be.get_scope(p).await.expect("P"),
-        &be.get_scope(user).await.expect("the user"),
-    )
-    .expect("a class");
-    let at = |scope_id: i64, content: &str, captured: bool| {
-        let mut fact = new_fact(content);
-        fact.scope_id = scope_id;
-        if captured {
-            fact.metadata = serde_json::json!({ "capture": "final_message" });
+impl Classed {
+    async fn new<F: ConformanceBackend>(f: &F) -> Self {
+        let be = f.make().await;
+        let mut homes = Vec::new();
+        for path in ["user:alice", "user:alice/project:p", "user:alice/project:q"] {
+            homes.push(be.ensure_scope_path(path).await.expect("ensure Home"));
         }
-        fact
-    };
-    let ids = seed_facts(
-        &be,
-        &[
-            at(p, "own a", true),
-            at(p, "own b", true),
-            at(p, "own c", true),
-            at(p, "remembered", false),
-            at(q, "of another project", true),
-            at(user, "of the user", true),
-        ],
-    )
-    .await;
-    let [own_a, own_b, own_c, remembered, of_q, of_user] = ids[..] else {
-        panic!("six facts")
-    };
+        let (user, p, q) = (homes[0], homes[1], homes[2]);
+        let class = me_types::types::VisibilityClass::of(
+            &be.get_scope(p).await.expect("P"),
+            &be.get_scope(user).await.expect("the user"),
+        )
+        .expect("a class");
+        let at = |scope_id: i64, content: &str, metadata: serde_json::Value| {
+            let mut fact = new_fact(content);
+            fact.scope_id = scope_id;
+            fact.metadata = metadata;
+            fact
+        };
+        let captured = || serde_json::json!({ "capture": "final_message" });
+        let ids = seed_facts(
+            &be,
+            &[
+                at(p, "own a", captured()),
+                at(p, "own b", captured()),
+                at(p, "own c", captured()),
+                at(p, "remembered", serde_json::json!({ "machine": "laptop" })),
+                at(q, "of another project", captured()),
+                at(user, "of the user", captured()),
+            ],
+        )
+        .await;
+        Self {
+            be,
+            class,
+            elsewhere: [user, q],
+            own: [ids[0], ids[1], ids[2]],
+            remembered: ids[3],
+            foreign: [ids[4], ids[5]],
+        }
+    }
 
+    async fn apply(&self, report: &CycleReport) -> me_types::error::Result<ApplyResult> {
+        let registry = me_storage::UpcasterRegistry::new();
+        let class = Some(self.class);
+        self.be
+            .apply_cycle_deltas_atomic(report, DIM, &registry, class)
+            .await
+            .map(|(result, ..)| result)
+    }
+}
+
+fn cycle_report(deltas: Vec<CycleDelta>, processed_ids: Vec<i64>) -> CycleReport {
     let start: Timestamp = "2026-06-16T00:00:00Z".parse().expect("parse start");
-    let provenance = || PromotionProvenance {
-        source_count: 1,
-        session_count: 1,
-        date_range_start: start,
-        date_range_end: start,
-        confidence: 0.9,
-        method_version: "conformance".into(),
-        representative_ids: Vec::new(),
-    };
-    let new_at = |scope_id: i64| {
-        NewFact::builder("derived", vec![0.1_f32; DIM], FactType::Semantic)
-            .scope_id(scope_id)
-            .build()
-    };
-    let merge = |sources: Vec<i64>, scope_id: i64| CycleDelta::Synthesize {
-        sources,
-        new_fact: new_at(scope_id),
-    };
-    let quarantine = |fact_id: i64| CycleDelta::Quarantine {
-        fact_id,
-        reason: "conformance".into(),
-    };
-    let report = |deltas: Vec<CycleDelta>, processed_ids: Vec<i64>| CycleReport {
+    CycleReport {
         deltas,
         identity: IdentityOutput::empty(),
         metadata: CycleMetadata {
@@ -354,127 +353,154 @@ pub async fn apply_cycle_deltas_atomic_stays_in_its_class<F: ConformanceBackend>
             method_version: "conformance".into(),
             processed_ids,
         },
-        embedding_fingerprint: Some(Box::new(super::fixtures::fingerprint())),
-    };
-    let registry = me_storage::UpcasterRegistry::new();
+        embedding_fingerprint: Some(Box::new(fingerprint())),
+    }
+}
 
+const fn rescore(fact_id: i64) -> CycleDelta {
+    CycleDelta::AdjustScore {
+        fact_id,
+        adjustment: 1,
+    }
+}
+
+fn quarantine(fact_id: i64) -> CycleDelta {
+    CycleDelta::Quarantine {
+        fact_id,
+        reason: "conformance".into(),
+    }
+}
+
+fn promote(fact_id: i64) -> CycleDelta {
+    let at: Timestamp = "2026-06-16T00:00:00Z".parse().expect("parse instant");
+    CycleDelta::Promote {
+        fact_id,
+        provenance: me_types::types::PromotionProvenance {
+            source_count: 1,
+            session_count: 1,
+            date_range_start: at,
+            date_range_end: at,
+            confidence: 0.9,
+            method_version: "conformance".into(),
+            representative_ids: Vec::new(),
+        },
+    }
+}
+
+fn derived_at(scope_id: i64) -> NewFact {
+    NewFact::builder("derived", vec![0.1_f32; DIM], FactType::Semantic)
+        .scope_id(scope_id)
+        .build()
+}
+
+fn merge(sources: Vec<i64>, scope_id: i64) -> CycleDelta {
+    CycleDelta::Synthesize {
+        sources,
+        new_fact: derived_at(scope_id),
+    }
+}
+
+/// `apply_cycle_deltas_atomic` with a class refuses, store unchanged, every report that names a
+/// fact of another Home, the user's included, files a new one elsewhere or retires a memory the
+/// user wrote.
+pub async fn apply_cycle_deltas_atomic_stays_in_its_class<F: ConformanceBackend>(f: &F) {
+    use me_types::error::CycleError;
+
+    let store = Classed::new(f).await;
+    let home = store.class.home();
+    let [own, bystander, _] = store.own;
     let mut refused = Vec::new();
-    for foreign in [of_q, of_user] {
+    for id in store.foreign {
+        let (old_id, new_id) = (id, own);
         for delta in [
-            CycleDelta::AdjustScore {
-                fact_id: foreign,
-                adjustment: 1,
-            },
-            quarantine(foreign),
-            CycleDelta::Promote {
-                fact_id: foreign,
-                provenance: provenance(),
-            },
+            rescore(id),
+            quarantine(id),
+            promote(id),
             CycleDelta::TagOutcome {
-                fact_id: foreign,
-                outcome: Outcome::Positive,
+                fact_id: id,
+                outcome: me_types::types::Outcome::Positive,
             },
+            CycleDelta::Supersede { old_id, new_id },
             CycleDelta::Supersede {
-                old_id: foreign,
-                new_id: own_a,
+                old_id: own,
+                new_id: id,
             },
-            CycleDelta::Supersede {
-                old_id: own_a,
-                new_id: foreign,
-            },
-            merge(vec![own_a, foreign], p),
+            merge(vec![own, id], home),
         ] {
-            refused.push((report(vec![delta], Vec::new()), Some(foreign)));
+            refused.push((cycle_report(vec![delta], Vec::new()), Some(id)));
         }
-        refused.push((report(Vec::new(), vec![own_a, foreign]), Some(foreign)));
+        refused.push((cycle_report(Vec::new(), vec![own, id]), Some(id)));
     }
-    for elsewhere in [1, q, user] {
-        refused.push((
-            report(vec![CycleDelta::AddFact(new_at(elsewhere))], Vec::new()),
-            None,
-        ));
-        refused.push((
-            report(vec![merge(vec![own_a], elsewhere)], Vec::new()),
-            None,
-        ));
+    let [user, q] = store.elsewhere;
+    for scope_id in [1, user, q] {
+        for delta in [
+            CycleDelta::AddFact(derived_at(scope_id)),
+            merge(vec![own], scope_id),
+        ] {
+            refused.push((cycle_report(vec![delta], Vec::new()), None));
+        }
     }
-    let before = snapshot(&be).await;
-    for (report, fact) in &refused {
-        // A valid delta comes with it: the whole report is refused, not the foreign part.
-        let mut report = report.clone();
-        report.deltas.insert(
-            0,
-            CycleDelta::AdjustScore {
-                fact_id: own_b,
-                adjustment: 1,
-            },
-        );
-        let err = be
-            .apply_cycle_deltas_atomic(&report, DIM, &registry, Some(class))
-            .await
-            .expect_err("a report that leaves its class");
+    let before = snapshot(&store.be).await;
+    for (mut report, fact) in refused {
+        // A valid delta comes first: the whole report is refused, not the foreign part.
+        report.deltas.insert(0, rescore(bystander));
+        let err = store.apply(&report).await.expect_err("it leaves its class");
         assert!(
-            matches!(&err, MemoryError::Cycle(CycleError::OutsideClass { fact_id }) if fact_id == fact),
+            matches!(&err, MemoryError::Cycle(CycleError::OutsideClass { fact_id }) if *fact_id == fact),
             "[{}] {:?}: {err:?}",
             f.name(),
             report.deltas
         );
     }
+    let theirs = store.remembered;
     for delta in [
-        quarantine(remembered),
+        quarantine(theirs),
         CycleDelta::Supersede {
-            old_id: remembered,
-            new_id: own_a,
+            old_id: theirs,
+            new_id: own,
         },
-        merge(vec![own_a, remembered], p),
+        merge(vec![own, theirs], home),
     ] {
-        let err = be
-            .apply_cycle_deltas_atomic(
-                &report(vec![delta.clone()], Vec::new()),
-                DIM,
-                &registry,
-                Some(class),
-            )
-            .await
-            .expect_err("the user's memory is never retired");
+        let report = cycle_report(vec![delta], Vec::new());
+        let err = store.apply(&report).await.expect_err("the user's memory");
         assert!(
-            matches!(&err, MemoryError::Cycle(CycleError::UserWritten(id)) if *id == remembered),
-            "[{}] {delta:?}: {err:?}",
-            f.name()
+            matches!(&err, MemoryError::Cycle(CycleError::UserWritten(id)) if *id == theirs),
+            "[{}] {:?}: {err:?}",
+            f.name(),
+            report.deltas
         );
     }
     assert_eq!(
         before,
-        snapshot(&be).await,
+        snapshot(&store.be).await,
         "[{}] a refused report writes nothing",
         f.name()
     );
+}
 
-    let own = report(
-        vec![
-            CycleDelta::Promote {
-                fact_id: own_a,
-                provenance: provenance(),
-            },
-            quarantine(own_b),
-            merge(vec![own_c], p),
-            CycleDelta::AdjustScore {
-                fact_id: remembered,
-                adjustment: 1,
-            },
-        ],
-        vec![own_a, own_b, own_c, remembered],
-    );
-    let (result, ..) = be
-        .apply_cycle_deltas_atomic(&own, DIM, &registry, Some(class))
+/// `apply_cycle_deltas_atomic` with a class files what it derives at the Home, marks what was
+/// processed, and leaves the store-wide window and history as they were.
+pub async fn apply_cycle_deltas_atomic_files_at_its_home<F: ConformanceBackend>(f: &F) {
+    let store = Classed::new(f).await;
+    let home = store.class.home();
+    let [a, b, c] = store.own;
+    let processed = vec![a, b, c, store.remembered];
+    let deltas = vec![
+        promote(a),
+        quarantine(b),
+        merge(vec![c], home),
+        rescore(store.remembered),
+    ];
+    let result = store
+        .apply(&cycle_report(deltas, processed.clone()))
         .await
         .expect("a report of its own Home");
     for id in [result.promoted_fact_ids[0], result.synthesized_fact_ids[0]] {
-        let derived = be.get_fact(id).await.expect("derived fact");
-        assert_eq!(derived.scope_id, p, "[{}] filed at the Home", f.name());
+        let derived = store.be.get_fact(id).await.expect("derived fact");
+        assert_eq!(derived.scope_id, home, "[{}] filed at the Home", f.name());
     }
-    for id in [own_a, own_b, own_c, remembered] {
-        let fact = be.get_fact(id).await.expect("processed fact");
+    for id in processed {
+        let fact = store.be.get_fact(id).await.expect("processed fact");
         assert!(
             fact.metadata.get("dream_cycle").is_some(),
             "[{}] fact {id} is marked",
@@ -482,12 +508,8 @@ pub async fn apply_cycle_deltas_atomic_stays_in_its_class<F: ConformanceBackend>
         );
     }
     for key in ["last_dream_cycle_at", "dream_cycle_history"] {
-        assert_eq!(
-            be.get_config(key).await.expect("get_config"),
-            None,
-            "[{}] {key}",
-            f.name()
-        );
+        let value = store.be.get_config(key).await.expect("get_config");
+        assert_eq!(value, None, "[{}] {key}", f.name());
     }
 }
 

@@ -65,10 +65,7 @@ pub async fn run_unit_cycle(
 ) -> Result<UnitReport> {
     ctx.ensure_open()?;
     ctx.ensure_writable()?;
-    let window = TimeWindow {
-        start: Timestamp::from_timestamp(0, 0).expect("unix epoch is a valid timestamp"),
-        end: Timestamp::now(),
-    };
+    let window = until_now();
     let prior_wisdom = ctx
         .storage
         .list_pinned_facts(&class.readable(), None)
@@ -78,6 +75,14 @@ pub async fn run_unit_cycle(
     let mut report = cycle.run(&cycle_ctx).await?;
     unit.keep_what_may_be_retired(&mut report).await?;
     Ok(UnitReport { class, report })
+}
+
+/// Everything up to now.
+fn until_now() -> TimeWindow {
+    TimeWindow {
+        start: Timestamp::from_timestamp(0, 0).expect("unix epoch is a valid timestamp"),
+        end: Timestamp::now(),
+    }
 }
 
 /// The memories `delta` retires.
