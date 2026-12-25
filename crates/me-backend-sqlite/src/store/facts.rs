@@ -1491,9 +1491,10 @@ impl<'a> FactStore<'a> {
             ""
         };
         let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts WHERE ({}) {floor}
+            "SELECT {FACT_COLUMNS} FROM facts{} WHERE ({}) {floor}
                AND id NOT IN (SELECT value FROM json_each(?))
-             ORDER BY importance_score DESC LIMIT ?",
+             ORDER BY importance_score DESC, id LIMIT ?",
+            filter.home_index(),
             filter.where_clause,
         );
         let params: Vec<&dyn rusqlite::ToSql> = min_score
@@ -1595,6 +1596,7 @@ impl<'a> FactStore<'a> {
         let everything = FilterSql {
             where_clause: "1".to_owned(),
             params: Vec::new(),
+            by_home: false,
         };
         self.list_by_scopes_recent_where(scope_ids, limit, exclude_ids, &everything)
     }

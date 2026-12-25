@@ -31,6 +31,11 @@ pub struct FilterSql {
     pub where_clause: String,
     /// Positional bind values — one per `?` in `where_clause`, in order.
     pub params: Vec<Box<dyn ToSql>>,
+    /// Whether `idx_facts_home` finds the rows this fragment admits: it names scopes, admits
+    /// active facts alone, and names no fact ids. A search then reads its Homes' index entries,
+    /// where the planner, which has no statistics, would visit every active fact (#1228). Only
+    /// then may a query say `INDEXED BY` it: a partial index that cannot apply is an error.
+    pub by_home: bool,
 }
 
 impl FilterSql {
@@ -59,6 +64,7 @@ impl FilterSql {
             preds.push(format!("{prefix}fact_type = ?"));
             params.push(Box::new(fact_type_to_str(ft).to_string()));
         }
+        let by_home = scope_ids.is_some();
         if let Some(json) = serialize_scope_ids(scope_ids)? {
             preds.push(format!(
                 "{prefix}scope_id IN (SELECT value FROM json_each(?))"
@@ -68,7 +74,17 @@ impl FilterSql {
         Ok(Self {
             where_clause: preds.join(" AND "),
             params,
+            by_home,
         })
+    }
+
+    /// What a query's `FROM facts` adds to read the Home index, or nothing.
+    pub(crate) const fn home_index(&self) -> &'static str {
+        if self.by_home {
+            " INDEXED BY idx_facts_home"
+        } else {
+            ""
+        }
     }
 
     /// Borrow the params as `&dyn ToSql`, ready for `rusqlite::params_from_iter`.
