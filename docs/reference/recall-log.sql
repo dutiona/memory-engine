@@ -1,6 +1,7 @@
 -- Model-initiated recalls against main-agent prompts, per session: the switch-on rule's second
 -- test (at least one model-initiated recall per ten prompts). A recall counts when a captured
--- tool result names its call ID and the call record names the same machine.
+-- tool result names its call ID and the call record names the same machine. A read by id
+-- (`recall(id)`, whose record has `read`) is not a search and is not counted.
 -- Cohort: live sessions only, prompts delivered through POST /lifecycle/events (source
 -- 'lifecycle'); imported history (source 'backfill' or a plugin store's kind) is never counted.
 -- Window: every live session the store holds; the query takes no window.
@@ -25,6 +26,7 @@ SELECT p.machine,
                JOIN events AS c ON c.id = r.call_event
               WHERE json_valid(c.payload)
                 AND json_extract(c.payload, '$.tool') = 'recall'
+                AND json_type(c.payload, '$.read') IS NULL
               GROUP BY r.machine, e.session_id) AS r
     ON r.machine = p.machine AND r.session_id = p.session_id
  ORDER BY p.machine, p.session_id;

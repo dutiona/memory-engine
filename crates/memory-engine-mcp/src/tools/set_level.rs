@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{CallContext, Level, NOT_FOUND, placement};
+use crate::home::Home;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,20 +36,22 @@ pub fn definition() -> Tool {
     )
 }
 
-/// A fact `recall` could return now: not expired, and valid now or until later.
-fn live(fact: &Fact, now: Timestamp) -> bool {
+/// A fact that is not expired and has not ended. One whose validity is still to start is live,
+/// though `recall` does not return it yet.
+pub fn live(fact: &Fact, now: Timestamp) -> bool {
     fact.t_expired.is_none() && fact.t_invalid.is_none_or(|end| end > now)
 }
 
 pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<String, String> {
-    let refuse = |message: String| super::refuse(ctx, call, "set_level", message);
+    let refuse =
+        |message: String| super::refuse(ctx, call, "set_level", serde_json::Map::new(), message);
     let Args { id, level } = match serde_json::from_value(args) {
         Ok(args) => args,
         Err(e) => return refuse(e.to_string()).await,
     };
     // A memory of another Home, a forgotten one and a missing id all answer the same, as a
     // normal answer like forget's (#1095): not found is not a failure.
-    let (fact, held) = match super::owned_fact(ctx, id).await {
+    let (fact, held) = match super::fact_in(ctx, id, [ctx.own_home(), Home::User]).await {
         Ok(Some((fact, held))) if live(&fact, Timestamp::now()) => (fact, held),
         Ok(_) => {
             let mut detail = serde_json::Map::new();

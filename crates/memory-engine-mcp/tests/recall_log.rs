@@ -174,6 +174,82 @@ async fn the_documented_query_counts_prompts_and_model_recalls_per_session() {
     );
 }
 
+/// The bytes a cut result showed are in the record, since the passage cannot be worked out again
+/// once its rule changes (#1245).
+#[tokio::test]
+async fn a_cut_result_is_logged_with_the_bytes_shown() {
+    let server = TestServer::start().await;
+    let short = server
+        .seed(Some("unscoped:laptop"), "kestrel", json!({}))
+        .await;
+    let recall = async |query: &str| {
+        let reply = server
+            .tool("laptop", "recall", json!({ "query": query }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        (reply.json(), server.records().pop().unwrap().1)
+    };
+    let (_, record) = recall("kestrel").await;
+    assert_eq!(record["settings"]["caps"]["item_bytes"], 3_000);
+    assert!(record.get("cut").is_none(), "{record}");
+
+    let content = format!("{0}kestrel {0}", "lorem ipsum ".repeat(1_000));
+    let long = server
+        .seed(Some("unscoped:laptop"), &content, json!({}))
+        .await;
+    let (answer, record) = recall("kestrel").await;
+    let results = answer["results"].as_array().unwrap();
+    let part = &results.iter().find(|r| r["id"] == long).unwrap()["truncated"];
+    assert_eq!(
+        record["cut"],
+        json!([{ "id": long, "from": part["from"], "to": part["to"] }])
+    );
+    assert!(
+        record["fact_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(short))
+    );
+    assert!(!record.to_string().contains("lorem"), "{record}");
+}
+
+/// The switch-on ratio counts searches: reading by id what a search found is not another one (#1245).
+#[tokio::test]
+async fn a_read_by_id_is_not_a_model_initiated_recall() {
+    use common::event;
+
+    let server = TestServer::start().await;
+    let id = server
+        .seed(Some("unscoped:laptop"), "kestrel", json!({}))
+        .await;
+    let prompt = server
+        .post_event("laptop", &event("user-prompt-submit", "p1", 0, 1))
+        .await;
+    assert!(prompt.is(204, Some("stored")), "{prompt:?}");
+    for (at, args, recalls) in [
+        (3, json!({ "query": "kestrel" }), 1),
+        (4, json!({ "id": id }), 1),
+        (5, json!({ "id": 999_999 }), 1),
+        (6, json!({ "id": id, "from": 1_000 }), 1),
+        (7, json!({ "id": id, "from": -1 }), 1),
+    ] {
+        let call = server.tool("laptop", "recall", args).await.call;
+        let linking = event("post-tool-use-mcp-me-recall", &format!("t{at}"), at, 1).json(|v| {
+            v["tool_response"] = json!([{ "type": "text", "text": format!("call {call}\n{{}}") }]);
+        });
+        let sent = server.post_event("laptop", &linking).await;
+        assert!(sent.is(204, Some("stored")), "{sent:?}");
+        let rows = documented_rows(&server);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].2, rows[0].3), (1, recalls), "after {at}");
+    }
+    assert_eq!(
+        server.number("SELECT count(*) FROM lifecycle_receipts WHERE call_event IS NOT NULL"),
+        5,
+        "every call is linked"
+    );
+}
+
 /// The documented query's rows: machine, session, main-agent prompts, model recalls.
 fn documented_rows(server: &common::TestServer) -> Vec<(String, String, i64, i64)> {
     let sql = include_str!("../../../docs/reference/recall-log.sql");

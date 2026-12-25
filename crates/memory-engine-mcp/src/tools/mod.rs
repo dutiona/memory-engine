@@ -18,6 +18,7 @@ use crate::home::{Home, User};
 use crate::project::{ProjectFacts, ProjectKey};
 
 mod forget;
+mod passage;
 mod placement;
 pub(crate) mod recall;
 mod remember;
@@ -130,24 +131,33 @@ pub(crate) async fn call_model_tool(
 /// missing id, so it reveals nothing (ADR-0020 §8).
 pub(crate) const NOT_FOUND: &str = "not found";
 
-/// ADR-0021 §5's by-ID authority for `set_level` (`forget` checks the same Homes inside its
-/// write): the fact and the Home that
-/// holds it when that Home is the session's own or the user level; `None` for anything else
-/// (root, another project, another bucket, a fact `recall` reached through `project`, a
-/// missing id). Liveness is the caller's.
-pub(crate) async fn owned_fact(
+/// The one of `homes` that holds `fact`.
+pub(crate) fn holder<'h>(
+    ctx: &CallContext<'_>,
+    fact: &memory_engine::types::Fact,
+    homes: &'h [Home; 2],
+) -> Option<&'h Home> {
+    homes
+        .iter()
+        .find(|home| ctx.engine.resolve_scope_path(&home.path(ctx.user)) == Some(fact.scope_id))
+}
+
+/// The fact `id` and the one of `homes` that holds it; `None` for anything else (root, any other
+/// Home, a missing id). `homes` is the caller's authority (ADR-0021 §5): a write passes the
+/// session's own Home and the user level, never a Home `recall` reached through `project`.
+/// Liveness is the caller's.
+pub(crate) async fn fact_in(
     ctx: &CallContext<'_>,
     id: i64,
+    homes: [Home; 2],
 ) -> Result<Option<(memory_engine::types::Fact, Home)>, String> {
     let fact = match ctx.engine.get_fact(id).await {
         Ok(fact) => fact,
         Err(memory_engine::MemoryError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    Ok([ctx.own_home(), Home::User]
-        .into_iter()
-        .find(|home| ctx.engine.resolve_scope_path(&home.path(ctx.user)) == Some(fact.scope_id))
-        .map(|home| (fact, home)))
+    let home = holder(ctx, &fact, &homes).cloned();
+    Ok(home.map(|home| (fact, home)))
 }
 
 /// The call's record (ADR-0020 §8): its ID, tool and machine, the request's project facts
@@ -199,16 +209,16 @@ async fn record(
         .map_err(|e| format!("cannot record this call: {e}"))
 }
 
-/// Record a call that failed before anything was stored, then answer its failure. The record
-/// keeps ADR-0020 §6's excerpt of the message, without the userinfo of any URL it quotes from
+/// Record a call that failed before anything was stored, then answer its failure. Beside `detail`,
+/// the record keeps ADR-0020 §6's excerpt of the message, without the userinfo of any URL it quotes from
 /// a tool argument; a message that does not settle redaction records the refusal's own text.
 async fn refuse(
     ctx: &CallContext<'_>,
     call: &str,
     tool: &str,
+    mut detail: Map<String, Value>,
     message: String,
 ) -> Result<String, String> {
-    let mut detail = Map::new();
     let recorded = memory_engine::redact::excerpt(&crate::project::redact_userinfo(&message))
         .unwrap_or_else(|e| e.to_string());
     detail.insert("error".to_owned(), recorded.into());
