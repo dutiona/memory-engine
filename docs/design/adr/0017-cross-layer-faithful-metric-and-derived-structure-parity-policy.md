@@ -123,7 +123,10 @@ layers, mirroring ADR-0015 §1):
 | `csls_k`           | integer       | CSLS neighborhood size `k` (§1).                                                                          |
 | `fitted_at`        | timestamp     | When this fit was computed.                                                                               |
 | `source_row_count` | integer       | Number of raw vectors the fit was estimated from (statistical sufficiency / RMT guard input).             |
-| `fingerprint`      | string (hash) | The content fingerprint of the fit (see §3) — the freshness key every derived structure is keyed against. |
+| `fingerprint`      | string (hash) | The metric fingerprint of the fit (see §3) — the freshness key every derived structure is keyed against.  |
+
+The registry's table name is each layer's own: `embed_spaces` in the Knowledge layer,
+`embedding_spaces` in the Memory layer. `raw_space_id` refers to the layer's own registry.
 
 A space with a faithful metric has **exactly one current `projection_matrices` row**.
 `(method, p, csls_k)` are the parameters that, together with `mu_blob`/`matrix_blob`,
