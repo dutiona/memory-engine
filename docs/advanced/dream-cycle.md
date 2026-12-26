@@ -28,11 +28,12 @@ flowchart LR
 `run_dream_cycle` returns the unapplied report; the caller inspects it and calls
 `apply_cycle_report`. This split is what lets a consumer gate promotion on review.
 
-**Off in the server (ADR-0020 §8).** The memory service runs no derived job: no MCP tool,
-route or timer runs the dream cycle. `memory-engine-cli consolidate --backend dream-cycle` runs it
-over a whole embedded store and refuses the service's own, which holds the memories of many
-projects: those are for the class-scoped unit below. See
-[MCP Server → Derived jobs](../reference/mcp-server.md#derived-jobs-off-in-the-server).
+**In the server.** The memory service runs one derived job, the nightly one, off by default: no MCP
+tool and no machine route runs a dream cycle. See
+[MCP Server → The nightly job](../reference/mcp-server.md#the-nightly-job).
+`memory-engine-cli consolidate --backend dream-cycle` runs the cycle over a whole embedded store and
+refuses the service's own, which holds the memories of many projects: those are for the class-scoped
+unit below.
 
 ## One visibility class at a time (#1277)
 
@@ -49,19 +50,26 @@ let applied = engine.apply_unit_report(&unit).await?;
 Any `DreamCycle` runs in a unit, unchanged. What differs is what it can reach:
 
 - **It is shown** the valid memories of the Home that no cycle has processed yet, since the
-  beginning: the `dream_cycle` mark alone leaves out the others. `prior_wisdom()` holds the pinned
-  memories of the Home and, as context, of the user. `prior_reports()` is empty.
+  beginning (the `dream_cycle` mark leaves out the others) and that the embedding queue does not hold,
+  at most 256 of them, most important first. `UnitReport::more()` says that the bound was reached, so
+  memories may remain for the next unit. `prior_wisdom()` holds the pinned memories of the Home and,
+  as context, of the user. `prior_reports()` is empty.
 - **It may call** `list_undreamt_in_period` and `outcome_counts_batch`, both limited to the Home.
   The other seven methods of the bag are refused with `CycleError::UnitCapability`.
 - **It never proposes to retire what the user wrote.** Only a captured memory (a final message or a
   compaction summary, `MemoryKind::is_captured`) may be quarantined, superseded or merged away. Any
-  other such delta is taken out of the report, with a log line.
+  other such delta is taken out of the report and kept on `UnitReport::refused()`.
 
 `apply_unit_report` checks again, in the write. It refuses the whole report, with nothing written,
 when a fact it names is not filed at the Home (`CycleError::OutsideClass`), as when it was moved
 since the run: run the unit again. A `Promote` is filed at the Home, not at root. The store-wide
 window, history and caller-write cursor are neither read nor moved. It applies every delta it is
 given, retirements of captured memories included: calling it is the approval.
+
+The server's nightly job does not call it. `prepare_unit` runs a unit with `DefaultDreamCycle`, lists
+the near pairs of the memories it read (`near_pairs_of`) and sorts the deltas into applied, held,
+refused and observed; `commit_unit` writes the rescorings and outcome tags, the marks and the report in
+one transaction. Promotions and retirements wait in the report as held proposals.
 
 ## Caller-write deferral (#209)
 
@@ -154,7 +162,9 @@ gone, and the flattening is a strict ergonomic improvement, not just a refactor.
 
 `DefaultDreamCycle` is the shipped, pure-Rust, deterministic cycle:
 
-1. **Select** un-dream-cycled facts in the window.
+1. **Select** un-dream-cycled facts in the window. A fact without a vector, or waiting in the
+   embedding queue for one, is left out for every caller of `list_undreamt_in_period`; it stays
+   unmarked, so the first cycle after its embedding takes it.
 2. **Cluster** per `FactType` with DBSCAN over embeddings (cosine distance, `eps=0.15`,
    `min_pts=3`). A cluster whose highest-importance member clears the per-type **P75**
    importance threshold yields a `Promote`.

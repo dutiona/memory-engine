@@ -165,6 +165,18 @@ The full redacted tool calls of a segment are kept until 30 days after the owner
 dropped. *(owner)* #1124 decides its format; erasure and backup reach it. Keeping full tool calls amends the capture
 promise of ADR-0020 §6 (512 bytes); that amendment is #1124's (owner, 2026-11-22) and is not yet written into ADR-0020.
 
+## As built (#1289)
+
+Dated 2026-12-26. The job runs as [the MCP server reference](../../reference/mcp-server.md#the-nightly-job) describes
+it. The decisions above stand; this note records how they were read and what is not built yet.
+
+- §1's window watermark, cursor and cycle history per class need no stored value of their own: the `dream_cycle` mark
+  says what a class has left to read, and the kept units are its history.
+- §4 and §5: `Quarantine` on negative outcomes has no accepted ground, so it is shown as an observation and never
+  proposed.
+- §4: `AddFact` is not applied yet. No backend of this slice makes one and nothing checks its provenance, so the unit's
+  write refuses every delta but `AdjustScore` and `TagOutcome`.
+
 ## Evidence
 
 The first of three experiments (2026-12-25, code at `ccf6b72`). A scratch store was built through the backfill route from 106

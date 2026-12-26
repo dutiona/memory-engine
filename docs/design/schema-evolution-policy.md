@@ -218,14 +218,31 @@ vector, a score or an expiry no longer deletes and re-adds the fact's whole text
 `only_a_text_or_id_update_touches_the_index`, `the_downgrade_gives_back_v19_and_migrates_again`, the converge test above, the
 goldens and `tests/fts_in_step_test.rs`, which walks every way a fact's text enters, changes or leaves.
 
-Rolling an image back from 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered since.
-With the server stopped:
+**v21→v22** (#1289, the [nightly job](../reference/mcp-server.md#the-nightly-job)) adds one column, one table and two
+indexes, no data move: `lifecycle_segments.dreamt_at`, the mark of a segment whose units ran; `nightly_units`, one kept
+report per unit, with `idx_nightly_units_home` on `(home, id)`; and `idx_events_outcome`, a partial index of the outcome
+signals, so that counting them does not read the event log. The column is added only when `pragma_table_info` lacks it
+and the rest is `IF NOT EXISTS`, because the way back leaves all of it in place. The oracles are
+`migrate_v21_to_v22_adds_the_mark_the_reports_and_the_index`, `fresh_vs_migrated_nightly_converge`,
+`the_outcome_count_reads_its_index`, `the_downgrade_gives_back_v19_and_migrates_again`,
+`the_way_back_refuses_a_schema_it_does_not_know`, the goldens and `all_nine_indexes_created` = **45**. Postgres does not
+mirror them. A v21 binary refuses a v22 store.
+
+Rolling an image back from 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
+since. With the server stopped:
 
 ```bash
-sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v21_to_v19.sql
+sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v22_to_v19.sql
 ```
 
-The file says what its exit code means, why `-bail` stays, and why it also rebuilds the full-text index.
+The file says what its exit code means, why `-bail` stays (without it `sqlite3` goes on after a failed statement, and the
+refusal of an unknown schema does not hold), and why it also rebuilds the full-text index. It keeps what schema 22 added:
+a release at 19 or 21 names its columns and ignores the rest, and dropping the reports would lose the held proposals for
+good, since their memories stay marked.
+
+There is no direct way back from 22 to 21. A release at 21 is given the store at 19 and migrates it forward by itself at
+its start: its pre-migration copy, where a backup directory is set, then the index of step 20 over every fact. Its read-only commands refuse the store
+until it has. Nothing captured since the upgrade is lost.
 
 **The full-text index and its table.** `facts_fts` holds no text of its own, so a write to `facts` that its triggers cannot
 see (`SET rowid`, `INSERT OR REPLACE` over an existing row, a table rebuild) must rebuild it in the same transaction. The

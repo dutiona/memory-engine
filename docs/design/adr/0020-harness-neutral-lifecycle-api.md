@@ -535,7 +535,7 @@ Every model-tool response starts with a call ID, so that the link to its session
 
 The derived jobs (`memory_consolidate`, `memory_dream_cycle`, `memory_flush_insights`, `memory_apply_cycle_report`) are off in this epic: no tool, route or timer runs them. They need a summary-LLM endpoint that this epic does not provision. Until then, automatic capture becomes recallable only through final messages and compaction summaries, and nothing is distilled or deduplicated across sessions.
 
-A follow-up turns them on in the server, never as tools: after a segment ends, for work local to that segment; or on an in-server schedule, for work that spans segments.
+A follow-up turns them on in the server, never as tools: after a segment ends, for work local to that segment; or on an in-server schedule, for work that spans segments. That follow-up is [ADR-0022](0022-nightly-derived-job.md), which amends this section.
 
 ### 9. Recall log
 
