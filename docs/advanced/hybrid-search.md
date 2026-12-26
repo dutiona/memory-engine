@@ -60,6 +60,12 @@ pub fn rrf_merge(fts: &[(i64, f64)], vec: &[(i64, f32)], k: u32) -> Vec<(i64, f6
 
 The constant `k=60` dampens the impact of rank position. Items appearing in both lists get a boost from both rank contributions.
 
+### The best full-text match without a vector ranks first
+
+A fact stored with a deferred embedding has no vector until the queue embeds it, so the vector search cannot find it. Fusion alone would rank it below every fact that both searches found, however exact its text. Having no vector is missing evidence, not a poor match, so the best full-text match counts as first in both lists while it has none: it ranks first, with the score `2/(k + 1)`. This also holds for a fact whose embedding failed for good.
+
+The rule moves one fact at most, and only in a search that also ranked by vector. A best match that has its vector stays where fusion ranks it, even when that vector is too far from the query's to be in the vector list. A configured `Reranker` orders the results after it.
+
 ## Overfetch Strategy
 
 Each channel ranks 3x the effective target, which is `rerank_depth` (if set) or `limit`, clamped to at least `limit`. Every one of those candidates already passed the query's whole filter, so facts the query refuses take no place, however many of them would outrank the others. The extra candidates give RRF more to fuse, and one of them takes the place of a fact that a concurrent write or the clock removes before hydration. On the HNSW path the window grows on each retry (3x → 6x → 12x) before the search falls back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
