@@ -124,22 +124,29 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
 }
 
 /// The full-text search runs while the query embed is pending. The embedder stores a second
-/// matching fact just before it answers, one that only a full-text search can find: a recall that
-/// waited for the embed would return it. Order, not time, so a loaded machine changes nothing
-/// (#1327).
+/// matching fact just before it answers, one that only a full-text search can find, so a recall
+/// that waited for its answer always returns that fact. One hybrid recall without it proves the
+/// order, whatever the machine's load; a slow machine only costs another try (#1327).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recall_searches_full_text_while_its_embed_is_pending() {
-    let (server, first) = with_query_answer(an_embedding()).await;
-    let db = server.db();
-    let query = move |_: &Request| {
-        std::thread::sleep(Duration::from_millis(300));
-        common::copy_without_vector(&db, first);
-        an_embedding()
-    };
-    server.mount_embedder(query, an_embedding()).await;
-    assert_eq!(ids(&recall(&server, "kestrel").await), [first]);
-    // The copy is one a full-text search returns.
-    assert_eq!(ids(&recall(&server, "kestrel").await).len(), 2);
+    for _ in 0..5 {
+        let (server, first) = with_query_answer(an_embedding()).await;
+        let db = server.db();
+        let query = move |_: &Request| {
+            std::thread::sleep(Duration::from_millis(300));
+            common::copy_without_vector(&db, first);
+            an_embedding()
+        };
+        server.mount_embedder(query, an_embedding()).await;
+        let answer = recall(&server, "kestrel").await;
+        if answer["search"] == "hybrid" && ids(&answer) == [first] {
+            // The copy is one a full-text search returns.
+            server.mount_embedder(an_embedding(), an_embedding()).await;
+            assert_eq!(ids(&recall(&server, "kestrel").await).len(), 2);
+            return;
+        }
+    }
+    panic!("no recall of five searched the text before its embed answered");
 }
 
 #[tokio::test]
