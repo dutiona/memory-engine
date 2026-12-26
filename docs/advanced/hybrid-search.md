@@ -186,7 +186,7 @@ for r in &results {
 
 **Status: Implemented (behind `ann` feature flag)**
 
-When the `ann` feature is enabled and `SearchConfig` is provided, vector search can dispatch to an HNSW (Hierarchical Navigable Small World) index for sublinear query time.
+When the `ann` feature is enabled and `SearchConfig` is provided, vector search can dispatch to an HNSW (Hierarchical Navigable Small World) index for sublinear query time. The index is approximate: read [Lost recall](#lost-recall) before you enable it.
 
 ### Enabling ANN
 
@@ -305,9 +305,16 @@ cargo bench --features ann -- hnsw_search    # HNSW at 1K/10K/50K/100K
 cargo bench -- vector_search                  # brute-force baseline
 ```
 
-### Recall Guarantee
+### Lost recall
 
-An integration test (`tests/ann_recall_test.rs`) verifies HNSW recall against brute-force ground truth:
+HNSW can return other facts than the nearest ones, with no error and no warning. When it finds fewer than `k` facts, the engine searches again by brute force; when it finds `k` worse ones, nothing tells. Beyond what any approximate index loses, two known defects of the vendored `hnsw` 0.11.0 lose more ([#1111](https://github.com/dutiona/memory-engine/issues/1111), open):
+
+- **Skipped facts.** The search of the bottom layer skips the facts it already met in the layers above.
+- **Duplicates.** A search that enters a group of equal or almost equal vectors can stay in it and reach few other facts. A store that holds the same text many times is the worst case.
+
+Without `ann`, or below `ann_threshold`, the search is exact and has neither. Prefer that unless brute force is too slow on your store, and compare both on your own queries first.
+
+An integration test (`tests/ann_recall_test.rs`) compares HNSW with brute force. Its vectors come from hashes, so it holds no near duplicates and says nothing about them:
 
 - 5,000 facts, 5 diverse queries
 - Per-query recall@10 ≥ 0.7

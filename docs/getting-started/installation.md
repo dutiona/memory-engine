@@ -35,7 +35,7 @@ Enable the `ann` feature for HNSW-accelerated vector search at scale:
 memory-engine = { git = "https://github.com/dutiona/memory-engine", features = ["ann"] }
 ```
 
-This adds the `space` and `rand` crates and the vendored `hnsw` 0.11.0 (`vendor/hnsw`, carried with the #1074 fix) as dependencies. Without this feature, vector search uses brute-force only (zero additional dependencies). See [Hybrid Search — ANN](../advanced/hybrid-search.md#ann-approximate-nearest-neighbor) for configuration details.
+This adds the `space` and `rand` crates and the vendored `hnsw` 0.11.0 (`vendor/hnsw`, carried with the #1074 fix) as dependencies. Without this feature, vector search uses brute-force only (zero additional dependencies), which is exact; HNSW can miss some of the nearest facts, see [Lost recall](../advanced/hybrid-search.md#lost-recall). See [Hybrid Search — ANN](../advanced/hybrid-search.md#ann-approximate-nearest-neighbor) for configuration details.
 
 ## Build
 
