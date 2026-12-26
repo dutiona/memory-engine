@@ -248,14 +248,16 @@ pub struct CorpusBuilder;
 
 impl CorpusBuilder {
     /// Insert all facts from `corpus` into `engine`. Returns a vec where
-    /// `result[i]` is the fact ID for `corpus.facts[i]`.
+    /// `result[i]` is the fact ID for `corpus.facts[i]`. The fact at index `waiting` is stored
+    /// without a vector, as one whose embedding is still queued.
     pub async fn populate(
         engine: &MemoryEngine,
         corpus: &CorpusDefinition,
         embedder: Arc<dyn EmbeddingProvider>,
+        waiting: Option<usize>,
     ) -> Result<Vec<i64>> {
         let mut ids = Vec::with_capacity(corpus.facts.len());
-        for fact in &corpus.facts {
+        for (index, fact) in corpus.facts.iter().enumerate() {
             let opts = fact.opts.as_ref().map(|o| AddFactOptions {
                 base_importance: o.importance,
                 pinned: o.pinned,
@@ -265,19 +267,18 @@ impl CorpusBuilder {
                 last_accessed: o.last_accessed,
                 ..Default::default()
             });
-            let id = engine
-                .add_fact(
-                    &AddFactRequest {
-                        content: fact.content.to_string(),
-                        fact_type: fact.fact_type,
-                        source_event_id: None,
-                        scope: fact.scope.map(String::from),
-                        opts,
-                    },
-                    embedder.clone(),
-                    None,
-                )
-                .await?;
+            let request = AddFactRequest {
+                content: fact.content.to_string(),
+                fact_type: fact.fact_type,
+                source_event_id: None,
+                scope: fact.scope.map(String::from),
+                opts,
+            };
+            let id = if waiting == Some(index) {
+                engine.add_fact_deferred(&request).await?
+            } else {
+                engine.add_fact(&request, embedder.clone(), None).await?
+            };
             ids.push(id);
         }
         Ok(ids)
