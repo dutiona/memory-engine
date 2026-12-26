@@ -99,6 +99,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test (all features)
         run: cargo test --workspace --all-features
+      # All features compile out the `cfg(not(feature = …))` tests: run the facade as it ships (#898).
+      - name: cargo test (facade, default features)
+        run: cargo test -p memory-engine
 
   fuzz:
     name: Fuzz build (#993)
