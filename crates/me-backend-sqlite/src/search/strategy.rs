@@ -1,13 +1,13 @@
 use rusqlite::Connection;
 
+use crate::search::FilterSql;
 use crate::search::vector::VectorResult;
 use me_types::error::Result;
-use me_types::types::FactType;
 
 /// Strategy for vector similarity search.
 ///
 /// Implementations provide a single `search` method with the same contract as
-/// `crate::search::vector::vector_search`.  The engine holds a boxed strategy
+/// `crate::search::vector::vector_search_filtered`.  The engine holds a boxed strategy
 /// and dispatches through it, allowing runtime selection between algorithms
 /// (analogous to introsort dispatching between quicksort / heapsort / insertion
 /// sort based on partition size).
@@ -18,7 +18,8 @@ use me_types::types::FactType;
 /// `Send + Sync` are required because `MemoryEngine` is shared
 /// across threads via `Arc`.
 pub trait VectorSearchStrategy: Send + Sync {
-    /// Search for the `limit` most similar facts to `query_embedding`.
+    /// Search for the `limit` most similar facts to `query_embedding` among those `filter`, over
+    /// bare column names, admits.
     ///
     /// # Errors
     ///
@@ -30,8 +31,7 @@ pub trait VectorSearchStrategy: Send + Sync {
         query_embedding: &[f32],
         embed_dim: usize,
         limit: usize,
-        fact_type: Option<&FactType>,
-        scope_ids: Option<&[i64]>,
+        filter: &FilterSql,
     ) -> Result<Vec<VectorResult>>;
 
     /// Human-readable name for logging and debug output.
@@ -58,47 +58,10 @@ pub trait VectorSearchStrategy: Send + Sync {
     fn notify_expire(&self, _fact_id: i64) {}
 }
 
-/// Brute-force cosine similarity scan over all active facts.  O(N) per query.
-///
-/// This is the default strategy and serves as the correctness oracle when
-/// testing approximate strategies.
-//
-// `pub` (not `pub(crate)`): this crate's own `search` unit tests construct it, and so
-// does the facade's `search::hybrid` test module (a cross-crate consumer, Wave 2 #816 /
-// S2 sub-PR 2b) — the engine's live vector path uses `vector_search`/`HnswStrategy`
-// directly, never this test oracle.
-pub struct BruteForce;
-
-impl VectorSearchStrategy for BruteForce {
-    fn search(
-        &self,
-        conn: &Connection,
-        query_embedding: &[f32],
-        embed_dim: usize,
-        limit: usize,
-        fact_type: Option<&FactType>,
-        scope_ids: Option<&[i64]>,
-    ) -> Result<Vec<VectorResult>> {
-        crate::search::vector::vector_search(
-            conn,
-            query_embedding,
-            embed_dim,
-            limit,
-            fact_type,
-            scope_ids,
-        )
-    }
-
-    fn name(&self) -> &'static str {
-        "brute_force"
-    }
-}
-
 /// Configuration for vector search dispatch.
 ///
 /// Documents the threshold semantics for switching between brute-force and ANN
-/// strategies. Dispatch is wired via `MemoryEngine::active_vector_strategy`
-/// (behind the `ann` feature): the engine uses the HNSW index once
+/// strategies: `SqliteBackend` uses the HNSW index (`ann` feature) once
 /// `should_use_hnsw()` holds, and brute-force cosine otherwise.
 ///
 /// # Threshold semantics
@@ -154,62 +117,10 @@ impl Default for SearchConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::facts::FactStore;
-    use crate::store::schema::{init_schema, open_memory};
-    use me_types::types::NewFact;
-
-    const DIM: usize = 4;
-
-    fn setup() -> Connection {
-        let conn = open_memory().unwrap();
-        init_schema(&conn).unwrap();
-        conn
-    }
-
-    fn make_fact(content: &str, embedding: Vec<f32>) -> NewFact {
-        me_types::test_util::new_fact(content, embedding)
-    }
-
-    #[test]
-    fn brute_force_through_trait_matches_direct_call() {
-        let conn = setup();
-        let store = FactStore::new(&conn, DIM);
-
-        store
-            .insert(&make_fact("exact", vec![1.0, 0.0, 0.0, 0.0]))
-            .unwrap();
-        store
-            .insert(&make_fact("close", vec![0.9, 0.1, 0.0, 0.0]))
-            .unwrap();
-        store
-            .insert(&make_fact("far", vec![0.0, 1.0, 0.0, 0.0]))
-            .unwrap();
-
-        let query = [1.0_f32, 0.0, 0.0, 0.0];
-
-        // Direct call
-        let direct =
-            crate::search::vector::vector_search(&conn, &query, DIM, 2, None, None).unwrap();
-
-        // Through trait
-        let strategy = BruteForce;
-        let via_trait = strategy.search(&conn, &query, DIM, 2, None, None).unwrap();
-
-        assert_eq!(direct, via_trait);
-    }
 
     #[test]
     fn search_config_default_threshold() {
         assert_eq!(SearchConfig::default().ann_threshold, 50_000);
-    }
-
-    #[test]
-    fn brute_force_lifecycle_hooks_are_noop() {
-        let bf = BruteForce;
-        // These should compile and do nothing; the default insert hook is
-        // infallible (returns `Ok(())`).
-        bf.notify_insert(1, &[1.0, 0.0, 0.0]).unwrap();
-        bf.notify_expire(1);
     }
 
     #[test]

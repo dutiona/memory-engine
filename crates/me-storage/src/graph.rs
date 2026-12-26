@@ -144,9 +144,8 @@ pub trait FactGraph: Send + Sync {
     ///
     /// An id that is missing or not admitted is absent. `filter` only narrows `ids`, never
     /// widens them: a `filter.ids` intersects, and `Some(empty)` scope ids match nothing. Search
-    /// hydrates its candidates under its channels' filter narrowed to the query's valid time
-    /// (ADR-0021 §5), so a fact that left that filter after a channel read, or is not valid at
-    /// the query's instant or period, is not served.
+    /// hydrates its candidates under its channels' own filter, "now" read again (ADR-0021 §5), so
+    /// a fact that left that filter after a channel read is not served.
     async fn get_facts(&self, ids: &[i64], filter: &FactFilter) -> Result<HashMap<i64, Fact>>;
     async fn list_all_facts(&self) -> Result<Vec<Fact>>;
     /// Stream every fact (including expired) to `f`, one row at a time — the
@@ -192,8 +191,8 @@ pub trait FactGraph: Send + Sync {
         limit: usize,
         exclude: &HashSet<i64>,
     ) -> Result<Vec<Fact>>;
-    /// The facts `filter` admits, with `importance_score >= min_score` when one is given, by
-    /// descending importance, every predicate (valid time included) applied before `limit`.
+    /// The facts `filter` admits, by descending importance, every predicate (valid time and
+    /// minimum importance included) applied before `limit`.
     ///
     /// # Errors
     /// Returns a storage error if the listing fails, and `ConflictError::QueryValidation`
@@ -201,7 +200,6 @@ pub trait FactGraph: Send + Sync {
     async fn list_filtered_facts_by_importance(
         &self,
         filter: &FactFilter,
-        min_score: Option<f64>,
         limit: usize,
     ) -> Result<Vec<Fact>>;
     /// List active pinned facts, ordered by `importance_score` DESC, capped at

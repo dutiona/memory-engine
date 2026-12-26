@@ -240,23 +240,12 @@ impl SqliteBackend {
     /// When the `ann` feature is disabled, or when no `search_config` was set,
     /// this is always `false` (brute-force).
     ///
-    /// The extra guard `filter_is_hnsw_compatible` ensures the filter does not
-    /// carry predicates that HNSW's batched candidate fetch cannot honour (pinned,
-    /// metadata, ids, non-Active temporal). In those cases the richer brute-force
-    /// SQL path is used so no result is incorrectly included or excluded.
+    /// HNSW applies the whole filter to its candidates and falls back to the exact scan when it
+    /// cannot fill the limit, so it serves any filter over active facts (#1243). The index holds
+    /// no expired fact: `IncludeExpired` takes the exact scan.
     #[cfg(feature = "ann")]
     fn should_use_hnsw(&self, filter: &me_storage::FactFilter) -> bool {
-        use me_storage::TemporalFilter;
-        // Filter-compatibility guard.
-        // HNSW's batched candidate fetch only handles:
-        //   t_expired IS NULL  +  fact_type  +  scope_ids
-        // Any extra dimension (pinned, metadata, ids, non-Active temporal) must
-        // fall through to the full brute-force SQL path.
-        let filter_compatible = filter.temporal == TemporalFilter::Active
-            && filter.ids.is_none()
-            && filter.pinned.is_none()
-            && filter.metadata.is_empty();
-        if !filter_compatible {
+        if filter.temporal == me_storage::TemporalFilter::IncludeExpired {
             return false;
         }
         self.hnsw.as_ref().is_some_and(|h| {

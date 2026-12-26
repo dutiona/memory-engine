@@ -98,8 +98,8 @@ pub(crate) fn is_within_archive_dir(pak_path: &str) -> bool {
 /// Brute-force search through all listed `.pak` files.
 ///
 /// Applies text substring matching and cosine similarity as available from the
-/// query, to the facts that pass `visible` and the query's minimum importance. `visible`
-/// carries every other constraint of the query; those on `query` itself are not read.
+/// query, to the facts that pass `visible`, which carries every constraint of the query; those
+/// on `query` itself are not read.
 ///
 /// Cosine similarity is computed only for a pak whose recorded
 /// [`embedding_identity`](crate::types::ArchivePak::embedding_identity) equals `active`,
@@ -176,11 +176,7 @@ pub(crate) fn search_archives(
 
         for fact in &pak.facts {
             // Before scoring and the heap: a hidden fact must never take a visible one's place.
-            if !admits(visible, fact)?
-                || query
-                    .min_importance_score
-                    .is_some_and(|min| fact.importance_score < min)
-            {
+            if !admits(visible, fact)? {
                 continue;
             }
 
@@ -244,6 +240,7 @@ fn admits(visible: &FactFilter, fact: &Fact) -> Result<bool> {
         ids,
         temporal,
         pinned,
+        min_importance,
         metadata,
     } = visible;
     let valid = match *temporal {
@@ -269,6 +266,7 @@ fn admits(visible: &FactFilter, fact: &Fact) -> Result<bool> {
         && ids.as_ref().is_none_or(|s| s.contains(&fact.id))
         && fact_type.is_none_or(|t| t == fact.fact_type)
         && pinned.is_none_or(|p| p == fact.is_pinned)
+        && min_importance.is_none_or(|min| fact.importance_score >= min)
         && metadata.iter().all(|p| p.holds(&fact.metadata)))
 }
 
@@ -579,6 +577,10 @@ mod tests {
             t_invalid,
             ..plain()
         };
+        let scored = |importance_score| Fact {
+            importance_score,
+            ..plain()
+        };
         let as_of = || FactFilter::new().temporal(TemporalFilter::AsOf(at));
         let period =
             |start, end| FactFilter::new().temporal(TemporalFilter::InPeriod { start, end });
@@ -604,6 +606,13 @@ mod tests {
             ),
             ("pinned only", as_of().pinned(true), plain(), false),
             ("unpinned only", as_of().pinned(false), plain(), true),
+            (
+                "at the floor",
+                as_of().min_importance(0.5),
+                scored(0.5),
+                true,
+            ),
+            ("below it", as_of().min_importance(0.5), scored(0.4), false),
             ("metadata", as_of().with_metadata(keyed), plain(), false),
             ("starts then", as_of(), valid(Some(at), None), true),
             ("starts later", as_of(), valid(Some(after), None), false),

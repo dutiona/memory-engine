@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use super::{SqliteBackend, convert};
 use crate::search::{fts_count_expired, fts_search_filtered, vector_search_filtered};
-use me_storage::{FactFilter, SearchIndex};
+use me_storage::{FactFilter, SearchIndex, TemporalFilter};
 use me_types::error::Result;
 use me_types::types::FactType;
 
@@ -33,11 +33,24 @@ impl SearchIndex for SqliteBackend {
         let filter = filter.clone();
         let query = query.to_owned();
         self.block_read(move |c| {
-            let fsql = convert::build_filter_sql(&filter, "f.")?;
-            Ok(fts_search_filtered(c, &query, k, &fsql)?
-                .into_iter()
-                .map(|r| (r.fact_id, r.score))
-                .collect())
+            let whole = convert::build_filter_sql(&filter, "f.")?;
+            // The part of the filter the Home index answers finds the matches; the whole filter
+            // is then tested on the ranked facts. `home` MUST clear every field that index does
+            // not hold: one left in reads every fact of the Homes at each session start (#1243).
+            // Metadata stays: the index holds the one key a session start names.
+            let home = FactFilter {
+                temporal: TemporalFilter::Active,
+                pinned: None,
+                min_importance: None,
+                ..filter.clone()
+            };
+            let found = if whole.by_home && home != filter {
+                let home = convert::build_filter_sql(&home, "f.")?;
+                fts_search_filtered(c, &query, k, &home, Some(&whole))
+            } else {
+                fts_search_filtered(c, &query, k, &whole, None)
+            };
+            Ok(found?.into_iter().map(|r| (r.fact_id, r.score)).collect())
         })
         .await
     }
@@ -58,8 +71,6 @@ impl SearchIndex for SqliteBackend {
         // cheap (pointer copy + refcount bump); no data is copied.
         #[cfg(feature = "ann")]
         if self.should_use_hnsw(&filter) {
-            let fact_type = filter.fact_type;
-            let scope_ids = filter.scope_ids.clone();
             // `should_use_hnsw` already confirmed `self.hnsw.is_some()`.
             let hnsw = std::sync::Arc::clone(
                 self.hnsw
@@ -72,11 +83,8 @@ impl SearchIndex for SqliteBackend {
             return self
                 .block_read(move |conn| {
                     use crate::search::strategy::VectorSearchStrategy as _;
-                    // `HnswStrategy::search` post-filters + exact-scores all HNSW
-                    // candidates in ONE batched query per widening attempt (#288/#362):
-                    // `t_expired IS NULL` + fact_type + scope_id, then cosine in Rust.
-                    let results =
-                        hnsw.search(conn, &q, dim, k, fact_type.as_ref(), scope_ids.as_deref())?;
+                    let fsql = convert::build_filter_sql(&filter, "")?;
+                    let results = hnsw.search(conn, &q, dim, k, &fsql)?;
                     // Widen f32 → f64 at the backend boundary (value-exact, order-preserving).
                     Ok(results
                         .into_iter()
@@ -233,8 +241,17 @@ mod tests {
     #[tokio::test]
     async fn lexical_malformed_query_is_empty_not_error() {
         let pool = seeded(&[fact("some content", [0.1; DIM], false)]);
-        let got = backend(pool)
+        let be = backend(pool);
+        let got = be
             .lexical_search("\"unbalanced", &FactFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(got, []);
+        let scoped = FactFilter::new()
+            .scope_ids([1])
+            .temporal(me_storage::TemporalFilter::AsOf(Timestamp::now()));
+        let got = be
+            .lexical_search("\"unbalanced", &scoped, 10)
             .await
             .unwrap();
         assert_eq!(got, []);
@@ -305,7 +322,7 @@ mod tests {
     }
 
     /// Facts in two Homes and a third scope, tied and untied, of every kind the filters tell apart.
-    fn homes() -> Arc<ConnectionPool> {
+    pub(super) fn homes() -> Arc<ConnectionPool> {
         let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
         let c = pool.write();
         c.execute_batch(
@@ -334,16 +351,19 @@ mod tests {
                 2 => serde_json::json!({"dream_cycle": 1}),
                 _ => serde_json::json!({}),
             };
-            f.t_valid = (i % 6 == 0).then(|| now + me_types::types::Duration::hours(i - 20));
+            f.base_importance = if i % 10 < 5 { 0.2 } else { 0.8 };
+            // In every scope: a start or an end, before now or after it.
+            f.t_valid = (i % 8 == 2).then(|| now + me_types::types::Duration::hours(i - 24));
+            f.t_invalid = (i % 8 == 5).then(|| now + me_types::types::Duration::hours(i - 23));
             store.insert(&f).unwrap();
         }
         drop(c);
         pool
     }
 
-    /// Every shape a filter takes: each temporal variant, scope list, ID list, type, pin and
-    /// metadata predicate with each other.
-    fn filter_shapes(now: Timestamp) -> Vec<FactFilter> {
+    /// Every shape a filter takes: each temporal variant, scope list, ID list, type, pin,
+    /// minimum importance and metadata predicate with each other.
+    pub(super) fn filter_shapes(now: Timestamp) -> Vec<FactFilter> {
         use me_storage::{MetadataPredicate, TemporalFilter};
         use me_types::types::Duration;
 
@@ -391,6 +411,7 @@ mod tests {
             Box::new(|f| f.fact_type(FactType::Semantic)),
         ]);
         cross(vec![Box::new(|f| f), Box::new(|f| f.pinned(true))]);
+        cross(vec![Box::new(|f| f), Box::new(|f| f.min_importance(0.5))]);
         cross(vec![
             Box::new(|f| f),
             Box::new(move |f| f.with_metadata(no_summary.clone())),
@@ -426,7 +447,7 @@ mod tests {
 
             let text = be.lexical_search(TEXT, &filter, 7).await.unwrap();
             let expected =
-                fts_search_filtered(&pool.read().unwrap(), TEXT, 7, &plain("f.")).unwrap();
+                fts_search_filtered(&pool.read().unwrap(), TEXT, 7, &plain("f."), None).unwrap();
             let expected: Vec<_> = expected.iter().map(|r| (r.fact_id, r.score)).collect();
             assert_eq!(text, expected, "full text, {filter:?}");
 
@@ -439,22 +460,20 @@ mod tests {
                 .collect();
             assert_eq!(vector, expected, "vector, {filter:?}");
 
-            for floor in [None, Some(0.1)] {
-                let listing = be
-                    .list_filtered_facts_by_importance(&filter, floor, 7)
-                    .await
-                    .unwrap();
-                let expected = FactStore::new(&pool.read().unwrap(), DIM)
-                    .list_by_importance_filter(floor, 7, &HashSet::new(), &plain(""))
-                    .unwrap();
-                let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
-                    facts.iter().map(|f| f.id).collect()
-                };
-                assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
-            }
+            let listing = be
+                .list_filtered_facts_by_importance(&filter, 7)
+                .await
+                .unwrap();
+            let expected = FactStore::new(&pool.read().unwrap(), DIM)
+                .list_by_importance_filter(7, &HashSet::new(), &plain(""))
+                .unwrap();
+            let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
+                facts.iter().map(|f| f.id).collect()
+            };
+            assert_eq!(ids(&listing), ids(&expected), "listing, {filter:?}");
         }
-        // Two temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 3 metadata.
-        assert_eq!(by_home, 2 * 4 * 12, "the index served the shapes it can");
+        // Three temporal shapes, four scope lists, no IDs, 2 types × 2 pins × 2 floors × 3 metadata.
+        assert_eq!(by_home, 3 * 4 * 24, "the index served the shapes it can");
     }
 
     /// Finding a Home's full-text matches reads the Home index and the full-text index, never a
@@ -463,7 +482,7 @@ mod tests {
     /// cannot survive. A path in the filter that stops matching the index's fails here too.
     #[tokio::test]
     async fn a_home_full_text_search_reads_no_fact_row() {
-        use me_storage::MetadataPredicate;
+        use me_storage::{MetadataPredicate, TemporalFilter};
 
         let pool = homes();
         let be = backend(Arc::clone(&pool));
@@ -484,6 +503,13 @@ mod tests {
         for filter in &filters {
             before.push(search(filter.clone()).await.unwrap());
         }
+        // What the index does not hold is tested on the ranked facts, never to find them (#1243).
+        let on_the_row = filters[0]
+            .clone()
+            .temporal(TemporalFilter::AsOf(Timestamp::now()))
+            .pinned(true)
+            .min_importance(0.1);
+        before.push(search(on_the_row.clone()).await.unwrap());
         assert!(before.iter().all(|found| !found.is_empty()));
 
         pool.write()
@@ -500,6 +526,7 @@ mod tests {
         for (filter, before) in filters.iter().zip(before) {
             assert_eq!(search(filter.clone()).await.unwrap(), before);
         }
+        assert_eq!(search(on_the_row).await.unwrap(), []);
         let unscoped = search(FactFilter::new()).await;
         assert!(
             unscoped.is_err() || unscoped.is_ok_and(|found| found.is_empty()),
@@ -876,7 +903,7 @@ mod hnsw_tests {
     use crate::store::facts::FactStore;
     use crate::store::upcaster::UpcasterRegistry;
     use me_storage::graph::FactGraph;
-    use me_storage::{FactFilter, SearchIndex};
+    use me_storage::{FactFilter, SearchIndex, TemporalFilter};
     use me_types::types::{EmbeddingFingerprint, FactType, NewFact};
 
     const DIM: usize = 4;
@@ -1293,25 +1320,75 @@ mod hnsw_tests {
     }
 
     // -------------------------------------------------------------------------
-    // B5 — non-Active filter falls through to brute-force
+    // B5 — HNSW applies the whole filter (#1243)
     // -------------------------------------------------------------------------
 
-    /// A filter with extra dimensions (pinned / metadata / ids) must use brute-force
-    /// even when HNSW is otherwise active, so no result is incorrectly filtered.
+    /// Every search names a valid time, and HNSW serves it: the fact written behind the index's
+    /// back is one only the exact scan can find.
     #[tokio::test]
-    async fn rich_filter_falls_through_to_brute_force() {
+    async fn hnsw_serves_a_search_that_names_a_valid_time() {
+        use me_types::types::Duration;
+
+        let now = Timestamp::now();
+        let mut ended = fact("ended", [1.0, 0.0, 0.0, 0.0]);
+        ended.t_invalid = Some(now - Duration::hours(1));
+        let pool = seeded(&[ended]);
+        let insert = |f: &NewFact| FactStore::new(&pool.write(), DIM).insert(f).unwrap();
+        let current = insert(&fact("current", [0.9, 0.3, 0.0, 0.0]));
+        let be = backend_with_ann(Arc::clone(&pool), 0);
+        let unindexed = insert(&fact("unindexed", [0.9, 0.1, 0.0, 0.0]));
+
+        let period = TemporalFilter::InPeriod {
+            start: now,
+            end: now + Duration::hours(1),
+        };
+        for temporal in [TemporalFilter::AsOf(now), period] {
+            let filter = FactFilter::new().temporal(temporal);
+            let nearest = async |k| -> Vec<i64> {
+                be.vector_search(&[1.0, 0.0, 0.0, 0.0], &filter, k)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+            assert_eq!(nearest(1).await, [current], "{temporal:?}");
+            // The index holds one admitted fact, so the exact scan answers, under the same filter.
+            assert_eq!(nearest(2).await, [unindexed, current], "{temporal:?}");
+        }
+    }
+
+    /// Under every shape of filter, HNSW returns as many facts as the exact scan, each one
+    /// admitted. Not the same ones: most scores here tie, and HNSW does not order ties by id.
+    #[tokio::test]
+    async fn hnsw_answers_every_filter_shape_in_full() {
+        let pool = super::tests::homes();
+        let exact = backend_no_config(Arc::clone(&pool));
+        let be = backend_with_ann(Arc::clone(&pool), 0);
+        let query = [1.0_f32, 0.5, 0.0, 0.0];
+        for filter in super::tests::filter_shapes(Timestamp::now()) {
+            let found = be.vector_search(&query, &filter, 7).await.unwrap();
+            let expected = exact.vector_search(&query, &filter, 7).await.unwrap();
+            assert_eq!(found.len(), expected.len(), "{filter:?}");
+            let ids: Vec<i64> = found.iter().map(|&(id, _)| id).collect();
+            let admitted = exact.get_facts(&ids, &filter).await.unwrap();
+            assert_eq!(admitted.len(), ids.len(), "{filter:?}");
+        }
+    }
+
+    /// A pinned search returns the pinned fact alone.
+    #[tokio::test]
+    async fn a_pinned_filter_admits_the_pinned_fact_alone() {
         let mut pinned_fact = fact("pinned-north", [1.0, 0.0, 0.0, 0.0]);
         pinned_fact.is_pinned = true;
         let pool = seeded(&[pinned_fact, fact("unpinned", [0.9, 0.1, 0.0, 0.0])]);
 
-        // HNSW active (threshold=0), but filter carries `pinned=true`.
         let be = backend_with_ann(Arc::clone(&pool), 0);
         let query = [1.0_f32, 0.0, 0.0, 0.0];
         let got = be
             .vector_search(&query, &FactFilter::new().pinned(true), 5)
             .await
             .unwrap();
-        // Must return only the pinned fact (brute-force path honours the filter).
         assert_eq!(
             got.len(),
             1,

@@ -42,15 +42,15 @@ use std::collections::{HashMap, HashSet};
 use hnsw::{Hnsw, Searcher};
 use parking_lot::RwLock;
 use rand::rngs::SmallRng;
-use rusqlite::Connection;
+use rusqlite::{Connection, ToSql, params_from_iter};
 use space::Neighbor;
 
+use crate::search::FilterSql;
 use crate::search::strategy::VectorSearchStrategy;
 use crate::search::vector::VectorResult;
 use crate::store::deserialize_embedding;
 use crate::store::facts::HAS_VECTOR;
 use me_types::error::Result;
-use me_types::types::FactType;
 
 /// HNSW approximate nearest neighbor strategy.
 ///
@@ -392,8 +392,7 @@ impl VectorSearchStrategy for HnswStrategy {
         query_embedding: &[f32],
         _embed_dim: usize,
         limit: usize,
-        fact_type: Option<&FactType>,
-        scope_ids: Option<&[i64]>,
+        filter: &FilterSql,
     ) -> Result<Vec<VectorResult>> {
         if query_embedding.len() != self.embed_dim {
             return Err(me_types::error::MemoryError::EmbeddingDimension {
@@ -444,18 +443,8 @@ impl VectorSearchStrategy for HnswStrategy {
                 cands
             }; // Read lock released here
 
-            // Phase 2: Post-filter + exact-score ALL candidates in ONE batched
-            // query (#288/#362). The old per-candidate `check_fact_filters` +
-            // `load_embedding` pair issued 2N round-trips; a single query over the
-            // candidate id set returns only the surviving rows (passing the SAME
-            // expiry/fact_type/scope predicates) with their embeddings.
-            let surviving = fetch_candidate_embeddings(
-                conn,
-                &candidates,
-                fact_type,
-                scope_ids,
-                self.embed_dim,
-            )?;
+            // Phase 2: filter and exact-score all candidates in one batched query (#288/#362).
+            let surviving = fetch_candidate_embeddings(conn, &candidates, filter, self.embed_dim)?;
 
             results.clear();
             results.reserve(surviving.len());
@@ -481,15 +470,14 @@ impl VectorSearchStrategy for HnswStrategy {
             overfetch = overfetch.saturating_mul(2);
         }
 
-        // If HNSW widening couldn't satisfy, fall back to brute-force.
+        // If HNSW widening couldn't satisfy, fall back to brute-force under the same filter.
         if results.len() < limit {
-            return crate::search::vector::vector_search(
+            return crate::search::vector::vector_search_filtered(
                 conn,
                 query_embedding,
                 self.embed_dim,
                 limit,
-                fact_type,
-                scope_ids,
+                filter,
             );
         }
 
@@ -593,63 +581,44 @@ impl VectorSearchStrategy for HnswStrategy {
     }
 }
 
-/// Fetch the embeddings of all `candidate_ids` that survive the HNSW post-filters
-/// (active + `fact_type` + scope), in a **single** batched query (#288/#362).
+/// Fetch the embeddings of the `candidate_ids` that `filter` admits, in a **single** batched
+/// query (#288/#362): the predicates of the exact scan ([`HAS_VECTOR`] and `filter`) over the
+/// candidates alone.
 ///
-/// Replaces the old per-candidate `check_fact_filters` (EXISTS) + `load_embedding`
-/// (SELECT embedding) pair, which issued two round-trips per candidate — a `2N`
-/// N+1 pattern across up to [`MAX_WIDEN_ATTEMPTS`] widening passes. The predicates
-/// are byte-for-byte the same ones those two helpers enforced:
+/// [`HAS_VECTOR`] (#1021) keeps a fact waiting for its vector from being scored even if the index
+/// holds it: the invariant never depends on the index being fresh.
 ///
-/// - `t_expired IS NULL` (active only),
-/// - `?2 IS NULL OR fact_type = ?2` (optional `fact_type` filter),
-/// - `?3 IS NULL OR scope_id IN (json_each(?3))` (optional scope filter),
-///
-/// plus [`HAS_VECTOR`] (#1021), so a fact waiting for its vector is never scored even
-/// if the index holds it: the invariant never depends on the index being fresh.
-///
-/// The candidate id list is passed as a JSON array expanded via `json_each` — the
-/// same binding technique the scope filter already uses, so a large candidate set
-/// is one parameter, not `N` placeholders. Rows not matching the filters (or absent
-/// — e.g. a stale HNSW graph entry whose fact was expired) are simply omitted from
-/// the returned map, so the caller drops them exactly as the old EXISTS check did.
+/// The candidate id list is one JSON parameter expanded via `json_each`, not `N` placeholders.
+/// Rows the filter refuses, or absent ones, are omitted from the returned map.
 ///
 /// # Errors
 ///
 /// Returns `MemoryError::Storage` on query failure, `MemoryError::Serialization`
-/// if the id/scope JSON cannot be built, or `MemoryError::EmbeddingDimension` if a
+/// if the id JSON cannot be built, or `MemoryError::EmbeddingDimension` if a
 /// stored embedding has the wrong width.
 fn fetch_candidate_embeddings(
     conn: &Connection,
     candidate_ids: &[i64],
-    fact_type: Option<&FactType>,
-    scope_ids: Option<&[i64]>,
+    filter: &FilterSql,
     embed_dim: usize,
 ) -> Result<HashMap<i64, Vec<f32>>> {
-    use crate::search::serialize_scope_ids;
-    use crate::store::facts::fact_type_to_str;
-
     if candidate_ids.is_empty() {
         return Ok(HashMap::new());
     }
 
     let ids_json = serde_json::to_string(candidate_ids)
         .map_err(me_types::error::MemoryError::Serialization)?;
-    let scope_json = serialize_scope_ids(scope_ids)?;
-
     let mut stmt = conn
         .prepare(&format!(
             "SELECT id, embedding FROM facts
-         WHERE id IN (SELECT value FROM json_each(?1))
-           AND t_expired IS NULL
-           AND {HAS_VECTOR}
-           AND (?2 IS NULL OR fact_type = ?2)
-           AND (?3 IS NULL OR scope_id IN (SELECT value FROM json_each(?3)))",
+             WHERE {HAS_VECTOR} AND ({}) AND id IN (SELECT value FROM json_each(?))",
+            filter.where_clause
         ))
         .map_err(StorageError::backend)?;
+    let ids: &dyn ToSql = &ids_json;
     let rows = stmt
         .query_map(
-            rusqlite::params![ids_json, fact_type.map(fact_type_to_str), scope_json],
+            params_from_iter(filter.bind_refs().chain(std::iter::once(ids))),
             |row| {
                 let id: i64 = row.get(0)?;
                 let blob: Vec<u8> = row.get(1)?;
@@ -761,6 +730,10 @@ mod tests {
 
         const DIM: usize = 4;
 
+        fn active(fact_type: Option<&FactType>, scope_ids: Option<&[i64]>) -> FilterSql {
+            FilterSql::active("", fact_type, scope_ids).unwrap()
+        }
+
         fn setup_with_facts() -> (rusqlite::Connection, Vec<i64>) {
             let conn = open_memory().unwrap();
             init_schema(&conn).unwrap();
@@ -815,7 +788,8 @@ mod tests {
             let waiting = crate::test_util::seed_without_vector(&conn, "waiting");
 
             let got =
-                fetch_candidate_embeddings(&conn, &[ids[0], waiting], None, None, DIM).unwrap();
+                fetch_candidate_embeddings(&conn, &[ids[0], waiting], &active(None, None), DIM)
+                    .unwrap();
             assert_eq!(got.keys().copied().collect::<Vec<_>>(), [ids[0]]);
         }
 
@@ -825,7 +799,9 @@ mod tests {
             let strategy = HnswStrategy::build_from_db(&conn, DIM).unwrap();
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
-            let results = strategy.search(&conn, &query, DIM, 2, None, None).unwrap();
+            let results = strategy
+                .search(&conn, &query, DIM, 2, &active(None, None))
+                .unwrap();
 
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].fact_id, ids[0]);
@@ -860,7 +836,9 @@ mod tests {
             strategy.notify_insert(new_id, &new_emb).unwrap();
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
-            let results = strategy.search(&conn, &query, DIM, 3, None, None).unwrap();
+            let results = strategy
+                .search(&conn, &query, DIM, 3, &active(None, None))
+                .unwrap();
 
             let found_ids: Vec<i64> = results.iter().map(|r| r.fact_id).collect();
             assert!(
@@ -964,7 +942,9 @@ mod tests {
             assert_eq!(strategy.active_count(), 0);
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
-            let results = strategy.search(&conn, &query, DIM, 5, None, None).unwrap();
+            let results = strategy
+                .search(&conn, &query, DIM, 5, &active(None, None))
+                .unwrap();
             assert!(results.is_empty(), "empty index must yield no results");
         }
 
@@ -979,7 +959,7 @@ mod tests {
             // dim wins.
             let wrong = [1.0_f32, 0.0]; // len 2, DIM is 4
             let err = strategy
-                .search(&conn, &wrong, DIM, 5, None, None)
+                .search(&conn, &wrong, DIM, 5, &active(None, None))
                 .unwrap_err();
             assert!(matches!(
                 err,
@@ -1089,7 +1069,13 @@ mod tests {
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
             let results = strategy
-                .search(&conn, &query, DIM, 2, Some(&FactType::Semantic), Some(&[1]))
+                .search(
+                    &conn,
+                    &query,
+                    DIM,
+                    2,
+                    &active(Some(&FactType::Semantic), Some(&[1])),
+                )
                 .unwrap();
 
             let found: Vec<i64> = results.iter().map(|r| r.fact_id).collect();
@@ -1172,7 +1158,9 @@ mod tests {
             // no filters → first attempt yields >= limit, loop breaks after one pass.
             let query = [1.0_f32, 0.0, 0.0, 0.0];
             let (results, batch_queries) = count_batch_queries(&mut conn, |c| {
-                strategy.search(c, &query, DIM, 2, None, None).unwrap()
+                strategy
+                    .search(c, &query, DIM, 2, &active(None, None))
+                    .unwrap()
             });
 
             assert_eq!(results.len(), 2, "search must satisfy the request");
@@ -1247,7 +1235,7 @@ mod tests {
             let query = [1.0_f32, 0.0, 0.0, 0.0];
             let (results, batch_queries) = count_batch_queries(&mut conn, |c| {
                 strategy
-                    .search(c, &query, DIM, 1, Some(&FactType::Semantic), None)
+                    .search(c, &query, DIM, 1, &active(Some(&FactType::Semantic), None))
                     .unwrap()
             });
 
@@ -1302,7 +1290,9 @@ mod tests {
             let query = [1.0_f32, 0.0, 0.0, 0.0];
             for limit in [34, 120] {
                 let (results, batch_queries) = count_batch_queries(&mut conn, |c| {
-                    strategy.search(c, &query, DIM, limit, None, None).unwrap()
+                    strategy
+                        .search(c, &query, DIM, limit, &active(None, None))
+                        .unwrap()
                 });
                 assert_eq!(results.len(), limit, "limit {limit}");
                 assert_eq!(batch_queries, 1, "limit {limit} must take one attempt");
@@ -1331,7 +1321,13 @@ mod tests {
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
             let results = strategy
-                .search(&conn, &query, DIM, 12, Some(&FactType::Semantic), None)
+                .search(
+                    &conn,
+                    &query,
+                    DIM,
+                    12,
+                    &active(Some(&FactType::Semantic), None),
+                )
                 .unwrap();
             let mut found: Vec<i64> = results.iter().map(|r| r.fact_id).collect();
             found.sort_unstable();
@@ -1354,7 +1350,9 @@ mod tests {
             .unwrap();
 
             let query = [1.0_f32, 0.0, 0.0, 0.0];
-            let results = strategy.search(&conn, &query, DIM, 2, None, None).unwrap();
+            let results = strategy
+                .search(&conn, &query, DIM, 2, &active(None, None))
+                .unwrap();
 
             assert!(
                 !results.iter().any(|r| r.fact_id == ids[0]),
@@ -1420,7 +1418,13 @@ mod tests {
             strategy.rebuild_from_db(&conn).unwrap();
             assert_eq!(strategy.active_count(), 0);
             let results = strategy
-                .search(&conn, &[1.0_f32, 0.0, 0.0, 0.0], DIM, 5, None, None)
+                .search(
+                    &conn,
+                    &[1.0_f32, 0.0, 0.0, 0.0],
+                    DIM,
+                    5,
+                    &active(None, None),
+                )
                 .unwrap();
             assert!(results.is_empty(), "rebuilt empty index yields no results");
         }
@@ -1456,7 +1460,13 @@ mod tests {
             strategy.rebuild_from_db(&conn).unwrap(); // graph on NEW vectors
 
             let results = strategy
-                .search(&conn, &[1.0_f32, 0.0, 0.0, 0.0], DIM, 1, None, None)
+                .search(
+                    &conn,
+                    &[1.0_f32, 0.0, 0.0, 0.0],
+                    DIM,
+                    1,
+                    &active(None, None),
+                )
                 .unwrap();
             assert_eq!(
                 results[0].fact_id, ids[2],
@@ -1489,7 +1499,9 @@ mod tests {
 
             // Probe the original index for the full top-k ordering (corroborating).
             let query = [1.0_f32, 0.0, 0.0, 0.0];
-            let before = original.search(&conn, &query, DIM, 3, None, None).unwrap();
+            let before = original
+                .search(&conn, &query, DIM, 3, &active(None, None))
+                .unwrap();
             assert_eq!(before.len(), 3, "fixture has 3 active facts");
 
             // Round-trip: snapshot the active embeddings, then rebuild from them.
@@ -1532,7 +1544,9 @@ mod tests {
             // same top-k. See the header comment — at this corpus size `search`
             // re-scores against the live DB and cannot distinguish topologies, so a
             // pass here proves nothing about the rebuild on its own. ---
-            let after = restored.search(&conn, &query, DIM, 3, None, None).unwrap();
+            let after = restored
+                .search(&conn, &query, DIM, 3, &active(None, None))
+                .unwrap();
             assert_eq!(
                 after.len(),
                 before.len(),

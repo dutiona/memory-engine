@@ -3197,7 +3197,7 @@ async fn execute_query_pinned_only() {
 #[tokio::test]
 async fn execute_query_filters_search_results_before_limiting() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let add = |content: &'static str| {
+    let add = |content: &'static str, importance| {
         let engine = &engine;
         async move {
             engine
@@ -3206,27 +3206,37 @@ async fn execute_query_filters_search_results_before_limiting() {
                     fact_type: FactType::Episodic,
                     source_event_id: None,
                     scope: None,
-                    opts: None,
+                    opts: Some(AddFactOptions {
+                        base_importance: Some(importance),
+                        ..Default::default()
+                    }),
                 })
                 .await
                 .unwrap()
         }
     };
-    let unpinned = add("kestrel kestrel kestrel").await;
-    let pinned = add("kestrel glides above the remote mountain pass").await;
-    engine.pin_fact(pinned).await.unwrap();
+    let mut ranking = Vec::new();
+    for content in [
+        "kestrel kestrel kestrel",
+        "kestrel kestrel nest",
+        "kestrel nest",
+    ] {
+        ranking.push(add(content, 0.1).await);
+    }
+    let wanted = add("kestrel glides above the remote mountain pass", 0.9).await;
+    engine.pin_fact(wanted).await.unwrap();
+    ranking.push(wanted);
 
     let query = MemoryQuery::new().text("kestrel");
-    let ranked = engine.execute_query(&query.clone().limit(2)).await.unwrap();
+    let ranked = engine.execute_query(&query.clone().limit(4)).await.unwrap();
     let ids: Vec<_> = ranked.results.iter().map(|r| r.fact.id).collect();
-    assert_eq!(ids, [unpinned, pinned]);
+    assert_eq!(ids, ranking);
 
-    let filtered = engine
-        .execute_query(&query.pinned_only().limit(1))
-        .await
-        .unwrap();
-    let ids: Vec<_> = filtered.results.iter().map(|r| r.fact.id).collect();
-    assert_eq!(ids, [pinned]);
+    for query in [query.clone().pinned_only(), query.min_importance_score(0.5)] {
+        let filtered = engine.execute_query(&query.limit(1)).await.unwrap();
+        let ids: Vec<_> = filtered.results.iter().map(|r| r.fact.id).collect();
+        assert_eq!(ids, [wanted]);
+    }
 }
 
 #[tokio::test]

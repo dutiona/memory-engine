@@ -175,7 +175,7 @@ impl SearchQuery {
 /// score (the BM25 value for full-text search, the similarity for vector search).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct ChannelScore {
-    /// 1 is the channel's best match.
+    /// 1 is the channel's best match among the facts the query admits.
     pub rank: usize,
     /// The backend's raw score; the scales of the two channels differ.
     pub score: f64,
@@ -210,8 +210,8 @@ pub struct SearchResult {
 /// cross-reference with `ExpiredReason` via `explain_fact()`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct QueryDiagnostics {
-    /// Total live candidates ranked before hydration (scope, expiry, valid time) and the
-    /// post-filters (importance, pinned); archived facts are not counted.
+    /// Total live candidates the channels ranked, each admitted by the query's whole filter, before
+    /// the limit and hydration's check for concurrent writes; archived facts are not counted.
     pub candidates_before_filter: usize,
     /// Total results returned after all filters and truncation, archived ones included.
     pub results_returned: usize,

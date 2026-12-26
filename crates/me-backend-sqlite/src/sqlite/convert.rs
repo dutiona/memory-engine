@@ -17,6 +17,7 @@
 //! | `fact_type`            | `fact_type = ?`                                           |
 //! | `scope_ids` / `ids`    | `<col> IN (SELECT value FROM json_each(?))`              |
 //! | `pinned`               | `is_pinned = ?` (`1`/`0`)                                 |
+//! | `min_importance`       | `importance_score >= ?`                                   |
 //! | `KeyAbsent(k)`         | `json_type(metadata, ?) IS NULL`                         |
 //! | `KeyPresent(k)`        | `json_extract(metadata, ?) IS NOT NULL`                  |
 //! | `KeyEquals(k, v)`      | `json_extract(metadata, ?) = ?`                          |
@@ -80,6 +81,10 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
         preds.push(format!("{prefix}is_pinned = ?"));
         params.push(Box::new(i64::from(pinned)));
     }
+    if let Some(min) = filter.min_importance {
+        preds.push(format!("{prefix}importance_score >= ?"));
+        params.push(Box::new(min));
+    }
     for predicate in &filter.metadata {
         push_metadata(predicate, prefix, &mut preds, &mut params)?;
     }
@@ -89,11 +94,13 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
     } else {
         preds.join(" AND ")
     };
-    // `ValidDue` and `InPeriod` keep the plans they have: no session start or recall reads them.
-    let active = matches!(
-        filter.temporal,
-        TemporalFilter::Active | TemporalFilter::AsOf(_)
-    );
+    // `ValidDue` keeps the plan it has: no search reads it. An empty period renders `0`, which does
+    // not imply the index's own `t_expired IS NULL`.
+    let active = match filter.temporal {
+        TemporalFilter::Active | TemporalFilter::AsOf(_) => true,
+        TemporalFilter::InPeriod { start, end } => start < end,
+        _ => false,
+    };
     Ok(FilterSql {
         where_clause,
         params,

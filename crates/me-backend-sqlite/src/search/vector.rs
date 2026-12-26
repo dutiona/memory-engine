@@ -5,6 +5,7 @@ use crate::search::FilterSql;
 use crate::store::deserialize_embedding;
 use crate::store::facts::HAS_VECTOR;
 use me_types::error::Result;
+#[cfg(test)]
 use me_types::types::FactType;
 
 /// A single vector search result with fact id and cosine similarity score.
@@ -70,11 +71,8 @@ pub use me_types::math::cosine_similarity;
 /// Returns `MemoryError::Storage` on query failure, or
 /// `MemoryError::EmbeddingDimension` if a stored embedding has the wrong size.
 //
-// The live SQLite path goes through `vector_search_filtered`; this unfiltered
-// convenience wrapper is reached only by the `ann` brute-force fallback and by
-// tests, so it is `dead_code` in a no-`ann` release build — suppress the lint
-// there rather than widen visibility.
-#[cfg_attr(not(any(test, feature = "ann")), allow(dead_code))]
+// Tests alone use it: both live paths go through `vector_search_filtered`.
+#[cfg(test)]
 // `search` is a crate-private module, so `pub(crate)` is the honest visibility;
 // the lint only fires because the module isn't `pub`.
 #[allow(clippy::redundant_pub_crate)]
@@ -92,8 +90,7 @@ pub(crate) fn vector_search(
 
 /// Brute-force vector similarity search applying a pre-rendered [`FilterSql`].
 ///
-/// The single source of the brute-force scan: the verbatim `vector_search`
-/// supplies an active-only fragment, while the backend supplies the full
+/// The single source of the brute-force scan: the backend supplies the full
 /// `temporal`/`ids`/`pinned`/`metadata` translation (#684). The fragment's bare
 /// (un-aliased) column references match this query's single-table `FROM facts`.
 ///

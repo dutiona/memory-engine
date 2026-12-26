@@ -16,8 +16,7 @@ use me_types::types::FactType;
 /// candidates, and by the archive search, which evaluates it on each archived fact.
 ///
 /// `metadata` is an AND-list (every predicate must hold; empty = no metadata
-/// constraint). This is deliberately the *search* predicate set — list/scan knobs
-/// (`min_importance`, `limit`, ordering) stay explicit params on `FactGraph`.
+/// constraint). It holds predicates alone: `limit` and ordering are parameters of each read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FactFilter {
     /// Restrict to a single fact type; `None` = any type.
@@ -34,6 +33,8 @@ pub struct FactFilter {
     pub temporal: TemporalFilter,
     /// `Some(true)` = pinned only, `Some(false)` = unpinned only, `None` = either.
     pub pinned: Option<bool>,
+    /// Restrict to facts whose `importance_score` is at least this; `None` = any score.
+    pub min_importance: Option<f64>,
     /// AND-list of metadata predicates; empty = no metadata constraint.
     pub metadata: Vec<MetadataPredicate>,
 }
@@ -77,6 +78,13 @@ impl FactFilter {
     #[must_use]
     pub const fn pinned(mut self, p: bool) -> Self {
         self.pinned = Some(p);
+        self
+    }
+
+    /// Restrict to facts whose `importance_score` is at least `min`.
+    #[must_use]
+    pub const fn min_importance(mut self, min: f64) -> Self {
+        self.min_importance = Some(min);
         self
     }
 
@@ -145,7 +153,7 @@ mod tests {
         let f = FactFilter::default();
         assert!(f.fact_type.is_none() && f.scope_ids.is_none() && f.ids.is_none());
         assert_eq!(f.temporal, TemporalFilter::Active);
-        assert!(f.pinned.is_none() && f.metadata.is_empty());
+        assert!(f.pinned.is_none() && f.min_importance.is_none() && f.metadata.is_empty());
     }
 
     #[test]
@@ -156,12 +164,14 @@ mod tests {
             .ids(vec![10])
             .temporal(TemporalFilter::IncludeExpired)
             .pinned(true)
+            .min_importance(0.5)
             .with_metadata(MetadataPredicate::KeyAbsent("dream_cycle".into()));
         assert_eq!(f.fact_type, Some(FactType::Semantic));
         assert_eq!(f.scope_ids.as_deref(), Some(&[1, 2][..]));
         assert_eq!(f.ids.as_deref(), Some(&[10][..]));
         assert_eq!(f.temporal, TemporalFilter::IncludeExpired);
         assert_eq!(f.pinned, Some(true));
+        assert_eq!(f.min_importance, Some(0.5));
         assert_eq!(f.metadata.len(), 1);
     }
 
