@@ -32,6 +32,14 @@ const FACT_COLUMNS: &str = "id, content, content_hash, embedding, fact_type, \
 /// merge. Bare column name: callers use it only on a single-table `FROM facts`.
 pub(crate) const HAS_VECTOR: &str = "length(embedding) > 0";
 
+/// The active fact of scope `?3` whose content is `?2`, with hash `?1`: the oldest. The content
+/// equality rejects a hash collision. The `+` keeps the planner on `idx_facts_hash`: without
+/// statistics it took the scope's index, or the one on `t_expired`, and read every fact of the
+/// scope, or every active one.
+const TWIN: &str = "SELECT id FROM facts
+     WHERE content_hash = ?1 AND content = ?2 AND +scope_id = ?3 AND +t_expired IS NULL
+     ORDER BY id LIMIT 1";
+
 /// The minimal column set needed to score a fact's importance during a prune
 /// pass — identity, decay inputs, and the pin flag. Deliberately excludes the
 /// heavy `content`, `embedding`, and `metadata` columns. Kept in lockstep with
@@ -383,17 +391,11 @@ impl<'a> FactStore<'a> {
     /// busy.
     pub fn reinforce_twin(&self, fact: &NewFact) -> Result<Option<i64>> {
         let hash = content_hash(&fact.content);
-        // content_hash is index-backed (idx_facts_hash); the content equality guard
-        // rejects the astronomically-unlikely 128-bit hash collision.
         let existing: Option<i64> = self
             .conn
-            .query_row(
-                "SELECT id FROM facts
-                 WHERE content_hash = ?1 AND content = ?2 AND scope_id = ?3 AND t_expired IS NULL
-                 ORDER BY id LIMIT 1",
-                params![hash, fact.content, fact.scope_id],
-                |row| row.get(0),
-            )
+            .query_row(TWIN, params![hash, fact.content, fact.scope_id], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(classify)?;
         let Some(id) = existing else {
@@ -4284,6 +4286,22 @@ mod tests {
                 .metadata
                 .get("dream_cycle")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn the_twin_lookup_reads_the_hash_index() {
+        let conn = setup();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {TWIN}"))
+            .unwrap()
+            .query_map(params!["h", "c", 1], |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.contains("idx_facts_hash")),
+            "{plan:?}"
         );
     }
 
