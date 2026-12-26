@@ -184,8 +184,6 @@ fn a_hex_leaf_is_redacted_when_its_key_is_a_context_word() {
     }
 }
 
-/// The shared fixture's `json-` cases hold JSON documents: the walk turns each input into its
-/// output, which knowledge-base's walk must match (dutiona/knowledge-base#626). Read here because
 /// A fixture's string: whole, or in pieces on a line where a secret scanner would read a token.
 fn joined(value: &Value) -> String {
     match value {
@@ -194,6 +192,8 @@ fn joined(value: &Value) -> String {
     }
 }
 
+/// The shared fixture's `json-` cases hold JSON documents: the walk turns each input into its
+/// output, which knowledge-base's walk must match (dutiona/knowledge-base#626). Read here because
 /// `scrub_json` is crate-private; `tests/redaction_conformance.rs` runs their one text pass.
 #[test]
 fn fixture_json_cases_pass_the_json_walk() {
@@ -254,7 +254,10 @@ fn password_assignment_rate() {
                 .filter(|s| found.iter().any(|f| f.contains(&joined(s))))
                 .count();
         }
-        assert_eq!(damaged, damaged_before, "set {set}: clean texts damaged");
+        assert!(
+            damaged.iter().all(|id| damaged_before.contains(id)),
+            "set {set}: clean texts damaged: {damaged:?}"
+        );
         assert!(
             caught >= caught_before,
             "set {set}: {caught} secrets caught"

@@ -96,8 +96,8 @@ an author who had not seen the rule, scored once, when the code was final:
 
 The three losses are a locale file (`password: "Kennwort"`), a policy (`password: rotate-90d`) and a file of validation
 patterns (`token: "^[a-f0-9]{40}$"`). The texts are set D of `tests/fixtures/password-assignments.jsonl`; sets B and C, by two other
-authors, were read while the rule was written and measure nothing. `password_assignment_rate` fails when a change damages one
-more text of any set or catches one secret fewer.
+authors, were read while the rule was written and measure nothing. `password_assignment_rate` fails when a change damages another
+text of any set or catches one secret fewer.
 
 **Definitions.** Digits, letter case and names are ASCII. A *letter* is an ASCII letter or any other character outside ASCII
 that is no white space. *White space* is Unicode's `White_Space`, which leaves out U+001C to U+001F. Lengths count
@@ -112,24 +112,25 @@ one follows (`API` in `APIToken`), lower-case letters with at most one upper-cas
 - a token name: `token`, `secret`, `apikey`, `pass`, `sshpass`, `key` after `api`, `secret` or `access`. `pass` and `sshpass` are
   password names in the environment form.
 
-The words before the last one may also stand before the run, as whole runs of letters one space away (`API key`, `mot de passe`).
+The words before the last one may also stand before the run, as whole runs of ASCII letters one space away (`API key`, `mot de passe`).
 
 **Separator.** On the same line, after closing quotes (backticks included), backslashes, `*` or `]`: `:`, `=`, `:=` or
 `=>`, but not `==` or `::`; or the space after a `--flag`. Spaces, tabs, U+00A0 and U+202F may surround it, and
-Markdown's `**` before a space is skipped.
+Markdown's `**` before a space or a tab is skipped.
 
 **Value.** After a quote, which backslashes may escape: up to the same quote after as many backslashes, on the same
-line; quotes and backslashes stay. Else up to white space, a quote or a backslash, or before one of `,;&|` that a new
-assignment follows, without trailing `,;.:)}]*>|`. A new assignment is a letter or `_`, then name characters, dots and
-spaces up to a `=` or `:` (`User Id=`), within 40 characters, blanks before it included. Its form is *environment*
-(upper-case name, nothing around the `=`), quoted or not; else *quoted*, after a flag too; else *flag* or *bare*.
-Backticks are bare, and a command after an environment name. A name closed by a quote takes a quoted value only
-(`"password": 864000` is kept).
+line, where backslashes that end the value itself, doubled as that level of quoting writes them, do not count; quotes
+and their backslashes stay. Else up to white space, a quote or a backslash, or before one of `,;&|` that a new
+assignment follows, without trailing `,;.:)}]*>|`; a run of over 520 characters is no value. A new assignment is an
+ASCII letter or `_`, then name characters, dots and spaces up to a `=` or `:` (`User Id=`), within 40 characters,
+spaces and tabs before it included. Its form is *environment* (upper-case name, nothing around the `=`), quoted or
+not; else *quoted*, after a flag too; else *flag* or *bare*. Backticks are bare, and a command after an environment
+name. A name closed by a quote takes a quoted value only (`"password": 864000` is kept).
 
 **Never redacted:**
 
-- a value under 4 or over 512 characters, of at most two distinct characters, without a letter or digit, or that ends in an ellipsis;
-- a reference: it starts with one of `$ % < { [ ( /`, with `./`, `../` or `~/`, with a link's scheme in any case (`HTTPS://…`), or with
+- a value under 4 or over 512 characters, of at most two distinct characters (letter case aside), without a letter or digit, or that ends in an ellipsis;
+- a reference: it starts with one of `$ % < { [ ( /`, with `./`, `../` or `~/`, with a link's scheme (`HTTPS://…`, `s3://…`), or with
   two or more lower-case letters, a colon and no space (`arn:…`);
 - a placeholder: it holds, where no ASCII letter precedes it, `your`, `votre`, `change`, `example`, `exemple`, `placeholder`,
   `replace`, `todo` or `redacted`, so any rule's own placeholder too;
@@ -153,8 +154,9 @@ Backticks are bare, and a command after an environment name. A name closed by a 
 A *compound* is lower-case words with at most three digits at their ends, joined by `-`, `.` or `_` (`color.accent.500`,
 `12-character`).
 
-**In JSON**, a member's key is the name and its string the quoted value, read after the older rules had their turn. Numbers, arrays
-and nested objects under a password name are walked as any other.
+**In JSON**, the name is read at the end of a member's key (`db.password`), and its string is the quoted value, read
+once the string itself has been scrubbed. Numbers, arrays and nested objects under a password name are walked as any
+other.
 
 **What it leaves, by choice:** an unquoted plain word or phrase (`password: otterpop`); a quoted phrase under a plain `password` name,
 which reads like an interface message; a password that starts with a placeholder word (`changeit77`); quoted words joined by `-`, `_` or

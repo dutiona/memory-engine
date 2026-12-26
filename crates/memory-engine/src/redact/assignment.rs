@@ -89,7 +89,6 @@ pub(super) fn detect(text: &str) -> Vec<(usize, usize)> {
         if found
             .last()
             .is_some_and(|&(_, value_end)| start < value_end)
-            || text[..start].ends_with("[REDACTED:")
         {
             continue;
         }
@@ -119,8 +118,11 @@ const fn is_name_char(c: char) -> bool {
 
 // ── Names ────────────────────────────────────────────────────────────────────
 
-/// The name `text[start..end]`, read by its last word.
+/// The name `text[start..end]`, read by its last word; a placeholder's rule is no name.
 fn classify(text: &str, start: usize, end: usize) -> Option<Name> {
+    if text[..start].ends_with("[REDACTED:") {
+        return None;
+    }
     let run = text[start..end].trim_end_matches(|c: char| !c.is_ascii_alphabetic());
     let (rest, last) = split_last_word(run)?;
     // `API key`, `mot de passe`: the words before the last one may stand before the run.
@@ -218,7 +220,11 @@ fn value(text: &str, start: usize, end: usize) -> Option<(usize, usize, Form)> {
         && !name.contains(|c: char| c.is_ascii_lowercase());
     let opening = text[from..].trim_start_matches('\\');
     let open = text.len() - opening.len();
-    if let Some(quote @ ('"' | '\'' | '`')) = opening.chars().next() {
+    let mark = opening.chars().next();
+    if closers.contains(['"', '\'']) && !matches!(mark, Some('"' | '\'')) {
+        return None; // `"password": 864000`: JSON, where only a string is text
+    }
+    if let Some(quote @ ('"' | '\'' | '`')) = mark {
         let to = closing_quote(text, open + 1, quote, open - from)?;
         let quoted = quote != '`';
         if env && !quoted {
@@ -231,25 +237,23 @@ fn value(text: &str, start: usize, end: usize) -> Option<(usize, usize, Form)> {
         };
         return Some((open + 1, to, form));
     }
-    if closers.contains(['"', '\'']) {
-        return None; // `"password": 864000`: JSON, where only a string is text
-    }
     let form = Form {
         env,
         quoted: false,
         flag,
     };
-    Some((from, unquoted_end(text, from), form))
+    Some((from, unquoted_end(text, from)?, form))
 }
 
-/// The start of the closing quote's escape: the same quote after as many backslashes.
+/// The start of the closing quote's escape: the same quote after as many backslashes. The value may
+/// end in backslashes of its own, which that level of quoting doubles.
 fn closing_quote(text: &str, from: usize, quote: char, escapes: usize) -> Option<usize> {
     let mut run = 0;
     for (i, c) in text[from..].char_indices().take(MAX_SCAN + escapes) {
         if c == '\n' {
             return None;
         }
-        if c == quote && run == escapes {
+        if c == quote && run % (2 * (escapes + 1)) == escapes {
             return Some(from + i - escapes);
         }
         run = if c == '\\' { run + 1 } else { 0 };
@@ -258,22 +262,20 @@ fn closing_quote(text: &str, from: usize, quote: char, escapes: usize) -> Option
 }
 
 /// Where an unquoted value ends: at white space, a quote or a backslash, or before a delimiter
-/// and a new assignment, without trailing punctuation.
-fn unquoted_end(text: &str, from: usize) -> usize {
-    let length: usize = text[from..]
+/// and a new assignment, without trailing punctuation. A run longer than the scan is no value.
+fn unquoted_end(text: &str, from: usize) -> Option<usize> {
+    let run: String = text[from..]
         .char_indices()
-        .take(MAX_SCAN)
+        .take(MAX_SCAN + 1)
         .take_while(|&(i, c)| {
             !(c.is_whitespace()
                 || matches!(c, '"' | '\'' | '`' | '\\')
                 || (matches!(c, ',' | ';' | '&' | '|') && starts_assignment(&text[from + i + 1..])))
         })
-        .map(|(_, c)| c.len_utf8())
-        .sum();
-    let value = &text[from..from + length];
-    from + value
-        .trim_end_matches([',', ';', '.', ':', ')', '}', ']', '*', '>', '|'])
-        .len()
+        .map(|(_, c)| c)
+        .collect();
+    let value = run.trim_end_matches([',', ';', '.', ':', ')', '}', ']', '*', '>', '|']);
+    (run.chars().count() <= MAX_SCAN).then_some(from + value.len())
 }
 
 /// `name=` or `name:`, the next assignment of a list: a letter or `_`, then name characters, dots
@@ -358,9 +360,12 @@ fn is_mask(low: &str) -> bool {
 /// A variable, a template, a path, or a link or `scheme:` that says where the secret is.
 fn is_reference(v: &str) -> bool {
     let scheme = v.bytes().take_while(u8::is_ascii_lowercase).count();
-    let link = v
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .starts_with("://");
+    let link = v.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+    });
     v.starts_with(['$', '%', '<', '{', '[', '(', '/'])
         || ["./", "../", "~/"].iter().any(|p| v.starts_with(p))
         || link
