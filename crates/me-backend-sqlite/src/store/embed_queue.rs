@@ -286,16 +286,35 @@ pub fn forget_errors_of(conn: &Connection, erased: &[i64]) -> Result<()> {
 ///
 /// Returns `MemoryError::Storage` on a query failure.
 pub fn waiting_among(conn: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
+    queued_among(
+        conn,
+        ids,
+        "SELECT fact_id FROM embed_queue
+          WHERE failed_at IS NULL AND fact_id IN (SELECT value FROM json_each(?1))",
+    )
+}
+
+/// The subset of `ids` whose embedding was refused for good: a row that failed.
+///
+/// # Errors
+///
+/// Returns `MemoryError::Storage` on a query failure.
+pub fn refused_among(conn: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
+    queued_among(
+        conn,
+        ids,
+        "SELECT fact_id FROM embed_queue
+          WHERE failed_at IS NOT NULL AND fact_id IN (SELECT value FROM json_each(?1))",
+    )
+}
+
+/// The `fact_id`s that `sql` selects, given `ids` as its JSON array.
+fn queued_among(conn: &Connection, ids: &[i64], sql: &str) -> Result<HashSet<i64>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
     let ids_json = serde_json::to_string(ids)?;
-    let mut rows = conn
-        .prepare_cached(
-            "SELECT fact_id FROM embed_queue
-              WHERE failed_at IS NULL AND fact_id IN (SELECT value FROM json_each(?1))",
-        )
-        .map_err(StorageError::backend)?;
+    let mut rows = conn.prepare_cached(sql).map_err(StorageError::backend)?;
     Ok(rows
         .query_map(params![ids_json], |r| r.get(0))
         .map_err(StorageError::backend)?
@@ -401,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_names_only_the_ids_still_in_the_queue() {
+    fn waiting_and_refused_name_only_their_own_ids() {
         let conn = setup_memory_db();
         let waiting = seed_without_vector(&conn, "waiting");
         let failed = seed_without_vector(&conn, "failed");
@@ -417,6 +436,10 @@ mod tests {
         assert_eq!(
             waiting_among(&conn, &[waiting, failed, embedded, 9999]).unwrap(),
             HashSet::from([waiting])
+        );
+        assert_eq!(
+            refused_among(&conn, &[waiting, failed, embedded, 9999]).unwrap(),
+            HashSet::from([failed])
         );
         assert!(waiting_among(&conn, &[]).unwrap().is_empty());
     }

@@ -636,8 +636,8 @@ With neither text terms nor a vector, both list by importance. The combined cand
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
 final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. A candidate is
 offered only on evidence of relevance to the seed: in a read that ran its vector search, a cosine at or above the vector
-floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding still waits in the queue (not one
-the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
+floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding was still to come when the search
+read it (not one the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked

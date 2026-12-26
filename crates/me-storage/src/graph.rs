@@ -656,9 +656,9 @@ pub trait FactGraph: Send + Sync {
     /// waiting item, and the queue-wide state, every field from one commit.
     async fn embed_queue_status(&self) -> Result<EmbedQueueStatus>;
 
-    /// The subset of `ids` still waiting to be embedded: an `embed_queue` row whose item has
-    /// not failed. A fact refused for good, or one that has its vector, is not in it.
-    async fn embeddings_waiting(&self, ids: &[i64]) -> Result<HashSet<i64>>;
+    /// The subset of `ids` whose embedding was refused for good: an `embed_queue` row whose item
+    /// has failed. A fact still waiting, or one that has its vector, is not in it.
+    async fn embeddings_refused(&self, ids: &[i64]) -> Result<HashSet<i64>>;
 
     /// Fill fact `fact_id`'s vector and drop its queue row, in one transaction.
     ///

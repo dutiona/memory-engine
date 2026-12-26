@@ -135,7 +135,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("injection_standing", "a read: no write"),
     ("effective_lane", "a read: no write"),
     ("embed_queue_status", "a read: no write"),
-    ("embeddings_waiting", "a read: no write"),
+    ("embeddings_refused", "a read: no write"),
     ("newest_facts", "a read: no write"),
     ("recent_homes", "a read: no write"),
     ("visibility_class", "a read: no write"),

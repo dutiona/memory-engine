@@ -8,7 +8,7 @@
 //!
 //! A retrieved memory is offered only on evidence of relevance to the seed (#1241): in a read
 //! that ran its vector search, a cosine at or above [`VECTOR_FLOOR`], or a full-text match for a
-//! memory whose embedding still waits; in a read without a vector, a full-text match. The
+//! memory whose embedding was still to come; in a read without a vector, a full-text match. The
 //! full-text query ORs every word of the seed, so in a vector read a lexical match alone is no
 //! evidence. The seed's own memories and a listing are exempt.
 //!
@@ -53,7 +53,7 @@ pub(super) struct Evidence<'e> {
     pub read: ReadKind,
     /// The seed's memories: exempt, as the recency lane.
     pub seed: &'e [i64],
-    /// The candidates whose embedding still waits in the queue (not failed).
+    /// The candidates whose embedding was still to come when they were read (not refused).
     pub waiting: &'e HashSet<i64>,
 }
 

@@ -108,8 +108,8 @@ memory is worse than missing a useful one, so the unprompted injection now absta
 explicit `recall` is unchanged ([#1241](https://github.com/dutiona/memory-engine/issues/1241)):
 
 - **Evidence.** In a read that ran its vector search, a cosine at or above the floor; a full-text match counts there
-  only for a memory whose embedding still waits in the queue. In a read without a vector, a full-text match. The
-  seed's own memories (the recency lane) and a listing are exempt, and logged as such.
+  only for a memory whose embedding was still to come when the search read it. In a read without a vector, a full-text
+  match. The seed's own memories (the recency lane) and a listing are exempt, and logged as such.
 - **The floor is provisional.** Policy 1's floor was judged on a sample of the live recall log; it belongs to one
   embedding model and query instruction, and is recalibrated once the recall gate is repaired
   ([#1238](https://github.com/dutiona/memory-engine/issues/1238)). Each row records the policy and the floor.
@@ -596,8 +596,8 @@ amendment).
 
 A retrieved memory is offered only on evidence of relevance to the seed (the #1241 amendment). In a read that ran its
 vector search, the evidence is a cosine at or above the vector floor, or a full-text match for a memory whose embedding
-still waits in the queue; one the embedder refused for good has no such exception. In a read without a vector, a
-full-text match is the evidence. The seed's own memories and a listing are exempt.
+was still to come when the search read it; one the embedder refused for good has no such exception. In a read without a
+vector, a full-text match is the evidence. The seed's own memories and a listing are exempt.
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.
@@ -724,7 +724,7 @@ The helper accepts exactly one line holding an absolute path that names an exist
 - Restoring a backup loses up to 6 h of acknowledged events. Fact IDs issued since the backup are issued again to other facts, so an ID a model still holds from that window can name another fact.
 - Nothing is distilled or deduplicated across sessions while the derived jobs are off.
 - A final message under four distinct words or a compaction summary stays available through `recall` and is omitted from the session-start block.
-- A retrieved memory is injected at session start only on evidence of relevance: a cosine at or above the floor, or a full-text match where no vector ran or where the memory's embedding still waits. A useful memory below the floor is missed; the seed's memories and a listing are exempt.
+- A retrieved memory is injected at session start only on evidence of relevance: a cosine at or above the floor, or a full-text match where no vector ran or where the memory's embedding was still to come. A useful memory below the floor is missed; the seed's memories and a listing are exempt.
 - Untrusted text can reach a final message, become a memory and come back in every later block. That is why the context block frames its items as recalled claims with their provenance, not as instructions (#1027).
 - A project with no remote is one project per machine. A session on a second machine starts without the first machine's project memories, until ADR-0021's alias joins the two.
 - The stores start empty. Nothing filed at the root scope, or under a scope path that does not follow §7, is read.

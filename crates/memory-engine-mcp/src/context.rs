@@ -695,7 +695,7 @@ struct Found {
     degraded: Option<&'static str>,
     /// What the read ran, which decides what counts as evidence (#1241).
     read: ReadKind,
-    /// The candidates whose embedding still waits in the queue: set by a vector read only.
+    /// The candidates whose embedding was still to come when they were read: set by a vector read only.
     waiting: HashSet<i64>,
     results: Vec<SearchResult>,
     durable_count: usize,
@@ -1210,18 +1210,31 @@ impl Retrieval {
         };
         let mut found = Found::of(durable, general, mode, degraded, read, seed_ids);
         if read == ReadKind::Vector {
-            let unembedded: Vec<i64> = found
-                .results
-                .iter()
-                .filter(|r| r.fact.embedding.is_empty())
-                .map(|r| r.fact.id)
-                .collect();
-            if !unembedded.is_empty() {
-                found.waiting = engine.embeddings_waiting(&unembedded).await?;
-            }
+            found.waiting = waiting(engine, &found.results).await?;
         }
         Ok(found)
     }
+}
+
+/// The memories among `results` whose embedding was still to come when the search read them: those
+/// read without a vector that the embedder has not refused. The queue as it is now cannot tell,
+/// because an embedding that landed since has left it (#1312).
+async fn waiting(
+    engine: &memory_engine::engine::MemoryEngine,
+    results: &[SearchResult],
+) -> memory_engine::Result<HashSet<i64>> {
+    let mut waiting: HashSet<i64> = results
+        .iter()
+        .filter(|r| r.fact.embedding.is_empty())
+        .map(|r| r.fact.id)
+        .collect();
+    if !waiting.is_empty() {
+        let ids: Vec<i64> = waiting.iter().copied().collect();
+        for refused in engine.embeddings_refused(&ids).await? {
+            waiting.remove(&refused);
+        }
+    }
+    Ok(waiting)
 }
 
 /// What an error is, for the log: never its message. The session has its answer, so nothing else
@@ -1739,6 +1752,51 @@ mod tests {
             assert!(served.is_none());
             assert_eq!(cause, Some(TIMED_OUT));
         }
+    }
+
+    /// An embedding that lands between the search and the check does not make its memory look
+    /// unrelated (#1312).
+    #[tokio::test]
+    async fn a_memory_embedded_since_its_search_was_waiting_then_and_a_refused_one_was_not() {
+        use memory_engine::error::EmbedderError;
+        use memory_engine::types::{AddFactRequest, NextEmbedding};
+        use memory_engine::{Backoff, EmbeddingFingerprint, MemoryEngine};
+
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        let mut ids = Vec::new();
+        for content in ["kestrel embedded", "kestrel refused", "kestrel waiting"] {
+            let request = AddFactRequest {
+                content: content.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: None,
+                opts: None,
+            };
+            ids.push(engine.add_fact_deferred(&request).await.unwrap());
+        }
+        let found = engine
+            .execute_query(&MemoryQuery::new().text("kestrel"))
+            .await
+            .unwrap();
+        assert_eq!(found.results.len(), 3);
+
+        for answer in [
+            Ok(vec![1.0, 0.0, 0.0, 0.0]),
+            Err(EmbedderError::InputRejected("too long".into()).into()),
+        ] {
+            let NextEmbedding::Due(item) = engine.next_embedding().await.unwrap() else {
+                panic!("an item is due")
+            };
+            let fingerprint = EmbeddingFingerprint::new("m", "tei", 4);
+            engine
+                .settle_embedding(&item, answer, &fingerprint, Backoff::DEFAULT)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            waiting(&engine, &found.results).await.unwrap(),
+            HashSet::from([ids[0], ids[2]])
+        );
     }
 
     /// Reads over a temp-file store and a mock embedder. A test of the build deadline moves the
