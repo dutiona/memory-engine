@@ -4,17 +4,7 @@ memory-engine supports three search modes: full-text search (FTS5 with BM25 rank
 
 ## The `SearchQuery` struct
 
-```rust
-pub struct SearchQuery {
-    pub text: Option<String>,
-    pub embedding: Option<Vec<f32>>,
-    pub mode: SearchMode,
-    pub limit: usize,
-    pub valid_at: Option<Timestamp>,
-    pub fact_type: Option<FactType>,
-    pub scope: Option<ScopeQuery>,
-}
-```
+[`SearchQuery`](../../crates/me-types/src/types/search.rs) is `#[non_exhaustive]`: start from `SearchQuery::new(mode, limit)` and chain a setter for each other field.
 
 | Field       | Description                                                                       |
 | ----------- | --------------------------------------------------------------------------------- |
@@ -42,30 +32,17 @@ Runs both FTS and vector search, then merges results using Reciprocal Rank Fusio
 
 ## The `SearchResult` struct
 
-```rust
-pub struct SearchResult {
-    pub fact: Fact,
-    pub score: f64,
-    pub match_type: MatchType,
-}
-```
-
-`match_type` indicates which source(s) contributed to the result: `Fts`, `Vector`, or `Both`.
+Each [`SearchResult`](../../crates/me-types/src/types/search.rs) holds the `fact`, its `score`, its `match_type` and the rank and raw score each search gave it (`fts`, `vector`; `None` when that search did not find the fact). `match_type` says which source found it: for these modes `Fts`, `Vector` or `Both`.
 
 ## Basic example
 
 ```rust
 use memory_engine::search::{SearchQuery, SearchMode};
 
-let results = engine.query(&SearchQuery {
-    text: Some("memory safety".into()),
-    embedding: Some(embedder.embed("memory safety")?),
-    mode: SearchMode::Hybrid,
-    limit: 10,
-    valid_at: None,
-    fact_type: None,
-    scope: None,
-})?;
+let query = SearchQuery::new(SearchMode::Hybrid, 10)
+    .text("memory safety")
+    .embedding(embedder.embed("memory safety")?);
+let results = engine.query(&query).await?;
 
 for result in &results {
     println!("[{:.4}] {:?} — {}",
@@ -85,15 +62,10 @@ The filter applies inside the FTS and vector queries, before they keep their bes
 ```rust
 use memory_engine::types::Timestamp;
 
-let results = engine.query(&SearchQuery {
-    text: Some("API latency".into()),
-    embedding: None,
-    mode: SearchMode::Fts,
-    limit: 5,
-    valid_at: Some(Timestamp::now()),  // only facts valid right now
-    fact_type: None,
-    scope: None,
-})?;
+let query = SearchQuery::new(SearchMode::Fts, 5)
+    .text("API latency")
+    .valid_at(Timestamp::now());  // only facts valid right now
+let results = engine.query(&query).await?;
 ```
 
 Expired facts (`t_expired IS NOT NULL`) are always excluded at the SQL level -- you never see soft-deleted facts in results.
@@ -103,15 +75,10 @@ Expired facts (`t_expired IS NOT NULL`) are always excluded at the SQL level -- 
 Restrict results to a specific `FactType`:
 
 ```rust
-let results = engine.query(&SearchQuery {
-    text: Some("deploy".into()),
-    embedding: None,
-    mode: SearchMode::Fts,
-    limit: 10,
-    valid_at: None,
-    fact_type: Some(FactType::Procedural),  // only how-to knowledge
-    scope: None,
-})?;
+let query = SearchQuery::new(SearchMode::Fts, 10)
+    .text("deploy")
+    .fact_type(FactType::Procedural);  // only how-to knowledge
+let results = engine.query(&query).await?;
 ```
 
 The fact type filter is pushed into the SQL query too, so it does not reduce result count below `limit` unexpectedly.
@@ -141,16 +108,11 @@ pub enum ScopeQuery {
 ```rust
 use memory_engine::types::ScopeQuery;
 
-// Only facts at this exact scope
-let results = engine.query(&SearchQuery {
-    text: Some("config".into()),
-    embedding: None,
-    mode: SearchMode::Fts,
-    limit: 10,
-    valid_at: None,
-    fact_type: None,
-    scope: Some(ScopeQuery::Inherited("user:michael/project:demo".into())),
-})?;
+// Facts at this scope, its ancestors and everything below it
+let query = SearchQuery::new(SearchMode::Fts, 10)
+    .text("config")
+    .scope(ScopeQuery::Inherited("user:michael/project:demo".into()));
+let results = engine.query(&query).await?;
 ```
 
 Scope resolution happens against an in-memory scope tree (loaded from SQLite on engine open). If the scope path does not exist, the query returns an empty result set rather than falling through to an unscoped search.

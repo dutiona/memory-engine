@@ -90,15 +90,10 @@ let fact_id = engine.add_fact(
 ```rust
 use memory_engine::search::{SearchQuery, SearchMode};
 
-let results = engine.query(&SearchQuery {
-    text: Some("systems programming safety".into()),
-    embedding: Some(embedder.embed("systems programming safety")?),
-    mode: SearchMode::Hybrid,
-    limit: 5,
-    valid_at: None,
-    fact_type: None,
-    scope: None,
-})?;
+let query = SearchQuery::new(SearchMode::Hybrid, 5)
+    .text("systems programming safety")
+    .embedding(embedder.embed("systems programming safety")?);
+let results = engine.query(&query).await?;
 
 for r in &results {
     println!("[{:.3}] {}", r.score, r.fact.content);

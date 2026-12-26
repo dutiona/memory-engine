@@ -101,36 +101,9 @@ A scoped full-text search on SQLite finds its matches in an index of the scopes,
 
 The fused candidates are then read back ("hydration") in one backend query under the same filter, with the default instant read again. A fact that was forgotten, moved or unpinned since its channel read, or whose valid time ended during the wait for the query's embedding, is not served. One that starts to be valid during that wait is missed by that search.
 
-## SearchQuery
+## SearchQuery and SearchResult
 
-```rust
-pub struct SearchQuery {
-    pub text: Option<String>,                 // for FTS
-    pub embedding: Option<Vec<f32>>,          // for vector
-    pub mode: SearchMode,
-    pub limit: usize,
-    pub rerank_depth: Option<usize>,          // over-fetch for reranker (clamped to >= limit)
-    pub valid_at: Option<Timestamp>,      // valid time, SQL-level filter
-    pub fact_type: Option<FactType>,          // SQL-level filter
-    pub scope: Option<ScopeQuery>,            // SQL-level filter
-}
-```
-
-## SearchResult
-
-```rust
-pub struct SearchResult {
-    pub fact: Fact,          // full fact with all fields
-    pub score: f64,          // RRF score (hybrid), BM25 score (FTS), or cosine (vector)
-    pub match_type: MatchType,
-}
-
-pub enum MatchType {
-    Fts,     // matched FTS only
-    Vector,  // matched vector only
-    Both,    // matched both sources
-}
-```
+[`SearchQuery`](../../crates/me-types/src/types/search.rs) holds the query's text and embedding, its mode, its limit, `rerank_depth` and its filters. It is `#[non_exhaustive]`: start from `SearchQuery::new(mode, limit)` and chain the setters, as under [Usage](#usage). Each `SearchResult` holds the fact, its score (RRF for hybrid, BM25 for FTS, cosine for vector), its `match_type`, and the rank and raw score each search gave it (`fts`, `vector`).
 
 `MatchType::Both` indicates the result appeared in both FTS and vector result sets, which typically correlates with higher relevance.
 
