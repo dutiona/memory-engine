@@ -11,8 +11,12 @@
 //! memory whose embedding still waits; in a read without a vector, a full-text match. The
 //! full-text query ORs every word of the seed, so in a vector read a lexical match alone is no
 //! evidence. The seed's own memories and a listing are exempt.
+//!
+//! Memories of one Home whose text is the same after whitespace and case folding take one place
+//! (#1246): the log names the one shown for each of the others.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use memory_engine::types::search::SearchResult;
 use memory_engine::types::{Fact, MemoryKind, MetadataPredicate};
@@ -75,15 +79,15 @@ pub(super) struct Selection<'a> {
     /// The memories the block may show: remembered ones first, then final messages, each in the
     /// order retrieved.
     pub offer: Vec<&'a Fact>,
-    /// Every candidate as retrieved, in rank order, with its kind, its word count and why the
-    /// block may not show it.
+    /// Every candidate as retrieved, in rank order, with its kind, its word count, why the block
+    /// may not show it and, for a copy of a text it shows once, the ID shown in `same_as`.
     pub candidates: Value,
 }
 
 /// Apply the rule to the retrieved `results`: the durable lane's `durable` first, then the
-/// general lane's, of which the offer takes the first `general_slots` the block may show. A
-/// candidate is offered only on its evidence. Every result stays a logged candidate with its
-/// verdict.
+/// general lane's, of which the offer takes the first `general_slots` texts the block may show. A
+/// candidate is offered only on its evidence, and a text once ([`offer`]). Every result stays a
+/// logged candidate with its verdict.
 pub(super) fn select<'a>(
     results: &'a [SearchResult],
     durable: usize,
@@ -100,20 +104,12 @@ pub(super) fn select<'a>(
             entry["left_out"] = json!(proof.err());
         }
     }
-    let (durable, general) = results.split_at(durable.min(results.len()));
-    let (durable_proofs, general_proofs) = proofs.split_at(durable.len());
-    let evidenced = |(r, p): (&'a SearchResult, &Proof)| p.is_ok().then_some(&r.fact);
-    let general = general
-        .iter()
-        .zip(general_proofs)
-        .filter_map(evidenced)
-        .filter(|f| left_out(f).is_none())
-        .take(general_slots);
-    let durable = durable.iter().zip(durable_proofs).filter_map(evidenced);
-    Selection {
-        offer: offer_facts(durable.chain(general)),
+    offer(
         candidates,
-    }
+        results.iter().map(|r| &r.fact),
+        durable,
+        general_slots,
+    )
 }
 
 /// A candidate's evidence of relevance, or why it has none.
@@ -156,22 +152,84 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
             entry
         })
         .collect();
-    Selection {
-        offer: offer_facts(facts),
-        candidates,
-    }
+    offer(candidates, facts, facts.len(), 0)
 }
 
-/// The memories of `facts` the block may show, remembered ones first, each kind in the order
-/// given.
-pub(super) fn offer_facts<'a>(facts: impl IntoIterator<Item = &'a Fact>) -> Vec<&'a Fact> {
-    let mut offer: Vec<&Fact> = facts
-        .into_iter()
-        .filter(|f| left_out(f).is_none())
-        .collect();
-    // Stable: the given order holds within each kind.
+/// Offer the `facts` whose entry in `candidates` leaves them in, each text of a Home once: every
+/// text a fact of the first `durable` opens, then the first `general_slots` others. Each copy left
+/// out is logged with the ID that stands for it.
+fn offer<'a>(
+    mut candidates: Value,
+    facts: impl IntoIterator<Item = &'a Fact>,
+    durable: usize,
+    general_slots: usize,
+) -> Selection<'a> {
+    let entries = candidates.as_array().into_iter().flatten();
+    let offerable = entries
+        .zip(facts)
+        .enumerate()
+        .filter(|(_, (entry, _))| entry["left_out"].is_null())
+        .map(|(rank, (_, fact))| (rank, fact));
+    let (mut places, stands_for) = one_per_text(offerable);
+    for entry in candidates.as_array_mut().into_iter().flatten() {
+        if let Some(shown) = entry["id"].as_i64().and_then(|id| stands_for.get(&id)) {
+            entry["left_out"] = json!("same text");
+            entry["same_as"] = json!(shown);
+        }
+    }
+    let durable = places.partition_point(|(rank, _)| *rank < durable);
+    places.truncate(durable.saturating_add(general_slots));
+    let mut offer: Vec<&Fact> = places.into_iter().map(|(_, fact)| fact).collect();
+    // Stable: the rank order holds within each kind.
     offer.sort_by_key(|f| MemoryKind::of(f) != MemoryKind::Remembered);
-    offer
+    Selection { offer, candidates }
+}
+
+/// The ranked `facts` with each text of a Home once, at the rank of its best copy, and the ID that
+/// stands for each other copy. A remembered copy is preferred to a captured one, then the newest:
+/// under an older date, a claim repeated after its correction would read as the one corrected.
+fn one_per_text<'a>(
+    facts: impl IntoIterator<Item = (usize, &'a Fact)>,
+) -> (Vec<(usize, &'a Fact)>, HashMap<i64, i64>) {
+    let preference = |f: &Fact| {
+        (
+            MemoryKind::of(f) == MemoryKind::Remembered,
+            f.t_valid.unwrap_or(f.t_created),
+        )
+    };
+    let mut places: Vec<(usize, &Fact)> = Vec::new();
+    let mut opened = HashMap::new();
+    let mut copies = Vec::new();
+    for (rank, fact) in facts {
+        match opened.entry((fact.scope_id, folded(&fact.content))) {
+            Entry::Vacant(text) => {
+                text.insert(places.len());
+                places.push((rank, fact));
+            }
+            Entry::Occupied(text) => {
+                let place = *text.get();
+                let shown = &mut places[place].1;
+                let copy = if preference(fact) > preference(shown) {
+                    std::mem::replace(shown, fact)
+                } else {
+                    fact
+                };
+                copies.push((copy.id, place));
+            }
+        }
+    }
+    let stands_for = copies
+        .into_iter()
+        .map(|(copy, place)| (copy, places[place].1.id))
+        .collect();
+    (places, stands_for)
+}
+
+/// `text` with each run of whitespace as one space, trimmed and lowercased: what two memories
+/// share when their texts are the same (ADR-0022 section 5).
+fn folded(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
 }
 
 /// A candidate's kind, word count and why the block may not show it.
@@ -184,6 +242,7 @@ fn annotate(entry: &mut Value, fact: &Fact) {
 #[cfg(test)]
 mod tests {
     use memory_engine::MatchType;
+    use memory_engine::types::Timestamp;
     use memory_engine::types::search::ChannelScore;
     use memory_engine::types::{FactType, NewFact};
 
@@ -320,7 +379,7 @@ mod tests {
         let results = [
             final_message(1, long),
             remembered(2, "uv"),
-            final_message(3, long),
+            final_message(3, "the gateway list feeds both embedders again"),
             remembered(4, "never tag on a Friday"),
         ];
         let selection = select(
@@ -497,5 +556,177 @@ mod tests {
         let selection = select_seed(&seed);
         assert_eq!(selection.candidates[0]["evidence"], "seed");
         assert_eq!(selection.candidates[0]["left_out"], Value::Null);
+    }
+
+    /// `result`, filed `day` days after the epoch.
+    fn filed(day: i64, mut result: SearchResult) -> SearchResult {
+        result.fact.t_created = Timestamp::from_timestamp(day * 86_400, 0).unwrap();
+        result
+    }
+
+    /// The IDs offered from `results` when each has evidence, and the log.
+    fn offered(results: &[SearchResult], durable: usize, slots: usize) -> (Vec<i64>, Value) {
+        let seed = seeded(results);
+        let none = HashSet::new();
+        let selection = select(
+            results,
+            durable,
+            slots,
+            &evidence(ReadKind::Vector, &seed, &none),
+        );
+        (ids(&selection.offer), selection.candidates)
+    }
+
+    fn ids(offer: &[&Fact]) -> Vec<i64> {
+        offer.iter().map(|f| f.id).collect()
+    }
+
+    /// Each candidate's ID, `left_out` and `same_as`.
+    fn verdicts(candidates: &Value) -> Vec<(i64, Option<&str>, Option<i64>)> {
+        candidates
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["id"].as_i64().unwrap(),
+                    c["left_out"].as_str(),
+                    c["same_as"].as_i64(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copies_of_one_text_are_offered_once_and_logged() {
+        let results = [
+            filed(3, remembered(1, "Never tag on a Friday")),
+            filed(2, remembered(2, "never  tag on\n a friday ")),
+            filed(1, remembered(3, "NEVER TAG ON A FRIDAY")),
+        ];
+        let (offer, log) = offered(&results, 0, usize::MAX);
+        assert_eq!(offer, [1]);
+        assert_eq!(
+            verdicts(&log),
+            [
+                (1, None, None),
+                (2, Some("same text"), Some(1)),
+                (3, Some("same text"), Some(1)),
+            ]
+        );
+        assert!(
+            log[0].get("same_as").is_none(),
+            "only a copy left out names another: {log}"
+        );
+    }
+
+    #[test]
+    fn a_remembered_copy_stands_for_a_newer_captured_one() {
+        let text = "the gateway list feeds both embedders";
+        let captured = filed(9, final_message(1, text));
+        let kept = filed(1, remembered(2, text));
+        // Either copy may rank first, and either lane may hold it.
+        for results in [
+            [captured.clone(), kept.clone()],
+            [kept.clone(), captured.clone()],
+        ] {
+            for durable in 0..=2 {
+                let (offer, log) = offered(&results, durable, usize::MAX);
+                assert_eq!(offer, [2], "{durable} durable: {log}");
+                assert!(verdicts(&log).contains(&(1, Some("same text"), Some(2))));
+            }
+        }
+    }
+
+    #[test]
+    fn the_newest_copy_is_shown_in_the_place_of_the_best_ranked() {
+        let mut results = [
+            filed(1, remembered(1, "the kestrel nests on the cliff")),
+            filed(5, remembered(2, "the osprey migrates south")),
+            filed(5, remembered(3, "the falcon hunts at dawn")),
+            filed(9, remembered(4, "The kestrel nests on the cliff")),
+        ];
+        // One general slot: the newest copy ranks beyond it and still takes the first place.
+        let (offer, log) = offered(&results, 1, 1);
+        assert_eq!(offer, [4, 2]);
+        assert_eq!(verdicts(&log)[0], (1, Some("same text"), Some(4)));
+
+        results[0].fact.t_valid = Timestamp::from_timestamp(20 * 86_400, 0);
+        let (offer, _) = offered(&results, 1, 1);
+        assert_eq!(offer, [1, 2], "the date shown is the valid one");
+    }
+
+    #[test]
+    fn copies_take_no_general_slot() {
+        let results = [
+            filed(9, remembered(1, "the durable decision")),
+            filed(8, remembered(2, "The durable decision")),
+            filed(7, remembered(3, "the kestrel nests on the cliff")),
+            filed(6, remembered(4, "the kestrel nests  on the cliff")),
+            filed(5, remembered(5, "the osprey migrates south")),
+            filed(4, remembered(6, "the falcon hunts at dawn")),
+        ];
+        let (offer, _) = offered(&results, 1, 2);
+        assert_eq!(offer, [1, 3, 5]);
+    }
+
+    #[test]
+    fn a_seed_fallback_shows_a_text_once() {
+        let text = "the kestrel nests on the cliff";
+        let seed = [
+            filed(3, final_message(1, text)).fact,
+            filed(2, remembered(2, text)).fact,
+            filed(1, remembered(3, "never tag on a Friday")).fact,
+        ];
+        let selection = select_seed(&seed);
+        assert_eq!(ids(&selection.offer), [2, 3]);
+        assert_eq!(
+            verdicts(&selection.candidates),
+            [
+                (1, Some("same text"), Some(2)),
+                (2, None, None),
+                (3, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_text_in_two_homes_is_offered_twice() {
+        let mut other = remembered(2, "never tag on a Friday");
+        other.fact.scope_id = 2;
+        let results = [remembered(1, "never tag on a Friday"), other];
+        let (offer, _) = offered(&results, 0, usize::MAX);
+        assert_eq!(offer, [1, 2]);
+    }
+
+    #[test]
+    fn a_copy_without_evidence_stands_for_nothing() {
+        let text = "the kestrel nests on the cliff";
+        let results = [
+            scored(filed(9, remembered(1, text)), true, Some(-0.5)),
+            scored(filed(1, final_message(2, text)), true, Some(0.9)),
+        ];
+        let none = HashSet::new();
+        let selection = select(
+            &results,
+            1,
+            usize::MAX,
+            &evidence(ReadKind::Vector, &[], &none),
+        );
+        assert_eq!(ids(&selection.offer), [2]);
+        assert_eq!(
+            verdicts(&selection.candidates),
+            [(1, Some("below vector floor"), None), (2, None, None)]
+        );
+    }
+
+    #[test]
+    fn near_identical_texts_are_both_offered() {
+        let results = [
+            remembered(1, "never tag on a Friday"),
+            remembered(2, "never tag on a Friday."),
+        ];
+        let (offer, _) = offered(&results, 0, usize::MAX);
+        assert_eq!(offer, [1, 2]);
     }
 }

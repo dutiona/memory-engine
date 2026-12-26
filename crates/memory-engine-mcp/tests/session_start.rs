@@ -1096,6 +1096,74 @@ async fn a_neighbour_above_the_floor_is_offered() {
     assert_eq!(candidate(row, close)["evidence"], "vector");
 }
 
+/// `n` memories of one `text`, filed through `remember` by a session without a project.
+async fn remember_copies(server: &TestServer, text: &str, n: usize) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        let reply = server
+            .tool("laptop", "remember", json!({ "content": text }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        ids.push(reply.body.split(' ').nth(1).unwrap().parse().unwrap());
+    }
+    ids
+}
+
+#[tokio::test]
+async fn three_identical_remembers_are_one_item_and_three_logged_ids() {
+    let server = TestServer::start().await;
+    let ids = remember_copies(&server, "never tag a release on a Friday", 3).await;
+    let answer = server.read_context("laptop", &keyless(start()), None).await;
+    let block = answer.block().unwrap();
+    assert_eq!(block.matches("never tag a release").count(), 1, "{block}");
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(offered(row), [ids[2]], "the newest stands for the others");
+    assert_eq!(row.candidates.as_array().unwrap().len(), 3);
+    for id in &ids[..2] {
+        let entry = candidate(row, *id);
+        assert_eq!(entry["left_out"], "same text", "{entry}");
+        assert_eq!(entry["same_as"], ids[2], "{entry}");
+    }
+}
+
+/// Ten copies that would fill the block rank above four other relevant memories: the room they
+/// leave shows those too.
+#[tokio::test]
+async fn the_room_of_copies_goes_to_other_memories() {
+    let server = TestServer::start().await;
+    let laptop = json!({ "machine": "laptop" });
+    let mut expected = Vec::new();
+    for i in 0..4_i64 {
+        let id = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &format!("the kestrel hunts at dawn {i}"),
+                laptop.clone(),
+                FactType::Semantic,
+                Some(ago(1_000 + i)),
+            )
+            .await;
+        expected.push(id);
+    }
+    let long = format!("kestrel nest {}", "on the cliff ".repeat(100));
+    let mut newest = 0;
+    for i in 0..10_i64 {
+        newest = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &long,
+                laptop.clone(),
+                FactType::Semantic,
+                Some(ago(100 - i)),
+            )
+            .await;
+    }
+    expected.push(newest);
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(offered(row), expected);
+}
+
 /// An own-Home seed memory and a user-level memory sharing its words, stored without a vector
 /// while the document embeds answer `document`: (server, the user-level memory).
 async fn unembedded(document: ResponseTemplate) -> (TestServer, i64) {
