@@ -152,6 +152,30 @@ pub fn snapshot_path(db_path: &Path) -> PathBuf {
 // Fingerprint
 // ---------------------------------------------------------------------------
 
+/// The query of [`read_fingerprint`].
+///
+/// The facts without a vector are counted only with `ann`: the count scans the whole table, and
+/// only the HNSW payload, which no other build writes or reads, can be outdated by a vector.
+#[doc(hidden)]
+#[must_use]
+pub fn fingerprint_sql() -> String {
+    let vectorless = if cfg!(feature = "ann") {
+        "(SELECT COUNT(*) FROM facts WHERE length(embedding) = 0)"
+    } else {
+        "0"
+    };
+    format!(
+        "SELECT \
+            COALESCE((SELECT MAX(id) FROM facts), 0), \
+            (SELECT COUNT(*) FROM facts WHERE t_expired IS NULL), \
+            COALESCE((SELECT MAX(id) FROM edges), 0), \
+            (SELECT COUNT(*) FROM edges WHERE t_expired IS NULL), \
+            COALESCE((SELECT MAX(id) FROM scopes), 0), \
+            (SELECT COUNT(*) FROM scopes), \
+            {vectorless}"
+    )
+}
+
 /// Read a composite fingerprint from the three source-of-truth tables.
 ///
 /// Uses a single query with subselects for atomicity within the `SQLite`
@@ -161,28 +185,17 @@ pub fn snapshot_path(db_path: &Path) -> PathBuf {
 ///
 /// Returns `MemoryError::Storage` on SQL failure.
 pub fn read_fingerprint(conn: &Connection) -> Result<DbFingerprint> {
-    conn.query_row(
-        "SELECT \
-            COALESCE((SELECT MAX(id) FROM facts), 0), \
-            (SELECT COUNT(*) FROM facts WHERE t_expired IS NULL), \
-            COALESCE((SELECT MAX(id) FROM edges), 0), \
-            (SELECT COUNT(*) FROM edges WHERE t_expired IS NULL), \
-            COALESCE((SELECT MAX(id) FROM scopes), 0), \
-            (SELECT COUNT(*) FROM scopes), \
-            (SELECT COUNT(*) FROM facts WHERE length(embedding) = 0)",
-        [],
-        |row| {
-            Ok(DbFingerprint {
-                max_fact_id: row.get(0)?,
-                active_fact_count: row.get(1)?,
-                max_edge_id: row.get(2)?,
-                active_edge_count: row.get(3)?,
-                max_scope_id: row.get(4)?,
-                scope_count: row.get(5)?,
-                vectorless_fact_count: row.get(6)?,
-            })
-        },
-    )
+    conn.query_row(&fingerprint_sql(), [], |row| {
+        Ok(DbFingerprint {
+            max_fact_id: row.get(0)?,
+            active_fact_count: row.get(1)?,
+            max_edge_id: row.get(2)?,
+            active_edge_count: row.get(3)?,
+            max_scope_id: row.get(4)?,
+            scope_count: row.get(5)?,
+            vectorless_fact_count: row.get(6)?,
+        })
+    })
     .map_err(|e| StorageError::backend(e).into())
 }
 
@@ -427,6 +440,7 @@ mod tests {
         assert!(fp.scope_count >= 1);
     }
 
+    #[cfg(feature = "ann")]
     #[test]
     fn filling_a_fact_without_a_vector_changes_the_fingerprint() {
         use crate::store::facts::FactStore;
@@ -461,6 +475,14 @@ mod tests {
             .unwrap();
         tx.commit().unwrap();
         assert_ne!(read_fingerprint(&conn).unwrap(), after);
+
+        // Neither is a store repaired by hand trusted: this fact is not in the queue.
+        let third = crate::test_util::seed_without_vector(&conn, "third");
+        conn.execute("DELETE FROM embed_queue WHERE fact_id = ?1", [third])
+            .unwrap();
+        let before = read_fingerprint(&conn).unwrap();
+        fill(third);
+        assert_ne!(read_fingerprint(&conn).unwrap(), before);
     }
 
     #[test]

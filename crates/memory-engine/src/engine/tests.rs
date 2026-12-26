@@ -6006,6 +6006,142 @@ mod snapshot_integration {
         assert_eq!(facts.len(), 2, "should see both facts via full rebuild");
     }
 
+    /// The snapshot and the store of an engine that stopped while one fact waited for its vector.
+    async fn stopped_while_a_fact_waits(dir: &std::path::Path) -> (std::path::PathBuf, i64) {
+        let mut engine = open_file_engine(dir);
+        let id = engine
+            .add_fact_deferred(&AddFactRequest {
+                content: "waiting".into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: None,
+                opts: None,
+            })
+            .await
+            .unwrap();
+        assert!(engine.close().await.unwrap(), "the snapshot is written");
+        (super::snapshot::snapshot_path(&dir.join("test.db")), id)
+    }
+
+    /// Write the snapshot again with `number` facts without a vector and `hnsw` as its index.
+    fn rewrite_snapshot(
+        path: &std::path::Path,
+        number: i64,
+        hnsw: Option<crate::types::snapshot::HnswSnapshot>,
+    ) {
+        let (mut header, mut payload) = super::snapshot::load_from_file(path, DIM).unwrap();
+        header.fingerprint.vectorless_fact_count = number;
+        payload.hnsw = hnsw;
+        super::snapshot::write_to_file(&header, &payload, path).unwrap();
+    }
+
+    fn open_pool(dir: &std::path::Path) -> crate::pool::ConnectionPool {
+        crate::pool::ConnectionPool::open(&dir.join("test.db"), DIM, 1, None).unwrap()
+    }
+
+    /// #1323: at every stop, and at every open with a snapshot, this scan read the whole table.
+    #[cfg(not(feature = "ann"))]
+    #[test]
+    fn the_fingerprint_never_scans_the_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open_pool(dir.path());
+        let plan: Vec<String> = pool
+            .read()
+            .unwrap()
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::snapshot::fingerprint_sql()
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(plan.iter().any(|s| s.contains(" facts")), "{plan:?}");
+        assert!(
+            !plan
+                .iter()
+                .any(|s| s.starts_with("SCAN facts") && !s.contains("COVERING INDEX")),
+            "{plan:?}"
+        );
+    }
+
+    /// Without `ann` a snapshot is read for its graph and scopes, which no vector can outdate.
+    #[cfg(not(feature = "ann"))]
+    #[tokio::test]
+    async fn a_build_without_ann_ignores_the_number_and_the_index() {
+        use crate::types::snapshot::{HnswEntry, HnswSnapshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (snap_path, id) = stopped_while_a_fact_waits(dir.path()).await;
+        let index = || {
+            Some(HnswSnapshot {
+                entries: vec![HnswEntry {
+                    fact_id: id,
+                    embedding: vec![1.0; DIM],
+                }],
+            })
+        };
+        let pool = open_pool(dir.path());
+
+        rewrite_snapshot(&snap_path, 0, index());
+        let read = MemoryEngine::try_load_snapshot(&pool, DIM).unwrap();
+        assert!(read.is_some(), "a fact is waiting and the snapshot is read");
+
+        rewrite_snapshot(&snap_path, 1, index());
+        let refused = MemoryEngine::try_load_snapshot(&pool, DIM).unwrap();
+        assert!(refused.is_none(), "another build counted: made again once");
+    }
+
+    /// A build without `ann` writes 0 for "not counted" and no index. An `ann` build that opens
+    /// its snapshot makes the index from the store, so 0 never hides a fact.
+    #[cfg(feature = "ann")]
+    #[tokio::test]
+    async fn an_ann_build_makes_the_index_a_snapshot_lacks() {
+        use crate::storage::SearchIndex;
+        use crate::storage::sqlite::{HnswOpenSource, SqliteBackend};
+        use crate::types::NextEmbedding;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (snap_path, id) = stopped_while_a_fact_waits(dir.path()).await;
+        rewrite_snapshot(&snap_path, 0, None);
+        let vector = vec![1.0; DIM];
+        {
+            let engine = open_file_engine(dir.path());
+            let NextEmbedding::Due(item) = engine.next_embedding().await.unwrap() else {
+                panic!("the fact waits");
+            };
+            let model = EmbeddingFingerprint::new("model", "test", DIM);
+            engine
+                .settle_embedding(&item, Ok(vector.clone()), &model, crate::Backoff::DEFAULT)
+                .await
+                .unwrap();
+        }
+
+        let pool = open_pool(dir.path());
+        let (_, _, hnsw) = MemoryEngine::try_load_snapshot(&pool, DIM)
+            .unwrap()
+            .expect("0 on both sides: the snapshot is read");
+        assert!(hnsw.is_none());
+        let backend = SqliteBackend::from_pool(
+            std::sync::Arc::new(pool),
+            std::sync::Arc::new(crate::store::upcaster::UpcasterRegistry::new()),
+        )
+        .with_open_config(
+            Some(crate::search::strategy::SearchConfig { ann_threshold: 0 }),
+            HnswOpenSource::Snapshot(hnsw),
+        )
+        .unwrap();
+        // `hnsw_snapshot` shows that an index is active but lists the store's vectors, and a
+        // search without an index would find the fact too: only the two together prove it.
+        assert!(backend.hnsw_snapshot().unwrap().is_some());
+        let found = backend
+            .vector_search(&vector, &crate::storage::FactFilter::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(found.first().map(|(fact, _)| *fact), Some(id));
+    }
+
     #[tokio::test]
     async fn snapshot_skipped_for_memory_engine() {
         let mut engine = MemoryEngine::builder(DIM).build().unwrap();
