@@ -1,5 +1,5 @@
-//! The Rust examples of the README and of seven guides, compiled and run (#1299): each page's example
-//! must be the code of this file, so an API change that breaks one fails here.
+//! The Rust examples of the README and of the guides, compiled and mostly run (#1299, #1179): each
+//! page's example must be the code of this file, so an API change that breaks one fails here.
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 #![allow(
     unused_variables,
@@ -553,6 +553,469 @@ async fn the_inspection_guide_runs() -> Result<(), memory_engine::MemoryError> {
     Ok(())
 }
 
+/// The crates the outlines name and this workspace does not depend on.
+mod reqwest {
+    pub mod blocking {
+        pub struct Client;
+    }
+}
+
+/// An engine of 384 dimensions with one memory in a project of Alice's and one at her own level, the
+/// ids of both scopes, and the embedder that wrote them.
+async fn a_project() -> Result<
+    (
+        memory_engine::MemoryEngine,
+        [i64; 2],
+        std::sync::Arc<dyn memory_engine::EmbeddingProvider>,
+    ),
+    memory_engine::MemoryError,
+> {
+    use memory_engine::{AddFactRequest, EmbeddingProvider, FactType, MemoryEngine};
+
+    let engine = MemoryEngine::builder(384).build()?;
+    let embedder: std::sync::Arc<dyn EmbeddingProvider> =
+        std::sync::Arc::new(quickstart::DummyEmbedder);
+    for scope in ["user:alice/project:demo", "user:alice"] {
+        let request = AddFactRequest {
+            content: format!("config of {scope}"),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some(scope.into()),
+            opts: None,
+        };
+        engine
+            .add_fact(&request, std::sync::Arc::clone(&embedder), None)
+            .await?;
+    }
+    let scopes = ["user:alice/project:demo", "user:alice"]
+        .map(|scope| engine.resolve_scope_path(scope).unwrap());
+    Ok((engine, scopes, embedder))
+}
+
+#[tokio::test]
+async fn the_conflict_guide_runs() -> std::result::Result<(), memory_engine::MemoryError> {
+    use std::sync::Arc;
+
+    use memory_engine::{AddFactRequest, EmbeddingFingerprint, EmbeddingProvider, MemoryEngine};
+
+    struct Four;
+
+    impl EmbeddingProvider for Four {
+        fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+            Ok(vec![0.1; 4])
+        }
+
+        fn fingerprint(&self) -> EmbeddingFingerprint {
+            EmbeddingFingerprint::new("mock", "test", 4)
+        }
+    }
+
+    let engine = MemoryEngine::builder(4).build()?;
+    let request = AddFactRequest {
+        content: "old content".into(),
+        fact_type: FactType::Semantic,
+        source_event_id: None,
+        scope: None,
+        opts: None,
+    };
+    let old_fact_id = engine.add_fact(&request, Arc::new(Four), None).await?;
+    use memory_engine::error::Result;
+    use memory_engine::traits::{ConflictArbiter, CrudDecision};
+    use memory_engine::types::{Fact, FactType, NewFact};
+
+    struct RecencyArbiter;
+
+    impl ConflictArbiter for RecencyArbiter {
+        fn arbitrate(&self, old_fact: &Fact, new_fact: &Fact) -> Result<CrudDecision> {
+            // Newer fact wins -- update to replace the old one
+            if new_fact.t_created > old_fact.t_created {
+                Ok(CrudDecision::Update)
+            } else {
+                Ok(CrudDecision::Noop)
+            }
+        }
+    }
+
+    // Resolve: arbiter decides, engine executes
+    let candidate = NewFact::builder("new content", vec![0.1; 4], FactType::Semantic).build();
+    let result = engine
+        .resolve_conflict(&RecencyArbiter, old_fact_id, &candidate)
+        .await?;
+    match result.decision {
+        CrudDecision::Update => println!("replaced fact {}", result.old_fact_id),
+        CrudDecision::Noop => println!("kept existing fact"),
+        _ => {}
+    }
+    assert_eq!(result.decision, CrudDecision::Update);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_consolidation_and_dream_cycle_guides_run() -> Result<(), memory_engine::MemoryError> {
+    use std::sync::Arc;
+
+    use memory_engine::traits::{SummarizableContent, SummaryGenerator};
+    use memory_engine::{ConsolidationConfig, DefaultDreamCycle};
+
+    struct Joined;
+
+    impl SummaryGenerator for Joined {
+        fn summarize(
+            &self,
+            items: &[SummarizableContent<'_>],
+        ) -> Result<String, memory_engine::MemoryError> {
+            Ok(items.iter().map(|i| i.text).collect::<Vec<_>>().join(" + "))
+        }
+    }
+
+    let (engine, [project_scope_id, user_scope_id], embedder) = a_project().await?;
+    let generator: Arc<dyn SummaryGenerator> = Arc::new(Joined);
+    let class = engine
+        .visibility_class(project_scope_id, user_scope_id)
+        .await?;
+    let near = engine
+        .near_pairs(class, &ConsolidationConfig::default())
+        .await?;
+    for pair in &near.pairs {
+        println!("{} and {}: {:.2}", pair.older, pair.newer, pair.similarity);
+    }
+    let config = ConsolidationConfig::builder().dedup_threshold(0.92).build();
+    // Both providers are shared: `consolidate` takes an `Arc<dyn SummaryGenerator>` and an `Arc<dyn EmbeddingProvider>`.
+    let stats = engine
+        .consolidate(Arc::clone(&generator), Arc::clone(&embedder), &config)
+        .await?;
+    println!(
+        "deduped={}, clusters={}, global={}",
+        stats.duplicates_removed, stats.clusters_created, stats.global_summaries
+    );
+    let class = engine
+        .visibility_class(project_scope_id, user_scope_id)
+        .await?;
+    let unit = engine
+        .run_unit_cycle(class, &DefaultDreamCycle::with_defaults())
+        .await?;
+    // ... show `unit.report()` to whoever decides ...
+    let applied = engine.apply_unit_report(&unit).await?;
+    Ok(())
+}
+
+#[allow(dead_code, clippy::unnecessary_literal_bound)] // as the guide reads best
+mod extensibility {
+    use std::sync::Arc;
+
+    use memory_engine::EmbeddingProvider;
+    use memory_engine::error::Result;
+    use memory_engine::search::cosine_similarity;
+    use memory_engine::traits::{ConflictArbiter, CrudDecision};
+    use memory_engine::types::Fact;
+
+    use super::reqwest;
+
+    struct SemanticArbiter {
+        embedder: Arc<dyn EmbeddingProvider>,
+        similarity_threshold: f32,
+    }
+
+    impl ConflictArbiter for SemanticArbiter {
+        fn arbitrate(&self, old_fact: &Fact, new_fact: &Fact) -> Result<CrudDecision> {
+            let sim = cosine_similarity(&old_fact.embedding, &new_fact.embedding);
+            if sim > self.similarity_threshold {
+                // High similarity: treat as an update (newer replaces older)
+                Ok(CrudDecision::Update)
+            } else {
+                // Low similarity: both facts coexist
+                Ok(CrudDecision::Add)
+            }
+        }
+    }
+
+    use memory_engine::ClassifierInput;
+    use memory_engine::traits::PersistenceClassifier;
+
+    struct KeywordPinner {
+        keywords: Vec<String>,
+    }
+
+    impl PersistenceClassifier for KeywordPinner {
+        fn should_pin(&self, input: &ClassifierInput) -> bool {
+            // Pin facts containing critical keywords
+            self.keywords.iter().any(|kw| input.content.contains(kw))
+        }
+    }
+
+    use memory_engine::search::SearchResult;
+    use memory_engine::traits::Reranker;
+
+    pub struct CrossEncoderReranker {
+        pub client: reqwest::blocking::Client,
+        pub model_url: String,
+    }
+
+    impl Reranker for CrossEncoderReranker {
+        fn rerank(&self, query: &str, candidates: &[SearchResult]) -> Result<Vec<(usize, f64)>> {
+            // Score each (query, document) pair with the cross-encoder
+            let mut scored: Vec<(usize, f64)> = candidates
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let score = self.cross_encode(query, &r.fact.content)?;
+                    Ok((i, score))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            // Sort by cross-encoder score descending
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            Ok(scored)
+        }
+
+        fn name(&self) -> &str {
+            "cross_encoder"
+        }
+    }
+
+    impl CrossEncoderReranker {
+        /// The call the guide leaves to its reader.
+        #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+        const fn cross_encode(&self, _query: &str, _document: &str) -> Result<f64> {
+            Ok(0.0)
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_extensibility_guide_runs() -> Result<(), memory_engine::MemoryError> {
+    use extensibility::CrossEncoderReranker;
+    use memory_engine::{MemoryEngine, PrunePolicy};
+
+    let dim = 384;
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("reranked.db");
+    let [my_reranker, another_reranker] = [(), ()].map(|()| CrossEncoderReranker {
+        client: reqwest::blocking::Client,
+        model_url: String::new(),
+    });
+    // File-backed engine with reranker
+    let engine = MemoryEngine::builder(dim)
+        .path(&db_path)
+        .reranker(Box::new(my_reranker))
+        .build()?;
+
+    // In-memory engine with reranker (for testing)
+    let engine = MemoryEngine::builder(dim)
+        .reranker(Box::new(another_reranker))
+        .build()?;
+
+    // Check active reranker
+    assert_eq!(engine.reranker_name(), Some("cross_encoder"));
+    use memory_engine::bootstrap::KeywordExtractor;
+
+    let extractor = KeywordExtractor;
+    // Bug + Success → Procedural fact at importance 0.7
+    // Convention + any → Procedural fact at importance 0.8
+    // Decision + any → Semantic fact at importance 0.6
+    let policy = PrunePolicy {
+        half_life_days: 90.0,
+        min_importance: 0.2,
+        recency_weight: 0.4,
+        frequency_weight: 0.1,
+        graph_degree_weight: 0.3,
+        base_importance_weight: 0.2,
+        ..PrunePolicy::default()
+    };
+    engine.prune(&policy).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_search_guides_run() -> Result<(), memory_engine::MemoryError> {
+    use memory_engine::FactType;
+
+    let (engine, _, embedder) = a_project().await?;
+    use memory_engine::search::{SearchMode, SearchQuery};
+
+    let query = SearchQuery::new(SearchMode::Hybrid, 10)
+        .text("memory safety")
+        .embedding(embedder.embed("memory safety")?);
+    let results = engine.query(&query).await?;
+
+    for result in &results {
+        println!(
+            "[{:.4}] {:?} — {}",
+            result.score, result.match_type, result.fact.content
+        );
+    }
+    use memory_engine::types::Timestamp;
+
+    let query = SearchQuery::new(SearchMode::Fts, 5)
+        .text("API latency")
+        .valid_at(Timestamp::now()); // only facts valid right now
+    let results = engine.query(&query).await?;
+    let query = SearchQuery::new(SearchMode::Fts, 10)
+        .text("deploy")
+        .fact_type(FactType::Procedural); // only how-to knowledge
+    let results = engine.query(&query).await?;
+    use memory_engine::types::ScopeQuery;
+
+    // Facts at this scope, its ancestors and everything below it
+    let query = SearchQuery::new(SearchMode::Fts, 10)
+        .text("config")
+        .scope(ScopeQuery::Inherited("user:michael/project:demo".into()));
+    let results = engine.query(&query).await?;
+    let query = SearchQuery::new(SearchMode::Hybrid, 10)
+        .text("memory consolidation")
+        .embedding(embedder.embed("memory consolidation")?)
+        .rerank_depth(50); // reranker sees 50 candidates, output truncated to 10
+    // Add `.rerank_depth(50)` to over-fetch for the reranker.
+    let query = SearchQuery::new(SearchMode::Hybrid, 10)
+        .text("memory consolidation")
+        .embedding(embedder.embed("memory consolidation")?)
+        .valid_at(Timestamp::now())
+        .fact_type(FactType::Semantic);
+
+    let results = engine.query(&query).await?;
+    for r in &results {
+        println!("[{:.4}] {:?} — {}", r.score, r.match_type, r.fact.content);
+    }
+    in_a_scratch_directory();
+    use memory_engine::MemoryEngine;
+    use memory_engine::search::SearchConfig;
+
+    let engine = MemoryEngine::builder(384)
+        .path("memory.db")
+        .search_config(SearchConfig {
+            ann_threshold: 10_000, // use HNSW when >= 10K active facts
+        })
+        .build()?;
+    Ok(())
+}
+
+mod migration {
+    use memory_engine::MemoryEngine;
+
+    #[tokio::main]
+    pub async fn main() -> Result<(), memory_engine::MemoryError> {
+        let mut engine = MemoryEngine::builder(384).build()?; // construction is synchronous
+        // ... await the engine's runtime methods (add_fact, query, …) ...
+        engine.close().await?; // close is async — it flushes the sidecar snapshot
+        Ok(())
+    }
+}
+
+#[test]
+fn the_builder_guide_runs() -> Result<(), memory_engine::MemoryError> {
+    migration::main()?;
+    in_a_scratch_directory();
+    drop(
+        memory_engine::MemoryEngine::builder(384)
+            .path("agent.db")
+            .build()?,
+    );
+    use memory_engine::MemoryEngine;
+
+    // In-memory (the common path):
+    let engine = MemoryEngine::builder(384).build()?;
+
+    // File-backed, read-only, custom pool:
+    let engine = MemoryEngine::builder(384)
+        .path("agent.db")
+        .read_only(true)
+        .read_pool_size(2)
+        .build()?;
+    let (path, dim) = ("agent.db".into(), 384);
+    use memory_engine::EngineConfig;
+
+    // Before:  let mut c = EngineConfig::new(path, dim); c.read_only = true;
+    // After:
+    let config = EngineConfig::new(path, dim).with_read_only(true);
+    Ok(())
+}
+
+#[allow(dead_code)] // compiled only: its body is the reader's
+mod bootstrapping {
+    use super::reqwest;
+
+    use memory_engine::bootstrap::{
+        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
+    };
+    use memory_engine::error::Result;
+
+    struct LlmExtractor {
+        client: reqwest::blocking::Client,
+        api_key: String,
+    }
+
+    impl SessionExtractor for LlmExtractor {
+        fn extract(
+            &self,
+            episode: &CandidateEpisode,
+            outcome: &SessionOutcome,
+        ) -> Result<Vec<ExtractedFact>> {
+            // Build a prompt from episode.turns, episode.category,
+            // and the session outcome, then call your LLM API.
+            // Return one or more ExtractedFact with content, fact_type,
+            // importance, category, and metadata.
+            todo!("call LLM")
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_bootstrapping_guide_runs() -> Result<(), memory_engine::MemoryError> {
+    use quickstart::DummyEmbedder as MyEmbedder;
+
+    in_a_scratch_directory();
+    std::fs::write("session.jsonl", "")?;
+    std::fs::create_dir_all("sessions")?;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use memory_engine::bootstrap::{BootstrapConfig, KeywordExtractor};
+    use memory_engine::{EmbeddingProvider, MemoryEngine};
+
+    let engine = MemoryEngine::builder(384).build()?;
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(MyEmbedder); // your model
+    let config = BootstrapConfig::default();
+
+    // Bootstrap a single session log, such as a copy of ~/.claude/projects/<project>/<session>.jsonl
+    let jsonl_data = std::fs::read("session.jsonl")?;
+    let report = engine
+        .bootstrap_session(
+            Cursor::new(jsonl_data),
+            Arc::clone(&embedder),
+            Arc::new(KeywordExtractor),
+            &config,
+            None, // no auto-pin classifier
+        )
+        .await?;
+
+    println!(
+        "Processed {} sessions, created {} facts",
+        report.sessions_processed, report.facts_created
+    );
+    use std::path::Path;
+
+    let report = engine
+        .bootstrap_directory(
+            Path::new("sessions"),
+            Arc::clone(&embedder),
+            Arc::new(KeywordExtractor),
+            &config,
+            None,
+        )
+        .await?;
+    {
+        use memory_engine::bootstrap::BootstrapConfig;
+
+        let config = BootstrapConfig {
+            scope: Some("project:my-app".into()),
+            max_turns: 100,
+            ..Default::default()
+        };
+    }
+    Ok(())
+}
+
 /// Code without its layout: no white space, no trailing comma, no visibility, which only this file
 /// needs.
 fn bare(code: &str) -> String {
@@ -562,6 +1025,29 @@ fn bare(code: &str) -> String {
     }
     bare
 }
+
+/// The blocks that are not an example a reader can run, each with the reason.
+const NOT_COMPILED: [(&str, &str); 7] = [
+    ("fn ebbinghaus_decay", "the inside of the decay prune"),
+    (
+        "for &fact_id in &to_expire",
+        "the inside of the decay prune",
+    ),
+    ("// dedup.rs", "the inside of dedup, simplified"),
+    (
+        "// me_consolidate::consolidate",
+        "the inside of a consolidation",
+    ),
+    ("let effective_target", "the inside of a search"),
+    (
+        "struct OnnxEmbedder",
+        "an outline: the model call is left out",
+    ),
+    (
+        "struct LlmSummarizer",
+        "an outline: the model call is left out",
+    ),
+];
 
 #[test]
 fn every_example_of_the_pages_is_this_files_code() {
@@ -593,12 +1079,50 @@ fn every_example_of_the_pages_is_this_files_code() {
             include_str!("../docs/usage/graph-relationships.md"),
         ),
         ("inspection.md", include_str!("../docs/usage/inspection.md")),
+        (
+            "conflict-resolution.md",
+            include_str!("../docs/advanced/conflict-resolution.md"),
+        ),
+        (
+            "consolidation.md",
+            include_str!("../docs/advanced/consolidation.md"),
+        ),
+        (
+            "dream-cycle.md",
+            include_str!("../docs/advanced/dream-cycle.md"),
+        ),
+        (
+            "extensibility.md",
+            include_str!("../docs/advanced/extensibility.md"),
+        ),
+        (
+            "hybrid-search.md",
+            include_str!("../docs/advanced/hybrid-search.md"),
+        ),
+        (
+            "migration-builder.md",
+            include_str!("../docs/advanced/migration-builder.md"),
+        ),
+        (
+            "bootstrapping-sessions.md",
+            include_str!("../docs/usage/bootstrapping-sessions.md"),
+        ),
+        (
+            "querying-memory.md",
+            include_str!("../docs/usage/querying-memory.md"),
+        ),
     ] {
         let mut examples = 0;
         for block in text.split("```rust\n").skip(1) {
             let code = block.split("\n```").next().unwrap();
-            // A type or a signature quoted from the crate, or the inside of an operation.
-            if code.starts_with("pub ") || !code.contains("engine") {
+            // A type or a signature quoted from the crate: `api_doc_parity` reads those.
+            if code.starts_with("pub ") || code.starts_with("#[non_exhaustive]\npub ") {
+                continue;
+            }
+            if NOT_COMPILED
+                .iter()
+                .any(|(start, _)| code.starts_with(start))
+            {
                 continue;
             }
             assert!(here.contains(&bare(code)), "{page} differs:\n{code}");

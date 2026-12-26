@@ -203,7 +203,6 @@ let engine = MemoryEngine::builder(384)
     .path("memory.db")
     .search_config(SearchConfig {
         ann_threshold: 10_000,  // use HNSW when >= 10K active facts
-        ..Default::default()
     })
     .build()?;
 ```
