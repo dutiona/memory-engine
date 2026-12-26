@@ -229,6 +229,71 @@ fn a_code_identifier_is_not_a_machine_token() {
     assert_eq!(rules, ["machine-token"]);
 }
 
+/// A text of the synthetic corpus of password assignments (#1186) and the secrets it holds.
+struct Sample {
+    set: String,
+    id: String,
+    text: String,
+    secrets: Vec<String>,
+}
+
+/// `tests/fixtures/password-assignments.jsonl`: invented texts, each set by an author who had not
+/// seen the rule. `docs/reference/redaction.md` says how each was used and states the rate.
+fn password_corpus() -> (String, Vec<Sample>) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/password-assignments.jsonl");
+    let file = std::fs::read_to_string(path).expect("the corpus is readable");
+    let samples = file
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            let s = |k: &str| v[k].as_str().unwrap().to_owned();
+            Sample {
+                set: s("set"),
+                id: s("id"),
+                text: s("text"),
+                secrets: v["secrets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_str().unwrap().to_owned())
+                    .collect(),
+            }
+        })
+        .collect();
+    (file, samples)
+}
+
+#[test]
+fn password_corpus_is_sound() {
+    let (file, samples) = password_corpus();
+    let mut ids: Vec<&str> = samples.iter().map(|s| s.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), samples.len(), "sample IDs are unique");
+    let mut encoded = String::new();
+    for s in &samples {
+        assert!(
+            s.secrets.iter().all(|x| s.text.contains(x.as_str())),
+            "{}: a secret is not in its text",
+            s.id
+        );
+        let secrets: Vec<String> = s.secrets.iter().map(|x| encode_string(x, true)).collect();
+        let _ = writeln!(
+            encoded,
+            "{{\"set\":{},\"id\":{},\"text\":{},\"secrets\":[{}]}}",
+            encode_string(&s.set, false),
+            encode_string(&s.id, false),
+            encode_string(&s.text, true),
+            secrets.join(",")
+        );
+    }
+    assert!(
+        encoded == file,
+        "the corpus is not in its canonical encoding"
+    );
+}
+
 /// 1 MiB, the largest text a write accepts (`MAX_PAYLOAD_BYTES`). A quadratic scan needs about
 /// 10^12 steps at this size, hours; the ceiling holds four orders of magnitude of margin, so a
 /// loaded host does not make it flaky.
