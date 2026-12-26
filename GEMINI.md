@@ -129,7 +129,7 @@ Read only when working on the relevant area:
 | Design rationale + trade-offs                     | `docs/design/design-choices.md`          |
 | Research basis (15 papers)                        | `docs/design/research-basis.md`          |
 | ADRs                                              | `docs/design/adr/`                       |
-| Phase history (frozen; live status → Projects #6) | `docs/ROADMAP.md`                        |
+| Phase history (frozen; live status → the open issues) | `docs/ROADMAP.md`                        |
 | Phase 5 design (cognitive)                        | `docs/advanced/dream-cycle.md`           |
 | Bi-temporal semantics                             | `docs/advanced/bi-temporal-semantics.md` |
 | Consolidation pipeline                            | `docs/advanced/consolidation.md`         |
