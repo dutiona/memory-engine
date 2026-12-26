@@ -846,11 +846,14 @@ async fn no_locator_falls_to_the_bucket() {
 async fn a_percent_encoded_non_ascii_root_derives_the_key_of_its_utf8_form() {
     let server = TestServer::start().await;
     let mut ids = Vec::new();
-    for root in [
+    for (n, root) in [
         format!("{LAPTOP_DEV}/caf%C3%A9"),
         format!("{LAPTOP_DEV}/caf%c3%a9"),
         "%2Fhome%2Falice%2Fperso%2Fdev%2Fcaf%C3%A9".to_owned(),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let facts = vec![
             (ROOT, root.into_bytes()),
             (DEV, LAPTOP_DEV.as_bytes().to_vec()),
@@ -859,7 +862,7 @@ async fn a_percent_encoded_non_ascii_root_derives_the_key_of_its_utf8_form() {
             &server,
             "laptop",
             &facts,
-            json!({ "content": "kestrel café" }),
+            json!({ "content": format!("kestrel café {n}") }),
         )
         .await;
         assert!(reply.body.contains("in project laptop:café,"), "{reply:?}");

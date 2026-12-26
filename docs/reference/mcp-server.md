@@ -354,7 +354,10 @@ session raises it with `set_level(id, "user")` and a session of the project brin
 
 **`recall`, a search.** At most 10 results, by relevance; the query is at most 1,024 bytes (a sentence, not a
 document; the cap bounds one call's full-text cost). Full text searches the query's words, OR-ed and ranked by BM25;
-the embedding sees the query as written. The body is one JSON object:
+the embedding sees the query as written. A text that several memories of one Home hold is shown once, with the same copy as
+in the [session-start block](#session-start-context) and in the place of its best-ranked copy. When copies took places,
+`recall` reads once more, 200 deep, to fill them with other memories; what the first read ranked keeps its place. The body is
+one JSON object:
 
 ```json
 {"results":[{"id":412,"kind":"remembered","scope":"github.com/example/project","date":"2026-11-17T09:12:03Z","machine":"laptop","content":"the lock file sits beside the store"}],"search":"hybrid"}
@@ -384,6 +387,8 @@ before its answer, another error answer). A
   words left out); or the start, for a memory found only by meaning or by a function word. `from` and `to` are the bytes shown, `size` the full
   size, and `recall` the arguments that read the memory from its start. One answer so holds at most 30,000 bytes of
   memory text; JSON escaping and the other fields come on top.
+- `variants`: present only when other memories read hold the same text with other spacing or case: their IDs. `forget` retracts the
+  byte-identical copies of the memory it names, not these, and it reaches the session's own Home and the user level only.
 - `kind`: `remembered`, or `final message` or `compaction summary` for a memory captured from a session's main-agent final message or compaction summary ([Lifecycle events](#lifecycle-events)).
 
 ```json
@@ -636,8 +641,8 @@ With neither text terms nor a vector, both list by importance. The combined cand
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
 final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. A candidate is
 offered only on evidence of relevance to the seed: in a read that ran its vector search, a cosine at or above the vector
-floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding still waits in the queue (not one
-the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
+floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding was still to come when the search
+read it (not one the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
@@ -728,9 +733,10 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.
 - A `recall` call's record in the event log carries, beside `fact_ids`, its redacted `query`, the `project_arg`, the two Homes it
-  read (`scope`), the `settings` (`caps.item_bytes` is the 3,000), the `results` with their per-channel ranks and scores and, when
-  it cut any, `cut`: the ID and the bytes shown of each. A read by id keeps `read`, `project_arg` and `scope` only. The session is the one of the
-  captured tool result that names its call ID, through `lifecycle_receipts.call_event`.
+  read (`scope`), the `settings` (`caps.item_bytes` is the 3,000; `caps.retrieved` how deep it read, 10 or 200, absent when it had
+  nothing to search with), the `results` with their per-channel ranks and scores and, when it cut any, `cut`: the ID and the bytes shown of each. A read by id keeps `read`, `project_arg` and `scope` only. The session is the one of the
+  captured tool result that names its call ID, through `lifecycle_receipts.call_event`. `fact_ids` holds the memories shown;
+  `results` holds their copies too, each with `left_out` (`same text`) and, in `same_as`, the ID that stands for it.
 
 Every free value of an injection is redacted with the signature rules and the author denylist, where a `recall` call's record takes the signature rules only; `erase --machine` takes a machine's injections and uptake
 rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row names: they are IDs, not content. The JSON

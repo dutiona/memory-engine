@@ -8,7 +8,7 @@
 //!
 //! A retrieved memory is offered only on evidence of relevance to the seed (#1241): in a read
 //! that ran its vector search, a cosine at or above [`VECTOR_FLOOR`], or a full-text match for a
-//! memory whose embedding still waits; in a read without a vector, a full-text match. The
+//! memory whose embedding was still to come; in a read without a vector, a full-text match. The
 //! full-text query ORs every word of the seed, so in a vector read a lexical match alone is no
 //! evidence. The seed's own memories and a listing are exempt.
 //!
@@ -53,7 +53,7 @@ pub(super) struct Evidence<'e> {
     pub read: ReadKind,
     /// The seed's memories: exempt, as the recency lane.
     pub seed: &'e [i64],
-    /// The candidates whose embedding still waits in the queue (not failed).
+    /// The candidates whose embedding was still to come when they were read (not refused).
     pub waiting: &'e HashSet<i64>,
 }
 
@@ -90,10 +90,10 @@ pub(super) fn seed_filter() -> impl Fn(&Fact) -> bool {
     }
 }
 
-/// What the block is offered, and the retrieved candidates as the recall log keeps them.
-pub(super) struct Selection<'a> {
-    /// The memories the block may show: remembered ones first, then final messages, each in the
-    /// order retrieved.
+/// The memories an answer may show, and the retrieved candidates as the recall log keeps them.
+pub struct Selection<'a> {
+    /// In the block, remembered memories first, then final messages, each in the order retrieved.
+    /// In a `recall`, the order retrieved.
     pub offer: Vec<&'a Fact>,
     /// Every candidate as retrieved, in rank order, with its kind, its word count, why the block
     /// may not show it and, for a copy of another one's text, that one's ID in `same_as`.
@@ -120,12 +120,12 @@ pub(super) fn select<'a>(
             entry["left_out"] = json!(proof.err());
         }
     }
-    offer(
+    remembered_first(offer(
         candidates,
         results.iter().map(|r| &r.fact),
         durable,
         general_slots,
-    )
+    ))
 }
 
 /// A candidate's evidence of relevance, or why it has none.
@@ -168,7 +168,15 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
             entry
         })
         .collect();
-    offer(candidates, facts, facts.len(), 0)
+    remembered_first(offer(candidates, facts, facts.len(), 0))
+}
+
+/// The block's order: remembered memories first, each kind in the order offered.
+fn remembered_first(mut selection: Selection<'_>) -> Selection<'_> {
+    selection
+        .offer
+        .sort_by_key(|f| MemoryKind::of(f) != MemoryKind::Remembered);
+    selection
 }
 
 /// Offer the ranked `facts` whose entry in `candidates` leaves them in, each text of a Home once, at
@@ -177,7 +185,9 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
 ///
 /// A remembered copy is preferred to a captured one, then the newest: under an older date, a claim
 /// repeated after its correction would read as the one corrected.
-fn offer<'a>(
+///
+/// `recall` applies this rule to what it found (#1297), with no durable facts.
+pub fn offer<'a>(
     mut candidates: Value,
     facts: impl IntoIterator<Item = &'a Fact>,
     durable: usize,
@@ -216,9 +226,7 @@ fn offer<'a>(
     }
     let durable = places.partition_point(|(rank, _)| *rank < durable);
     places.truncate(durable.saturating_add(general_slots));
-    let mut offer: Vec<&Fact> = places.into_iter().map(|(_, fact)| fact).collect();
-    // Stable: the rank order holds within each kind.
-    offer.sort_by_key(|f| MemoryKind::of(f) != MemoryKind::Remembered);
+    let offer = places.into_iter().map(|(_, fact)| fact).collect();
     Selection { offer, candidates }
 }
 
