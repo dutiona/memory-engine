@@ -11,7 +11,7 @@
 //! membership in each search.
 
 mod flight;
-mod select;
+pub mod select;
 pub mod warm;
 use select::{Evidence, ReadKind};
 
