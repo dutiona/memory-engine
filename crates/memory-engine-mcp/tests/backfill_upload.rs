@@ -1038,6 +1038,65 @@ async fn a_stub_is_reported_whatever_the_denylist_holds() {
     assert_eq!(stub["input"], json!({ "sensitive_path": path }));
 }
 
+/// #1187: Claude Code records a subagent's entry in its own file and, under another `agentId`, in the
+/// main transcript. Whichever is uploaded first, the other's copy is a duplicate; the same entry
+/// with another text still collides.
+#[tokio::test]
+async fn a_subagents_entry_recorded_in_two_files_is_a_duplicate() {
+    let copy = |agent: &str, usage: u32, stop: Value, result: &str| {
+        let side = |uuid: &str, kind: &str, s: u32, message: Value| {
+            entry(
+                uuid,
+                kind,
+                &format!("2026-03-19T10:00:0{s}.000Z"),
+                "/work/fixture/p",
+                &json!({ "isSidechain": true, "agentId": agent, "message": message }),
+            )
+        };
+        let lines = [
+            side("p1", "user", 0, json!({ "content": "look into it" })),
+            side(
+                "a1",
+                "assistant",
+                1,
+                json!({
+                    "id": "m1", "usage": { "output_tokens": usage }, "stop_reason": stop,
+                    "content": [{
+                        "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" },
+                    }],
+                }),
+            ),
+            side(
+                "r1",
+                "user",
+                2,
+                json!({ "content": [{
+                    "type": "tool_result", "tool_use_id": "t1", "content": result,
+                }] }),
+            ),
+        ];
+        Upload::transcript().body((lines.join("\n") + "\n").into_bytes())
+    };
+    let main = copy("a-main", 1, Value::Null, "two files");
+    let own = copy("a-own", 7, json!("tool_use"), "two files");
+    for (first, second) in [(&main, &own), (&own, &main)] {
+        let server = TestServer::start_with_denylist(&[]).await;
+        let (dry, _) = dry_run_then_write(&server, first).await;
+        assert_eq!(dry["events"]["stored"], 2, "the prompt and the call: {dry}");
+        let before = imported_events(&server);
+
+        let (dry, write) = dry_run_then_write(&server, second).await;
+        assert_eq!(dry["events"]["collision"], 0, "{dry}");
+        assert_eq!(write["events"]["duplicate"], 2, "{write}");
+        assert_eq!(imported_events(&server), before, "the first copy stays");
+
+        let edited = copy("a-own", 7, json!("tool_use"), "three files");
+        let (_, dry) = send(&server, "laptop", &edited).await;
+        assert_eq!(dry["events"]["collision"], 1, "{dry}");
+        assert_eq!(dry["events"]["duplicate"], 1, "{dry}");
+    }
+}
+
 /// A fork's file repeats the original's assistant message under its own session: once the
 /// original is imported, the fork's copy is a duplicate of it, never a collision.
 #[tokio::test]

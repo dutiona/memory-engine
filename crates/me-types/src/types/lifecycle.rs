@@ -625,9 +625,10 @@ pub struct ImportMemory {
 pub enum ImportOutcome {
     /// Stored, or stored by a commit.
     Stored,
-    /// The key is held with this item's digest: nothing written.
+    /// The key is held with this item's digest, or with the same subagent entry read from the other
+    /// file that records it: nothing written.
     Duplicate,
-    /// The key is held with another digest: nothing written, and a write refused.
+    /// The key is held with other content: nothing written, and a write refused.
     Collision,
     /// The session was captured live from before this item: nothing written.
     LiveOverlap,

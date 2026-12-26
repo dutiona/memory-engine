@@ -190,8 +190,50 @@ fn yields(
         .then_some(Applied::Superseded)
 }
 
+/// What a stored event says of its recording rather than of what happened: where and by which
+/// client it was read, and the `agentId`, which Claude Code gives a subagent's entry anew in each of
+/// the two files that record it (#1187).
+const RECORDING: [&str; 5] = ["agent_id", "client_version", "cwd", "project", "seq"];
+
+/// Whether an imported subagent `capture` is the event its key already holds, read from another file:
+/// the stored payloads are equal, both redacted and cut, but for [`RECORDING`]. A live capture keys on
+/// its own request body, so it never asks.
+fn is_the_held_copy(
+    tx: &Transaction<'_>,
+    key: &ReceiptKey<'_>,
+    write: &DeliveryWrite,
+) -> Result<bool> {
+    let DeliveryWrite::Capture(capture) = write else {
+        return Ok(false);
+    };
+    let new = &capture.event;
+    if new.source == "lifecycle" || new.payload["actor"] != "subagent" {
+        return Ok(false);
+    }
+    let held: Option<String> = tx
+        .query_row(
+            "SELECT e.payload FROM lifecycle_receipts r JOIN events e ON e.id = r.event_row
+              WHERE r.machine = ?1 AND r.event_id = ?2 AND e.source = ?3",
+            params![key.machine, key.event_id, new.source],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(classify)?;
+    let what_happened = |payload: &Value| {
+        let mut members = payload.as_object().cloned().unwrap_or_default();
+        for name in RECORDING {
+            members.remove(name);
+        }
+        members
+    };
+    Ok(held
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|held| what_happened(&held) == what_happened(&new.payload)))
+}
+
 /// Apply one delivery inside `tx`: the key is read first, and a held key answers
-/// [`Applied::Duplicate`] (same digest) or [`Applied::Collision`] (another) and writes nothing.
+/// [`Applied::Duplicate`] (same digest, or a subagent's entry read from its other file) or
+/// [`Applied::Collision`] (another) and writes nothing.
 /// Then a capture `answer`ed by [`yields`] writes nothing and answers that.
 fn apply_one(
     tx: &Transaction<'_>,
@@ -210,7 +252,8 @@ fn apply_one(
         .optional()
         .map_err(classify)?;
     if let Some(digest) = held {
-        return Ok(if digest[..] == key.body_sha256[..] {
+        let duplicate = digest[..] == key.body_sha256[..] || is_the_held_copy(tx, key, write)?;
+        return Ok(if duplicate {
             Applied::Duplicate
         } else {
             Applied::Collision
