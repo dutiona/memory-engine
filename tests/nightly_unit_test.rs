@@ -89,7 +89,7 @@ impl Store {
 
     async fn unit(&self, run: Timestamp) -> UnitRecord {
         let unit = self.prepare(run).await;
-        self.engine.commit_unit(&unit, &[]).await.unwrap().1
+        self.engine.commit_unit(&unit, &[]).await.unwrap().record
     }
 
     /// An ended segment of P whose last prompt got no answer.
@@ -228,11 +228,12 @@ async fn a_night_expires_supersedes_and_pins_nothing() {
 
     let unit = store.prepare(run(1)).await;
     assert_eq!(store.rows("SELECT id FROM nightly_units").len(), 0);
-    let (_, kept) = store
+    let kept = store
         .engine
         .commit_unit(&unit, &[(segment, work.no_summary)])
         .await
-        .unwrap();
+        .unwrap()
+        .record;
 
     assert_eq!((store.rows(facts), store.rows(counts)), before);
     // It did decide something, or the comparison above proves nothing.
@@ -393,19 +394,19 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
     let kept = nightly_run(run(2));
     store.engine.keep_nightly_run(&kept).await.unwrap();
     let last = read_last_nightly(&store.db).unwrap().unwrap();
-    let unit = |id, record| RunUnit {
-        id: Some(id),
-        record,
+    let second = RunUnit {
+        id: Some(2),
+        record: second,
     };
-    assert_eq!((last.run, last.units), (kept, vec![unit(2, second)]));
+    assert_eq!((last.run, last.units), (kept, vec![second]));
 
     // A failed unit puts its Home back on the backlog.
-    let (id, failed) = store
+    let failed = store
         .engine
         .fail_unit(home, run(3), "storage")
         .await
         .unwrap();
-    assert_eq!(failed.failed.as_deref(), Some("storage"));
+    assert_eq!(failed.record.failed.as_deref(), Some("storage"));
     assert_eq!(store.engine.nightly_backlog().await.unwrap(), [home]);
     store
         .engine
@@ -413,7 +414,7 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
         .await
         .unwrap();
     let units = read_last_nightly(&store.db).unwrap().unwrap().units;
-    assert_eq!(units, [unit(id, failed)], "kept as it is returned");
+    assert_eq!(units, [failed], "kept as it is returned");
 }
 
 #[tokio::test]
@@ -464,11 +465,12 @@ async fn no_memory_text_reaches_a_kept_report() {
     corpus(&store).await;
     let segment = store.ended_segment().await;
     let unit = store.prepare(run(1)).await;
-    let (_, record) = store
+    let record = store
         .engine
         .commit_unit(&unit, &[(segment, Some(NoSummary::WentOn))])
         .await
-        .unwrap();
+        .unwrap()
+        .record;
     store
         .engine
         .keep_nightly_run(&nightly_run(run(1)))
@@ -518,8 +520,6 @@ async fn the_last_run_is_read_with_the_names_of_its_homes_and_segments() {
             .await
             .unwrap();
     }
-    assert_eq!(store.engine.scope_path(1).as_deref(), Some("/"));
-
     let last = read_last_nightly(&store.db).unwrap().unwrap();
     let laptop = SegmentName {
         machine: "laptop".into(),

@@ -213,6 +213,7 @@ async fn a_dry_run_asks_for_a_dry_run() {
     report.run.ended_at = Some(Timestamp::from_ymd_hms(2026, 12, 27, 0, 1, 0).unwrap());
     // What came over the network does not reach the terminal as it is.
     report.units[1].record.failed = Some("storage\u{1b}[2J".into());
+    report.units[0].record.pairs_complete = false;
     report.names.homes = BTreeMap::from([(3, "user:\u{1b}[2J".into())]);
     let segment = report.names.segments.get_mut(&3).unwrap();
     segment.session_id = "0b\u{1b}6c".into();
@@ -249,6 +250,9 @@ async fn a_dry_run_asks_for_a_dry_run() {
         ))
         .stdout(predicate::str::contains(r"  user:\u{1b}[2J: 41 read, "))
         .stdout(predicate::str::contains(
+            "5 observed; more to read; near pairs not all listed\n",
+        ))
+        .stdout(predicate::str::contains(
             r"    no summary: session 0b\u{1b}6c on lap\ntop, segment 3: ended on an error",
         ))
         .stdout(predicate::str::contains(
@@ -280,30 +284,6 @@ async fn a_proxy_in_the_environment_is_ignored() {
         .success();
 
     assert_eq!(asked(&server).await, ["/nightly/run"]);
-}
-
-#[tokio::test]
-async fn a_unit_whose_near_pairs_were_not_all_listed_says_so() {
-    let mut report = report(NightlyTrigger::Request, [Some(17), Some(18)]);
-    report.units[0].record.pairs_complete = false;
-    let answer = ResponseTemplate::new(200).set_body_json(&report);
-    let server = listener("/nightly/run", answer).await;
-    let port = server.address().port().to_string();
-
-    cli()
-        .args(["nightly", "--operator-port", &port])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "5 observed; more to read; near pairs not all listed\n",
-        ));
-    cli()
-        .args(["--format", "plain", "nightly", "--operator-port", &port])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "nightly.unit.0.pairs_complete=false\nnightly.unit.0.failed=\n",
-        ));
 }
 
 #[tokio::test]

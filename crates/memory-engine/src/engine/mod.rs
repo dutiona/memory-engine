@@ -908,24 +908,6 @@ impl MemoryEngine {
         self.scope_tree.read().resolve_path(path)
     }
 
-    /// The path of the scope `id`: the inverse of
-    /// [`resolve_scope_path`](Self::resolve_scope_path), from the same cached scope tree.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
-    /// let id = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
-    /// assert_eq!(engine.scope_path(id).as_deref(), Some("user:alice/project:p"));
-    /// assert_eq!(engine.scope_path(id + 1), None);
-    /// # });
-    /// ```
-    #[must_use]
-    pub fn scope_path(&self, id: i64) -> Option<String> {
-        self.scope_tree.read().path_for_id(id)
-    }
-
     // --- Public API: Direct data access ---
 
     /// Get a fact by id.

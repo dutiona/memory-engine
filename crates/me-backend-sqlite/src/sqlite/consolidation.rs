@@ -25,7 +25,7 @@ use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
 use me_types::error::{CycleError, MemoryError, Result};
 use me_types::types::cycle_report::{CycleDelta, IMPORTANCE_STEP, MAX_ADJUSTMENT};
-use me_types::types::nightly::UnitRecord;
+use me_types::types::nightly::{RunNames, RunUnit, UnitRecord};
 use me_types::types::{
     ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
     NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
@@ -114,6 +114,11 @@ fn tag_outcome(
 
 /// What a unit of the nightly job must pass before its commit writes (ADR-0022 §4).
 fn check_unit(store: &FactStore<'_>, class: VisibilityClass, record: &UnitRecord) -> Result<()> {
+    if record.failed.is_some() {
+        return Err(MemoryError::Internal(
+            "a committed unit's record names no failure".into(),
+        ));
+    }
     if record.home != class.home() {
         return Err(CycleError::OutsideClass { fact_id: None }.into());
     }
@@ -881,7 +886,7 @@ impl ConsolidationStore for SqliteBackend {
         record: &UnitRecord,
         embed_dim: usize,
         upcaster_registry: &crate::store::upcaster::UpcasterRegistry,
-    ) -> Result<(i64, UnitRecord)> {
+    ) -> Result<RunUnit> {
         let mut record = record.clone();
         let upcaster_registry = upcaster_registry.clone();
         self.block_write(move |conn| {
@@ -912,7 +917,10 @@ impl ConsolidationStore for SqliteBackend {
             }
             let id = nightly::insert_unit(&tx, &record)?;
             tx.commit().map_err(StorageError::backend)?;
-            Ok((id, record))
+            Ok(RunUnit {
+                id: Some(id),
+                record,
+            })
         })
         .await
     }
@@ -932,6 +940,12 @@ impl ConsolidationStore for SqliteBackend {
     // READ
     async fn nightly_backlog(&self) -> Result<Vec<i64>> {
         self.block_read(nightly::backlog).await
+    }
+
+    // READ
+    async fn nightly_names(&self, units: &[RunUnit]) -> Result<RunNames> {
+        let units = units.to_vec();
+        self.block_read(move |c| nightly::names(c, &units)).await
     }
 }
 
@@ -1688,7 +1702,7 @@ mod tests {
                 self.be
                     .commit_nightly_unit(self.class, record, DIM, &registry)
                     .await
-                    .map(|(id, _)| id)
+                    .map(|unit| unit.id.unwrap())
             }
 
             /// Every row of every table.
@@ -1776,6 +1790,16 @@ mod tests {
                 matches!(err, MemoryError::Cycle(CycleError::NeedsApproval)),
                 "{err:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn a_record_that_says_it_failed_is_not_committed() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.failed = Some("storage".into());
+            record.applied = vec![rescore(night.own[0], 1)];
+            let err = night.refused(&record).await;
+            assert!(matches!(err, MemoryError::Internal(_)), "{err:?}");
         }
 
         #[tokio::test]

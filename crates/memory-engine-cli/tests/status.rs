@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentName, UnitRecord,
+    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, SegmentName,
 };
 use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
@@ -477,11 +477,11 @@ async fn night() -> Night {
     engine.keep_nightly_run(&run).await.unwrap();
     let class = engine.visibility_class(project, user).await.unwrap();
     let unit = engine.prepare_unit(class, run.run).await.unwrap();
-    let (id, record) = engine
+    let kept = engine
         .commit_unit(&unit, &[(segment, Some(NoSummary::WentOn))])
         .await
         .unwrap();
-    let (failed_id, failed) = engine.fail_unit(other, run.run, "storage").await.unwrap();
+    let failed = engine.fail_unit(other, run.run, "storage").await.unwrap();
     run.ended_at = Some(run.run + Duration::seconds(100));
     run.waiting = 1;
     engine.keep_nightly_run(&run).await.unwrap();
@@ -489,23 +489,19 @@ async fn night() -> Night {
 
     let CycleDelta::Promote {
         fact_id: promoted, ..
-    } = record.held[0].delta
+    } = kept.record.held[0].delta
     else {
         panic!(
             "the three similar memories are a cluster: {:?}",
-            record.held
+            kept.record.held
         );
-    };
-    let kept = |id, record: UnitRecord| RunUnit {
-        id: Some(id),
-        record,
     };
     Night {
         _dir: dir,
         db,
         report: RunReport {
             run,
-            units: vec![kept(id, record), kept(failed_id, failed)],
+            units: vec![kept, failed],
             names: RunNames {
                 homes: BTreeMap::from([
                     (project, "user:alice/project:p".into()),

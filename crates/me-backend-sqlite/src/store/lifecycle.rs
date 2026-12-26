@@ -717,18 +717,17 @@ fn write_segment_uptake(
 struct Bounds {
     machine: String,
     session_id: String,
-    number: i64,
     start: OrderKey,
     last: OrderKey,
 }
 
 fn segment_bounds(conn: &rusqlite::Connection, id: i64) -> Result<Bounds> {
-    let (machine, session_id, start, last, number): (String, String, String, String, i64) = conn
+    let (machine, session_id, start, last): (String, String, String, String) = conn
         .query_row(
-            "SELECT machine, session_id, start_key, last_key, number
+            "SELECT machine, session_id, start_key, last_key
                FROM lifecycle_segments WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(classify)?
@@ -737,7 +736,6 @@ fn segment_bounds(conn: &rusqlite::Connection, id: i64) -> Result<Bounds> {
     Ok(Bounds {
         machine,
         session_id,
-        number,
         start: OrderKey::from_text(&start).ok_or_else(corrupt)?,
         last: OrderKey::from_text(&last).ok_or_else(corrupt)?,
     })
@@ -1136,9 +1134,6 @@ pub(crate) fn segment_work(conn: &rusqlite::Connection, id: i64) -> Result<Segme
     }
     Ok(SegmentWork {
         segment: id,
-        machine: segment.machine,
-        session_id: segment.session_id,
-        number: segment.number,
         homes: homes.into_iter().collect(),
         waiting: !embed_queue::waiting_among(conn, &memories)?.is_empty(),
         no_summary: last_turn.and_then(|(_, verdict)| verdict),

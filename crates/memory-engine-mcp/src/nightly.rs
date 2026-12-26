@@ -23,9 +23,9 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
-use memory_engine::error::{MemoryError, Result};
+use memory_engine::error::Result;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentName, SegmentWork,
+    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -45,7 +45,7 @@ const DAY_SECONDS: i64 = 86_400;
 /// quote a memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RunError {
-    /// The stop holds the fence: nothing more is written.
+    /// The stop holds the fence: the run takes no further step.
     #[error("the server is stopping")]
     Stopping,
     /// A step that is no unit's own failed, or a unit's failure could not be kept.
@@ -120,14 +120,14 @@ impl Nightly {
             .read(|engine| async move { engine.pending_segments().await })
             .await?;
         for id in pending {
-            let work = self.read(|engine| segment_work(engine, id)).await?;
-            match work {
-                Some(work) if work.waiting => run.waiting += 1,
-                Some(work) => {
-                    homes.extend(work.homes.iter().copied());
-                    segments.push(work);
-                }
-                None => {}
+            let work = self
+                .read(|engine| async move { engine.segment_work(id).await })
+                .await?;
+            if work.waiting {
+                run.waiting += 1;
+            } else {
+                homes.extend(work.homes.iter().copied());
+                segments.push(work);
             }
         }
         homes.extend(
@@ -163,34 +163,16 @@ impl Nightly {
             dry_run,
             "the nightly run ended"
         );
-        let names = self.names(&units, segments);
-        Ok(Some(RunReport { run, units, names }))
-    }
-
-    /// The names of what `units` point at, from the engine's scope tree and the `segments` the
-    /// run read.
-    fn names(&self, units: &[RunUnit], segments: Vec<SegmentWork>) -> RunNames {
-        let records = units.iter().map(|unit| &unit.record);
-        let homes = records
-            .clone()
-            .filter_map(|record| Some((record.home, self.engine.scope_path(record.home)?)))
-            .collect();
-        let unsummarized: HashSet<i64> = records
-            .flat_map(|record| record.no_summary.iter().map(|&(segment, _)| segment))
-            .collect();
-        let segments = segments
-            .into_iter()
-            .filter(|work| unsummarized.contains(&work.segment))
-            .map(|work| {
-                let name = SegmentName {
-                    machine: work.machine,
-                    session_id: work.session_id,
-                    number: work.number,
-                };
-                (work.segment, name)
+        // The names are for display. The run is kept by now: it answers without them rather than
+        // fail on their read, or on a stop that arrives here.
+        let names = self
+            .read(|engine| {
+                let units = units.clone();
+                async move { engine.nightly_names(&units).await }
             })
-            .collect();
-        RunNames { homes, segments }
+            .await
+            .unwrap_or_default();
+        Ok(Some(RunReport { run, units, names }))
     }
 
     /// The unit of `home`: read and, unless `dry_run`, committed with the segments `finished`.
@@ -222,13 +204,8 @@ impl Nightly {
                 let record = prepared.finishing(&finished);
                 return Ok(RunUnit { id: None, record });
             }
-            let (id, record) = self
-                .write(|engine| async move { engine.commit_unit(&prepared, &finished).await })
-                .await?;
-            Ok(RunUnit {
-                id: Some(id),
-                record,
-            })
+            self.write(|engine| async move { engine.commit_unit(&prepared, &finished).await })
+                .await
         }
         .await;
         let Err(RunError::Failed(class)) = done else {
@@ -239,13 +216,8 @@ impl Nightly {
             let record = MemoryEngine::failed_unit(home, run, class);
             return Ok(RunUnit { id: None, record });
         }
-        let (id, record) = self
-            .write(|engine| async move { engine.fail_unit(home, run, class).await })
-            .await?;
-        Ok(RunUnit {
-            id: Some(id),
-            record,
-        })
+        self.write(|engine| async move { engine.fail_unit(home, run, class).await })
+            .await
     }
 
     async fn keep(&self, run: NightlyRun) -> std::result::Result<(), RunError> {
@@ -254,7 +226,8 @@ impl Nightly {
     }
 
     /// One reading step: begun while no session start is being read, dropped when one arrives
-    /// and begun again after it. A dropped read stops its SQL (#1266).
+    /// and begun again after it. A dropped read stops its SQL (#1266). A stopping server begins
+    /// none.
     async fn read<T, F>(
         &self,
         step: impl Fn(Arc<MemoryEngine>) -> F,
@@ -265,6 +238,10 @@ impl Nightly {
     {
         loop {
             self.starts.quiet().await;
+            // A dry run writes nothing, so only this look at the fence ends it on a stop.
+            if self.in_flight.try_read().is_err() {
+                return Err(RunError::Stopping);
+            }
             let mut task = tokio::spawn(step(Arc::clone(&self.engine)));
             let done = tokio::select! {
                 done = &mut task => done,
@@ -314,6 +291,15 @@ impl DailyTime {
     /// # Errors
     ///
     /// The reason `value` is no such time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine_mcp::nightly::DailyTime;
+    ///
+    /// assert!(DailyTime::parse("23:59").is_ok());
+    /// assert!(DailyTime::parse("24:00").is_err());
+    /// ```
     pub fn parse(value: &str) -> std::result::Result<Self, String> {
         let two = |tens: u8, ones: u8| {
             (tens.is_ascii_digit() && ones.is_ascii_digit())
@@ -477,14 +463,6 @@ async fn requested(job: Nightly, dry_run: bool) -> Response {
     }
 }
 
-/// What segment `id` asks of the run; `None` for one erased since it was listed.
-async fn segment_work(engine: Arc<MemoryEngine>, id: i64) -> Result<Option<SegmentWork>> {
-    match engine.segment_work(id).await {
-        Err(MemoryError::NotFound(_)) => Ok(None),
-        work => work.map(Some),
-    }
-}
-
 /// A step's result, its error reduced to its class. The run begins a step it dropped again, so
 /// a task that did not return panicked.
 fn settled<T>(done: std::result::Result<Result<T>, JoinError>) -> std::result::Result<T, RunError> {
@@ -500,6 +478,7 @@ mod tests {
     use std::time::Duration;
 
     use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    use memory_engine::types::nightly::{RunNames, SegmentName};
     use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
     use memory_engine::{CycleDelta, EmbeddingFingerprint, read_last_nightly};
     use serde_json::json;
@@ -708,6 +687,47 @@ mod tests {
 
         drop(claim);
         let report = run.await.unwrap().unwrap().unwrap();
+        assert_eq!(report.units.len(), 1);
+        assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
+    }
+
+    #[tokio::test]
+    async fn no_read_begins_while_a_start_is_read() {
+        let store = Store::new().await;
+        store.worked(P).await;
+        let starts = Arc::clone(&store.server.context);
+        // Polled by hand: the start arrives after the run's first write landed and before the
+        // run goes on to its first read.
+        let mut run = std::pin::pin!(store.job.run_once(NightlyTrigger::Request, false));
+        let hung = std::time::Instant::now() + Duration::from_secs(60);
+        tokio::select! {
+            biased;
+            done = &mut run => panic!("the run ended: {done:?}"),
+            () = std::future::ready(()) => {}
+        }
+        while store.number(WRITTEN) == 0 {
+            assert!(std::time::Instant::now() < hung, "the run never wrote");
+            tokio::task::yield_now().await;
+        }
+        let claim = Claim::take(&starts, ("laptop".into(), "start".into())).unwrap();
+        // A run that waits for the start parks on its count; one that reads regardless has its
+        // read dropped and begins it again without end.
+        while starts.watchers() == 0 {
+            assert!(
+                std::time::Instant::now() < hung,
+                "the run never waited for the start"
+            );
+            tokio::select! {
+                biased;
+                done = &mut run => panic!("the run ended: {done:?}"),
+                () = std::future::ready(()) => {}
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 0);
+
+        drop(claim);
+        let report = run.await.unwrap().unwrap();
         assert_eq!(report.units.len(), 1);
         assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
     }
@@ -966,12 +986,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopping_server_gets_no_write() {
+    async fn a_stopping_server_ends_a_run_and_a_dry_run() {
         let store = Store::new().await;
         store.worked(P).await;
         let _stop = Arc::clone(&store.server.in_flight).write_owned().await;
-        let run = store.job.run_once(NightlyTrigger::Request, false).await;
-        assert_eq!(run, Err(RunError::Stopping));
+        for dry_run in [false, true] {
+            let run = store.job.run_once(NightlyTrigger::Request, dry_run).await;
+            assert_eq!(run, Err(RunError::Stopping), "dry run: {dry_run}");
+        }
         assert_eq!(store.number(WRITTEN), 0);
     }
 }

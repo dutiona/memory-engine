@@ -3,7 +3,7 @@
 
 use me_types::error::{MemoryError, Result};
 use me_types::types::Timestamp;
-use me_types::types::nightly::{RunNames, SegmentName, UnitRecord};
+use me_types::types::nightly::{RunNames, RunUnit, SegmentName, UnitRecord};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{ScopeStore, classify};
@@ -50,7 +50,7 @@ pub(crate) fn insert_unit(conn: &Connection, record: &UnitRecord) -> Result<i64>
 /// # Errors
 ///
 /// `Serialization` when a row is not a record, `Storage` on a SQL failure.
-pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<(i64, UnitRecord)>> {
+pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<RunUnit>> {
     let mut stmt = conn
         .prepare("SELECT id, run, report FROM nightly_units ORDER BY id DESC")
         .map_err(classify)?;
@@ -61,10 +61,10 @@ pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<(i64, UnitRecord
             break;
         }
         let report: String = row.get(2).map_err(classify)?;
-        units.push((
-            row.get(0).map_err(classify)?,
-            serde_json::from_str(&report)?,
-        ));
+        units.push(RunUnit {
+            id: Some(row.get(0).map_err(classify)?),
+            record: serde_json::from_str(&report)?,
+        });
     }
     units.reverse();
     Ok(units)
@@ -76,9 +76,9 @@ pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<(i64, UnitRecord
 /// # Errors
 ///
 /// `Storage` on a SQL failure.
-pub fn names(conn: &Connection, units: &[(i64, UnitRecord)]) -> Result<RunNames> {
+pub fn names(conn: &Connection, units: &[RunUnit]) -> Result<RunNames> {
     let mut names = RunNames::default();
-    for (_, record) in units {
+    for RunUnit { record, .. } in units {
         match ScopeStore::new(conn).chain(record.home) {
             Ok(chain) => {
                 let labels: Vec<&str> = chain.iter().rev().map(|n| n.label.as_str()).collect();

@@ -13,11 +13,6 @@ use crate::types::{FactId, Timestamp};
 pub struct SegmentWork {
     /// The segment's row ID.
     pub segment: i64,
-    /// The machine of its session.
-    pub machine: String,
-    pub session_id: String,
-    /// Its number within its session.
-    pub number: i64,
     /// The scopes of its events and the current scopes of the active memories made from them,
     /// sorted, each once.
     pub homes: Vec<i64>,
@@ -96,10 +91,6 @@ pub struct Observation {
     pub ground: String,
 }
 
-/// A kept unit: the ID of its `nightly_units` row and its record. With its position in `held`,
-/// the ID addresses a proposal.
-pub type KeptUnit = (i64, UnitRecord);
-
 /// The job's last run, as the store keeps it under one `config` value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NightlyRun {
@@ -120,7 +111,6 @@ pub struct RunReport {
     /// One unit per Home, in the order they ran.
     pub units: Vec<RunUnit>,
     /// The names of what the records point at by ID.
-    #[serde(default)]
     pub names: RunNames,
 }
 
@@ -143,7 +133,7 @@ pub struct SegmentName {
     pub number: i64,
 }
 
-/// One unit of a run.
+/// One unit of a run. Once kept, its ID and a position in `held` address a proposal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunUnit {
     /// The ID of its `nightly_units` row; `None` in a dry run, which keeps no row.

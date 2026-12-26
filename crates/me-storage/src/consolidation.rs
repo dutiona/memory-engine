@@ -239,8 +239,7 @@ pub trait ConsolidationStore: Send + Sync {
 
     /// Commit one unit of the nightly job in one transaction: the deltas of `record.applied`,
     /// the dream-cycle mark of every memory of `record.read`, the mark of every segment of
-    /// `record.segments`, and the record itself. Returns the kept record's ID and the record as
-    /// kept.
+    /// `record.segments`, and the record itself. Returns the unit as kept, with its ID.
     ///
     /// The kept copy also says the base importance each rescoring replaced
     /// (`ReportedDelta::before`). What the record holds, refused or observed is kept and not
@@ -256,6 +255,8 @@ pub trait ConsolidationStore: Send + Sync {
     ///   read, or a memory it read is filed elsewhere;
     /// - `CycleError::NeedsApproval` when an applied delta is neither a rescoring nor an outcome
     ///   tag;
+    /// - [`MemoryError::Internal`](me_types::error::MemoryError::Internal) when the record names a
+    ///   failure: such a row is [`keep_failed_unit`](Self::keep_failed_unit)'s;
     /// - `CycleError::UnknownFact`, `CycleError::AlreadyExpired` (a memory an applied delta
     ///   names) and `CycleError::AdjustmentOutOfRange`;
     /// - [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when a segment is not
@@ -267,7 +268,7 @@ pub trait ConsolidationStore: Send + Sync {
         record: &me_types::types::nightly::UnitRecord,
         embed_dim: usize,
         upcaster_registry: &crate::upcaster::UpcasterRegistry,
-    ) -> Result<(i64, me_types::types::nightly::UnitRecord)>;
+    ) -> Result<me_types::types::nightly::RunUnit>;
 
     /// Keep the record of a failed unit, alone: a unit can fail before it has a class. Returns
     /// the record's ID.
@@ -284,4 +285,15 @@ pub trait ConsolidationStore: Send + Sync {
     ///
     /// `MemoryError::Storage` on a backend failure.
     async fn nightly_backlog(&self) -> Result<Vec<i64>>;
+
+    /// The names of what `units` point at: each Home's scope path, and the session of each
+    /// segment one of them lists without a summary. An ID whose row is gone has no entry.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    async fn nightly_names(
+        &self,
+        units: &[me_types::types::nightly::RunUnit],
+    ) -> Result<me_types::types::nightly::RunNames>;
 }

@@ -239,6 +239,12 @@ impl Fact {
     pub fn is_temporally_due(&self, now: Timestamp) -> bool {
         self.t_valid.is_some_and(|tv| tv <= now) && self.t_invalid.is_none_or(|ti| ti > now)
     }
+
+    /// Whether a dream cycle has processed this memory: it carries the `dream_cycle` mark.
+    #[must_use]
+    pub fn is_dream_cycled(&self) -> bool {
+        self.metadata.get("dream_cycle").is_some()
+    }
 }
 
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.

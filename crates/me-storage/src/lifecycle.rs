@@ -87,6 +87,10 @@ pub trait Lifecycle: Send + Sync {
     async fn end_idle_segments(&self, idle_before: Timestamp, now: Timestamp) -> Result<usize>;
 
     /// The IDs of the ended segments the nightly job has not marked (#1289), in ID order.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a backend failure.
     async fn pending_segments(&self) -> Result<Vec<i64>>;
 
     /// What segment `id` asks of the nightly job (#1289): the Homes of its events and of the

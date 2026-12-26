@@ -119,13 +119,13 @@ impl MemoryEngine {
         me_consolidate::near_pairs(self.mem_ctx(), class, config).await
     }
 
-    /// [`near_pairs`](Self::near_pairs) restricted to the pairs with a member in `members`: what a
-    /// pass over some memories of a class has to look at. An older memory outside `members` is
-    /// still listed beside the member it is near.
+    /// [`near_pairs`](Self::near_pairs) restricted to the pairs with a member in `members` whose
+    /// other memory is a member, or one a cycle already processed: what a pass over some memories
+    /// of a class has to look at.
     ///
-    /// Each member is compared with every memory `near_pairs` compares, and no other two
-    /// memories are, so the comparisons grow with the members, not with the Home squared. An id
-    /// that `near_pairs` would not compare is in no pair.
+    /// Each member is compared with those memories alone, and no other two are, so the
+    /// comparisons grow with the members, not with the Home squared. An id that `near_pairs`
+    /// would not compare is in no pair.
     ///
     /// # Errors
     ///

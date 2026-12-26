@@ -1,7 +1,7 @@
 //! One unit of the nightly job (#1289, ADR-0022): [`MemoryEngine::prepare_unit`] reads and
 //! decides, [`MemoryEngine::commit_unit`] writes once. The run over the units is the server's.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::cognitive::{CycleDelta, DefaultDreamCycle};
@@ -10,7 +10,7 @@ use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    KeptUnit, NightlyRun, NoSummary, Observation, ReportedDelta, RunReport, RunUnit, SegmentWork,
+    NightlyRun, NoSummary, Observation, ReportedDelta, RunNames, RunReport, RunUnit, SegmentWork,
     UnitRecord,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
@@ -139,7 +139,6 @@ impl MemoryEngine {
             .run_unit_cycle(class, &DefaultDreamCycle::with_defaults())
             .await?;
         let report = unit.report();
-        record.backend.clone_from(&report.metadata.method_version);
         record.read.clone_from(&report.metadata.processed_ids);
         record.more = unit.more();
         record.refused = unit
@@ -203,7 +202,8 @@ impl MemoryEngine {
     ///
     /// # Errors
     ///
-    /// Nothing is written on any error. `MemoryError::ReadOnly` on a read-only engine;
+    /// Nothing is written on any error. `MemoryError::EmbeddingReopenRequired` on a handle that
+    /// a reconstruction fenced; `MemoryError::ReadOnly` on a read-only engine;
     /// [`CycleError::OutsideClass`] when a memory the unit read is no longer filed at its Home;
     /// `CycleError::UnknownFact` or `AlreadyExpired` when a memory it rescores is gone;
     /// `MemoryError::NotFound` when a segment is not one that ended and has no mark;
@@ -221,15 +221,16 @@ impl MemoryEngine {
     /// let class = engine.visibility_class(p, alice).await.unwrap();
     ///
     /// let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
-    /// let (_id, kept) = engine.commit_unit(&unit, &[]).await.unwrap();
-    /// assert!(kept.segments.is_empty());
+    /// let kept = engine.commit_unit(&unit, &[]).await.unwrap();
+    /// assert!(kept.id.is_some() && kept.record.segments.is_empty());
     /// # });
     /// ```
     pub async fn commit_unit(
         &self,
         unit: &PreparedUnit,
         finished: &[(i64, Option<NoSummary>)],
-    ) -> Result<KeptUnit> {
+    ) -> Result<RunUnit> {
+        self.ensure_open()?;
         self.ensure_writable()?;
         let record = unit.finishing(finished);
         self.storage
@@ -263,6 +264,7 @@ impl MemoryEngine {
     ///
     /// # Errors
     ///
+    /// `MemoryError::EmbeddingReopenRequired` on a handle that a reconstruction fenced,
     /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend failure.
     ///
     /// # Examples
@@ -283,11 +285,15 @@ impl MemoryEngine {
         home: i64,
         run: Timestamp,
         class_of_error: &'static str,
-    ) -> Result<KeptUnit> {
+    ) -> Result<RunUnit> {
+        self.ensure_open()?;
         self.ensure_writable()?;
         let record = Self::failed_unit(home, run, class_of_error);
         let id = self.storage.keep_failed_unit(&record).await?;
-        Ok((id, record))
+        Ok(RunUnit {
+            id: Some(id),
+            record,
+        })
     }
 
     /// The IDs of the ended lifecycle segments the nightly job has not marked, in ID order.
@@ -347,10 +353,36 @@ impl MemoryEngine {
         self.storage.nightly_backlog().await
     }
 
+    /// The names a report gives what `units` point at: each Home's scope path, and the session
+    /// of each segment one of them lists without a summary. An ID whose row is gone has no entry.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    ///
+    /// let unit = engine.fail_unit(p, Timestamp::now(), "storage").await.unwrap();
+    /// let names = engine.nightly_names(&[unit]).await.unwrap();
+    /// assert_eq!(names.homes[&p], "user:alice/project:p");
+    /// # });
+    /// ```
+    pub async fn nightly_names(&self, units: &[RunUnit]) -> Result<RunNames> {
+        self.storage.nightly_names(units).await
+    }
+
     /// Keep `run` as the job's last run, in place of the one before.
     ///
     /// # Errors
     ///
+    /// `MemoryError::EmbeddingReopenRequired` on a handle that a reconstruction fenced,
     /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend failure.
     ///
     /// # Examples
@@ -371,6 +403,7 @@ impl MemoryEngine {
     /// # });
     /// ```
     pub async fn keep_nightly_run(&self, run: &NightlyRun) -> Result<()> {
+        self.ensure_open()?;
         self.ensure_writable()?;
         let value = serde_json::to_string(run)?;
         self.storage.set_config(LAST_RUN_KEY, &value).await
@@ -428,15 +461,8 @@ pub fn read_last_nightly(db: &Path) -> Result<Option<RunReport>> {
         return Ok(None);
     };
     let run: NightlyRun = serde_json::from_str(&value)?;
-    let kept = crate::store::nightly::latest_units(&tx, &run_name(run.run))?;
-    let names = crate::store::nightly::names(&tx, &kept)?;
-    let units = kept
-        .into_iter()
-        .map(|(id, record)| RunUnit {
-            id: Some(id),
-            record,
-        })
-        .collect();
+    let units = crate::store::nightly::latest_units(&tx, &run_name(run.run))?;
+    let names = crate::store::nightly::names(&tx, &units)?;
     Ok(Some(RunReport { run, units, names }))
 }
 
@@ -487,10 +513,6 @@ fn folded(text: &str) -> String {
 /// Hold the retirement of each identical copy and observe the other pairs (ADR-0022 §5).
 /// `members` holds the pairs' memories as read after the listing: a pair without one is dropped.
 fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<FactId, Fact>) {
-    let read: HashSet<FactId> = record.read.iter().copied().collect();
-    // A pair is reported by the unit that reads its later member: until then one has no mark.
-    let counts =
-        |fact: &Fact| read.contains(&fact.id) || fact.metadata.get("dream_cycle").is_some();
     // The copy to keep ranks first: the user's, then the one valid first.
     let rank = |fact: &Fact| {
         let captured = MemoryKind::of(fact).is_captured();
@@ -508,9 +530,6 @@ fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<Fac
         else {
             continue;
         };
-        if !counts(older) || !counts(newer) {
-            continue;
-        }
         let text = texts[&older.id].as_str();
         if text != texts[&newer.id] {
             observed.push((pair, SIMILAR));
