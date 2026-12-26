@@ -24,6 +24,7 @@ No external services needed — SQLite is bundled via `rusqlite`.
 cargo build --workspace --locked                                       # Build (default features) on the committed lock — first, before any command could rewrite it
 cargo fmt --all --check                                                # Format
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # Clippy (deny warnings)
+cargo clippy --workspace --all-targets -- -D warnings                  # Clippy at default features: the code built without ann is linted only here (#757)
 cargo build --workspace --all-features                                 # Build (all features)
 cargo test  --workspace --all-features                                 # Test — --all-features is mandatory, or ann/archive/eval tests never run
 cargo test -p memory-engine                                            # Test the facade at default features: the cfg(not(feature)) tests run only here (#898)
