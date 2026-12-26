@@ -244,7 +244,8 @@ fn redact_turns(turns: &mut [ConversationTurn], denylist: &[String]) -> usize {
 /// accounting all moved to
 /// [`StorageBackend::ingest_bootstrap_batch_atomic`](crate::storage::StorageBackend)
 /// (below the seam) + the caller (facade). Returns `None` when the fact is skipped
-/// (oversized after redaction — mirrors the best-effort malformed-line policy), else
+/// (oversized after redaction, or an importance off `[0, 1]` — mirrors the best-effort
+/// malformed-line policy), else
 /// `(fact, redaction_count)` with the redactions carried out for idempotent audit
 /// accounting on the *created* branch. The session-path analogue of
 /// `memory_dir::prepare_one_memory`.
@@ -253,6 +254,11 @@ fn prepare_extracted_fact(
     fact: &ExtractedFact,
     effective_created: Timestamp,
 ) -> Result<Option<(NewFact, usize)>> {
+    if let Err(e) = me_ingest::validate_importance(Some(fact.importance)) {
+        tracing::warn!(error = %e, "skipping a bootstrap fact");
+        return Ok(None);
+    }
+
     // Defense-in-depth redaction (#45/#51): the turns were already scrubbed upfront
     // (see `redact_turns`), so `fact.content` is normally clean — but this guards
     // against an extractor introducing text not present verbatim in the turns.

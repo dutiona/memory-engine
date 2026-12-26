@@ -126,10 +126,8 @@ pub struct Fact {
     pub source_event_id: Option<i64>,
     /// **Base importance** — the consumer-supplied prior set once at insertion
     /// (via [`AddFactOptions::base_importance`], default `0.5`), a finite value in
-    /// `[0.0, 1.0]`. The `add_fact` /
-    /// `add_facts_batch` entry points validate this range (#571); a few
-    /// direct-insert paths (bootstrap, snapshot restore) do not yet enforce it
-    /// (#584), so a `Fact` materialized that way could carry an out-of-range value.
+    /// `[0.0, 1.0]`. Every engine write that takes it from a consumer checks this range
+    /// (#571, #584); a snapshot restore writes what the snapshot holds.
     /// It is a *static* hint that never decays; the engine only reads it. It feeds the materialized
     /// [`importance_score`](Self::importance_score) as one of four signals (weight
     /// `base_importance_weight`). Do not confuse with the decayed score below.
@@ -472,7 +470,7 @@ pub struct ClassifierInput {
 /// | `t_valid`         | `None` (valid since creation)                            |
 /// | `t_invalid`       | `None` (still valid)                                     |
 /// | `source_event_id` | `None`                                                   |
-/// | `base_importance` | `0.5` (neutral prior; finite `[0, 1]` — not validated on this direct-insert path, #584) |
+/// | `base_importance` | `0.5` (neutral prior; finite `[0, 1]`, checked by the engine write that takes it) |
 /// | `access_count`    | `0`                                                      |
 /// | `last_accessed`   | the resolved `t_created` (coherent for backdated facts)  |
 /// | `metadata`        | `{}` (empty JSON object)                                 |
@@ -562,9 +560,8 @@ impl NewFactBuilder {
         self
     }
 
-    /// Set the base importance prior (default `0.5`), finite in `[0, 1]`. A
-    /// `NewFact` built here is inserted directly, bypassing the `add_fact`
-    /// range check (#571), so the value is stored verbatim — not validated (#584).
+    /// Set the base importance prior (default `0.5`), finite in `[0, 1]`. The
+    /// builder does not check it; the engine write that takes the `NewFact` does.
     pub const fn base_importance(mut self, base_importance: f64) -> Self {
         self.base_importance = base_importance;
         self

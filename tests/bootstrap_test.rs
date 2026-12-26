@@ -973,3 +973,55 @@ async fn a_session_bootstrap_adds_its_redactions_to_the_store_total() {
         u64::try_from(report.secrets_redacted).unwrap()
     );
 }
+
+/// #584: an extractor's importance is outside input. A fact whose importance is off `[0, 1]` is
+/// skipped, as an oversized one is, and the session's other facts are still stored.
+#[tokio::test]
+async fn a_fact_whose_importance_is_out_of_range_is_skipped() {
+    use memory_engine::bootstrap::{
+        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
+    };
+
+    struct Scores;
+    impl SessionExtractor for Scores {
+        fn extract(
+            &self,
+            episode: &CandidateEpisode,
+            _outcome: &SessionOutcome,
+        ) -> memory_engine::Result<Vec<ExtractedFact>> {
+            let fact = |content: &str, importance: f64| ExtractedFact {
+                content: content.into(),
+                fact_type: memory_engine::FactType::Semantic,
+                importance,
+                category: episode.category,
+                metadata: serde_json::json!({}),
+            };
+            Ok(vec![
+                fact("above the range", 1.5),
+                fact("not a number", f64::NAN),
+                fact("in range", 1.0),
+            ])
+        }
+    }
+
+    let engine = engine();
+    engine
+        .bootstrap_session(
+            Cursor::new(success_fixture()),
+            std::sync::Arc::new(TestEmbedder),
+            std::sync::Arc::new(Scores),
+            &BootstrapConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let stored: Vec<String> = engine
+        .list_active_facts(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert_eq!(stored, ["in range"]);
+}

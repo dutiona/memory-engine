@@ -703,6 +703,10 @@ fn prepare_memory(
         let why = Unstored::Refused("the memory is over the write limit");
         return Ok(Prepared::untaken(None, summary, why));
     }
+    if me_ingest::validate_importance(Some(item.importance)).is_err() {
+        let why = Unstored::Refused("the memory's importance is outside [0, 1]");
+        return Ok(Prepared::untaken(None, summary, why));
+    }
     if let Value::Object(members) = &mut metadata {
         members.insert("machine".to_owned(), json!(upload.machine));
     }

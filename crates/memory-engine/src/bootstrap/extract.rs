@@ -19,6 +19,7 @@ use super::outcome::SessionOutcome;
 pub struct ExtractedFact {
     pub content: String,
     pub fact_type: FactType,
+    /// In `[0, 1]`: a fact off that range is skipped.
     pub importance: f64,
     pub category: EpisodeCategory,
     pub metadata: serde_json::Value,

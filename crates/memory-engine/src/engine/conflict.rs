@@ -43,6 +43,10 @@ impl MemoryEngine {
     ///   [`ConflictError::PayloadTooLarge`](crate::error::ConflictError::PayloadTooLarge)
     ///   — the candidate `new_fact` exceeds the size bound enforced by
     ///   `check_new_fact`. Checked before the arbiter is called.
+    /// - [`MemoryError::Conflict`](crate::error::MemoryError::Conflict) wrapping
+    ///   [`ConflictError::PolicyParameter`](crate::error::ConflictError::PolicyParameter)
+    ///   — the candidate's `base_importance` is outside `[0, 1]`. Checked before the
+    ///   arbiter is called.
     /// - [`MemoryError::NotFound`](crate::error::MemoryError::NotFound) — `old_id`
     ///   is missing or already expired. The lookup itself retrieves expired facts,
     ///   so an already-expired `old_id` is rejected later, *inside the atomic
@@ -94,6 +98,7 @@ impl MemoryEngine {
         // #972 first: `ReadOnly` wins over any refusal of the input.
         self.ensure_open()?;
         self.ensure_writable()?;
+        me_ingest::validate_importance(Some(new_fact.base_importance))?;
         // #1024: the candidate carries a vector computed from its content, which must be clean;
         // its metadata is scrubbed.
         check_str_size(&new_fact.content, "fact content")?;

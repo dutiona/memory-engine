@@ -589,6 +589,7 @@ impl MemoryEngine {
         // #972 first: `ReadOnly` wins over any refusal of the input.
         self.ensure_open()?;
         self.ensure_writable()?;
+        me_ingest::validate_importance(Some(req.importance))?;
         // #1024: the vector was computed from `content`, which must be clean; the metadata and
         // the provenance, which are not embedded, are scrubbed.
         crate::limits::check_str_size(&req.content, "fact content")?;
@@ -1099,6 +1100,37 @@ mod tests {
             ),
             "expected EmbeddingDimension, got: {err}"
         );
+    }
+
+    /// #584: a promotion's importance is the consumer's, and meets the range `add_fact` holds.
+    #[tokio::test]
+    async fn promote_refuses_an_importance_out_of_range() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        let source_ids = add_source_facts(&engine, &[1]).await;
+        let before = engine.list_active_facts(None).await.unwrap().len();
+        for importance in [1.5, f64::NAN] {
+            let req = PromoteRequest {
+                content: "promoted wisdom".into(),
+                fact_type: FactType::Semantic,
+                embedding: vec![0.1, 0.2, 0.3, 0.4],
+                embedding_fingerprint: crate::types::EmbeddingFingerprint::new("mock", "test", 4),
+                importance,
+                metadata: serde_json::json!({}),
+                scope: None,
+                source_fact_ids: source_ids.clone(),
+                provenance: stub_provenance(),
+            };
+            let err = engine.promote_with_lineage(&req).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MemoryError::Conflict(crate::error::ConflictError::PolicyParameter(_))
+                ),
+                "{importance}: {err:?}"
+            );
+        }
+        let after = engine.list_active_facts(None).await.unwrap().len();
+        assert_eq!(after, before, "a refused promotion stores nothing");
     }
 
     #[tokio::test]
