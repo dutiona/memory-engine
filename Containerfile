@@ -24,6 +24,8 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --no-log-init --create-home \
         --home-dir /var/lib/memory-engine --shell /usr/sbin/nologin memory-engine
 COPY --from=builder /src/target/release/memory-engine-mcp /src/target/release/memory-engine-cli /usr/local/bin/
+# The host's daily count of session starts reads it (docs/reference/mcp-server.md, Recall log).
+COPY docs/reference/session-starts.sql /usr/local/share/memory-engine/
 # Fails the build if a shared library the binaries or tools need is missing.
 RUN --network=none memory-engine-mcp --version && memory-engine-cli --version && sqlite3 --version && curl --version
 USER 10001:10001
