@@ -1423,19 +1423,19 @@ mod tests {
         let h = Harness::new();
         let call = "aaaaaaaaaaaaaaaa";
         call_record(&h, "mcp", call, "laptop");
-        let deliver = |source: &str, actor: &str, agent: &str, digest: u8, result: &str| {
+        let deliver = |id: &str, source: &str, actor: &str, digest: u8, result: &str| {
             let mut event = event("s");
             event.event_type = EventType::ToolCall;
             event.source = source.to_owned();
             event.payload = json!({
-                "machine": "laptop", "event_id": "e", "seq": digest, "actor": actor,
-                "agent_id": agent, "result": result,
+                "machine": "laptop", "event_id": id, "seq": digest, "actor": actor,
+                "agent_id": format!("a-{digest}"), "result": result,
             });
             let capture = CaptureWrite {
                 home: "p".to_owned(),
                 event,
                 session_id: "s".to_owned(),
-                key: key(0, "e"),
+                key: key(0, id),
                 kind: Kind::ToolUse,
                 main_turn: false,
                 boundary: false,
@@ -1447,7 +1447,7 @@ mod tests {
             };
             let receipt = ReceiptKey {
                 machine: "laptop",
-                event_id: "e",
+                event_id: id,
                 body_sha256: &[digest; 32],
                 received_at: t0(),
             };
@@ -1455,8 +1455,14 @@ mod tests {
             record_delivery(&h.conn, &h.registry, 4, &receipt, &write).unwrap()
         };
 
-        let first = deliver("backfill", "subagent", "a-main", 1, "same");
-        assert!(matches!(first, Applied::Stored { .. }), "{first:?}");
+        for (id, source, actor) in [
+            ("import", "backfill", "subagent"),
+            ("main", "backfill", "main"),
+            ("live", "lifecycle", "subagent"),
+        ] {
+            let first = deliver(id, source, actor, 1, "same");
+            assert!(matches!(first, Applied::Stored { .. }), "{id}: {first:?}");
+        }
         let links: i64 = h
             .conn
             .query_row(
@@ -1465,18 +1471,21 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(links, 1, "the stored event gained its link");
-        for (source, actor, result, want) in [
-            ("backfill", "subagent", "same", Applied::Duplicate),
-            ("backfill", "subagent", "other", Applied::Collision),
-            ("backfill", "main", "same", Applied::Collision),
-            ("lifecycle", "subagent", "same", Applied::Collision),
+        assert_eq!(links, 3, "each stored event gained its link");
+        for (id, source, actor, result, want) in [
+            ("import", "backfill", "subagent", "same", Applied::Duplicate),
+            (
+                "import",
+                "backfill",
+                "subagent",
+                "other",
+                Applied::Collision,
+            ),
+            ("main", "backfill", "main", "same", Applied::Collision),
+            ("live", "lifecycle", "subagent", "same", Applied::Collision),
         ] {
-            assert_eq!(
-                deliver(source, actor, "a-own", 2, result),
-                want,
-                "{source} {actor} {result}"
-            );
+            let second = deliver(id, source, actor, 2, result);
+            assert_eq!(second, want, "{id}, with the {result} result");
         }
     }
 
