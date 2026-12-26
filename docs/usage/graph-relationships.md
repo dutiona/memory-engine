@@ -9,7 +9,7 @@ The graph is backed by two layers:
 - **SQLite** (`edges` table) -- persistent storage, source of truth for edge data.
 - **petgraph** (`DiGraph<i64, EdgeData>`) -- in-memory directed graph loaded from SQLite on engine open. All graph queries run against the in-memory representation for speed.
 
-On `MemoryEngine::open`, all active (non-expired) edges are loaded from SQLite into the petgraph instance. The two layers are kept in sync: every mutation (insert, expire) updates both SQLite and the in-memory graph within the same write lock.
+When an engine is built, all active (non-expired) edges are loaded from SQLite into the petgraph instance. The two layers are kept in sync: every mutation (insert, expire) updates both SQLite and the in-memory graph within the same write lock.
 
 ## How edges are created
 
@@ -27,10 +27,12 @@ The optional `scope` parameter restricts the lookup to facts within a scope subt
 
 ```rust
 // Global lookup (backward-compatible):
-let new_edges = engine.link_session_facts("session-abc-123", None)?;
+let new_edges = engine.link_session_facts("session-abc-123", None).await?;
 
 // Scope-aware lookup (multi-tenant safe):
-let new_edges = engine.link_session_facts("session-abc-123", Some("user:alice"))?;
+let new_edges = engine
+    .link_session_facts("session-abc-123", Some("user:alice"))
+    .await?;
 println!("Created {new_edges} co-session edges");
 ```
 
@@ -101,7 +103,7 @@ Returns the outgoing neighbors of a fact (fact IDs reachable by following direct
 ```rust
 let neighbors = engine.graph_neighbors(fact_id);
 for neighbor_id in &neighbors {
-    let fact = engine.get_fact(*neighbor_id)?;
+    let fact = engine.get_fact(*neighbor_id).await?;
     println!("  -> {}: {}", neighbor_id, fact.content);
 }
 ```

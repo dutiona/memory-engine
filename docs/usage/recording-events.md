@@ -14,6 +14,9 @@ pub struct NewEvent {
     pub source: String,
     pub session_id: Option<String>,
     pub scope_id: i64,
+    pub origin_node_id: String,
+    pub sequence_id: i64,
+    pub created_at: Option<Timestamp>,
 }
 ```
 
@@ -25,6 +28,9 @@ pub struct NewEvent {
 | `source`     | Identifier for the system or component that produced the event. |
 | `session_id` | Optional session identifier for grouping related events.        |
 | `scope_id`   | Scope this event belongs to. Use `1` for root scope.            |
+| `origin_node_id` | The node that recorded the event; `"local"` when there is one. |
+| `sequence_id` | The event's place in its node's order; `0` when unused.        |
+| `created_at` | When it was stored; `None`, the usual case, leaves it unset.       |
 
 ## Event types
 
@@ -34,6 +40,7 @@ pub enum EventType {
     ToolCall,      // Tool invocations and their results
     MemoryOp,      // Internal memory operations (consolidation, pruning)
     SystemEvent,   // Lifecycle events (startup, shutdown, config changes)
+    OutcomeSignal, // Feedback on a fact (positive, negative or neutral)
 }
 ```
 
@@ -43,7 +50,7 @@ Call `engine.ingest(&event)` to append an event. It returns the database-assigne
 
 ```rust
 use memory_engine::types::Timestamp;
-use memory_engine::{MemoryEngine, NewEvent, EventType};
+use memory_engine::{EventType, MemoryEngine, NewEvent};
 
 let engine = MemoryEngine::builder(384).build()?;
 
@@ -57,9 +64,12 @@ let event = NewEvent {
     source: "chat-agent".into(),
     session_id: Some("sess-abc123".into()),
     scope_id: 1,
+    origin_node_id: "local".into(),
+    sequence_id: 0,
+    created_at: None,
 };
 
-let event_id: i64 = engine.ingest(&event)?;
+let event_id: i64 = engine.ingest(&event).await?;
 ```
 
 `ingest` acquires the write lock, inserts the event into SQLite, and returns immediately. It is intentionally cheap -- no embedding computation or indexing happens here.
@@ -74,19 +84,23 @@ Events and facts serve different purposes:
 A typical workflow: ingest an event first, then extract one or more facts from it using `add_fact`, passing the event ID as `source_event_id` to maintain provenance.
 
 ```rust
-let event_id = engine.ingest(&event)?;
+use std::sync::Arc;
 
-// Later, extract a fact from this event
-engine.add_fact(
-    &AddFactRequest {
-        content: "The capital of France is Paris".into(),
-        fact_type: FactType::Semantic,
-        source_event_id: Some(event_id),
-        ..Default::default()
-    },
-    &embedder,
-    None,
-)?;
+use memory_engine::{AddFactRequest, FactType};
+
+let event_id = engine.ingest(&event).await?;
+
+// Later, extract a fact from this event, with your EmbeddingProvider in an Arc
+let request = AddFactRequest {
+    content: "The capital of France is Paris".into(),
+    fact_type: FactType::Semantic,
+    source_event_id: Some(event_id),
+    scope: None,
+    opts: None,
+};
+engine
+    .add_fact(&request, Arc::clone(&embedder), None)
+    .await?;
 ```
 
 ## Scoping events
