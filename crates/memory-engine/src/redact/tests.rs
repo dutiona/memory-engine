@@ -267,12 +267,13 @@ fn a_camel_case_name_takes_a_quoted_value() {
 
 #[test]
 fn a_json_key_names_its_password() {
+    let host = "acme-internal";
     let mut v = json!({
         "dbPassword": "hunter2",
         "note": "hunter2",
-        "login": { "passwd": "acme-internal-db9", "mdp": "Lune2025" },
+        "login": { "passwd": format!("{host}-db9"), "mdp": "Lune2025" },
     });
-    assert_eq!(scrub_json(&mut v, &dl(&["acme-internal"])).unwrap(), 3);
+    assert_eq!(scrub_json(&mut v, &dl(&[host])).unwrap(), 3);
     assert_eq!(
         v,
         json!({
