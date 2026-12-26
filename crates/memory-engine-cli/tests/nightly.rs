@@ -237,6 +237,10 @@ async fn a_dry_run_asks_for_a_dry_run() {
         .stdout(predicate::str::starts_with(
             "nightly job: dry run 2026-12-26T23:59:00Z (request), ended 2026-12-27T00:01:00Z; ",
         ))
+        // A dry run marks nothing.
+        .stdout(predicate::str::contains(
+            "; 14 segments to mark, 1 waiting; ",
+        ))
         .stdout(predicate::str::contains(
             "    held dry/0: promote memory 812: ",
         ))

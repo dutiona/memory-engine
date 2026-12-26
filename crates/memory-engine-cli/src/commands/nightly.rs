@@ -104,10 +104,12 @@ fn print_table(report: &RunReport, dry_run: bool) {
     );
     let (marked, failed) = totals(report);
     println!(
-        "nightly job: {} run {started} ({}), {ended}; {marked} segments marked, {} waiting; \
+        "nightly job: {} run {started} ({}), {ended}; {marked} segments {}, {} waiting; \
          {} units, {failed} failed",
         if dry_run { "dry" } else { "last" },
         trigger(run.trigger),
+        // A dry run marks nothing.
+        if dry_run { "to mark" } else { "marked" },
         run.waiting,
         report.units.len(),
     );
