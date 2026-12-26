@@ -699,7 +699,8 @@ async fn a_first_write_that_loses_the_race_answers_as_the_second() {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !scalar_bool(
                 &be,
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock')",
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'INSERT INTO embedding_spaces%')",
             )
             .await
             {
