@@ -294,11 +294,8 @@ impl MemoryGraph {
 
     /// Build the graph from an already-loaded set of active edges.
     ///
-    /// The connection-free core of the backend loader (the async engine rebuilds
-    /// its in-memory graph from the `list_active_edges` port read — e.g. after
-    /// consolidation or a dream cycle expires facts, or on `MemoryEngine::open`'s
-    /// recovery path when there is no snapshot — without reaching a raw
-    /// `&Connection`). Isolated nodes are not represented (edges only).
+    /// The connection-free core of the backend loader: `MemoryEngine::open` uses it when
+    /// there is no snapshot. Isolated nodes are not represented (edges only).
     #[must_use]
     pub fn from_active_edges(active_edges: &[me_types::types::Edge]) -> Self {
         let mut graph = Self::new();

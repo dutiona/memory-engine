@@ -139,15 +139,17 @@ println!(
 );
 ```
 
-## Graph Rebuild
+## Graph Update
 
-After dedup, if any duplicates were removed, the engine rebuilds the in-memory graph from the database. This keeps degree-based scoring (used by the decay prune) consistent with the current state of active edges.
+After dedup, the engine drops the expired duplicates' edges from the in-memory graph. This keeps degree-based scoring (used by the decay prune) consistent with the current state of active edges.
 
 ```rust
 // me_consolidate::consolidate, after apply_plan returns the ids it actually expired
 if !expired_ids.is_empty() {
-    let edges = ctx.storage.list_active_edges().await?;
-    *graph.write() = MemoryGraph::from_active_edges(&edges);
+    let mut graph = graph.write();
+    for &id in &expired_ids {
+        graph.remove_edges_by_fact(id);
+    }
 }
 ```
 

@@ -2,6 +2,8 @@
 
 > ## ⚠️ Retired (2026-06-01) — live status is in GitHub Projects
 >
+> **2026-12-26:** the boards below are not used at present; live status is in the open issues.
+>
 > **This file is deprecated.** It is preserved for historical reference only — **do not update it.** In practice it went stale after every PR, the exact failure the new system fixes. Live project direction and status now live in **GitHub Projects-v2 + issue labels**:
 >
 > - **Roadmap board** — [`users/dutiona/projects/6`](https://github.com/users/dutiona/projects/6), grouped by the `Phase` field (the live phase view + critical path).

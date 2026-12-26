@@ -129,7 +129,7 @@ Read only when working on the relevant area:
 | Design rationale + trade-offs                     | `docs/design/design-choices.md`          |
 | Research basis (15 papers)                        | `docs/design/research-basis.md`          |
 | ADRs                                              | `docs/design/adr/`                       |
-| Phase history (frozen; live status → Projects #6) | `docs/ROADMAP.md`                        |
+| Phase history (frozen; live status → the open issues) | `docs/ROADMAP.md`                        |
 | Phase 5 design (cognitive)                        | `docs/advanced/dream-cycle.md`           |
 | Bi-temporal semantics                             | `docs/advanced/bi-temporal-semantics.md` |
 | Consolidation pipeline                            | `docs/advanced/consolidation.md`         |
@@ -139,7 +139,7 @@ Read only when working on the relevant area:
 
 ## Issue Labeling Convention
 
-This repository is managed with a label-routed GitHub Projects-v2 system. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
+Issues and PRs are classified by labels. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
 
 ### Title format
 
@@ -189,7 +189,7 @@ Every issue MUST carry **exactly one** `type:*` label and **exactly one** `area:
 
 - `severity:*` — `critical`, `high`, `medium`, `low`, `info` (super-qa severity).
 - `status:*` — `blocked` (upstream/external dependency), `parked` (no immediate timeline), `needs-design` (design before implementation).
-- `priority:*` — `critical`, `high` (convenience labels; the full P0–P4 scale lives in the Projects `Priority` field).
+- `priority:*` — `critical`, `high` (convenience labels).
 - `super-qa*` — `super-qa` (finding from a `/super-qa` audit), `super-qa:auto-fix`, `super-qa:debated`, `super-qa:security-fallback`.
 
 ### Linking sub-issues to an epic
@@ -220,13 +220,5 @@ Resolve a node ID with: `gh api graphql -f query='query{repository(owner:"dution
 ### Collateral issues
 
 If you discover a problem unrelated to the issue you are working on (a side finding, an incidental bug, a follow-up), do NOT fold it into the current issue or PR. File a **separate** issue, give it its own `type:*` + `area:*` labels per this contract, and link it to the relevant epic (via `addSubIssue` if it belongs under one). Keep one logical concern per issue.
-
-### Project routing (automatic)
-
-- **Memory Engine — Main** (`users/dutiona/projects/4`): every issue and PR is auto-added on open/reopen/label.
-- **Bug & Security Triage** (`users/dutiona/projects/5`): issues labeled `type:bug` or `type:security` are also auto-added.
-- **Roadmap** (`users/dutiona/projects/6`): curated — items are added by maintainers, not automatically.
-
-Routing keys off the labels above, so getting `type:*` right is what places an issue on the correct board.
 
 <!-- pm-contract:end -->

@@ -30,7 +30,7 @@ Consolidation is a three-pass pipeline, configurable via `ConsolidationConfig`:
 
 All three passes execute within a single `unchecked_transaction`. If any pass fails (including `SummaryGenerator` errors), the entire consolidation rolls back.
 
-After consolidation, the in-memory graph is rebuilt from SQLite to keep degree-based importance scoring consistent for subsequent `forget()` calls.
+After consolidation, the expired duplicates' edges are dropped from the in-memory graph to keep degree-based importance scoring consistent for subsequent `forget()` calls.
 
 `ConsolidationStats` is returned with counts: `duplicates_removed`, `clusters_created`, `global_summaries`.
 
@@ -47,7 +47,7 @@ After consolidation, the in-memory graph is rebuilt from SQLite to keep degree-b
 
 - Passes 2 and 3 require an LLM (via `SummaryGenerator`). Consolidation cannot run without one.
 - Pairwise cosine in Pass 1 is O(N^2) over active facts. This is acceptable at current scale but will not scale to millions of facts.
-- The full graph rebuild after consolidation is O(E) where E is the number of active edges. This is a correctness trade-off: rebuilding is simpler and safer than incremental graph mutation.
+- The in-memory graph is changed in place (amended 2026-12-26, #860). It was rebuilt from SQLite, as the simpler and safer choice; but the read of the edges cannot hold the graph's lock, so an edge that another writer added after that read was lost from memory until the next rebuild.
 
 ### Mitigations
 

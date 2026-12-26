@@ -36,7 +36,7 @@ impl MemoryEngine {
     /// 2. **Compute** (no lock): run dedup/cluster/global, including all consumer IO,
     ///    against the snapshot — producing a `ConsolidationPlan` of pure data.
     /// 3. **Write** (brief lock, one transaction): apply the plan atomically, then
-    ///    rebuild the graph if dedup expired anything.
+    ///    drop the expired facts' edges from the graph.
     ///
     /// Atomicity is preserved (a consumer failure aborts in the compute phase, before any
     /// write; the apply is all-or-nothing), but other engine writers — and, for an

@@ -147,7 +147,7 @@ Read these docs when working on the relevant area:
 | Design rationale + trade-offs                                                            | `docs/design/design-choices.md`          |
 | Research basis (15 papers)                                                               | `docs/design/research-basis.md`          |
 | ADRs                                                                                     | `docs/design/adr/`                       |
-| Phase history + research→design narrative (⚠️ frozen — live status → GitHub Projects #6) | `docs/ROADMAP.md`                        |
+| Phase history + research→design narrative (⚠️ frozen — live status → the open issues) | `docs/ROADMAP.md`                        |
 | Bi-temporal semantics                                                                    | `docs/advanced/bi-temporal-semantics.md` |
 | Consolidation pipeline                                                                   | `docs/advanced/consolidation.md`         |
 | Dream cycle (Phase 5a)                                                                   | `docs/advanced/dream-cycle.md`           |
@@ -169,13 +169,13 @@ Read these docs when working on the relevant area:
 
 ## Status
 
-Phase 4a ✅ (inspection APIs, import/export, bootstrap, reranker). Phase 4b in progress: CLI inspector ✅ (`memory-engine-cli`), MCP server ✅ (`memory-engine-mcp`: `recall`, `remember`, `forget` and `set_level`, ADR-0020 §8; it also receives session events on `POST /lifecycle/events` and backfill uploads on `POST /backfill/uploads`; the crate also ships the `memory-engine-plugin-export` binary (plugin-store exports for that route)). Phase 5a cognitive pipeline ✅: DreamCycle (#49), off in the server (ADR-0020 §8) and run through the CLI's `consolidate` + caller-write deferral (#209, `run_dream_cycle_guarded`). **Pluggable consolidation backend (#554)** ✅ Track A: `CycleDelta::Synthesize` atomic merge primitive, `DeltaProposer` trait + `ConsolidationProposal`, `LlmDreamCycle` (selectable LLM backend), `HttpDeltaProposer` (Ollama `/api/generate`) in `memory-engine-embed`, and a `consolidate --backend {dream-cycle|llm}` CLI subcommand — the deterministic `dream_cycle` and an LLM are now interchangeable `&dyn DreamCycle`s. Remaining #554: the Track B efficiency×quality benchmark (memarch-bench) and the my-dotfiles#132 harness wiring. Then the rest of Phase 5 (outcome tracking, provenance). **Pluggable `StorageBackend` (epic #628)** in progress: A1 #629 ✅ (the `StorageBackend` trait family + `FactFilter`/capabilities/`StorageError`), A2 #630 ✅ (`SqliteBackend` behind the traits — a delegation seam over `block_read`/`block_write`/`for_each_streamed`, SQL reused verbatim, feature `async`; engine untouched, `Database`→`Storage(Backend)` at the seam); **#631 (wire engine to `Arc<dyn StorageBackend>`) ✅** — `MemoryEngine` is now async-native: its DB-touching methods are `async fn` that `.await` the `Arc<dyn StorageBackend>` port (there is no synchronous engine and no `AsyncMemoryEngine` wrapper anymore — both deleted; tokio is a **non-optional** dependency and there is no `async` feature to toggle — #702 ✅). The CLI uses `#[tokio::main]` and the MCP server awaits the engine directly. **A4 #632 ✅** (cross-backend conformance battery), **B1 #633 ✅** (`PgBackend` skeleton behind `backend-postgres`: `deadpool-postgres` pool + a fresh native-PG migration chain producing the live v14 logical schema + the `SchemaManager` lifecycle/identity/config core; inspection + #623-reconstruction methods are `NotImplemented` stubs; `backend-sqlite` marker feature + `compile_error!(neither)`; gated testcontainer harness incl. a schema-parity introspection proof — but **not** a full `StorageBackend`, so `PgFactory` stays `todo!()` and the conformance arm stays `#[ignore]`). Next: #634 (PG data CRUD) + #635 (PG SearchIndex/pgvector + the conformance-arm flip). See **GitHub Projects** ([Roadmap board #6](https://github.com/users/dutiona/projects/6)) for open issues and the dependency graph; `docs/ROADMAP.md` is a frozen historical reference.
+Phase 4a ✅ (inspection APIs, import/export, bootstrap, reranker). Phase 4b in progress: CLI inspector ✅ (`memory-engine-cli`), MCP server ✅ (`memory-engine-mcp`: `recall`, `remember`, `forget` and `set_level`, ADR-0020 §8; it also receives session events on `POST /lifecycle/events` and backfill uploads on `POST /backfill/uploads`; the crate also ships the `memory-engine-plugin-export` binary (plugin-store exports for that route)). Phase 5a cognitive pipeline ✅: DreamCycle (#49), off in the server (ADR-0020 §8) and run through the CLI's `consolidate` + caller-write deferral (#209, `run_dream_cycle_guarded`). **Pluggable consolidation backend (#554)** ✅ Track A: `CycleDelta::Synthesize` atomic merge primitive, `DeltaProposer` trait + `ConsolidationProposal`, `LlmDreamCycle` (selectable LLM backend), `HttpDeltaProposer` (Ollama `/api/generate`) in `memory-engine-embed`, and a `consolidate --backend {dream-cycle|llm}` CLI subcommand — the deterministic `dream_cycle` and an LLM are now interchangeable `&dyn DreamCycle`s. Remaining #554: the Track B efficiency×quality benchmark (memarch-bench) and the my-dotfiles#132 harness wiring. Then the rest of Phase 5 (outcome tracking, provenance). **Pluggable `StorageBackend` (epic #628)** in progress: A1 #629 ✅ (the `StorageBackend` trait family + `FactFilter`/capabilities/`StorageError`), A2 #630 ✅ (`SqliteBackend` behind the traits — a delegation seam over `block_read`/`block_write`/`for_each_streamed`, SQL reused verbatim, feature `async`; engine untouched, `Database`→`Storage(Backend)` at the seam); **#631 (wire engine to `Arc<dyn StorageBackend>`) ✅** — `MemoryEngine` is now async-native: its DB-touching methods are `async fn` that `.await` the `Arc<dyn StorageBackend>` port (there is no synchronous engine and no `AsyncMemoryEngine` wrapper anymore — both deleted; tokio is a **non-optional** dependency and there is no `async` feature to toggle — #702 ✅). The CLI uses `#[tokio::main]` and the MCP server awaits the engine directly. **A4 #632 ✅** (cross-backend conformance battery), **B1 #633 ✅** (`PgBackend` skeleton behind `backend-postgres`: `deadpool-postgres` pool + a fresh native-PG migration chain producing the live v14 logical schema + the `SchemaManager` lifecycle/identity/config core; inspection + #623-reconstruction methods are `NotImplemented` stubs; `backend-sqlite` marker feature + `compile_error!(neither)`; gated testcontainer harness incl. a schema-parity introspection proof — but **not** a full `StorageBackend`, so `PgFactory` stays `todo!()` and the conformance arm stays `#[ignore]`). Next: #634 (PG data CRUD) + #635 (PG SearchIndex/pgvector + the conformance-arm flip). Live status is in the open issues; `docs/ROADMAP.md` is a frozen historical reference.
 
 <!-- pm-contract:start -->
 
 ## Issue Labeling Convention
 
-This repository is managed with a label-routed GitHub Projects-v2 system. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
+Issues and PRs are classified by labels. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
 
 ### Title format
 
@@ -225,7 +225,7 @@ Every issue MUST carry **exactly one** `type:*` label and **exactly one** `area:
 
 - `severity:*` — `critical`, `high`, `medium`, `low`, `info` (super-qa severity).
 - `status:*` — `blocked` (upstream/external dependency), `parked` (no immediate timeline), `needs-design` (design before implementation).
-- `priority:*` — `critical`, `high` (convenience labels; the full P0–P4 scale lives in the Projects `Priority` field).
+- `priority:*` — `critical`, `high` (convenience labels).
 - `super-qa*` — `super-qa` (finding from a `/super-qa` audit), `super-qa:auto-fix`, `super-qa:debated`, `super-qa:security-fallback`.
 
 ### Linking sub-issues to an epic
@@ -256,13 +256,5 @@ Resolve a node ID with: `gh api graphql -f query='query{repository(owner:"dution
 ### Collateral issues
 
 If you discover a problem unrelated to the issue you are working on (a side finding, an incidental bug, a follow-up), do NOT fold it into the current issue or PR. File a **separate** issue, give it its own `type:*` + `area:*` labels per this contract, and link it to the relevant epic (via `addSubIssue` if it belongs under one). Keep one logical concern per issue.
-
-### Project routing (automatic)
-
-- **Memory Engine — Main** (`users/dutiona/projects/4`): every issue and PR is auto-added on open/reopen/label.
-- **Bug & Security Triage** (`users/dutiona/projects/5`): issues labeled `type:bug` or `type:security` are also auto-added.
-- **Roadmap** (`users/dutiona/projects/6`): curated — items are added by maintainers, not automatically.
-
-Routing keys off the labels above, so getting `type:*` right is what places an issue on the correct board.
 
 <!-- pm-contract:end -->
