@@ -7,7 +7,7 @@ A minimal end-to-end example: open an engine, ingest an event, add a fact, and q
 The engine has no built-in embedding model. You provide one via the `EmbeddingProvider` trait:
 
 ```rust
-use memory_engine::{EmbeddingProvider, MemoryError, EmbeddingFingerprint};
+use memory_engine::{EmbeddingFingerprint, EmbeddingProvider, MemoryError};
 
 struct DummyEmbedder;
 
@@ -28,17 +28,17 @@ The dimension (384 here) must match what you pass to `MemoryEngine::builder()`.
 ## 2. Open an Engine
 
 ```rust
-use memory_engine::MemoryEngine;
-
-// In-memory (for testing)
-let engine = MemoryEngine::builder(384).build()?;
-
-// File-backed (for production)
 use std::path::PathBuf;
 
-let engine = MemoryEngine::builder(384)
+use memory_engine::MemoryEngine;
+
+// File-backed (for production)
+let on_disk = MemoryEngine::builder(384)
     .path(PathBuf::from("my_agent.db"))
     .build()?;
+
+// In-memory (for testing), used below
+let engine = MemoryEngine::builder(384).build()?;
 ```
 
 `MemoryEngine` is `Send + Sync` — wrap in `Arc` to share across threads.
@@ -48,10 +48,9 @@ let engine = MemoryEngine::builder(384)
 Events form the append-only audit log:
 
 ```rust
-use memory_engine::types::{NewEvent, EventType};
-use memory_engine::types::Timestamp;
+use memory_engine::types::{EventType, NewEvent, Timestamp};
 
-let event_id = engine.ingest(&NewEvent {
+let event = NewEvent {
     timestamp: Timestamp::now(),
     event_type: EventType::Interaction,
     payload: serde_json::json!({"user": "alice", "message": "What is Rust?"}),
@@ -61,7 +60,8 @@ let event_id = engine.ingest(&NewEvent {
     origin_node_id: "local".into(),
     sequence_id: 0,
     created_at: None,
-})?;
+};
+let event_id = engine.ingest(&event).await?;
 ```
 
 ## 4. Add a Fact
@@ -69,26 +69,27 @@ let event_id = engine.ingest(&NewEvent {
 Facts are derived knowledge the agent has internalized:
 
 ```rust
-use memory_engine::{FactType, AddFactRequest};
+use std::sync::Arc;
 
-let embedder = DummyEmbedder;
-let fact_id = engine.add_fact(
-    &AddFactRequest {
-        content: "Rust is a systems programming language focused on safety and performance".into(),
-        fact_type: FactType::Semantic,
-        source_event_id: Some(event_id),
-        scope: None,
-        opts: None,
-    },
-    &embedder,
-    None, // no auto-pin classifier
-)?;
+use memory_engine::{AddFactRequest, FactType};
+
+let embedder: Arc<dyn EmbeddingProvider> = Arc::new(DummyEmbedder);
+let request = AddFactRequest {
+    content: "Rust is a systems programming language focused on safety and performance".into(),
+    fact_type: FactType::Semantic,
+    source_event_id: Some(event_id),
+    scope: None,
+    opts: None,
+};
+let fact_id = engine
+    .add_fact(&request, Arc::clone(&embedder), None) // no auto-pin classifier
+    .await?;
 ```
 
 ## 5. Query
 
 ```rust
-use memory_engine::search::{SearchQuery, SearchMode};
+use memory_engine::search::{SearchMode, SearchQuery};
 
 let query = SearchQuery::new(SearchMode::Hybrid, 5)
     .text("systems programming safety")

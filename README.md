@@ -23,10 +23,16 @@ Part of a [four-layer cognitive architecture](https://github.com/dutiona/autonom
 ## Quick Example
 
 ```rust
-use memory_engine::{MemoryEngine, FactType, AddFactRequest, EmbeddingProvider, MemoryError, EmbeddingFingerprint};
+use std::sync::Arc;
+
+use memory_engine::search::{SearchMode, SearchQuery};
+use memory_engine::{
+    AddFactRequest, EmbeddingFingerprint, EmbeddingProvider, FactType, MemoryEngine, MemoryError,
+};
 
 // Consumers implement EmbeddingProvider with their model of choice
 struct DummyEmbedder;
+
 impl EmbeddingProvider for DummyEmbedder {
     fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
         Ok(vec![0.0; 384]) // replace with real embeddings
@@ -37,37 +43,28 @@ impl EmbeddingProvider for DummyEmbedder {
     }
 }
 
-fn main() -> Result<(), MemoryError> {
+#[tokio::main]
+async fn main() -> Result<(), MemoryError> {
     let engine = MemoryEngine::builder(384).build()?;
-    let embedder = DummyEmbedder;
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(DummyEmbedder);
 
     // Add a fact (embedding computed automatically)
-    let id = engine.add_fact(
-        &AddFactRequest {
-            content: "Rust's ownership model prevents data races at compile time".into(),
-            fact_type: FactType::Semantic,
-            source_event_id: None,
-            scope: None,
-            opts: None,
-        },
-        &embedder,
-        None, // no persistence classifier
-    )?;
+    let request = AddFactRequest {
+        content: "Rust's ownership model prevents data races at compile time".into(),
+        fact_type: FactType::Semantic,
+        source_event_id: None,
+        scope: None,
+        opts: None,
+    };
+    engine
+        .add_fact(&request, Arc::clone(&embedder), None) // no persistence classifier
+        .await?;
 
     // Query with hybrid search
-    use memory_engine::search::{SearchQuery, SearchMode};
-    let results = engine.query(&SearchQuery {
-        text: Some("ownership data races".into()),
-        embedding: Some(embedder.embed("ownership data races")?),
-        mode: SearchMode::Hybrid,
-        limit: 5,
-        rerank_depth: None,
-        valid_at: None,
-        fact_type: None,
-        scope: None,
-    })?;
-
-    for r in &results {
+    let query = SearchQuery::new(SearchMode::Hybrid, 5)
+        .text("ownership data races")
+        .embedding(embedder.embed("ownership data races")?);
+    for r in engine.query(&query).await? {
         println!("[{:.3}] {}", r.score, r.fact.content);
     }
     Ok(())
@@ -142,6 +139,7 @@ Add to your `Cargo.toml`:
 ```toml
 [dependencies]
 memory-engine = { git = "https://github.com/dutiona/memory-engine" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # the engine's methods are async
 ```
 
 For HNSW approximate nearest neighbor search:

@@ -219,6 +219,11 @@ path = "../../tests/gate_matrix_parity.rs"
 name = "api_doc_parity"
 path = "../../tests/api_doc_parity.rs"
 
+# #1299: the examples of the README and the guides, compiled and run.
+[[test]]
+name = "doc_examples_test"
+path = "../../tests/doc_examples_test.rs"
+
 # --- examples (top-level ../../examples/) ---
 [[example]]
 name = "basic_roundtrip"

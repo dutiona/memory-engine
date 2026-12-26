@@ -25,11 +25,11 @@ pub enum FactType {
 `add_fact` takes an `AddFactRequest` struct that bundles the fact's content, type, provenance, scope, and options:
 
 ```rust
-pub fn add_fact(
+pub async fn add_fact(
     &self,
     req: &AddFactRequest,
-    embedder: &dyn EmbeddingProvider,
-    classifier: Option<&dyn PersistenceClassifier>,
+    embedder: Arc<dyn EmbeddingProvider>,
+    classifier: Option<Arc<dyn PersistenceClassifier>>,
 ) -> Result<i64>
 ```
 
@@ -67,10 +67,11 @@ Returns the database-assigned fact ID.
 Consumers must implement `EmbeddingProvider` to supply embeddings:
 
 ```rust
-pub trait EmbeddingProvider {
+pub trait EmbeddingProvider: Send + Sync {
     fn embed(&self, text: &str) -> Result<Vec<f32>>;
     /// The embedding model's identity, checked against the store's (ADR 0015).
     fn fingerprint(&self) -> EmbeddingFingerprint;
+    // embed_batch has a default that calls embed once per text
 }
 ```
 
@@ -79,9 +80,11 @@ The returned vector must match the `embed_dim` configured when opening the engin
 Here is a minimal example using a zero-vector embedder (useful for testing, not for production):
 
 ```rust
-use memory_engine::{MemoryEngine, FactType, AddFactRequest, EmbeddingFingerprint};
-use memory_engine::traits::EmbeddingProvider;
+use std::sync::Arc;
+
 use memory_engine::error::Result;
+use memory_engine::traits::EmbeddingProvider;
+use memory_engine::{AddFactRequest, EmbeddingFingerprint, FactType, MemoryEngine};
 
 struct ZeroEmbedder {
     dim: usize,
@@ -99,19 +102,18 @@ impl EmbeddingProvider for ZeroEmbedder {
 
 let dim = 384;
 let engine = MemoryEngine::builder(dim).build()?;
-let embedder = ZeroEmbedder { dim };
+let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ZeroEmbedder { dim });
 
-let fact_id = engine.add_fact(
-    &AddFactRequest {
-        content: "Rust guarantees memory safety without a garbage collector".into(),
-        fact_type: FactType::Semantic,
-        source_event_id: None,
-        scope: None,
-        opts: None,
-    },
-    &embedder,
-    None, // no auto-pin classifier
-)?;
+let request = AddFactRequest {
+    content: "Rust guarantees memory safety without a garbage collector".into(),
+    fact_type: FactType::Semantic,
+    source_event_id: None,
+    scope: None,
+    opts: None,
+};
+let fact_id = engine
+    .add_fact(&request, Arc::clone(&embedder), None) // no auto-pin classifier
+    .await?;
 ```
 
 ## `AddFactOptions`
@@ -125,6 +127,9 @@ pub struct AddFactOptions {
     pub t_valid: Option<Timestamp>,
     pub t_invalid: Option<Timestamp>,
     pub pinned: Option<bool>,
+    // Set by bootstrap, to backdate historical facts:
+    pub t_created: Option<Timestamp>,
+    pub last_accessed: Option<Timestamp>,
 }
 ```
 
@@ -138,8 +143,7 @@ All fields are `Option` and default to `None`. When `None`:
 Example with overrides:
 
 ```rust
-use memory_engine::types::Timestamp;
-use memory_engine::types::AddFactOptions;
+use memory_engine::types::{AddFactOptions, Timestamp};
 
 let opts = AddFactOptions {
     base_importance: Some(0.9),
@@ -148,21 +152,20 @@ let opts = AddFactOptions {
         "confidence": 0.95
     })),
     t_valid: Some(Timestamp::now()),
-    t_invalid: None,  // no expiration
+    t_invalid: None, // no expiration
     ..Default::default()
 };
 
-let id = engine.add_fact(
-    &AddFactRequest {
-        content: "Production API latency is 42ms p99".into(),
-        fact_type: FactType::Episodic,
-        source_event_id: Some(event_id),
-        scope: Some("team:backend/service:api".into()),
-        opts: Some(opts),
-    },
-    &embedder,
-    None, // no auto-pin classifier
-)?;
+let request = AddFactRequest {
+    content: "Production API latency is 42ms p99".into(),
+    fact_type: FactType::Episodic,
+    source_event_id: None,
+    scope: Some("team:backend/service:api".into()),
+    opts: Some(opts),
+};
+let id = engine
+    .add_fact(&request, Arc::clone(&embedder), None)
+    .await?;
 ```
 
 ## Bi-temporal timestamps
@@ -192,32 +195,20 @@ When `scope` is `None`, the fact is placed at the root scope (ID 1), which is vi
 
 ```rust
 // Facts at different scopes
-engine.add_fact(
-    &AddFactRequest {
-        content: "Global preference".into(),
+for (scope, content) in [
+    (None, "Global preference"),
+    (Some("user:michael"), "Michael's preference"),
+    (Some("user:michael/project:demo"), "Project-specific config"),
+] {
+    let request = AddFactRequest {
+        content: content.into(),
         fact_type: FactType::Semantic,
-        ..Default::default()
-    },
-    &embedder, None,
-)?;
-
-engine.add_fact(
-    &AddFactRequest {
-        content: "Michael's preference".into(),
-        fact_type: FactType::Semantic,
-        scope: Some("user:michael".into()),
-        ..Default::default()
-    },
-    &embedder, None,
-)?;
-
-engine.add_fact(
-    &AddFactRequest {
-        content: "Project-specific config".into(),
-        fact_type: FactType::Procedural,
-        scope: Some("user:michael/project:demo".into()),
-        ..Default::default()
-    },
-    &embedder, None,
-)?;
+        source_event_id: None,
+        scope: scope.map(Into::into),
+        opts: None,
+    };
+    engine
+        .add_fact(&request, Arc::clone(&embedder), None)
+        .await?;
+}
 ```

@@ -33,11 +33,6 @@ System time is managed by the engine. Valid time is set by the consumer via `Add
 
 Facts are **soft-deleted**: the engine sets `t_expired` rather than removing the row. This preserves the full audit trail. A fact with `t_expired = Some(...)` is invisible to active queries but still exists in the database.
 
-```rust
-// The engine expires facts, never hard-deletes them
-fact_store.expire(fact_id, now)?;  // sets t_expired = now
-```
-
 ## Valid Time: Consumer-Set
 
 Valid time represents when a fact holds in the real world. Both fields are optional -- a fact with no valid-time bounds is considered always-valid (within its system-time window).
@@ -49,21 +44,21 @@ use memory_engine::types::{AddFactOptions, Duration, Timestamp};
 
 let now = Timestamp::now();
 let opts = AddFactOptions {
-    t_valid: Some(now - Duration::hours(1)),   // became true 1 hour ago
+    t_valid: Some(now - Duration::hours(1)), // became true 1 hour ago
     t_invalid: Some(now + Duration::hours(24)), // stops being true in 24 hours
     ..Default::default()
 };
 
-let id = engine.add_fact(
-    &AddFactRequest {
-        content: "deployment freeze until tomorrow".into(),
-        fact_type: FactType::Semantic,
-        opts: Some(opts),
-        ..Default::default()
-    },
-    &embedder,
-    None,
-)?;
+let request = AddFactRequest {
+    content: "deployment freeze until tomorrow".into(),
+    fact_type: FactType::Semantic,
+    source_event_id: None,
+    scope: None,
+    opts: Some(opts),
+};
+let id = engine
+    .add_fact(&request, Arc::clone(&embedder), None)
+    .await?;
 ```
 
 ## Temporal Queries
@@ -90,10 +85,9 @@ The candidates are then read back ("hydration") under the same filter, with the 
 
 When conflict resolution produces an `Update` or `Delete` decision, the engine sets both `t_expired` and `t_invalid` on the old fact. This marks the fact as both system-retired and real-world-invalidated:
 
-```rust
-// Internal: expire_and_invalidate sets both timestamps
-"UPDATE facts SET t_expired = ?1, t_invalid = ?1
- WHERE id = ?2 AND t_expired IS NULL"
+```sql
+UPDATE facts SET t_expired = ?1, t_invalid = ?1
+ WHERE id = ?2 AND t_expired IS NULL
 ```
 
 This distinguishes conflict-driven invalidation (both timestamps set) from prune-driven expiry (only `t_expired` set).
@@ -111,15 +105,16 @@ let opts = AddFactOptions {
     t_valid: Some(Timestamp::now() + Duration::days(7)),
     ..Default::default()
 };
-engine.add_fact(
-    &AddFactRequest {
-        content: "new API version goes live next week".into(),
-        fact_type: FactType::Semantic,
-        opts: Some(opts),
-        ..Default::default()
-    },
-    &embedder, None,
-)?;
+let request = AddFactRequest {
+    content: "new API version goes live next week".into(),
+    fact_type: FactType::Semantic,
+    source_event_id: None,
+    scope: None,
+    opts: Some(opts),
+};
+engine
+    .add_fact(&request, Arc::clone(&embedder), None)
+    .await?;
 ```
 
 The scheduling API provides active retrieval of due facts without requiring a full query:
@@ -128,14 +123,14 @@ The scheduling API provides active retrieval of due facts without requiring a fu
 // Get root-scope facts whose t_valid has arrived.
 // Pass a scope path (e.g. Some("user:alice")) to check child scopes;
 // None resolves to the root scope only.
-let due_facts = engine.list_due(Timestamp::now(), None)?;
+let due_facts = engine.list_due(Timestamp::now(), None).await?;
 for fact in &due_facts {
     println!("Now due: {}", fact.content);
 }
 
 // Scheduling hint: when should I poll again?
-if let Some(next) = engine.next_due_time(None)? {
-    println!("Next fact becomes due at: {}", next);
+if let Some(next) = engine.next_due_time(None).await? {
+    println!("Next fact becomes due at: {next}");
 }
 ```
 
