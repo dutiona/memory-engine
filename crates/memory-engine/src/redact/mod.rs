@@ -842,7 +842,15 @@ fn scrub_member(key: &str, value: &mut Value, denylist: &[String], keys: Keys) -
         "[REDACTED:hex-secret]".clone_into(s);
         return Ok(1);
     }
-    scrub_tree(value, denylist, keys)
+    let found = scrub_tree(value, denylist, keys)?;
+    // The text rule reads `password: v` in one string; here the name is the key.
+    if let Value::String(s) = value
+        && assignment::is_secret_member(key, s)
+    {
+        "[REDACTED:password-assignment]".clone_into(s);
+        return Ok(found + 1);
+    }
+    Ok(found)
 }
 
 /// Whether a JSON tree's object keys are content to scrub, or a schema the core wrote.

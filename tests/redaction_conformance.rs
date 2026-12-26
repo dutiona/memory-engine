@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FIXTURE_SHA256: &str = "e40e43398f85de27bf6bd6a1ce6517268ff12627282c36d751f9d5a2f321158b";
+const FIXTURE_SHA256: &str = "1f5cf20e0c7cd0b65b03e4457ca94e2f7cf45ee4d0ebd727a7494bc9a0405563";
 
 fn fixture() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

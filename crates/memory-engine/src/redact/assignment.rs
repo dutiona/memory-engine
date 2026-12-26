@@ -110,6 +110,15 @@ pub(super) fn detect(text: &str) -> Vec<(usize, usize)> {
     found
 }
 
+/// Whether a JSON string under `key` is a password or a token: `value` read as a quoted value.
+pub(super) fn is_secret_member(key: &str, value: &str) -> bool {
+    let start = key
+        .bytes()
+        .rposition(|b| !is_name_byte(b))
+        .map_or(0, |i| i + 1);
+    classify(key, start, key.len()).is_some_and(|name| is_secret(value, name, Form::Quoted))
+}
+
 const fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }

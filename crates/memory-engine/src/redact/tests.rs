@@ -260,6 +260,25 @@ fn a_camel_case_name_takes_a_quoted_value() {
     }
 }
 
+#[test]
+fn a_json_key_names_its_password() {
+    let mut v = json!({
+        "dbPassword": "hunter2",
+        "note": "hunter2",
+        "login": { "passwd": "acme-internal-db9", "mdp": "Lune2025" },
+    });
+    assert_eq!(scrub_json(&mut v, &dl(&["acme-internal"])).unwrap(), 3);
+    assert_eq!(
+        v,
+        json!({
+            "dbPassword": "[REDACTED:password-assignment]",
+            "note": "hunter2",
+            // An older rule took part of it: the rest stays, as in a text.
+            "login": { "passwd": "[REDACTED:denylist]-db9", "mdp": "[REDACTED:password-assignment]" },
+        })
+    );
+}
+
 // ── Provenance ───────────────────────────────────────────────────────────────
 
 fn provenance(root: &str, key: &Value) -> Value {
