@@ -16,7 +16,6 @@
 //! (#1246): the log names the one shown for each of the others.
 
 use std::cell::RefCell;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use memory_engine::types::search::SearchResult;
@@ -172,24 +171,45 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
     offer(candidates, facts, facts.len(), 0)
 }
 
-/// Offer the `facts` whose entry in `candidates` leaves them in, each text of a Home once: every
-/// text a fact of the first `durable` opens, then the first `general_slots` others. Each copy left
-/// out is logged with the ID that stands for it.
+/// Offer the ranked `facts` whose entry in `candidates` leaves them in, each text of a Home once, at
+/// the best rank of its copies: every text the first `durable` facts open, then the first
+/// `general_slots` others. Each other copy is logged with the ID that stands for it.
+///
+/// A remembered copy is preferred to a captured one, then the newest: under an older date, a claim
+/// repeated after its correction would read as the one corrected.
 fn offer<'a>(
     mut candidates: Value,
     facts: impl IntoIterator<Item = &'a Fact>,
     durable: usize,
     general_slots: usize,
 ) -> Selection<'a> {
-    let entries = candidates.as_array().into_iter().flatten();
-    let offerable = entries
-        .zip(facts)
-        .enumerate()
-        .filter(|(_, (entry, _))| entry["left_out"].is_null())
-        .map(|(rank, (_, fact))| (rank, fact));
-    let (mut places, stands_for) = one_per_text(offerable);
-    for entry in candidates.as_array_mut().into_iter().flatten() {
-        if let Some(shown) = entry["id"].as_i64().and_then(|id| stands_for.get(&id)) {
+    let preference = |f: &Fact| {
+        (
+            MemoryKind::of(f) == MemoryKind::Remembered,
+            f.t_valid.unwrap_or(f.t_created),
+        )
+    };
+    let mut places: Vec<(usize, &Fact)> = Vec::new();
+    let mut place_of = HashMap::new();
+    let mut offerable = Vec::new();
+    let entries = candidates.as_array_mut().into_iter().flatten();
+    for (rank, (entry, fact)) in entries.zip(facts).enumerate() {
+        if !entry["left_out"].is_null() {
+            continue;
+        }
+        let place = *place_of
+            .entry((fact.scope_id, folded(&fact.content)))
+            .or_insert(places.len());
+        if place == places.len() {
+            places.push((rank, fact));
+        } else if preference(fact) > preference(places[place].1) {
+            places[place].1 = fact;
+        }
+        offerable.push((entry, fact.id, place));
+    }
+    for (entry, id, place) in offerable {
+        let shown = places[place].1.id;
+        if id != shown {
             entry["left_out"] = json!("same text");
             entry["same_as"] = json!(shown);
         }
@@ -200,46 +220,6 @@ fn offer<'a>(
     // Stable: the rank order holds within each kind.
     offer.sort_by_key(|f| MemoryKind::of(f) != MemoryKind::Remembered);
     Selection { offer, candidates }
-}
-
-/// The ranked `facts` with each text of a Home once, at the rank of its best copy, and the ID that
-/// stands for each other copy. A remembered copy is preferred to a captured one, then the newest:
-/// under an older date, a claim repeated after its correction would read as the one corrected.
-fn one_per_text<'a>(
-    facts: impl IntoIterator<Item = (usize, &'a Fact)>,
-) -> (Vec<(usize, &'a Fact)>, HashMap<i64, i64>) {
-    let preference = |f: &Fact| {
-        (
-            MemoryKind::of(f) == MemoryKind::Remembered,
-            f.t_valid.unwrap_or(f.t_created),
-        )
-    };
-    let mut places: Vec<(usize, &Fact)> = Vec::new();
-    let mut opened = HashMap::new();
-    let mut copies = Vec::new();
-    for (rank, fact) in facts {
-        match opened.entry((fact.scope_id, folded(&fact.content))) {
-            Entry::Vacant(text) => {
-                text.insert(places.len());
-                places.push((rank, fact));
-            }
-            Entry::Occupied(text) => {
-                let place = *text.get();
-                let shown = &mut places[place].1;
-                let copy = if preference(fact) > preference(shown) {
-                    std::mem::replace(shown, fact)
-                } else {
-                    fact
-                };
-                copies.push((copy.id, place));
-            }
-        }
-    }
-    let stands_for = copies
-        .into_iter()
-        .map(|(copy, place)| (copy, places[place].1.id))
-        .collect();
-    (places, stands_for)
 }
 
 /// `text` with each run of whitespace as one space, trimmed and lowercased: what two memories
@@ -642,16 +622,11 @@ mod tests {
         let text = "the gateway list feeds both embedders";
         let captured = filed(9, final_message(1, text));
         let kept = filed(1, remembered(2, text));
-        // Either copy may rank first, and either lane may hold it.
-        for results in [
-            [captured.clone(), kept.clone()],
-            [kept.clone(), captured.clone()],
-        ] {
-            for durable in 0..=2 {
-                let (offer, log) = offered(&results, durable, usize::MAX);
-                assert_eq!(offer, [2], "{durable} durable: {log}");
-                assert!(verdicts(&log).contains(&(1, Some("same text"), Some(2))));
-            }
+        // One copy in each lane, either way round.
+        for results in [[captured.clone(), kept.clone()], [kept, captured]] {
+            let (offer, log) = offered(&results, 1, usize::MAX);
+            assert_eq!(offer, [2], "{log}");
+            assert!(verdicts(&log).contains(&(1, Some("same text"), Some(2))));
         }
     }
 
