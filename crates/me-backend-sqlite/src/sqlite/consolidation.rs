@@ -10,19 +10,105 @@
 //! Summary methods that (de)serialize embeddings capture `self.embed_dim` as a
 //! `let` binding outside the closure — the `'static` closures cannot borrow `self`.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use me_types::error::StorageError;
 
 use super::{SqliteBackend, stream_consumer_dropped};
+use crate::store::events::EventStore;
+use crate::store::facts::FactStore;
 use crate::store::lineage::LineageStore;
 use crate::store::summaries::SummaryStore;
 use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
-use me_types::error::Result;
+use me_types::error::{CycleError, MemoryError, Result};
+use me_types::types::cycle_report::{IMPORTANCE_STEP, MAX_ADJUSTMENT};
 use me_types::types::{
-    ConsolidationLevel, LineageRecord, LineageSnapshotEntry, NewLineageRecord, NewSummary,
-    PromotionProvenance, Summary,
+    ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
+    NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
+    VisibilityClass,
 };
+
+/// The fact `id` names: it must exist, or the report is refused as `missing`, and with a class it
+/// must be filed at the class's Home.
+fn named_fact(
+    store: &FactStore<'_>,
+    class: Option<VisibilityClass>,
+    id: i64,
+    missing: CycleError,
+) -> Result<Fact> {
+    match store.get(id) {
+        // Every id a report names passes here (#1277).
+        Ok(f) if class.is_some_and(|c| c.home() != f.scope_id) => {
+            Err(MemoryError::Cycle(CycleError::OutsideClass {
+                fact_id: Some(id),
+            }))
+        }
+        Ok(f) => Ok(f),
+        Err(MemoryError::NotFound(_)) => Err(MemoryError::Cycle(missing)),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_active(f: &Fact, expired_in_report: &HashSet<i64>) -> Result<()> {
+    if f.t_expired.is_some() || expired_in_report.contains(&f.id) {
+        return Err(MemoryError::Cycle(CycleError::AlreadyExpired(f.id)));
+    }
+    Ok(())
+}
+
+/// What an `AdjustScore` must pass before anything is written.
+fn check_score(
+    store: &FactStore<'_>,
+    class: Option<VisibilityClass>,
+    fact_id: i64,
+    adjustment: i16,
+    expired_in_report: &HashSet<i64>,
+) -> Result<()> {
+    if adjustment.abs() > MAX_ADJUSTMENT {
+        return Err(MemoryError::Cycle(CycleError::AdjustmentOutOfRange {
+            fact_id,
+            adjustment,
+        }));
+    }
+    let f = named_fact(store, class, fact_id, CycleError::UnknownFact(fact_id))?;
+    ensure_active(&f, expired_in_report)
+}
+
+/// Apply one `AdjustScore` and return the base importance it replaced.
+fn adjust_score(store: &FactStore<'_>, fact_id: i64, adjustment: i16) -> Result<f64> {
+    let before = store.get(fact_id)?.base_importance;
+    let new_importance = f64::from(adjustment)
+        .mul_add(IMPORTANCE_STEP, before)
+        .clamp(0.0, 1.0);
+    store.update_base_importance(fact_id, new_importance)?;
+    Ok(before)
+}
+
+/// Apply one `TagOutcome`: an `OutcomeSignal` event.
+fn tag_outcome(
+    events: &EventStore<'_>,
+    fact_id: i64,
+    outcome: Outcome,
+    now: Timestamp,
+) -> Result<()> {
+    events.insert(&NewEvent {
+        timestamp: now,
+        event_type: EventType::OutcomeSignal,
+        payload: serde_json::json!({
+            "fact_id": fact_id,
+            "outcome": outcome
+        }),
+        source: "dream_cycle".into(),
+        session_id: None,
+        scope_id: 1,
+        origin_node_id: "local".into(),
+        sequence_id: 0,
+        created_at: None,
+    })?;
+    Ok(())
+}
 
 #[async_trait]
 impl ConsolidationStore for SqliteBackend {
@@ -180,18 +266,12 @@ impl ConsolidationStore for SqliteBackend {
         Vec<i64>,
         Vec<(i64, Vec<f32>)>,
     )> {
-        use me_types::types::Timestamp;
-
         use crate::store::edges::EdgeStore;
-        use crate::store::events::EventStore;
-        use crate::store::facts::FactStore;
         use crate::store::lineage::LineageStore;
         use crate::store::schema::{get_config, set_config};
-        use me_types::error::{CycleError, MemoryError};
-        use me_types::types::cycle_report::{ApplyResult, CycleDelta, IMPORTANCE_STEP};
+        use me_types::types::cycle_report::{ApplyResult, CycleDelta};
         use me_types::types::{
-            EventType, MemoryKind, NewEdge, NewEvent, NewLineageRecord, PromotionProvenance,
-            RelationType,
+            MemoryKind, NewEdge, NewLineageRecord, PromotionProvenance, RelationType,
         };
 
         // Config keys — local copies of the private consts in engine/cycle/apply.rs.
@@ -220,31 +300,9 @@ impl ConsolidationStore for SqliteBackend {
                         None
                     };
                 {
-                    fn ensure_active(
-                        f: &me_types::types::Fact,
-                        expired_in_report: &std::collections::HashSet<i64>,
-                    ) -> Result<()> {
-                        if f.t_expired.is_some() || expired_in_report.contains(&f.id) {
-                            return Err(MemoryError::Cycle(CycleError::AlreadyExpired(f.id)));
-                        }
-                        Ok(())
-                    }
-
                     let store = FactStore::new(conn, embed_dim);
                     let require_fact =
-                        |id: i64, missing: CycleError| -> Result<me_types::types::Fact> {
-                            match store.get(id) {
-                                // Every id a report names passes here (#1277).
-                                Ok(f) if class.is_some_and(|c| c.home() != f.scope_id) => {
-                                    Err(MemoryError::Cycle(CycleError::OutsideClass {
-                                        fact_id: Some(id),
-                                    }))
-                                }
-                                Ok(f) => Ok(f),
-                                Err(MemoryError::NotFound(_)) => Err(MemoryError::Cycle(missing)),
-                                Err(e) => Err(e),
-                            }
-                        };
+                        |id: i64, missing: CycleError| named_fact(&store, class, id, missing);
 
                     let ensure_home = |new_fact: &me_types::types::NewFact| -> Result<()> {
                         if class.is_some_and(|c| c.home() != new_fact.scope_id) {
@@ -293,17 +351,13 @@ impl ConsolidationStore for SqliteBackend {
                                 fact_id,
                                 adjustment,
                             } => {
-                                use me_types::types::cycle_report::MAX_ADJUSTMENT;
-                                if adjustment.abs() > MAX_ADJUSTMENT {
-                                    return Err(MemoryError::Cycle(
-                                        CycleError::AdjustmentOutOfRange {
-                                            fact_id: *fact_id,
-                                            adjustment: *adjustment,
-                                        },
-                                    ));
-                                }
-                                let f = require_fact(*fact_id, CycleError::UnknownFact(*fact_id))?;
-                                ensure_active(&f, &expired_in_report)?;
+                                check_score(
+                                    &store,
+                                    class,
+                                    *fact_id,
+                                    *adjustment,
+                                    &expired_in_report,
+                                )?;
                             }
                             CycleDelta::Quarantine { fact_id, .. } => {
                                 let f = require_fact(*fact_id, CycleError::UnknownFact(*fact_id))?;
@@ -425,11 +479,7 @@ impl ConsolidationStore for SqliteBackend {
                             adjustment,
                         } => {
                             let store = FactStore::new(&tx, embed_dim);
-                            let current = store.get(*fact_id)?.base_importance;
-                            let new_importance = f64::from(*adjustment)
-                                .mul_add(IMPORTANCE_STEP, current)
-                                .clamp(0.0, 1.0);
-                            store.update_base_importance(*fact_id, new_importance)?;
+                            adjust_score(&store, *fact_id, *adjustment)?;
                             result.scores_adjusted += 1;
                         }
                         CycleDelta::Quarantine { fact_id, reason } => {
@@ -519,21 +569,8 @@ impl ConsolidationStore for SqliteBackend {
                             to_index.push((promoted_id, source.embedding));
                         }
                         CycleDelta::TagOutcome { fact_id, outcome } => {
-                            let event = NewEvent {
-                                timestamp: now,
-                                event_type: EventType::OutcomeSignal,
-                                payload: serde_json::json!({
-                                    "fact_id": fact_id,
-                                    "outcome": outcome
-                                }),
-                                source: "dream_cycle".into(),
-                                session_id: None,
-                                scope_id: 1,
-                                origin_node_id: "local".into(),
-                                sequence_id: 0,
-                                created_at: None,
-                            };
-                            EventStore::new(&tx, &upcaster_registry).insert(&event)?;
+                            let events = EventStore::new(&tx, &upcaster_registry);
+                            tag_outcome(&events, *fact_id, *outcome, now)?;
                             result.outcomes_tagged += 1;
                         }
                         CycleDelta::Supersede { old_id, new_id } => {
@@ -721,7 +758,6 @@ impl ConsolidationStore for SqliteBackend {
         provenance: &me_types::types::PromotionProvenance,
         declared: &me_types::types::EmbeddingFingerprint,
     ) -> Result<(me_types::types::PromotionResult, Vec<i64>)> {
-        use crate::store::facts::FactStore;
         use crate::store::lineage::LineageStore;
         use crate::store::scopes::ScopeStore;
 
