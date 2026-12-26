@@ -42,6 +42,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # All features compile out the `cfg(not(feature = …))` code: lint the default set too (#757).
+      - name: cargo clippy (default features, deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   docs:
     name: Docs (rustdoc warnings)
