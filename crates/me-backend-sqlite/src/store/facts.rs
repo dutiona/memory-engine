@@ -1397,6 +1397,9 @@ impl<'a> FactStore<'a> {
     /// NULL`) so already-dream-cycled rows — and their embedding BLOBs — are never
     /// materialized, rather than fetched and discarded Rust-side.
     ///
+    /// A fact without a vector, or waiting in the embedding queue for one, is left out too.
+    /// At most `limit` facts, by descending importance, then by id.
+    ///
     /// # Errors
     ///
     /// Returns `MemoryError::Storage` on query failure.
@@ -1406,6 +1409,7 @@ impl<'a> FactStore<'a> {
         end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
+        limit: Option<usize>,
     ) -> Result<Vec<Fact>> {
         // `json_type` (not `json_extract`) keeps this bit-for-bit equivalent to the
         // prior Rust filter `metadata.get("dream_cycle").is_none()`: `json_extract`
@@ -1413,14 +1417,21 @@ impl<'a> FactStore<'a> {
         // serde's `get().is_none()` is true only for an *absent* key. `json_type`
         // returns the text `'null'` for a present-null value (so `IS NULL` is false)
         // and SQL NULL only when the key is absent or the path doesn't resolve.
-        // A fact without a vector (#1021) stays unmarked, so the first cycle after its
-        // embedding takes it.
+        // A fact without a vector (#1021), or in the queue for one (#1289), stays unmarked, so
+        // the first cycle after its embedding takes it. `HAS_VECTOR` also keeps out the facts
+        // the embedder refused for good.
         self.list_active_in_period_inner(
             start,
             end,
             scope_ids,
             fact_type,
-            &["json_type(metadata, '$.dream_cycle') IS NULL", HAS_VECTOR],
+            &[
+                "json_type(metadata, '$.dream_cycle') IS NULL",
+                HAS_VECTOR,
+                "NOT EXISTS (SELECT 1 FROM embed_queue q
+                  WHERE q.fact_id = facts.id AND q.failed_at IS NULL)",
+            ],
+            limit,
         )
     }
 
@@ -1778,7 +1789,7 @@ impl<'a> FactStore<'a> {
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>> {
-        self.list_active_in_period_inner(start, end, scope_ids, fact_type, &[])
+        self.list_active_in_period_inner(start, end, scope_ids, fact_type, &[], None)
     }
 
     /// Shared core for [`Self::list_active_in_period`] and
@@ -1793,6 +1804,7 @@ impl<'a> FactStore<'a> {
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
         extra_conditions: &[&str],
+        limit: Option<usize>,
     ) -> Result<Vec<Fact>> {
         let start_str = start.to_rfc3339();
         let end_str = end.to_rfc3339();
@@ -1837,7 +1849,7 @@ impl<'a> FactStore<'a> {
         let sql = format!(
             "SELECT {FACT_COLUMNS} FROM facts
              WHERE {where_clause}
-             ORDER BY importance_score DESC, id ASC"
+             ORDER BY importance_score DESC, id ASC LIMIT ?"
         );
 
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
@@ -1849,6 +1861,10 @@ impl<'a> FactStore<'a> {
         if fact_type.is_some() {
             params.push(Box::new(ft_str));
         }
+        // SQLite reads a negative limit as no limit.
+        params.push(Box::new(
+            limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+        ));
 
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |row| {
@@ -2411,14 +2427,14 @@ mod tests {
 
         // Both visible before marking.
         let before = store
-            .list_undreamt_in_period(start, end, &[], None)
+            .list_undreamt_in_period(start, end, &[], None, None)
             .unwrap();
         assert_eq!(before.len(), 2);
 
         store.mark_dream_cycled(&[a], 1, Timestamp::now()).unwrap();
 
         let after = store
-            .list_undreamt_in_period(start, end, &[], None)
+            .list_undreamt_in_period(start, end, &[], None, None)
             .unwrap();
         let ids: Vec<i64> = after.iter().map(|f| f.id).collect();
         assert_eq!(
@@ -2454,7 +2470,7 @@ mod tests {
 
         // Semantic-only, both undreamt → exactly the two semantic facts (no episodic).
         let before = store
-            .list_undreamt_in_period(start, end, &[], Some(&FactType::Semantic))
+            .list_undreamt_in_period(start, end, &[], Some(&FactType::Semantic), None)
             .unwrap();
         let mut ids: Vec<i64> = before.iter().map(|f| f.id).collect();
         ids.sort_unstable();
@@ -2463,7 +2479,7 @@ mod tests {
         // Mark one semantic fact → it drops out; the type filter still holds.
         store.mark_dream_cycled(&[s1], 1, Timestamp::now()).unwrap();
         let after = store
-            .list_undreamt_in_period(start, end, &[], Some(&FactType::Semantic))
+            .list_undreamt_in_period(start, end, &[], Some(&FactType::Semantic), None)
             .unwrap();
         assert_eq!(after.iter().map(|f| f.id).collect::<Vec<_>>(), vec![s2]);
     }
@@ -2492,7 +2508,7 @@ mod tests {
         let start = "2000-01-01T00:00:00Z".parse().unwrap();
         let end = "2100-01-01T00:00:00Z".parse().unwrap();
         let undreamt: Vec<i64> = store
-            .list_undreamt_in_period(start, end, &[], None)
+            .list_undreamt_in_period(start, end, &[], None, None)
             .unwrap()
             .iter()
             .map(|f| f.id)
@@ -4254,7 +4270,7 @@ mod tests {
         let start = "2000-01-01T00:00:00Z".parse().unwrap();
         let end = "2100-01-01T00:00:00Z".parse().unwrap();
         let undreamt = store
-            .list_undreamt_in_period(start, end, &[], None)
+            .list_undreamt_in_period(start, end, &[], None, None)
             .unwrap();
         assert_eq!(
             undreamt.iter().map(|f| f.id).collect::<Vec<_>>(),
@@ -4269,6 +4285,46 @@ mod tests {
                 .get("dream_cycle")
                 .is_none()
         );
+    }
+
+    /// A queued memory's vector is about to change, so it waits, whether or not it has one.
+    #[test]
+    fn a_memory_waiting_in_the_queue_is_held_back() {
+        let conn = setup();
+        let store = FactStore::new(&conn, DIM);
+        let queued = store.insert(&make_fact("a", vec![0.1; DIM])).unwrap();
+        let refused = crate::test_util::seed_without_vector(&conn, "refused");
+        let now = "2026-01-01T00:00:00+00:00";
+        conn.execute(
+            "INSERT INTO embed_queue (fact_id, enqueued_at, next_attempt_at) VALUES (?1, ?2, ?2)",
+            params![queued, now],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE embed_queue SET failed_at = ?2 WHERE fact_id = ?1",
+            params![refused, now],
+        )
+        .unwrap();
+
+        let start = "2000-01-01T00:00:00Z".parse().unwrap();
+        let end = "2100-01-01T00:00:00Z".parse().unwrap();
+        let undreamt = || -> Vec<i64> {
+            let facts = store
+                .list_undreamt_in_period(start, end, &[], None, None)
+                .unwrap();
+            facts.iter().map(|f| f.id).collect()
+        };
+        assert_eq!(undreamt(), Vec::<i64>::new());
+
+        conn.execute(
+            "UPDATE embed_queue SET failed_at = ?2 WHERE fact_id = ?1",
+            params![queued, now],
+        )
+        .unwrap();
+        assert_eq!(undreamt(), [queued], "a refused row holds no vector back");
+        conn.execute("DELETE FROM embed_queue WHERE fact_id = ?1", [queued])
+            .unwrap();
+        assert_eq!(undreamt(), [queued]);
     }
 
     // -------------------------------------------------------------------------

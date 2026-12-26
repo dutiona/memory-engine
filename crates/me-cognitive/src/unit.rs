@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use me_storage::{FactFilter, MemoryCtx};
 use me_traits::{
@@ -13,6 +14,7 @@ use me_traits::{
     SummaryGenerator,
 };
 use me_types::error::{CycleError, MemoryError, Result};
+use me_types::limits::MAX_UNIT_FACTS;
 use me_types::types::pruning::{PrunePolicy, PruneStats};
 use me_types::types::search::{SearchQuery, SearchResult};
 use me_types::types::{
@@ -29,6 +31,8 @@ use crate::{CycleContext, CycleDelta, CycleReport, TimeWindow};
 pub struct UnitReport {
     class: VisibilityClass,
     report: CycleReport,
+    refused: Vec<CycleDelta>,
+    more: bool,
 }
 
 impl UnitReport {
@@ -42,6 +46,20 @@ impl UnitReport {
     #[must_use]
     pub const fn report(&self) -> &CycleReport {
         &self.report
+    }
+
+    /// The retirements the cycle proposed and a unit may not propose: each names a memory that
+    /// was not captured in the Home (ADR-0022 §5).
+    #[must_use]
+    pub fn refused(&self) -> &[CycleDelta] {
+        &self.refused
+    }
+
+    /// Whether the unit read as many memories as one unit takes
+    /// ([`MAX_UNIT_FACTS`]), so more may remain.
+    #[must_use]
+    pub const fn more(&self) -> bool {
+        self.more
     }
 }
 
@@ -63,11 +81,21 @@ pub async fn run_unit_cycle(
         .storage
         .list_pinned_facts(&class.readable(), None)
         .await?;
-    let unit = UnitCtx { ctx, class };
+    let unit = UnitCtx {
+        ctx,
+        class,
+        more: AtomicBool::new(false),
+    };
     let cycle_ctx = CycleContext::new(&unit, prior_wisdom, Vec::new(), window);
     let mut report = cycle.run(&cycle_ctx).await?;
-    unit.keep_what_may_be_retired(&mut report).await?;
-    Ok(UnitReport { class, report })
+    let refused = unit.keep_what_may_be_retired(&mut report).await?;
+    let more = unit.more.load(Ordering::Relaxed);
+    Ok(UnitReport {
+        class,
+        report,
+        refused,
+        more,
+    })
 }
 
 /// Everything up to now.
@@ -93,6 +121,8 @@ fn retired(delta: &CycleDelta) -> &[FactId] {
 struct UnitCtx<'a> {
     ctx: MemoryCtx<'a>,
     class: VisibilityClass,
+    /// Set when a read reaches the unit's bound.
+    more: AtomicBool,
 }
 
 impl UnitCtx<'_> {
@@ -102,28 +132,20 @@ impl UnitCtx<'_> {
         self.ctx.storage.get_facts(ids, &filter).await
     }
 
-    async fn keep_what_may_be_retired(&self, report: &mut CycleReport) -> Result<()> {
+    /// Take out of `report` the retirements a unit may not propose, and return them.
+    async fn keep_what_may_be_retired(&self, report: &mut CycleReport) -> Result<Vec<CycleDelta>> {
         let ids: Vec<FactId> = report.deltas.iter().flat_map(retired).copied().collect();
         if ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let own = self.own(&ids).await?;
-        report.deltas.retain(|delta| {
-            let kept = retired(delta).iter().all(|id| {
+        let refused = report.deltas.extract_if(.., |delta| {
+            !retired(delta).iter().all(|id| {
                 own.get(id)
                     .is_some_and(|fact| MemoryKind::of(fact).is_captured())
-            });
-            if !kept {
-                tracing::info!(
-                    home = self.class.home(),
-                    facts = ?retired(delta),
-                    "a proposed retirement was taken out: it names a memory that was not captured \
-                     in this Home"
-                );
-            }
-            kept
+            })
         });
-        Ok(())
+        Ok(refused.collect())
     }
 }
 
@@ -134,13 +156,21 @@ const fn refused<T>(capability: &'static str) -> Result<T> {
 #[async_trait::async_trait]
 impl DreamCtx for UnitCtx<'_> {
     async fn list_undreamt_in_period(&self, window: TimeWindow) -> Result<Vec<Fact>> {
-        let mut facts = self
+        // Both bounds are the window's end, which selects what is valid then. The port's period
+        // is an overlap: over the whole window, ended memories would take a share of the bound.
+        let facts = self
             .ctx
             .storage
-            .list_undreamt_facts_in_period(window.start, window.end, &[self.class.home()], None)
+            .list_undreamt_facts_in_period(
+                window.end,
+                window.end,
+                &[self.class.home()],
+                None,
+                Some(MAX_UNIT_FACTS),
+            )
             .await?;
-        // The port's period is an overlap, so a memory whose validity ended inside it is listed.
-        facts.retain(|fact| fact.t_invalid.is_none_or(|end| end > window.end));
+        self.more
+            .fetch_or(facts.len() == MAX_UNIT_FACTS, Ordering::Relaxed);
         Ok(facts)
     }
 
@@ -191,6 +221,8 @@ mod tests {
     use super::*;
     use crate::test_support::TestEngine;
     use crate::{DefaultDreamCycle, apply_in};
+    use me_traits::CycleCtx;
+    use me_types::limits::MAX_UNIT_FACTS;
     use me_types::types::{Duration, FactType, NewFact};
 
     const DIM: usize = 4;
@@ -267,6 +299,87 @@ mod tests {
         let valid = add(&engine, class, "valid", Some(now + Duration::hours(1))).await;
         let ran = run(&engine, class).await;
         assert_eq!(ran.report().metadata.processed_ids, [valid]);
+    }
+
+    #[tokio::test]
+    async fn a_unit_takes_at_most_its_bound_and_the_next_takes_the_rest() {
+        let (engine, class) = unit().await;
+        let mut ids = Vec::new();
+        for i in 0..MAX_UNIT_FACTS + 3 {
+            ids.push(add(&engine, class, &format!("pattern {i}"), None).await);
+        }
+        let first = run(&engine, class).await;
+        assert_eq!(first.report().metadata.processed_ids, ids[..MAX_UNIT_FACTS]);
+        assert!(first.more());
+        apply_in(
+            engine.ctx(),
+            &engine.graph,
+            &engine.upcaster_registry,
+            Some(first.class()),
+            first.report(),
+        )
+        .await
+        .unwrap();
+
+        let second = run(&engine, class).await;
+        assert_eq!(
+            second.report().metadata.processed_ids,
+            ids[MAX_UNIT_FACTS..]
+        );
+        assert!(!second.more());
+    }
+
+    #[tokio::test]
+    async fn ended_memories_never_fill_a_units_share() {
+        let (engine, class) = unit().await;
+        let ended = Timestamp::now() - Duration::hours(1);
+        for i in 0..MAX_UNIT_FACTS {
+            add(&engine, class, &format!("ended {i}"), Some(ended)).await;
+        }
+        let valid = add(&engine, class, "valid", None).await;
+        let ran = run(&engine, class).await;
+        assert_eq!(ran.report().metadata.processed_ids, [valid]);
+        assert!(!ran.more());
+    }
+
+    /// Proposes to quarantine every memory it is shown.
+    struct QuarantineAll;
+
+    #[async_trait::async_trait]
+    impl DreamCycle for QuarantineAll {
+        async fn run(&self, ctx: &dyn CycleCtx) -> Result<CycleReport> {
+            let mut report = DefaultDreamCycle::with_defaults().run(ctx).await?;
+            report.deltas = report
+                .metadata
+                .processed_ids
+                .iter()
+                .map(|&id| quarantine(id))
+                .collect();
+            Ok(report)
+        }
+    }
+
+    fn quarantine(fact_id: FactId) -> CycleDelta {
+        CycleDelta::Quarantine {
+            fact_id,
+            reason: "test".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_retirement_is_in_the_unit_report() {
+        let (engine, class) = unit().await;
+        let written = NewFact::builder("the user wrote this", vec![0.1; DIM], FactType::Semantic)
+            .scope_id(class.home())
+            .build();
+        let written = engine.storage.insert_fact(&written).await.unwrap();
+        let captured = add(&engine, class, "captured", None).await;
+
+        let ran = run_unit_cycle(engine.ctx(), class, &QuarantineAll)
+            .await
+            .unwrap();
+        assert_eq!(ran.report().deltas, [quarantine(captured)]);
+        assert_eq!(ran.refused(), [quarantine(written)]);
     }
 
     #[tokio::test]

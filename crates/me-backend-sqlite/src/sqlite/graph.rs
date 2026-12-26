@@ -546,6 +546,7 @@ impl FactGraph for SqliteBackend {
         end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
+        limit: Option<usize>,
     ) -> Result<Vec<Fact>> {
         let scope_ids = scope_ids.to_vec();
         let fact_type = fact_type.copied();
@@ -556,6 +557,7 @@ impl FactGraph for SqliteBackend {
                 end,
                 &scope_ids,
                 fact_type.as_ref(),
+                limit,
             )
         })
         .await
