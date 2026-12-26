@@ -181,7 +181,7 @@ let outcome = engine.reconstruct(&new_fp /* dim D′ */, &embedder_at_Dprime).aw
 // engine.reopen_required() == Some(D′); embedding-touching reads now refuse.
 engine.flush_snapshot().await?;                      // fenced → clean no-op (no stale-dim sidecar)
 drop(engine);
-let engine = MemoryEngine::open(EngineConfig::new(path, Dprime) …)?;  // validates clean, rebuilds @ D′
+let engine = MemoryEngine::builder(Dprime).path(path) … .build()?;  // validates clean, rebuilds @ D′
 ```
 
 Reopen re-runs the open path: `validate_embed_dim_against_meta` passes because the active identity is

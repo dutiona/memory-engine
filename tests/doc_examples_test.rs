@@ -236,9 +236,7 @@ async fn the_adding_facts_guide_runs() -> Result<(), memory_engine::MemoryError>
 
 #[tokio::test]
 async fn the_recording_events_guide_runs() -> Result<(), memory_engine::MemoryError> {
-    use std::sync::Arc;
-
-    use memory_engine::{AddFactRequest, EmbeddingProvider, FactType};
+    use memory_engine::EmbeddingProvider;
 
     let embedder: Arc<dyn EmbeddingProvider> = Arc::new(quickstart::DummyEmbedder);
     use memory_engine::types::Timestamp;
@@ -263,9 +261,13 @@ async fn the_recording_events_guide_runs() -> Result<(), memory_engine::MemoryEr
 
     let event_id: i64 = engine.ingest(&event).await?;
 
+    use std::sync::Arc;
+
+    use memory_engine::{AddFactRequest, FactType};
+
     let event_id = engine.ingest(&event).await?;
 
-    // Later, extract a fact from this event
+    // Later, extract a fact from this event, with your EmbeddingProvider in an Arc
     let request = AddFactRequest {
         content: "The capital of France is Paris".into(),
         fact_type: FactType::Semantic,
@@ -281,14 +283,15 @@ async fn the_recording_events_guide_runs() -> Result<(), memory_engine::MemoryEr
 
 #[tokio::test]
 async fn the_bi_temporal_guide_runs() -> Result<(), memory_engine::MemoryError> {
-    use std::sync::Arc;
-
     use memory_engine::search::{SearchMode, SearchQuery};
-    use memory_engine::{AddFactRequest, EmbeddingProvider, FactType, MemoryEngine};
+    use memory_engine::{EmbeddingProvider, MemoryEngine};
 
     let engine = MemoryEngine::builder(384).build()?;
     let embedder: Arc<dyn EmbeddingProvider> = Arc::new(quickstart::DummyEmbedder);
+    use std::sync::Arc;
+
     use memory_engine::types::{AddFactOptions, Duration, Timestamp};
+    use memory_engine::{AddFactRequest, FactType};
 
     let now = Timestamp::now();
     let opts = AddFactOptions {

@@ -40,7 +40,10 @@ Valid time represents when a fact holds in the real world. Both fields are optio
 Set valid time through `AddFactOptions`:
 
 ```rust
+use std::sync::Arc;
+
 use memory_engine::types::{AddFactOptions, Duration, Timestamp};
+use memory_engine::{AddFactRequest, FactType};
 
 let now = Timestamp::now();
 let opts = AddFactOptions {

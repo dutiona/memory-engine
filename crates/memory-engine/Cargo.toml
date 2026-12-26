@@ -219,7 +219,8 @@ path = "../../tests/gate_matrix_parity.rs"
 name = "api_doc_parity"
 path = "../../tests/api_doc_parity.rs"
 
-# #1299: the examples of the README and the guides, compiled and run.
+# #1299: the examples of the README and the guides, compiled and run. The inspection guide dumps in
+# both compressed formats, so it needs their features, as `cargo test --all-features` has.
 [[test]]
 name = "doc_examples_test"
 path = "../../tests/doc_examples_test.rs"

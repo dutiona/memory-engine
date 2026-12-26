@@ -66,6 +66,7 @@ All parameters are configurable through the `PrunePolicy` struct:
 pub struct PrunePolicy {
     pub half_life_days: f64,           // default: 69.0
     pub half_life_overrides: HashMap<FactType, f64>,
+    pub decay_exempt_types: HashSet<FactType>, // default: {Semantic, Procedural}
     pub min_importance: f64,           // default: 0.1
     pub recency_weight: f64,           // default: 0.3
     pub frequency_weight: f64,         // default: 0.2
@@ -96,7 +97,9 @@ let policy = PrunePolicy {
 };
 ```
 
-Facts with a type not in the override map use `half_life_days` (default 69 days).
+Facts with a type not in the override map use `half_life_days` (default 69 days), except those in `decay_exempt_types`:
+by default semantic and procedural facts never decay. An override for such a type, as for `Procedural` above, makes it
+decay again.
 
 ### Validation
 

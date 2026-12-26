@@ -9,7 +9,7 @@ The graph is backed by two layers:
 - **SQLite** (`edges` table) -- persistent storage, source of truth for edge data.
 - **petgraph** (`DiGraph<i64, EdgeData>`) -- in-memory directed graph loaded from SQLite on engine open. All graph queries run against the in-memory representation for speed.
 
-On `MemoryEngine::open`, all active (non-expired) edges are loaded from SQLite into the petgraph instance. The two layers are kept in sync: every mutation (insert, expire) updates both SQLite and the in-memory graph within the same write lock.
+When an engine is built, all active (non-expired) edges are loaded from SQLite into the petgraph instance. The two layers are kept in sync: every mutation (insert, expire) updates both SQLite and the in-memory graph within the same write lock.
 
 ## How edges are created
 

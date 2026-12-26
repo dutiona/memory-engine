@@ -30,7 +30,7 @@ pub struct NewEvent {
 | `scope_id`   | Scope this event belongs to. Use `1` for root scope.            |
 | `origin_node_id` | The node that recorded the event; `"local"` when there is one. |
 | `sequence_id` | The event's place in its node's order; `0` when unused.        |
-| `created_at` | When it was stored; `None` takes the time of the insert.       |
+| `created_at` | When it was stored; `None`, the usual case, leaves it unset.       |
 
 ## Event types
 
@@ -84,9 +84,13 @@ Events and facts serve different purposes:
 A typical workflow: ingest an event first, then extract one or more facts from it using `add_fact`, passing the event ID as `source_event_id` to maintain provenance.
 
 ```rust
+use std::sync::Arc;
+
+use memory_engine::{AddFactRequest, FactType};
+
 let event_id = engine.ingest(&event).await?;
 
-// Later, extract a fact from this event
+// Later, extract a fact from this event, with your EmbeddingProvider in an Arc
 let request = AddFactRequest {
     content: "The capital of France is Paris".into(),
     fact_type: FactType::Semantic,
