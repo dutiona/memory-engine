@@ -254,6 +254,20 @@ pub fn write_to_file(
     Ok(())
 }
 
+/// Remove a snapshot whose content the caller's transaction is about to outdate in a way the
+/// fingerprint need not notice. Call it before the commit, so that a crash in between cannot leave
+/// it behind; the next open rebuilds from the store. A missing file is fine.
+///
+/// # Errors
+///
+/// Returns `MemoryError::Storage` if the file exists and cannot be removed.
+pub fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StorageError::backend(e).into()),
+        _ => Ok(()),
+    }
+}
+
 /// Wrap arbitrary fuzzer bytes as the **payload** of an otherwise-valid
 /// snapshot envelope: a correct header (current [`FORMAT_VERSION`] +
 /// `embed_dim`) and a blake3 recomputed over `payload`. Without this the
