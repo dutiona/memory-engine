@@ -99,6 +99,7 @@ pub async fn move_fact(
 /// assert!(me_ingest::validate_importance(Some(1.0)).is_ok());
 /// assert!(me_ingest::validate_importance(None).is_ok());
 /// assert!(me_ingest::validate_importance(Some(1.5)).is_err());
+/// assert!(me_ingest::validate_importance(Some(-0.1)).is_err());
 /// assert!(me_ingest::validate_importance(Some(f64::NAN)).is_err());
 /// ```
 pub fn validate_importance(importance: Option<f64>) -> Result<()> {

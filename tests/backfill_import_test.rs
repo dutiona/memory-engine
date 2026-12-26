@@ -603,6 +603,30 @@ async fn a_refused_record_is_skipped_and_counted() {
     assert_eq!(outcomes(&later), [ImportOutcome::Stored], "no key was held");
 }
 
+/// #584: a memory whose importance is off `[0, 1]` is refused, and the rest of the upload stored.
+#[tokio::test]
+async fn a_memory_whose_importance_is_out_of_range_is_refused() {
+    let s = Store::new();
+    let weighed = |id: &str, importance: f64| {
+        let mut item = memory(id, id, at(0));
+        if let ImportItem::Memory(memory) = &mut item {
+            memory.item.importance = importance;
+        }
+        item
+    };
+    let items = [
+        weighed("bf.m.1", 1.5),
+        weighed("bf.m.2", f64::NAN),
+        weighed("bf.m.3", 1.0),
+    ];
+
+    let write = s.write(&upload(HOME), &items, &[]).await;
+
+    let refused = ImportOutcome::Refused("the memory's importance is outside [0, 1]");
+    assert_eq!(outcomes(&write), [refused, refused, ImportOutcome::Stored]);
+    assert_eq!(s.engine.list_active_facts(None).await.unwrap().len(), 1);
+}
+
 /// An imported memory names its machine in its metadata, and its event, which records the import,
 /// is its `source_event_id`.
 #[tokio::test]
