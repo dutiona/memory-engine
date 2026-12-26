@@ -1,6 +1,7 @@
 //! `recall` (ADR-0020 §8): search the memories this session can read, `recall(query, project?)`,
 //! or read one of them in full, `recall(id, from?, project?)`.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -20,6 +21,11 @@ use crate::project::ProjectKey;
 
 /// A fixed result count keeps the recall log comparable (ADR-0020 §8: no limit argument).
 const RESULTS: usize = 10;
+
+/// How deep a second read goes when copies of one text took places in the first (#1297). The
+/// largest group of copies seen when it was chosen, 98, and nine other texts take 107. Not the
+/// first read's depth: a limit sets how deep each channel ranks, so it would re-rank every recall.
+const REREAD: usize = 200;
 
 /// A recall query is a sentence, not a document; the cap is what bounds one call's
 /// full-text cost.
@@ -249,8 +255,8 @@ async fn search(
         search_query = search_query.text(terms.clone());
     }
     let (response, vector, degraded) =
-        embed_and_search(ctx, query, search_query, terms.is_some()).await;
-    let mode = match (vector, terms.is_some()) {
+        embed_and_search(ctx, query, &search_query, terms.is_some()).await;
+    let mode = match (vector.is_some(), terms.is_some()) {
         (true, true) => "hybrid",
         (true, false) => "vector only",
         (false, _) => "full-text only",
@@ -267,26 +273,42 @@ async fn search(
     // Not `project`: the record's own provenance (the request's project facts) holds that key.
     detail.insert("project_arg".to_owned(), project.as_deref().into());
     detail.insert("scope".to_owned(), json!(scope));
-    detail.insert(
-        "settings".to_owned(),
-        settings_log(
-            mode,
-            degraded,
-            ctx.embedder.map(|p| p.provider().fingerprint()).as_ref(),
-            json!({ "results": RESULTS, "item_bytes": ITEM_BYTES, "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis() }),
-        ),
+    let mut settings = settings_log(
+        mode,
+        degraded,
+        ctx.embedder.map(|p| p.provider().fingerprint()).as_ref(),
+        json!({ "results": RESULTS, "item_bytes": ITEM_BYTES, "embed_ms": embedding::RECALL_EMBED_LIMIT.as_millis() }),
     );
     let Some(response) = response else {
+        detail.insert("settings".to_owned(), settings);
         detail.insert("results".to_owned(), json!([]));
         detail.insert("fact_ids".to_owned(), json!([]));
         return Ok((answer.to_string(), detail));
     };
-    let response = response.map_err(|e| e.to_string())?;
+    let mut found = response.map_err(|e| e.to_string())?.results;
+    let mut retrieved = RESULTS;
     // Folding the texts and finding the passages is CPU work on the memories' whole texts.
-    let (shown, log) =
-        tokio::task::spawn_blocking(move || once_each(&response.results, &passage_query))
-            .await
-            .map_err(|e| e.to_string())?;
+    let copies;
+    (found, copies) = cpu(move || {
+        let copies = found.len() == RESULTS && one_per_text(&found).offer.len() < RESULTS;
+        (found, copies)
+    })
+    .await?;
+    if copies {
+        retrieved = REREAD;
+        let mut deeper = search_query.limit(REREAD);
+        if let Some(vector) = vector {
+            deeper = deeper.embedding(vector);
+        }
+        let response = ctx.engine.execute_query(&deeper).await;
+        let deeper = response.map_err(|e| e.to_string())?.results;
+        // What the first read ranked keeps its place: the deeper one only fills those copies held.
+        let first: HashSet<i64> = found.iter().map(|r| r.fact.id).collect();
+        found.extend(deeper.into_iter().filter(|r| !first.contains(&r.fact.id)));
+    }
+    settings["caps"]["retrieved"] = retrieved.into();
+    detail.insert("settings".to_owned(), settings);
+    let (shown, log) = cpu(move || once_each(&found, &passage_query)).await?;
     detail.insert("results".to_owned(), log);
     let mut results = Vec::new();
     let mut cut = Vec::new();
@@ -315,6 +337,13 @@ async fn search(
     }
     answer["results"] = results.into();
     Ok((answer.to_string(), detail))
+}
+
+/// Run `work` off the async runtime.
+async fn cpu<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A memory the answer shows.
@@ -362,17 +391,17 @@ fn once_each(results: &[SearchResult], query: &str) -> (Vec<Shown>, Value) {
 }
 
 /// Run `search_query`, with the embedding of `query` when the embedder gives one in time:
-/// the answer (`None` when there is neither text nor a vector to search with), whether a vector
-/// was searched with, and the embed's degraded cause. The embed always runs. With words, the
+/// the answer (`None` when there is neither text nor a vector to search with), the vector it
+/// searched with, and the embed's degraded cause. The embed always runs. With words, the
 /// full-text channel runs beside it; a wordless query has only the vector, so it waits for it.
 async fn embed_and_search(
     ctx: &CallContext<'_>,
     query: String,
-    search_query: MemoryQuery,
+    search_query: &MemoryQuery,
     has_terms: bool,
 ) -> (
     Option<memory_engine::Result<memory_engine::QueryResponse>>,
-    bool,
+    Option<Vec<f32>>,
     Option<&'static str>,
 ) {
     let deadline = Instant::now() + embedding::RECALL_EMBED_LIMIT;
@@ -393,7 +422,7 @@ async fn embed_and_search(
         let (embedded, response) = tokio::join!(
             embed,
             ctx.engine
-                .execute_query_with_pending_embedding(&search_query, pending)
+                .execute_query_with_pending_embedding(search_query, pending)
         );
         (embedded, Some(response))
     } else {
@@ -401,7 +430,7 @@ async fn embed_and_search(
         let response = match &embedded {
             Some(Ok(vector)) => Some(
                 ctx.engine
-                    .execute_query(&search_query.embedding(vector.clone()))
+                    .execute_query(&search_query.clone().embedding(vector.clone()))
                     .await,
             ),
             _ => None,
@@ -409,9 +438,9 @@ async fn embed_and_search(
         (embedded, response)
     };
     match embedded {
-        Some(Ok(_)) => (response, true, None),
-        Some(Err(cause)) => (response, false, Some(cause.as_str())),
-        None => (response, false, None),
+        Some(Ok(vector)) => (response, Some(vector), None),
+        Some(Err(cause)) => (response, None, Some(cause.as_str())),
+        None => (response, None, None),
     }
 }
 

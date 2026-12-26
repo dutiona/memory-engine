@@ -366,3 +366,72 @@ async fn results_stay_in_relevance_order() {
     let (results, _) = searched(&server, "kestrel").await;
     assert_eq!(ids(&results), [best, other]);
 }
+
+/// The second read ranks deeper, so it orders the memories otherwise: here the last one ahead of
+/// some of the nine. It only takes the place the copy held.
+#[tokio::test]
+async fn the_deeper_read_only_fills_places() {
+    let server = TestServer::start().await;
+    // Nearest the query, and found by the vector search alone.
+    for step in 0..18 {
+        seed_away(&server, &format!("merlin {step}"), step).await;
+    }
+    let mut first = Vec::new();
+    for step in 18..27 {
+        let padding = "over the cliff ".repeat(usize::from(step));
+        let id = seed_away(&server, &format!("kestrel {step} {padding}"), step).await;
+        first.push(id);
+    }
+    let last = format!("kestrel 26 {}", "over the cliff ".repeat(26));
+    seed_away(&server, &last, 27).await;
+    for step in 28..32 {
+        seed_away(&server, &format!("merlin {step}"), step).await;
+    }
+    // The best full-text match, with more than 30 vectors nearer than its own.
+    let filler = seed_away(&server, "kestrel", 40).await;
+
+    let (results, record) = searched(&server, "kestrel").await;
+    assert_eq!(record["settings"]["caps"]["retrieved"], 200);
+    let shown = ids(&results);
+    assert_eq!(shown[..8], first[..8]);
+    assert!(
+        results[8]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("kestrel 26")
+    );
+    assert_eq!(shown[9], filler);
+    assert_eq!(shown.len(), 10);
+}
+
+/// Production's largest group of copies, 98, leading both searches.
+#[tokio::test]
+async fn the_largest_group_leaves_room_for_nine_other_texts() {
+    for (query, embedder) in [("kestrel", true), ("?!", true), ("kestrel", false)] {
+        let server = if embedder {
+            TestServer::start().await
+        } else {
+            TestServer::start_without_embedder().await
+        };
+        for step in 1..=12 {
+            seed_away(&server, &format!("a kestrel on ledge {step}"), step).await;
+        }
+        let (results, record) = searched(&server, query).await;
+        assert_eq!(results.len(), 10, "{query}");
+        assert_eq!(record["settings"]["caps"]["retrieved"], 10, "{query}");
+
+        for _ in 0..98 {
+            seed_away(&server, "kestrel", 0).await;
+        }
+        let (results, record) = searched(&server, query).await;
+        let texts: std::collections::HashSet<_> =
+            results.iter().map(|r| r["content"].to_string()).collect();
+        assert_eq!((results.len(), texts.len()), (10, 10), "{query}");
+        assert_eq!(record["settings"]["caps"]["retrieved"], 200, "{query}");
+        assert_eq!(record["results"].as_array().unwrap().len(), 107, "{query}");
+        if embedder {
+            let requests = server.embedder.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2, "one embed for each recall");
+        }
+    }
+}
