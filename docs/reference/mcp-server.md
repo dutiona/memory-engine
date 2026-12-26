@@ -772,6 +772,33 @@ counted.
 podman exec -i <container> sqlite3 -readonly -header -cmd '.timeout 5000' <db> < docs/reference/nightly-starts.sql
 ```
 
+A third query counts, per machine, the session starts of the last seven days that got an answer (#1248). It joins each
+captured `session_start` event, which the plugin queues before it asks for the context, to the row of its read:
+
+- `answered`: the server had its answer ready in time, with memories or with `nothing relevant`.
+- `timed_out`: the server's 3 s ran out, or nobody waited for the answer any more. It points to a slow server.
+- `no_row`: the event arrived and no read was logged. The request never came, was refused or was not sent, the server was
+  down, or the row could not be written; the count does not say which.
+- `last_failed`: the newest starts that failed in a row.
+
+The last line, `(total)`, holds the sums and is always there, so an output without it is incomplete. The last hour is
+left out, because an event may still wait in a client's outbox. A repeated read counts once, and a subagent's start is
+not counted.
+
+This is the server's view. It cannot see a block that the client did not wait for although the server still sent it, nor
+a machine whose events never arrive. The share of sent blocks that reach a session is another figure, and only the
+client's own files show it.
+
+```{literalinclude} session-starts.sql
+:language: sql
+```
+
+The image carries the query, so it always fits the server's schema:
+
+```bash
+podman exec <container> sqlite3 -readonly -bail -cmd '.timeout 5000' <db> '.read /usr/local/share/memory-engine/session-starts.sql'
+```
+
 ### Backfill uploads
 
 `POST /backfill/uploads` imports one source file per request from a machine that holds copies of its own history (#1026):

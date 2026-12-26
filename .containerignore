@@ -5,6 +5,7 @@
 !Cargo.lock
 !crates/
 !vendor/
+!docs/reference/session-starts.sql
 **/target
 **/.worktrees
 **/.env
