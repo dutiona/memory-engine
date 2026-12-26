@@ -314,20 +314,20 @@ async fn search(
     let mut cut = Vec::new();
     for Shown {
         fact,
-        shown,
+        bytes,
         variants,
     } in &shown
     {
         let home = super::holder(ctx, fact, &homes)
             .ok_or_else(|| format!("fact {} is outside the Homes read", fact.id))?;
         let next = call_args(fact.id, None, project.as_deref());
-        let mut result = shape(fact, home.scope_label(), shown.clone(), Some(next));
+        let mut result = shape(fact, home.scope_label(), bytes.clone(), Some(next));
         if !variants.is_empty() {
             result["variants"] = json!(variants);
         }
         results.push(result);
-        if shown.len() < fact.content.len() {
-            cut.push(json!({ "id": fact.id, "from": shown.start, "to": shown.end }));
+        if bytes.len() < fact.content.len() {
+            cut.push(json!({ "id": fact.id, "from": bytes.start, "to": bytes.end }));
         }
     }
     let fact_ids: Vec<i64> = shown.iter().map(|s| s.fact.id).collect();
@@ -350,7 +350,7 @@ async fn cpu<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Re
 struct Shown {
     fact: Fact,
     /// The bytes of its text shown.
-    shown: Range<usize>,
+    bytes: Range<usize>,
     /// The other memories read whose text differs from this one in spacing or case only.
     variants: Vec<i64>,
 }
@@ -373,7 +373,7 @@ fn once_each(results: &[SearchResult], query: &str) -> (Vec<Shown>, Value) {
         .into_iter()
         .map(|fact| Shown {
             fact: fact.clone(),
-            shown: passage::passage(&fact.content, query, ITEM_BYTES),
+            bytes: passage::passage(&fact.content, query, ITEM_BYTES),
             variants: log
                 .iter()
                 .zip(results)

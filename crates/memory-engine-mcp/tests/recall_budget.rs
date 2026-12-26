@@ -272,7 +272,7 @@ async fn a_memory_of_3000_bytes_is_unchanged() {
 /// A vector further from the mock embedder's query the larger `step` is.
 fn away(step: u16) -> Vec<f32> {
     let mut vector = vec![0.25; DIM];
-    vector[0] += f32::from(step) * 0.05;
+    vector[0] = f32::from(step).mul_add(0.05, vector[0]);
     vector
 }
 
