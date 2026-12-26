@@ -256,7 +256,7 @@ pub trait SessionExtractor {
 }
 ```
 
-The method receives a `CandidateEpisode` (pre-filtered conversation turns with matched keywords and a category) and the session's heuristic outcome. It returns zero or more `ExtractedFact` values, each with content, fact type, importance, category, and metadata.
+The method receives a `CandidateEpisode` (pre-filtered conversation turns with matched keywords and a category) and the session's heuristic outcome. It returns zero or more `ExtractedFact` values, each with content, fact type, importance, category, and metadata. A fact whose importance is outside `[0, 1]` is skipped with a warning, and the rest of the session is imported.
 
 The default implementation (`KeywordExtractor`) maps `(category, outcome)` pairs to `(FactType, importance)` without requiring an LLM:
 

@@ -110,7 +110,8 @@ pub struct PromoteRequest {
     /// [`MemoryError::EmbeddingModelMismatch`](crate::error::MemoryError::EmbeddingModelMismatch)
     /// unless it equals the store's identity.
     pub embedding_fingerprint: EmbeddingFingerprint,
-    /// Importance score for the promoted fact.
+    /// Importance score for the promoted fact, in `[0, 1]`: the promotion is refused with
+    /// `Conflict(PolicyParameter)` otherwise.
     pub importance: f64,
     /// Metadata JSON (will have `promotion_provenance` key injected).
     pub metadata: serde_json::Value,

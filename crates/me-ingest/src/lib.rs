@@ -83,14 +83,27 @@ pub async fn move_fact(
     Ok(written.id)
 }
 
-/// Validate a caller-supplied `importance` override.
+/// Validate the importance of a fact about to be stored: it lives in `[0, 1]`.
 ///
-/// `AddFactOptions::base_importance` is documented as living in `[0, 1]`. We
-/// reject out-of-range values (and non-finite ones such as `NaN`/`±inf`)
+/// We reject out-of-range values (and non-finite ones such as `NaN`/`±inf`)
 /// loudly rather than clamping silently, mirroring the typed
 /// `Conflict(PolicyParameter)` errors raised elsewhere for out-of-range
 /// policy parameters. `None` is always valid (the engine default is used).
-fn validate_importance(importance: Option<f64>) -> Result<()> {
+///
+/// # Errors
+///
+/// [`MemoryError::Conflict`] (`PolicyParameter`) when the value is outside `[0, 1]` or not
+/// finite.
+///
+/// # Examples
+///
+/// ```
+/// assert!(me_ingest::validate_importance(Some(1.0)).is_ok());
+/// assert!(me_ingest::validate_importance(None).is_ok());
+/// assert!(me_ingest::validate_importance(Some(1.5)).is_err());
+/// assert!(me_ingest::validate_importance(Some(f64::NAN)).is_err());
+/// ```
+pub fn validate_importance(importance: Option<f64>) -> Result<()> {
     if let Some(v) = importance
         && (!v.is_finite() || !(0.0..=1.0).contains(&v))
     {
