@@ -203,6 +203,13 @@ pub fn read_fingerprint(conn: &Connection) -> Result<DbFingerprint> {
 // File I/O
 // ---------------------------------------------------------------------------
 
+/// The directory that holds `path`: `.` for a bare file name, whose parent is an empty path.
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Write a snapshot to disk atomically.
 ///
 /// 1. Serialize header and payload with `rmp_serde::to_vec_named` (named
@@ -234,7 +241,7 @@ pub fn write_to_file(
         .map_err(|_| MemoryError::Internal("snapshot header too large".into()))?;
 
     // Write to a temp file in the same directory for atomic rename.
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = directory(path);
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
 
     tmp.write_all(&header_len.to_le_bytes())?;
@@ -257,16 +264,26 @@ pub fn write_to_file(
 /// Remove a snapshot that the caller's transaction outdates and the fingerprint need not notice.
 ///
 /// Call it before the commit, so that a crash in between cannot leave the file behind; the next
-/// open rebuilds from the store. A missing file is fine.
+/// open rebuilds from the store. On Unix the directory is synced, or a power loss could bring the
+/// file back beside the commit. A missing file is fine, a missing directory is not.
 ///
 /// # Errors
 ///
-/// Returns `MemoryError::Storage` if the file exists and cannot be removed.
+/// Returns `MemoryError::Storage` if the file exists and cannot be removed, or if its directory
+/// cannot be opened and synced.
 pub fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StorageError::backend(e).into()),
-        _ => Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(StorageError::backend(e).into());
+        }
+        _ => {}
     }
+    // For a missing file too: an earlier call may have removed it and failed to sync.
+    #[cfg(unix)]
+    fs::File::open(directory(path))
+        .and_then(|dir| dir.sync_all())
+        .map_err(StorageError::backend)?;
+    Ok(())
 }
 
 /// Wrap arbitrary fuzzer bytes as the **payload** of an otherwise-valid
@@ -433,6 +450,21 @@ mod tests {
     fn snapshot_path_derivation() {
         let p = snapshot_path(Path::new("/data/memory.db"));
         assert_eq!(p, PathBuf::from("/data/memory.db.snapshot"));
+    }
+
+    /// The sync itself shows only after a power loss; its failure shows as an error (#1335).
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_cannot_be_synced_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db.snapshot");
+        fs::write(&path, b"old").unwrap();
+        remove(&path).unwrap();
+        assert!(!path.exists());
+        remove(&path).unwrap();
+        assert!(remove(&dir.path().join("gone/test.db.snapshot")).is_err());
+        // A store opened by a bare name: its directory is the current one, not an empty path.
+        assert_eq!(directory(Path::new("test.db.snapshot")), Path::new("."));
     }
 
     #[test]
