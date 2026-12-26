@@ -6,8 +6,8 @@ the two counters. The code is `crates/memory-engine/src/redact/`.
 
 ## Rules
 
-A detected secret is replaced by `[REDACTED:<rule>]`. Detectors run in priority order; an earlier one wins an
-overlap.
+A detected secret is replaced by `[REDACTED:<rule>]`. Private keys go first, each as one block
+([below](#private-keys), #1319). Then the detectors run in priority order; an earlier one wins an overlap.
 
 | Priority | Rule | Matches |
 |---|---|---|
@@ -28,7 +28,6 @@ overlap.
 | `openai-key` | `sk-` | token |
 | `google-api-key` | `AIza` | token |
 | `slack-token` | `xoxb-`, `xoxp-`, `xapp-` | token |
-| `private-key-header` | `-----BEGIN` | token |
 | `jwt` | `eyJ` (needs a dot past the prefix) | token |
 | `sendgrid` | `SG.` (needs a dot past the prefix) | token |
 | `huggingface-token` | `hf_` | base62 |
@@ -48,7 +47,7 @@ providers document one, so an identifier such as `npm_config_user_agent` stays r
 Never redacted:
 
 - Email addresses.
-- Link contents (`scheme://` and the RFC 3986 characters but `'(),;`), query keys included: only rules 0, 1 and 3
+- Link contents (`scheme://` and the RFC 3986 characters but `'(),;`), query keys included: only private keys and rules 0, 1 and 3
   apply to a match that starts in a link's body, after its `://`, and its userinfo is not part of it (owner ruling,
   2026-11-17). A token glued to a URL with no separator (`AKIA…https://`, `ghp_…/https://`) starts before the body,
   so it is redacted; its placeholder then keeps the link, so a later pass leaves the link's content alone (only a
@@ -78,6 +77,27 @@ rewritten, only its value: an event payload's own member names (they take every 
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
 `memory_type`, `route`); any other metadata key, nested ones included, is the caller's and is redacted. A tool input's
 own keys are scrubbed when the call is captured.
+
+## Private keys
+
+A private key becomes one `[REDACTED:private-key]`. The rule runs before every other, the denylist included, because a match
+inside a key's body would otherwise save the rest of it. knowledge-base ports this section, and the shared fixture's `key-`
+cases pin it.
+
+A *marker* is `-----BEGIN L-----` or `-----END L-----`, anywhere on its line, where `L` is 1 to 64 ASCII letters, digits and spaces. It
+is private when `L` holds `PRIVATE KEY`: RSA, EC, PKCS#8, OpenSSH and PGP keys. A *run* is as many `[A-Za-z0-9+/=]` as follow one
+another. Lengths count characters.
+
+- **A whole key** is a private BEGIN whose next marker is a private END. It is taken with both markers when its runs of 16 or
+  more make up at least half of what stands between them. Indentation, line numbers, a diff's `+`, armor headers and line
+  breaks written as escapes do not outweigh a key's lines; prose or code that only names both markers does, and stays.
+- **A key cut short** has no END. Its BEGIN is taken with the runs of 40 or more that follow it, each within 16 characters of
+  the last and with no `://` before it.
+
+It applies inside a link too: a key glued to one is still a key. A marker alone is no secret and stays. **Left by choice:** the last line of a cut key when it is under 40 characters; a cut
+key with armor headers; a piece of a key without its BEGIN, whose long lines `high-entropy` judges; PuTTY's `.ppk` and OpenVPN's
+static keys, judged the same way. **Taken by choice:** a sample key, a drawn body (`AAAA…`) included. A certificate's, a public
+key's or a signature's long lines read as `high-entropy`, though they are no secret.
 
 ## Password assignments
 

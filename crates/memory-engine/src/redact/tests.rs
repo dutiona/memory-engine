@@ -89,6 +89,35 @@ fn the_denylist_wins_over_a_signature_and_merges_overlaps() {
     );
 }
 
+/// A literal inside a key's body does not save the rest of the key (#1319).
+#[test]
+fn a_denylisted_word_in_the_body_does_not_save_the_key() {
+    let marker = |which: &str| format!("-----{which} PRIVATE {}-----", "KEY");
+    let line = "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay".repeat(2);
+    let text = format!("{}\n{line}\n{}", marker("BEGIN"), marker("END"));
+    let (clean, found) = scrub_with(&text, &dl(&["Nm4Kc8Hd"])).unwrap();
+    assert_eq!(clean, "[REDACTED:private-key]");
+    assert_eq!(found, 1);
+}
+
+/// A captured tool text is redacted, then cut: a key longer than the cut leaves no line of it.
+#[test]
+fn a_key_longer_than_the_cut_leaves_no_line() {
+    let marker = |which: &str| format!("-----{which} RSA PRIVATE {}-----", "KEY");
+    let line = "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay".repeat(2);
+    let body = format!("{line}\n").repeat(25);
+    let text = format!(
+        "$ cat id_rsa\n{}\n{body}{}\n",
+        marker("BEGIN"),
+        marker("END")
+    );
+    assert!(text.len() > 3 * CAPTURE_CAP);
+    assert_eq!(
+        excerpt(&text).unwrap(),
+        "$ cat id_rsa\n[REDACTED:private-key]\n"
+    );
+}
+
 #[test]
 fn the_denylist_skips_short_literals_and_placeholders() {
     let text = "the cat sat on the mat";
@@ -239,7 +268,7 @@ fn password_assignment_rate() {
         let (mut damaged, mut caught) = (Vec::<&str>::new(), 0);
         for sample in corpus.iter().filter(|s| s["set"] == set) {
             let text = joined(&sample["text"]);
-            let bodies = links(&text).1;
+            let bodies = links(&text);
             let found: Vec<&str> = assignment::detect(&text)
                 .into_iter()
                 .filter(|&(start, _)| !bodies.holds(start))
