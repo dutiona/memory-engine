@@ -325,7 +325,7 @@ need **not** match. Share the axes; keep the assignments local.
   (`autonomous-agent-project/raw/landscape/35-memory-data-structure-landscape.md`) — the
   representation-space inventory (whitened/isotropic as universal prerequisite, the
   `projection_matrices` table, the `DerivedStructureRegistry` / `SpaceEpochCounter` /
-  content-fingerprint freshness machinery, decoupled by compute tier).
+  fingerprint freshness machinery, decoupled by compute tier).
 - Ethayarajh (2019). _How Contextual are Contextualized Word Representations?_
   EMNLP-IJCNLP 2019, 55–65 (ACL D19-1006). _(Anisotropy of contextual embeddings —
   the bias `W` removes.)_
