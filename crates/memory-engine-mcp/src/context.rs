@@ -363,22 +363,26 @@ fn kept_line(status: &str, block: Option<&str>, now: Timestamp) -> Option<String
     })
 }
 
-/// The claim on one `(machine, event ID)` while its read runs.
-struct Claim {
+/// The claim on one `(machine, event ID)` while its read runs. Each counts as one session start
+/// being read.
+pub struct Claim {
     shared: Arc<Shared>,
     key: (String, String),
 }
 
 impl Claim {
-    fn take(shared: &Arc<Shared>, key: (String, String)) -> Option<Self> {
+    pub fn take(shared: &Arc<Shared>, key: (String, String)) -> Option<Self> {
         let fresh = shared
             .reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone());
-        fresh.then(|| Self {
-            shared: Arc::clone(shared),
-            key,
+        fresh.then(|| {
+            shared.starts.send_modify(|n| *n += 1);
+            Self {
+                shared: Arc::clone(shared),
+                key,
+            }
         })
     }
 }
@@ -390,6 +394,7 @@ impl Drop for Claim {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.key);
+        self.shared.starts.send_modify(|n| *n -= 1);
     }
 }
 

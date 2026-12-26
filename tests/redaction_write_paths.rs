@@ -143,11 +143,13 @@ const EXEMPT: &[(&str, &str)] = &[
     ("near_pairs_of", "a read: no write"),
     ("prepare_unit", "reads and decides: writes nothing"),
     ("record", "accessor"),
+    ("finishing", "builds a record: writes nothing"),
     (
         "commit_unit",
         "ids, numbers and fixed phrases, no memory's text (tests/nightly_unit_test.rs)",
     ),
     ("fail_unit", "an error class, a static name"),
+    ("failed_unit", "builds a record: writes nothing"),
     ("keep_nightly_run", "times, a count and a trigger: no text"),
     ("pending_segments", "read"),
     ("segment_work", "read"),

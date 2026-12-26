@@ -393,11 +393,12 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
     assert_eq!((last, units), (kept, vec![(2, second)]));
 
     // A failed unit puts its Home back on the backlog.
-    let id = store
+    let (id, failed) = store
         .engine
         .fail_unit(home, run(3), "storage")
         .await
         .unwrap();
+    assert_eq!(failed.failed.as_deref(), Some("storage"));
     assert_eq!(store.engine.nightly_backlog().await.unwrap(), [home]);
     store
         .engine
@@ -405,11 +406,7 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
         .await
         .unwrap();
     let (_, units) = read_last_nightly(&store.db).unwrap().unwrap();
-    assert_eq!(units.len(), 1);
-    assert_eq!(
-        (units[0].0, units[0].1.failed.as_deref()),
-        (id, Some("storage"))
-    );
+    assert_eq!(units, [(id, failed)], "kept as it is returned");
 }
 
 #[tokio::test]

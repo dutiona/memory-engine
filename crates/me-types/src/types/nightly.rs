@@ -105,6 +105,23 @@ pub struct NightlyRun {
     pub waiting: usize,
 }
 
+/// What one run of the job answers with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunReport {
+    /// The run as the store keeps it; a dry run's is not kept.
+    pub run: NightlyRun,
+    /// One unit per Home, in the order they ran.
+    pub units: Vec<RunUnit>,
+}
+
+/// One unit of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunUnit {
+    /// The ID of its `nightly_units` row; `None` in a dry run, which keeps no row.
+    pub id: Option<i64>,
+    pub record: UnitRecord,
+}
+
 /// What started a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

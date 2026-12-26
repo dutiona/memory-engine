@@ -462,6 +462,8 @@ pub struct TestServer {
     closed: Option<(u16, Option<tokio::net::TcpSocket>)>,
     /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
     _first: Option<FirstHold>,
+    /// A clone of the server that is serving: it shares that one's claims and shutdown fence.
+    served: Option<MemoryMcpServer>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -696,6 +698,7 @@ impl TestServer {
             denylist,
             closed,
             _first: first,
+            served: None,
             shutdown: None,
             task: None,
         };
@@ -717,6 +720,7 @@ impl TestServer {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}", listener.local_addr().unwrap());
+        self.served = Some(server.clone());
         let (tx, rx) = oneshot::channel();
         let hosts = self.allowed_hosts.clone();
         self.task = Some(tokio::spawn(http::serve(
@@ -775,6 +779,11 @@ impl TestServer {
     #[must_use]
     pub fn db(&self) -> PathBuf {
         self.dir.path().join("memory.db")
+    }
+
+    #[must_use]
+    pub const fn served(&self) -> &MemoryMcpServer {
+        self.served.as_ref().expect("the server serves")
     }
 
     /// Fact `id`'s embedding-queue row, `(attempts, next_attempt_at, failed_at, last_error)`;
@@ -1185,6 +1194,43 @@ impl TestServer {
                 .count();
             let took = began.elapsed();
             assert_eq!(found, 60);
+            if took >= floor {
+                return took;
+            }
+            rows *= 2;
+        }
+    }
+
+    /// Make a nightly unit's first read of the Home of fact `template` take at least `floor` on
+    /// this machine, and return what one took. Pinned copies of the fact, which every unit of the
+    /// Home reads as context and none takes as its own, double until reading the store's memories
+    /// lasts `floor`: measured, never a fixed count.
+    pub async fn slow_unit_read(&self, template: i64, floor: Duration) -> Duration {
+        // Metadata is decoded with each memory read, and a repeated key is parsed each time and
+        // kept once: a few thousand copies read slowly and stay small in memory. The mark keeps
+        // them out of the unit's own memories.
+        let metadata = format!("{{\"dream_cycle\":0{}}}", ",\"pad\":0".repeat(2_000));
+        let mut rows = 1_000_u64;
+        loop {
+            rusqlite::Connection::open(self.db())
+                .unwrap()
+                .execute(
+                    &format!(
+                        "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, \
+                         t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+                         last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
+                         WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
+                         SELECT content, content_hash, embedding, fact_type, '2001-01-01T00:00:00Z', \
+                         t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+                         last_accessed, ?2, scope_id, 1, importance_score, surfaced_at \
+                         FROM facts, c WHERE id = ?1"
+                    ),
+                    rusqlite::params![template, metadata],
+                )
+                .unwrap();
+            let began = Instant::now();
+            self.engine.list_active_facts(None).await.unwrap();
+            let took = began.elapsed();
             if took >= floor {
                 return took;
             }

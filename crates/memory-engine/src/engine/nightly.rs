@@ -39,8 +39,8 @@ pub struct PreparedUnit {
 }
 
 impl PreparedUnit {
-    /// What the commit will keep, less what it adds: the segments, the end time and the
-    /// importance each rescoring replaces. Uncommitted, it is a dry run's report.
+    /// What the unit read and decided: what the commit will keep, less what it adds (the
+    /// segments, the end time and the importance each rescoring replaces).
     ///
     /// # Examples
     ///
@@ -61,6 +61,40 @@ impl PreparedUnit {
     #[must_use]
     pub const fn record(&self) -> &UnitRecord {
         &self.record
+    }
+
+    /// The record as a commit that finishes the segments `finished` would keep it, less the
+    /// importance each rescoring replaces: what a dry run reports. `finished` names each segment
+    /// with how it ended without a summary.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    /// use memory_engine::types::nightly::NoSummary;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
+    /// let record = unit.finishing(&[(7, Some(NoSummary::WentOn)), (8, None)]);
+    /// assert_eq!(record.segments, [7, 8]);
+    /// assert_eq!(record.no_summary, [(7, NoSummary::WentOn)]);
+    /// # });
+    /// ```
+    #[must_use]
+    pub fn finishing(&self, finished: &[(i64, Option<NoSummary>)]) -> UnitRecord {
+        let mut record = self.record.clone();
+        record.segments = finished.iter().map(|&(segment, _)| segment).collect();
+        record.no_summary = finished
+            .iter()
+            .filter_map(|&(segment, how)| Some((segment, how?)))
+            .collect();
+        record.ended_at = Timestamp::now();
+        record
     }
 }
 
@@ -196,21 +230,35 @@ impl MemoryEngine {
         finished: &[(i64, Option<NoSummary>)],
     ) -> Result<KeptUnit> {
         self.ensure_writable()?;
-        let mut record = unit.record.clone();
-        record.segments = finished.iter().map(|&(segment, _)| segment).collect();
-        record.no_summary = finished
-            .iter()
-            .filter_map(|&(segment, how)| Some((segment, how?)))
-            .collect();
-        record.ended_at = Timestamp::now();
+        let record = unit.finishing(finished);
         self.storage
             .commit_nightly_unit(unit.class, &record, self.embed_dim, &self.upcaster_registry)
             .await
     }
 
-    /// Keep the record of a unit of `run` over the scope `home` that failed, so that the next run
-    /// takes that Home again; returns the record's ID. `class_of_error` names the kind of error:
-    /// its message may quote a memory, so it is not kept.
+    /// The record of a unit of `run` over the scope `home` that failed, unwritten: what
+    /// [`fail_unit`](Self::fail_unit) keeps, and what a dry run reports in its place.
+    /// `class_of_error` names the kind of error: its message may quote a memory, so no record
+    /// holds it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::MemoryEngine;
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let record = MemoryEngine::failed_unit(3, Timestamp::now(), "storage");
+    /// assert_eq!((record.home, record.failed.as_deref()), (3, Some("storage")));
+    /// ```
+    #[must_use]
+    pub fn failed_unit(home: i64, run: Timestamp, class_of_error: &'static str) -> UnitRecord {
+        let mut record = blank_record(run, home);
+        record.failed = Some(class_of_error.to_owned());
+        record
+    }
+
+    /// Keep the [record of a failed unit](Self::failed_unit), so that the next run takes that
+    /// Home again; returns it as kept, with its ID.
     ///
     /// # Errors
     ///
@@ -234,11 +282,11 @@ impl MemoryEngine {
         home: i64,
         run: Timestamp,
         class_of_error: &'static str,
-    ) -> Result<i64> {
+    ) -> Result<KeptUnit> {
         self.ensure_writable()?;
-        let mut record = blank_record(run, home);
-        record.failed = Some(class_of_error.to_owned());
-        self.storage.keep_failed_unit(&record).await
+        let record = Self::failed_unit(home, run, class_of_error);
+        let id = self.storage.keep_failed_unit(&record).await?;
+        Ok((id, record))
     }
 
     /// The IDs of the ended lifecycle segments the nightly job has not marked, in ID order.

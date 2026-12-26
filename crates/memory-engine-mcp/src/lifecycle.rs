@@ -298,6 +298,7 @@ pub(crate) const fn error_class(error: &MemoryError) -> &'static str {
         MemoryError::Storage(StorageError::Unavailable(_)) => "storage unavailable",
         MemoryError::Storage(_) => "storage",
         MemoryError::Conflict(_) => "conflict",
+        MemoryError::Cycle(_) => "cycle",
         MemoryError::ReadOnly => "read only",
         MemoryError::Pool(_) => "pool",
         _ => "other",

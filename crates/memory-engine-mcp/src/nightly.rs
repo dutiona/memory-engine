@@ -1,0 +1,695 @@
+//! The nightly derived job as the server runs it (#1289, ADR-0022): one run over the ended
+//! segments, one unit per Home, a session start always first.
+//!
+//! The facade reads, decides and writes one unit; only the server knows of session starts. So the
+//! run goes in steps. Before each one it waits until no start is being read. A reading step runs
+//! in a task of its own, which a start that arrives drops, and which is begun again after it. A
+//! writing step is never interrupted: no start waits for the store's write lock (#1228).
+
+use std::collections::{BTreeSet, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+
+use memory_engine::engine::MemoryEngine;
+use memory_engine::error::{MemoryError, Result};
+use memory_engine::types::Timestamp;
+use memory_engine::types::nightly::{
+    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, SegmentWork,
+};
+use tokio::task::JoinError;
+
+use crate::context::Shared;
+use crate::lifecycle::error_class;
+use crate::server::MemoryMcpServer;
+
+/// Why a run ended before its end. It names at most a class of error, never a message, which may
+/// quote a memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RunError {
+    /// The stop holds the fence: nothing more is written.
+    #[error("the server is stopping")]
+    Stopping,
+    /// A step that is no unit's own failed, or a unit's failure could not be kept.
+    #[error("the run failed: {0}")]
+    Failed(&'static str),
+}
+
+/// The nightly job over one server's store, for its owner. Its clones share one run at a time.
+#[derive(Clone)]
+pub struct Nightly {
+    engine: Arc<MemoryEngine>,
+    /// The scope ID of the owner's `user:` scope.
+    user: i64,
+    /// The session starts being read.
+    starts: Arc<Shared>,
+    /// The server's shutdown fence.
+    in_flight: Arc<tokio::sync::RwLock<()>>,
+    running: Arc<tokio::sync::Mutex<()>>,
+    /// The Home whose unit panics while it reads.
+    #[cfg(test)]
+    panics: Option<i64>,
+}
+
+impl Nightly {
+    /// The job of `server`, whose owner's `user:` scope has the ID `user`.
+    #[must_use]
+    pub fn new(server: &MemoryMcpServer, user: i64) -> Self {
+        Self {
+            engine: Arc::clone(&server.engine),
+            user,
+            starts: Arc::clone(&server.context),
+            in_flight: Arc::clone(&server.in_flight),
+            running: Arc::default(),
+            #[cfg(test)]
+            panics: None,
+        }
+    }
+
+    /// Run the job once; `None`, at once, when a run is in progress.
+    ///
+    /// The run takes the Homes of the ended segments it has not marked, and those whose last
+    /// unit was full or failed, one unit each. A segment with a memory that waits for its vector
+    /// is left for later and counted. A segment is marked with the last of its Homes, once all
+    /// of them have run. A unit that errors or panics fails alone: its record says so, and the
+    /// next run takes its Home again. A `dry_run` writes nothing: its units have no ID.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Stopping`] when the server is stopping; [`RunError::Failed`] when the store
+    /// fails outside a unit, or cannot keep a unit's failure.
+    pub async fn run_once(
+        &self,
+        trigger: NightlyTrigger,
+        dry_run: bool,
+    ) -> std::result::Result<Option<RunReport>, RunError> {
+        let Ok(_running) = self.running.try_lock() else {
+            return Ok(None);
+        };
+        let mut run = NightlyRun {
+            run: Timestamp::now(),
+            trigger,
+            ended_at: None,
+            waiting: 0,
+        };
+        if !dry_run {
+            self.keep(run.clone()).await?;
+        }
+
+        let mut segments: Vec<SegmentWork> = Vec::new();
+        let mut homes = BTreeSet::new();
+        let pending = self
+            .read(|engine| async move { engine.pending_segments().await })
+            .await?;
+        for id in pending {
+            let work = self.read(|engine| segment_work(engine, id)).await?;
+            match work {
+                Some(work) if work.waiting => run.waiting += 1,
+                Some(work) => {
+                    homes.extend(work.homes.iter().copied());
+                    segments.push(work);
+                }
+                None => {}
+            }
+        }
+        homes.extend(
+            self.read(|engine| async move { engine.nightly_backlog().await })
+                .await?,
+        );
+
+        let mut units = Vec::with_capacity(homes.len());
+        let mut failed = HashSet::new();
+        // In scope ID order, the order of a segment's own Homes.
+        for home in homes {
+            let finished = segments
+                .iter()
+                .filter(|s| s.homes.last() == Some(&home))
+                .filter(|s| !s.homes.iter().any(|h| failed.contains(h)))
+                .map(|s| (s.segment, s.no_summary))
+                .collect();
+            let unit = self.unit(home, run.run, finished, dry_run).await?;
+            if unit.record.failed.is_some() {
+                failed.insert(home);
+            }
+            units.push(unit);
+        }
+
+        run.ended_at = Some(Timestamp::now());
+        if !dry_run {
+            self.keep(run.clone()).await?;
+        }
+        tracing::info!(
+            units = units.len(),
+            failed = failed.len(),
+            waiting = run.waiting,
+            dry_run,
+            "the nightly run ended"
+        );
+        Ok(Some(RunReport { run, units }))
+    }
+
+    /// The unit of `home`: read and, unless `dry_run`, committed with the segments `finished`.
+    /// Its failure, the home being no class of the owner's included, is its own record.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR-0022: the nightly job, the server's one caller of a unit"
+    )]
+    async fn unit(
+        &self,
+        home: i64,
+        run: Timestamp,
+        finished: Vec<(i64, Option<NoSummary>)>,
+        dry_run: bool,
+    ) -> std::result::Result<RunUnit, RunError> {
+        let user = self.user;
+        #[cfg(test)]
+        let panics = self.panics;
+        let done = async {
+            let prepared = self
+                .read(|engine| async move {
+                    #[cfg(test)]
+                    assert!(panics != Some(home), "the test's panic");
+                    let class = engine.visibility_class(home, user).await?;
+                    engine.prepare_unit(class, run).await
+                })
+                .await?;
+            if dry_run {
+                let record = prepared.finishing(&finished);
+                return Ok(RunUnit { id: None, record });
+            }
+            let (id, record) = self
+                .write(|engine| async move { engine.commit_unit(&prepared, &finished).await })
+                .await?;
+            Ok(RunUnit {
+                id: Some(id),
+                record,
+            })
+        }
+        .await;
+        let Err(RunError::Failed(class)) = done else {
+            return done;
+        };
+        tracing::warn!(home, class, "a nightly unit failed");
+        if dry_run {
+            let record = MemoryEngine::failed_unit(home, run, class);
+            return Ok(RunUnit { id: None, record });
+        }
+        let (id, record) = self
+            .write(|engine| async move { engine.fail_unit(home, run, class).await })
+            .await?;
+        Ok(RunUnit {
+            id: Some(id),
+            record,
+        })
+    }
+
+    async fn keep(&self, run: NightlyRun) -> std::result::Result<(), RunError> {
+        self.write(|engine| async move { engine.keep_nightly_run(&run).await })
+            .await
+    }
+
+    /// One reading step: begun while no session start is being read, dropped when one arrives
+    /// and begun again after it. A dropped read stops its SQL (#1266).
+    async fn read<T, F>(
+        &self,
+        step: impl Fn(Arc<MemoryEngine>) -> F,
+    ) -> std::result::Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        loop {
+            self.starts.quiet().await;
+            let mut task = tokio::spawn(step(Arc::clone(&self.engine)));
+            let done = tokio::select! {
+                done = &mut task => done,
+                () = self.starts.arrival() => {
+                    task.abort();
+                    task.await
+                }
+            };
+            match done {
+                // Dropped for a start. A step that ended first keeps its result.
+                Err(error) if error.is_cancelled() => {}
+                done => return settled(done),
+            }
+        }
+    }
+
+    /// One writing step: begun while no session start is being read, and never interrupted. Its
+    /// task holds the shutdown fence, so a stop waits for it.
+    async fn write<T, F>(
+        &self,
+        step: impl FnOnce(Arc<MemoryEngine>) -> F,
+    ) -> std::result::Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        self.starts.quiet().await;
+        let fence = Arc::clone(&self.in_flight)
+            .try_read_owned()
+            .map_err(|_| RunError::Stopping)?;
+        let step = step(Arc::clone(&self.engine));
+        let task = tokio::spawn(async move {
+            let _fence = fence;
+            step.await
+        });
+        settled(task.await)
+    }
+}
+
+/// What segment `id` asks of the run; `None` for one erased since it was listed.
+async fn segment_work(engine: Arc<MemoryEngine>, id: i64) -> Result<Option<SegmentWork>> {
+    match engine.segment_work(id).await {
+        Err(MemoryError::NotFound(_)) => Ok(None),
+        work => work.map(Some),
+    }
+}
+
+/// A step's result, its error reduced to its class. The run begins a step it dropped again, so
+/// a task that did not return panicked.
+fn settled<T>(done: std::result::Result<Result<T>, JoinError>) -> std::result::Result<T, RunError> {
+    done.map_or(Err(RunError::Failed("panic")), |result| {
+        result.map_err(|error| RunError::Failed(error_class(&error)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+    use memory_engine::{CycleDelta, EmbeddingFingerprint, read_last_nightly};
+    use serde_json::json;
+
+    use super::*;
+    use crate::context::Claim;
+    use crate::home::User;
+
+    const DIM: usize = 4;
+    const USER: &str = "user:alice";
+    const P: &str = "user:alice/project:p";
+    const Q: &str = "user:alice/project:q";
+    /// What a run has written: its units and its last-run value.
+    const WRITTEN: &str = "SELECT (SELECT COUNT(*) FROM nightly_units)
+                                + (SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run')";
+
+    struct Store {
+        dir: tempfile::TempDir,
+        db: PathBuf,
+        server: MemoryMcpServer,
+        job: Nightly,
+    }
+
+    impl Store {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("memory.db");
+            let engine = Arc::new(MemoryEngine::builder(DIM).path(&db).build().unwrap());
+            let user = engine.ensure_scope_path(USER).await.unwrap();
+            for path in [P, Q] {
+                engine.ensure_scope_path(path).await.unwrap();
+            }
+            let server = MemoryMcpServer::new(engine, None, User::parse("alice").unwrap());
+            let job = Nightly::new(&server, user);
+            Self {
+                dir,
+                db,
+                server,
+                job,
+            }
+        }
+
+        fn engine(&self) -> &MemoryEngine {
+            &self.server.engine
+        }
+
+        fn scope(&self, path: &str) -> i64 {
+            self.engine().resolve_scope_path(path).unwrap()
+        }
+
+        /// A captured memory at `home`.
+        async fn add(&self, home: &str, content: &str) -> i64 {
+            let request = AddFactRequest {
+                content: content.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some(home.into()),
+                opts: Some(AddFactOptions {
+                    metadata: Some(json!({ "capture": "final_message" })),
+                    ..AddFactOptions::default()
+                }),
+            };
+            let declared = EmbeddingFingerprint::new("mock", "test", DIM);
+            self.engine()
+                .add_fact_precomputed(&request, vec![1.0, 0.0, 0.0, 0.0], &declared, None)
+                .await
+                .unwrap()
+        }
+
+        /// The main agent's prompt at `home`, `secs` into the session `session`.
+        async fn prompt(&self, home: &str, session: &str, secs: i64) {
+            let at = Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
+                + memory_engine::types::Duration::seconds(secs);
+            let delivery = Delivery {
+                machine: "laptop".into(),
+                event_id: format!("{session}-{secs}"),
+                time: at,
+                seq: 1,
+                harness: "claude-code".into(),
+                client_version: "1.0.0".into(),
+                body_sha256: [0; 32],
+                body_size: 100,
+                received_at: at,
+                home: home.into(),
+                provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+            };
+            let record = NeutralRecord {
+                session_id: session.into(),
+                actor: Actor::Main,
+                cwd: None,
+                harness_version: None,
+                content: Content::Prompt {
+                    text: Some("go".into()),
+                },
+            };
+            self.engine()
+                .record_lifecycle_event(&delivery, Ok(record), &[])
+                .await
+                .unwrap();
+        }
+
+        /// End every session still open and return the segments that wait for the job.
+        async fn end_sessions(&self) -> Vec<i64> {
+            let later = Timestamp::from_ymd_hms(2026, 11, 22, 9, 0, 0).unwrap();
+            self.engine().end_idle_segments(later).await.unwrap();
+            self.pending().await
+        }
+
+        /// One memory and one ended segment at `home`: the segment's ID.
+        async fn worked(&self, home: &str) -> i64 {
+            self.add(home, &format!("a note of {home}")).await;
+            self.prompt(home, home, 0).await;
+            *self.end_sessions().await.last().unwrap()
+        }
+
+        async fn pending(&self) -> Vec<i64> {
+            self.engine().pending_segments().await.unwrap()
+        }
+
+        async fn run(&self) -> RunReport {
+            ran(&self.job, false).await
+        }
+
+        fn connection(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.db).unwrap()
+        }
+
+        fn number(&self, sql: &str) -> i64 {
+            self.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        fn sql(&self, sql: &str) {
+            self.connection().execute_batch(sql).unwrap();
+        }
+
+        /// Make the store refuse the commit of a unit of `home`, not the record of its failure.
+        fn refuse_commit(&self, home: i64) {
+            self.sql(&format!(
+                "CREATE TRIGGER refuse_unit BEFORE INSERT ON nightly_units
+                  WHEN NEW.home = {home} AND json_extract(NEW.report, '$.failed') IS NULL
+                  BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;"
+            ));
+        }
+
+        /// Every file of the store but SQLite's `-shm`, the index of its log, which reading
+        /// rewrites.
+        fn bytes(&self) -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .filter(|(name, _)| !name.ends_with("-shm"))
+                .map(|(name, path)| (name, std::fs::read(path).unwrap()))
+                .collect();
+            files.sort();
+            files
+        }
+    }
+
+    async fn ran(job: &Nightly, dry_run: bool) -> RunReport {
+        job.run_once(NightlyTrigger::Request, dry_run)
+            .await
+            .unwrap()
+            .expect("no run is in progress")
+    }
+
+    fn unit(report: &RunReport, home: i64) -> &RunUnit {
+        report
+            .units
+            .iter()
+            .find(|u| u.record.home == home)
+            .unwrap_or_else(|| panic!("no unit of {home}: {report:?}"))
+    }
+
+    /// Each unit's Home and the class of what failed it, in run order.
+    fn outcomes(report: &RunReport) -> Vec<(i64, Option<&str>)> {
+        report
+            .units
+            .iter()
+            .map(|u| (u.record.home, u.record.failed.as_deref()))
+            .collect()
+    }
+
+    /// The report's units as the store keeps them.
+    fn kept(report: &RunReport) -> Vec<(i64, memory_engine::types::nightly::UnitRecord)> {
+        report
+            .units
+            .iter()
+            .map(|u| (u.id.unwrap(), u.record.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn no_step_begins_while_a_start_is_read() {
+        let store = Store::new().await;
+        store.worked(P).await;
+        let starts = Arc::clone(&store.server.context);
+        let claim = Claim::take(&starts, ("laptop".into(), "start".into())).unwrap();
+        let job = store.job.clone();
+        let run = tokio::spawn(async move { job.run_once(NightlyTrigger::Request, false).await });
+        // Until the run waits for the starts, or writes without having looked at them.
+        while starts.watchers() == 0 && store.number(WRITTEN) == 0 && !run.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.number(WRITTEN), 0);
+        assert!(!run.is_finished());
+        // One run at a time: a second one neither starts nor waits.
+        let second = store.job.run_once(NightlyTrigger::Schedule, false).await;
+        assert_eq!(second, Ok(None));
+
+        drop(claim);
+        let report = run.await.unwrap().unwrap().unwrap();
+        assert_eq!(report.units.len(), 1);
+        assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_read_does_not_hold_the_job() {
+        let store = Store::new().await;
+        let starts = Arc::clone(&store.server.context);
+        let key = || ("laptop".to_owned(), "start".to_owned());
+        let quiet = || tokio::time::timeout(Duration::ZERO, starts.quiet());
+        let first = Claim::take(&starts, key()).unwrap();
+        assert!(Claim::take(&starts, key()).is_none(), "a repeated read");
+        assert!(quiet().await.is_err(), "the first read is still being read");
+        drop(first);
+        assert!(quiet().await.is_ok(), "no start is being read");
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_errors_or_panics_fails_alone() {
+        let store = Store::new().await;
+        let in_p = store.worked(P).await;
+        let in_q = store.worked(Q).await;
+        let (p, q) = (store.scope(P), store.scope(Q));
+        let marked = "SELECT COUNT(*) FROM facts
+                       WHERE json_type(metadata, '$.dream_cycle') IS NOT NULL";
+
+        store.refuse_commit(p);
+        let report = store.run().await;
+        assert_eq!(outcomes(&report), [(p, Some("storage")), (q, None)]);
+        assert_eq!(unit(&report, q).record.segments, [in_q]);
+        assert_eq!(store.pending().await, [in_p]);
+        assert_eq!(store.number(marked), 1, "the memory of Q alone");
+        let (_, units) = read_last_nightly(&store.db).unwrap().unwrap();
+        assert_eq!(units, kept(&report), "the failure is kept as answered");
+
+        store.sql("DROP TRIGGER refuse_unit");
+        let mut panicking = store.job.clone();
+        panicking.panics = Some(p);
+        let report = ran(&panicking, false).await;
+        assert_eq!(outcomes(&report), [(p, Some("panic"))]);
+        assert_eq!(store.pending().await, [in_p]);
+
+        let report = store.run().await;
+        assert_eq!(outcomes(&report), [(p, None)]);
+        assert_eq!(unit(&report, p).record.segments, [in_p]);
+        assert_eq!(store.pending().await, [0_i64; 0]);
+        assert_eq!(store.number(marked), 2);
+    }
+
+    #[tokio::test]
+    async fn a_segment_of_two_homes_is_marked_when_both_ran() {
+        let store = Store::new().await;
+        // One session working in P, with a turn filed at the user level.
+        store.prompt(P, "s", 0).await;
+        store.prompt(USER, "s", 60).await;
+        let segment = store.end_sessions().await;
+        assert_eq!(segment.len(), 1);
+        let (user, p) = (store.scope(USER), store.scope(P));
+        assert!(user < p, "the order the Homes run in");
+
+        for failing in [user, p] {
+            store.refuse_commit(failing);
+            let report = store.run().await;
+            assert_eq!(report.units.len(), 2);
+            assert!(
+                report.units.iter().all(|u| u.record.segments == [0_i64; 0]),
+                "{report:?}"
+            );
+            assert_eq!(store.pending().await, segment);
+            store.sql("DROP TRIGGER refuse_unit");
+        }
+
+        let report = store.run().await;
+        assert_eq!(unit(&report, user).record.segments, [0_i64; 0]);
+        assert_eq!(unit(&report, p).record.segments, segment);
+        assert_eq!(store.pending().await, [0_i64; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_second_run_does_nothing_more() {
+        let store = Store::new().await;
+        store.add(P, "a note").await;
+        store.prompt(P, "s", 0).await;
+        store.prompt(P, "s", 600).await;
+        let segment = store.end_sessions().await;
+        let first = store.run().await;
+        assert_eq!(first.units[0].record.segments, segment);
+
+        assert_eq!(store.run().await.units.len(), 0);
+        // A late event inside the segment's bounds: the mark stays.
+        store.prompt(P, "s", 300).await;
+        assert_eq!(store.number("SELECT COUNT(*) FROM lifecycle_segments"), 1);
+        assert_eq!(store.pending().await, [0_i64; 0]);
+        assert_eq!(store.run().await.units.len(), 0);
+        assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_unit_puts_its_home_on_the_next_run() {
+        let store = Store::new().await;
+        // One more than a unit reads.
+        for i in 0..=256 {
+            store.add(P, &format!("memory {i}")).await;
+        }
+        store.prompt(P, "s", 0).await;
+        let segment = store.end_sessions().await;
+
+        let first = store.run().await.units.remove(0).record;
+        assert_eq!((first.read.len(), first.more), (256, true));
+        assert_eq!(first.segments, segment);
+        let second = store.run().await.units.remove(0).record;
+        assert_eq!((second.read.len(), second.more), (1, false));
+        assert_eq!(second.segments, [0_i64; 0]);
+        assert_eq!(store.run().await.units.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_changes_no_byte() {
+        let store = Store::new().await;
+        let first = store.add(P, "the port is 8080").await;
+        let again = store.add(P, "the port is 8080").await;
+        store.prompt(P, "s", 0).await;
+        store.worked(Q).await;
+        let (p, q) = (store.scope(P), store.scope(Q));
+        // Q's unit fails: a dry run keeps no failure either.
+        let mut panicking = store.job.clone();
+        panicking.panics = Some(q);
+
+        let before = store.bytes();
+        let dry = ran(&panicking, true).await;
+        assert!(store.bytes() == before, "a dry run wrote");
+        assert!(dry.units.iter().all(|u| u.id.is_none()), "{dry:?}");
+        assert_eq!(outcomes(&dry), [(p, None), (q, Some("panic"))]);
+        let supersede = CycleDelta::Supersede {
+            old_id: again,
+            new_id: first,
+        };
+        assert_eq!(unit(&dry, p).record.held[0].delta, supersede);
+
+        store.sql(
+            "CREATE TABLE last_runs (ended INTEGER);
+             CREATE TRIGGER first_run AFTER INSERT ON config WHEN NEW.key = 'nightly_last_run'
+             BEGIN INSERT INTO last_runs VALUES (json_extract(NEW.value, '$.ended_at') IS NOT NULL); END;
+             CREATE TRIGGER later_run AFTER UPDATE ON config WHEN NEW.key = 'nightly_last_run'
+             BEGIN INSERT INTO last_runs VALUES (json_extract(NEW.value, '$.ended_at') IS NOT NULL); END;",
+        );
+        let real = store.run().await;
+        let (dry_p, real_p) = (&unit(&dry, p).record, &unit(&real, p).record);
+        assert_eq!(real_p.held, dry_p.held);
+        // A dry run names the segments a run would finish, and those without a summary.
+        assert_eq!(dry_p.segments.len(), 1, "{dry_p:?}");
+        assert_eq!(
+            (&real_p.segments, &real_p.no_summary),
+            (&dry_p.segments, &dry_p.no_summary)
+        );
+        assert_eq!(dry_p.no_summary, [(dry_p.segments[0], NoSummary::WentOn)]);
+        let (last, units) = read_last_nightly(&store.db).unwrap().unwrap();
+        assert_eq!((last, units), (real.run.clone(), kept(&real)));
+        // The last-run value is kept at the start and at the end.
+        let ends: String = store
+            .connection()
+            .query_row("SELECT group_concat(ended) FROM last_runs", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(ends, "0,1");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_segment_is_counted_and_left_unmarked() {
+        let store = Store::new().await;
+        let done = store.worked(P).await;
+        store.prompt(P, "held", 0).await;
+        let event = store.number("SELECT MAX(id) FROM events WHERE session_id = 'held'");
+        let request = AddFactRequest {
+            content: "not embedded yet".into(),
+            fact_type: FactType::Semantic,
+            source_event_id: Some(event),
+            scope: Some(P.into()),
+            opts: None,
+        };
+        store.engine().add_fact_deferred(&request).await.unwrap();
+        let held = *store.end_sessions().await.last().unwrap();
+
+        let report = store.run().await;
+        assert_eq!(report.run.waiting, 1);
+        assert_eq!(report.units.len(), 1);
+        assert_eq!(report.units[0].record.segments, [done]);
+        assert_eq!(store.pending().await, [held]);
+    }
+
+    #[tokio::test]
+    async fn a_stopping_server_gets_no_write() {
+        let store = Store::new().await;
+        store.worked(P).await;
+        let _stop = Arc::clone(&store.server.in_flight).write_owned().await;
+        let run = store.job.run_once(NightlyTrigger::Request, false).await;
+        assert_eq!(run, Err(RunError::Stopping));
+        assert_eq!(store.number(WRITTEN), 0);
+    }
+}

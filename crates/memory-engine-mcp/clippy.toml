@@ -1,5 +1,6 @@
-# ADR-0020 §8: the derived jobs are off in the server. No tool, route or timer may run them;
-# the follow-up that turns them on in the server deletes this guard deliberately. Pruning,
+# ADR-0020 §8, ADR-0022: the server runs one derived job, the nightly one, and one function of
+# `src/nightly.rs` is its caller, under an `#[expect]`. No tool, route or other timer may run a
+# derived job, and no entry is removed: a new caller is its own `#[expect]`, on purpose. Pruning,
 # erasure, archival and reversing a forget are maintenance CLI operations, never the
 # agent's (#1023). `archive` exists only under the facade's `archive` feature, which this
 # crate alone does not enable, hence `allow-invalid`.
@@ -12,6 +13,9 @@ disallowed-methods = [
     { path = "memory_engine::engine::MemoryEngine::run_unit_cycle", reason = "ADR-0020 §8: derived jobs are off in the server" },
     { path = "memory_engine::engine::MemoryEngine::apply_unit_report", reason = "ADR-0020 §8: derived jobs are off in the server" },
     { path = "memory_engine::engine::MemoryEngine::near_pairs", reason = "ADR-0020 §8: derived jobs are off in the server" },
+    { path = "memory_engine::engine::MemoryEngine::prepare_unit", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
+    { path = "memory_engine::engine::MemoryEngine::commit_unit", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
+    { path = "memory_engine::engine::MemoryEngine::near_pairs_of", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
     { path = "memory_engine::engine::MemoryEngine::add_facts_batch", reason = "ADR-0020 §8: the insight flush is a derived job, off in the server; remember uses add_fact_deferred" },
     { path = "memory_engine::engine::MemoryEngine::add_facts_batch_partial", reason = "ADR-0020 §8: the same batch write as add_facts_batch; remember uses add_fact_deferred" },
     { path = "memory_engine::engine::MemoryEngine::prune", reason = "ADR-0020 §8: pruning is a maintenance command (`prune`); the retraction is forget_fact" },
