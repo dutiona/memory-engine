@@ -129,8 +129,8 @@ Backticks are bare, and a command after an environment name. A name closed by a 
 **Never redacted:**
 
 - a value under 4 or over 512 characters, of at most two distinct characters, without a letter or digit, or that ends in an ellipsis;
-- a reference: it starts with one of `$ % < { [ ( /`, with `./`, `../` or `~/`, or with two or more lower-case letters, a colon
-  and no space (`arn:…`);
+- a reference: it starts with one of `$ % < { [ ( /`, with `./`, `../` or `~/`, with a link's scheme in any case (`HTTPS://…`), or with
+  two or more lower-case letters, a colon and no space (`arn:…`);
 - a placeholder: it holds, where no ASCII letter precedes it, `your`, `votre`, `change`, `example`, `exemple`, `placeholder`,
   `replace`, `todo` or `redacted`, so any rule's own placeholder too;
 - a value whose leading `[A-Za-z0-9-]`, hyphens dropped, is `true`, `false`, `null`, `none`, `undefined`, `required`, `optional`, `string`,

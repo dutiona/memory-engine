@@ -355,11 +355,15 @@ fn is_mask(low: &str) -> bool {
     low.chars().collect::<HashSet<_>>().len() <= 2
 }
 
-/// A variable, a template, a path or a `scheme:` that says where the secret is.
+/// A variable, a template, a path, or a link or `scheme:` that says where the secret is.
 fn is_reference(v: &str) -> bool {
     let scheme = v.bytes().take_while(u8::is_ascii_lowercase).count();
+    let link = v
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+        .starts_with("://");
     v.starts_with(['$', '%', '<', '{', '[', '(', '/'])
         || ["./", "../", "~/"].iter().any(|p| v.starts_with(p))
+        || link
         || (scheme >= 2
             && v[scheme..]
                 .strip_prefix(':')
