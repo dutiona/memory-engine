@@ -314,29 +314,28 @@ async fn golden_corpus_retrieval_gate() {
 
 /// The hybrid gate holds while each query's best fact, its first highest-graded current one, waits for its vector (#1240).
 ///
-/// The best full-text match without a vector ranks first (`fuse_and_fetch` in `me-query`). Measured on main 4bf17f2, N = 26:
+/// Measured on main 4bf17f2, N = 26; the other fusions compared are in #1298:
 /// - plain RRF (k = 60): { p5: 0.2231, r10: 1.0000, mrr: 0.5898, ndcg10: 0.6211 }, below three gates;
-/// - with the rule: { p5: 0.2615, r10: 1.0000, mrr: 1.0000, ndcg10: 0.9721 }.
-///
-/// With no fact waiting, both give the means recorded at `HYBRID_GATES`. The other fusions compared: #1298.
+/// - with the rule of `fuse_and_fetch` (`me-query`): { p5: 0.2615, r10: 1.0000, mrr: 1.0000, ndcg10: 0.9721 }.
 #[tokio::test]
 async fn the_gate_holds_while_each_querys_best_fact_waits() {
     let corpus = golden_corpus();
-    let (engine, fact_ids) = populated(&corpus, None).await;
-    let mut runs = retrieve(&engine, &corpus, Mode::Hybrid, frozen).await;
+    let (_, fact_ids) = populated(&corpus, None).await;
+    let mut runs = Vec::new();
     for (qi, query) in corpus.queries.iter().enumerate() {
         let best = query
             .relevance
             .iter()
             .filter(|&&(idx, _)| corpus.is_current(query, idx))
-            .min_by_key(|&&(_, grade)| std::cmp::Reverse(grade));
-        let Some(&(best, _)) = best else {
-            continue;
-        };
-        let (engine, ids) = populated(&corpus, Some(best)).await;
+            .min_by_key(|&&(_, grade)| std::cmp::Reverse(grade))
+            .map(|&(idx, _)| idx);
+        let (engine, ids) = populated(&corpus, best).await;
         assert_eq!(ids, fact_ids, "one id per corpus fact in every engine");
-        let mut waiting = retrieve(&engine, &corpus, Mode::Hybrid, frozen).await;
-        runs[qi] = waiting.swap_remove(qi);
+        runs.push(
+            retrieve(&engine, &corpus, Mode::Hybrid, frozen)
+                .await
+                .swap_remove(qi),
+        );
     }
     let failures = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
     assert!(failures.is_empty(), "{}", explain(&corpus, &failures));

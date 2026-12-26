@@ -249,10 +249,9 @@ where
 /// the channels' filter, and assemble the results. `ValidTime::Now` is read again on the line
 /// before that read, after any embedding wait.
 ///
-/// The best full-text match, while it has no vector, ranks first (#1240). It cannot be in the
-/// vector list, so fusion alone would put it below every fact that both channels found, however
-/// exact its text. Having no vector is missing evidence, not a poor match: the fact counts as first
-/// in both lists. One that has its vector stays where fusion ranks it.
+/// The best full-text match ranks first while it has no vector (#1240): it cannot be in the vector
+/// list, and that is missing evidence, not a poor match. One that has its vector stays where fusion
+/// ranks it.
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
@@ -298,7 +297,7 @@ pub(crate) async fn fuse_and_fetch(
             .is_some_and(|fact| fact.embedding.is_empty())
         && let Some(place @ 1..) = ranked_ids.iter().position(|&id| id == best)
     {
-        // Above any other fact's best, first in one list and second in the other.
+        // First in both lists: above the most any other fact can score, 1/(k+1) + 1/(k+2).
         ranked[place].1 = 2.0 / f64::from(RRF_K + 1);
         ranked[..=place].rotate_right(1);
     }
@@ -650,18 +649,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let id = match vector {
-            Some(vector) => {
-                let fact = new_fact("quokka rollback", vector);
-                storage.insert_fact(&fact).await.unwrap()
-            }
-            None => {
-                let fact = new_fact("quokka rollback", vec![]);
-                let now = Timestamp::now();
-                storage.insert_fact_deferred(&fact, now).await.unwrap()
-            }
+        let waiting = vector.is_none();
+        let fact = new_fact("quokka rollback", vector.unwrap_or_default());
+        let id = if waiting {
+            storage.insert_fact_deferred(&fact, Timestamp::now()).await
+        } else {
+            storage.insert_fact(&fact).await
         };
-        (storage, id)
+        (storage, id.unwrap())
     }
 
     fn exact_query(mode: SearchMode, limit: usize) -> SearchQuery {

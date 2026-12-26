@@ -62,7 +62,7 @@ The constant `k=60` dampens the impact of rank position. Items appearing in both
 
 ### The best full-text match without a vector ranks first
 
-A fact stored with a deferred embedding has no vector until the queue embeds it, so the vector search cannot find it. Fusion alone would rank it below every fact that both searches found, however exact its text. Having no vector is missing evidence, not a poor match, so the best full-text match counts as first in both lists while it has none: it ranks first, with the score `2/(k + 1)`. This also holds for a fact whose embedding failed for good.
+A fact stored with a deferred embedding has no vector until the queue embeds it, so the vector search cannot find it. Fusion alone would rank it below every fact that both searches found, however exact its text. Having no vector is missing evidence, not a poor match, so the best full-text match ranks first while it has none. One that fusion put lower moves up with the score of a fact that is first in both lists, `2/(k + 1)`. This also holds for a fact whose embedding failed for good.
 
 The rule moves one fact at most, and only in a search that also ranked by vector. A best match that has its vector stays where fusion ranks it, even when that vector is too far from the query's to be in the vector list. A configured `Reranker` orders the results after it.
 

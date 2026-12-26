@@ -34,7 +34,7 @@ pub enum SearchMode {
     /// Both lexical and semantic, fused with Reciprocal Rank Fusion (see
     /// `rrf_merge`). Uses whichever of `text`/`embedding` are present. The
     /// default, balancing keyword precision with semantic recall. The best lexical
-    /// match ranks first while it has no embedding yet.
+    /// match ranks first while it has no embedding.
     Hybrid,
 }
 
