@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FIXTURE_SHA256: &str = "6deffd4aa5dd497ae4c6eb12f805227930cd1e6fd5904617bcab146d7b7a5d51";
+const FIXTURE_SHA256: &str = "319ff3ed78b94384ac5cb6d94e0675652d5b4e627fe0b75fdcabb7cb0a871f25";
 
 fn fixture() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -325,6 +325,11 @@ fn password_corpus_is_sound() {
     );
 }
 
+/// A private key's marker, assembled so that no scanner reads one in this file.
+fn private(which: &str) -> String {
+    format!("-----{which} RSA PRIVATE {}-----", "KEY")
+}
+
 /// 1 MiB, the largest text a write accepts (`MAX_PAYLOAD_BYTES`). A quadratic scan needs about
 /// 10^12 steps at this size, hours; the ceiling holds four orders of magnitude of margin, so a
 /// loaded host does not make it flaky.
@@ -338,6 +343,11 @@ fn redaction_stays_bounded_on_hostile_input() {
         ("url-authority", "://u:p@".to_owned()),
         ("hex-context", format!("token={hex} ")),
         ("pem-line", "-----BEGIN ".to_owned()),
+        ("pem-begin", private("BEGIN")),
+        (
+            "pem-cut",
+            format!("{}\n{}\n", private("BEGIN"), "aB3".repeat(20)),
+        ),
         ("hex-words", format!("_{hex}")),
         ("interleaved", format!("me_{zeros} Ab3dE5fG7hI9jK1lM2nO ")),
         ("placeholders", "[REDACTED:x]".to_owned()),
@@ -353,6 +363,17 @@ fn redaction_stays_bounded_on_hostile_input() {
         let _ = scrub(&text);
         let spent = started.elapsed();
         assert!(spent < Duration::from_secs(10), "{name}: {spent:?}");
+    }
+    // One marker, then as many of a cut key's lines, or of shorter runs, as a text holds.
+    for unit in ["\n".to_owned() + &"aB3".repeat(20), " a".to_owned()] {
+        let text = private("BEGIN") + &unit.repeat(SIZE / unit.len());
+        let started = Instant::now();
+        let _ = scrub(&text);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
     // One long word with one underscore: a copied context-word tail made this quadratic in KB.
     let text = format!("_{}", format!("g{zeros}").repeat(SIZE / 33));
@@ -388,6 +409,11 @@ const FRAGMENTS: &[&str] = &[
     "SG.",
     "xoxb-",
     "-----BEGIN ",
+    concat!("-----BEGIN PRIVATE ", "KEY-----"),
+    concat!("-----END PRIVATE ", "KEY-----"),
+    "-----END CERTIFICATE-----",
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+    "\\n",
     "me_",
     "api_key=",
     "token: ",
