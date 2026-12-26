@@ -1,7 +1,7 @@
 //! C1: the retrieval quality gate over the golden corpus.
 //!
-//! Every golden query is asked the way the MCP recall tool asks it (`crates/memory-engine-mcp/src/tools/recall.rs`,
-//! lines 17 and 152-178): its words quoted and OR-ed (`recall_terms::fts_terms`, a copy pinned to recall's), at most
+//! Every golden query is asked the way the MCP recall tool's first read asks it (`RESULTS` and `search` in
+//! `crates/memory-engine-mcp/src/tools/recall.rs`): its words quoted and OR-ed (`recall_terms::fts_terms`, a copy pinned to recall's), at most
 //! `RESULTS` results, and the engine's default "now" cutoff. Two deviations, both recorded here: scoped queries use
 //! recall's `scope_exact_set` with the corpus scope while unscoped ones carry no Home set (exact-set isolation is gated
 //! in `conformance/scope_isolation.rs`), and a query with `as_of_day` sets `valid_at` to its instant.
