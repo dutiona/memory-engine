@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FIXTURE_SHA256: &str = "1f5cf20e0c7cd0b65b03e4457ca94e2f7cf45ee4d0ebd727a7494bc9a0405563";
+const FIXTURE_SHA256: &str = "e20de5c10013e8b55112aa86025f8234f31444f581b6acf7eae495151305f589";
 
 fn fixture() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -314,22 +314,15 @@ fn redaction_stays_bounded_on_hostile_input() {
         ("assignment-run", "password=".to_owned()),
         ("open-quotes", "password=\"".to_owned()),
         ("flags", "--password ".to_owned()),
+        ("one-long-name", "a-".to_owned()),
     ];
     for (name, unit) in shapes {
-        let text = unit.repeat(SIZE / unit.len());
+        let text = format!("{}password: hunter2", unit.repeat(SIZE / unit.len()));
         let started = Instant::now();
         let _ = scrub(&text);
         let spent = started.elapsed();
         assert!(spent < Duration::from_secs(10), "{name}: {spent:?}");
     }
-    let text = format!("{}password: hunter2", "a-".repeat(SIZE / 2));
-    let started = Instant::now();
-    let _ = scrub(&text);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "one-long-name: {:?}",
-        started.elapsed()
-    );
     // One long word with one underscore: a copied context-word tail made this quadratic in KB.
     let text = format!("_{}", format!("g{zeros}").repeat(SIZE / 33));
     let started = Instant::now();

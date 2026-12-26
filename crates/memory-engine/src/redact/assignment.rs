@@ -1,10 +1,13 @@
 //! The `password-assignment` detector (#1186): the value given to a password or token name by
 //! `:`, `=`, `:=`, `=>` or a command-line flag. The rule in words, its measured rate and what it
-//! leaves out by choice are in `docs/reference/redaction.md`; knowledge-base ports it from there,
-//! and the shared fixture's `assign-` cases pin each clause.
+//! leaves out by choice are in `docs/reference/redaction.md`.
 //!
 //! Digits, letter case and the characters of a name are ASCII, and lengths count characters, so
 //! the two engines need no Unicode table but `White_Space`.
+
+use std::collections::HashSet;
+
+use super::Runs;
 
 /// A longer value is not read: it bounds every scan, so `password=password=…` stays linear.
 const MAX_VALUE: usize = 512;
@@ -68,40 +71,30 @@ enum Name {
     Token,
 }
 
-/// How a value is written after its name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
+/// How a value is written after its name; none of these is a bare value.
+#[derive(Clone, Copy, Default)]
+struct Form {
     /// `NAME=value`: an upper-case name and nothing around the `=`.
-    Env {
-        quoted: bool,
-    },
-    Quoted,
+    env: bool,
+    quoted: bool,
     /// `--name value` or `--name=value`.
-    Flag,
-    Bare,
+    flag: bool,
 }
 
 /// The value spans of the text's password and token assignments, in order.
 pub(super) fn detect(text: &str) -> Vec<(usize, usize)> {
-    let b = text.as_bytes();
+    let names = Runs::new(text, is_name_char);
     let mut found: Vec<(usize, usize)> = Vec::new();
-    let mut pos = 0;
-    while pos < b.len() {
-        if !is_name_byte(b[pos]) {
-            pos += 1;
-            continue;
-        }
-        let start = pos;
-        while pos < b.len() && is_name_byte(b[pos]) {
-            pos += 1;
-        }
-        if found.last().is_some_and(|&(_, end)| start < end)
+    for (&start, &end) in names.starts.iter().zip(&names.ends) {
+        if found
+            .last()
+            .is_some_and(|&(_, value_end)| start < value_end)
             || text[..start].ends_with("[REDACTED:")
         {
             continue;
         }
-        if let Some(name) = classify(text, start, pos)
-            && let Some((from, to, form)) = value(text, start, pos)
+        if let Some(name) = classify(text, start, end)
+            && let Some((from, to, form)) = value(text, start, end)
             && is_secret(&text[from..to], name, form)
         {
             found.push((from, to));
@@ -112,52 +105,36 @@ pub(super) fn detect(text: &str) -> Vec<(usize, usize)> {
 
 /// Whether a JSON string under `key` is a password or a token: `value` read as a quoted value.
 pub(super) fn is_secret_member(key: &str, value: &str) -> bool {
-    let start = key
-        .bytes()
-        .rposition(|b| !is_name_byte(b))
-        .map_or(0, |i| i + 1);
-    classify(key, start, key.len()).is_some_and(|name| is_secret(value, name, Form::Quoted))
+    let quoted = Form {
+        quoted: true,
+        ..Form::default()
+    };
+    let start = key.trim_end_matches(is_name_char).len();
+    classify(key, start, key.len()).is_some_and(|name| is_secret(value, name, quoted))
 }
 
-const fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+const fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
 // ── Names ────────────────────────────────────────────────────────────────────
 
 /// The name `text[start..end]`, read by its last word.
 fn classify(text: &str, start: usize, end: usize) -> Option<Name> {
-    let run = &text[start..end];
-    let run = run.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '_' | '-'));
+    let run = text[start..end].trim_end_matches(|c: char| !c.is_ascii_alphabetic());
     let (rest, last) = split_last_word(run)?;
-    let is = |word: &str| last.eq_ignore_ascii_case(word);
-    if is("passphrase") {
-        return Some(Name::Passphrase);
-    }
-    if is("pwd") || is("mdp") || ends_with(last, "password") || ends_with(last, "passwd") {
-        return Some(Name::Password);
-    }
-    if is("pass") || is("sshpass") {
-        return Some(Name::Pass);
-    }
-    if is("token") || is("secret") || is("apikey") {
-        return Some(Name::Token);
-    }
     // `API key`, `mot de passe`: the words before the last one may stand before the run.
-    let before = |n: usize| word_before(text, start, rest, n);
-    if is("key") {
-        return before(1)
-            .is_some_and(|w| {
-                ["api", "secret", "access"]
-                    .iter()
-                    .any(|k| w.eq_ignore_ascii_case(k))
-            })
-            .then_some(Name::Token);
+    let before = |n| word_before(text, start, rest, n).map(str::to_ascii_lowercase);
+    match last.to_ascii_lowercase().as_str() {
+        "passphrase" => Some(Name::Passphrase),
+        "pwd" | "mdp" => Some(Name::Password),
+        word if word.ends_with("password") || word.ends_with("passwd") => Some(Name::Password),
+        "pass" | "sshpass" => Some(Name::Pass),
+        "token" | "secret" | "apikey" => Some(Name::Token),
+        "key" => matches!(before(1)?.as_str(), "api" | "secret" | "access").then_some(Name::Token),
+        "passe" => (before(1)? == "de" && before(2)? == "mot").then_some(Name::Password),
+        _ => None,
     }
-    (is("passe")
-        && before(1).is_some_and(|w| w.eq_ignore_ascii_case("de"))
-        && before(2).is_some_and(|w| w.eq_ignore_ascii_case("mot")))
-    .then_some(Name::Password)
 }
 
 /// The `n`th word before a run's last one: in `rest`, the run without it, else before the run,
@@ -175,9 +152,8 @@ fn word_before<'a>(text: &'a str, start: usize, rest: &'a str, n: usize) -> Opti
         } else {
             outside = outside.strip_suffix(' ')?;
             let from = outside
-                .bytes()
-                .rposition(|b| !b.is_ascii_alphabetic())
-                .map_or(0, |i| i + 1);
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .len();
             let last = &outside[from..];
             outside = &outside[..from];
             (!last.is_empty()).then_some(last)
@@ -191,22 +167,16 @@ fn word_before<'a>(text: &'a str, start: usize, rest: &'a str, n: usize) -> Opti
 /// them, or digits; `_` and `-` separate.
 fn split_last_word(run: &str) -> Option<(&str, &str)> {
     let run = run.trim_end_matches(['_', '-']);
-    let b = run.as_bytes();
-    let last = *b.last()?;
-    let back = |same: fn(&u8) -> bool| b.iter().rposition(|c| !same(c)).map_or(0, |i| i + 1);
+    let last = run.chars().next_back()?;
     let from = if last.is_ascii_lowercase() {
-        let from = back(u8::is_ascii_lowercase);
-        from - usize::from(from > 0 && b[from - 1].is_ascii_uppercase())
+        let rest = run.trim_end_matches(|c: char| c.is_ascii_lowercase());
+        rest.len() - usize::from(rest.ends_with(|c: char| c.is_ascii_uppercase()))
     } else if last.is_ascii_uppercase() {
-        back(u8::is_ascii_uppercase)
+        run.trim_end_matches(|c: char| c.is_ascii_uppercase()).len()
     } else {
-        back(u8::is_ascii_digit)
+        run.trim_end_matches(|c: char| c.is_ascii_digit()).len()
     };
-    Some((&run[..from], &run[from..]))
-}
-
-fn ends_with(word: &str, tail: &str) -> bool {
-    word.len() >= tail.len() && word[word.len() - tail.len()..].eq_ignore_ascii_case(tail)
+    Some(run.split_at(from))
 }
 
 // ── Values ───────────────────────────────────────────────────────────────────
@@ -220,77 +190,69 @@ fn skip_blanks(text: &str, from: usize) -> usize {
 
 /// The span and form of the value assigned to the name `text[start..end]`, if one is.
 fn value(text: &str, start: usize, end: usize) -> Option<(usize, usize, Form)> {
-    let b = text.as_bytes();
-    let run = &text[start..end];
-    let mut at = end;
-    while matches!(b.get(at), Some(b'\\' | b'"' | b'\'' | b'`' | b'*' | b']')) {
-        at += 1;
-    }
-    let closers = &text[end..at];
-    let glued = at == end;
-    let after = skip_blanks(text, at);
+    let name = &text[start..end];
+    let tail = text[end..].trim_start_matches(['\\', '"', '\'', '`', '*', ']']);
+    let closers = &text[end..text.len() - tail.len()];
+    let after = skip_blanks(text, end + closers.len());
     let rest = &text[after..];
-    let flag = run.starts_with("--");
-    let (mut from, assigned) = if rest.starts_with(":=") || rest.starts_with("=>") {
-        (after + 2, false)
+    let flag = name.starts_with("--");
+    let mut from = if rest.starts_with(":=") || rest.starts_with("=>") {
+        after + 2
     } else if rest.starts_with("==") || rest.starts_with("::") {
         return None;
     } else if rest.starts_with(['=', ':']) {
-        (after + 1, rest.starts_with('='))
-    } else if flag && glued && after > at {
-        (after, false)
+        after + 1
+    } else if flag && closers.is_empty() && after > end {
+        after
     } else {
         return None;
     };
-    let env = assigned
-        && glued
-        && after == at
-        && skip_blanks(text, from) == from
-        && !run.bytes().any(|c| c.is_ascii_lowercase());
     // Markdown: `**Password:** value`.
-    if text[from..].starts_with("**") && matches!(b.get(from + 2), Some(b' ' | b'\t')) {
+    if text[from..].starts_with("** ") || text[from..].starts_with("**\t") {
         from += 2;
     }
     from = skip_blanks(text, from);
-    let mut open = from;
-    while b.get(open) == Some(&b'\\') {
-        open += 1;
-    }
-    if let Some(&quote @ (b'"' | b'\'' | b'`')) = b.get(open) {
-        let to = closing_quote(b, open + 1, quote, open - from)?;
-        let form = match (quote, env) {
-            (b'`', true) => return None, // a command's output
-            (b'`', false) => Form::Bare,
-            (_, true) => Form::Env { quoted: true },
-            (_, false) => Form::Quoted,
+    let env = after == end
+        && rest.starts_with('=')
+        && from == after + 1
+        && !name.contains(|c: char| c.is_ascii_lowercase());
+    let opening = text[from..].trim_start_matches('\\');
+    let open = text.len() - opening.len();
+    if let Some(quote @ ('"' | '\'' | '`')) = opening.chars().next() {
+        let to = closing_quote(text, open + 1, quote, open - from)?;
+        let quoted = quote != '`';
+        if env && !quoted {
+            return None; // a command's output
+        }
+        let form = Form {
+            env,
+            quoted,
+            flag: false,
         };
         return Some((open + 1, to, form));
     }
     if closers.contains(['"', '\'']) {
         return None; // `"password": 864000`: JSON, where only a string is text
     }
-    let form = if env {
-        Form::Env { quoted: false }
-    } else if flag {
-        Form::Flag
-    } else {
-        Form::Bare
+    let form = Form {
+        env,
+        quoted: false,
+        flag,
     };
     Some((from, unquoted_end(text, from), form))
 }
 
 /// The start of the closing quote's escape: the same quote after as many backslashes.
-fn closing_quote(b: &[u8], from: usize, quote: u8, escapes: usize) -> Option<usize> {
+fn closing_quote(text: &str, from: usize, quote: char, escapes: usize) -> Option<usize> {
     let mut run = 0;
-    // Bytes, not characters: up to four a character.
-    for (i, &c) in b.iter().enumerate().skip(from).take(4 * MAX_SCAN) {
-        if c == b'\n' {
+    for (i, c) in text[from..].char_indices().take(MAX_SCAN) {
+        if c == '\n' {
             return None;
         }
         if c == quote && run == escapes {
-            return Some(i - escapes);
+            return Some(from + i - escapes);
         }
-        run = if c == b'\\' { run + 1 } else { 0 };
+        run = if c == '\\' { run + 1 } else { 0 };
     }
     None
 }
@@ -298,33 +260,34 @@ fn closing_quote(b: &[u8], from: usize, quote: u8, escapes: usize) -> Option<usi
 /// Where an unquoted value ends: at white space, a quote or a backslash, or before a delimiter
 /// and a new assignment, without trailing punctuation.
 fn unquoted_end(text: &str, from: usize) -> usize {
-    let mut end = text.len();
-    for (i, c) in text[from..].char_indices().take(MAX_SCAN) {
-        end = from + i;
-        if c.is_whitespace()
-            || matches!(c, '"' | '\'' | '`' | '\\')
-            || (matches!(c, ',' | ';' | '&' | '|') && starts_assignment(&text[end + 1..]))
-        {
-            break;
-        }
-        end += c.len_utf8();
-    }
-    let value = &text[from..end];
+    let length: usize = text[from..]
+        .char_indices()
+        .take(MAX_SCAN)
+        .take_while(|&(i, c)| {
+            !(c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '\\')
+                || (matches!(c, ',' | ';' | '&' | '|') && starts_assignment(&text[from + i + 1..])))
+        })
+        .map(|(_, c)| c.len_utf8())
+        .sum();
+    let value = &text[from..from + length];
     from + value
         .trim_end_matches([',', ';', '.', ':', ')', '}', ']', '*', '>', '|'])
         .len()
 }
 
-/// `name=` or `name:`, after optional blanks: the next assignment of a list.
+/// `name=` or `name:`, the next assignment of a list: a letter or `_`, then name characters, dots
+/// and spaces (`User Id=`), 40 characters at most, blanks before it included.
 fn starts_assignment(rest: &str) -> bool {
-    let rest = rest.trim_start_matches([' ', '\t']).as_bytes();
-    rest.first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    let mut rest = rest
+        .chars()
+        .take(40)
+        .skip_while(|c| matches!(c, ' ' | '\t'));
+    rest.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && rest
-            .iter()
-            .take(40)
-            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b' ')))
-            .is_some_and(|c| matches!(c, b'=' | b':'))
+            .find(|&c| !(is_name_char(c) || matches!(c, '.' | ' ')))
+            .is_some_and(|c| matches!(c, '=' | ':'))
 }
 
 // ── The judgement ────────────────────────────────────────────────────────────
@@ -332,11 +295,7 @@ fn starts_assignment(rest: &str) -> bool {
 /// Whether `v`, given to `name` in `form`, is a literal secret. In doubt it is not: a redacted
 /// variable name or sentence loses a memory's meaning.
 fn is_secret(v: &str, name: Name, form: Form) -> bool {
-    let (env, quoted) = match form {
-        Form::Env { quoted } => (true, quoted),
-        Form::Quoted => (false, true),
-        Form::Flag | Form::Bare => (false, false),
-    };
+    let Form { env, quoted, flag } = form;
     let password = match name {
         Name::Password | Name::Passphrase => true,
         Name::Pass => env,
@@ -375,19 +334,15 @@ fn is_secret(v: &str, name: Name, form: Form) -> bool {
     if !password {
         return letter && digit && length >= 8 && !identifier && !compound;
     }
-    match form {
-        Form::Env { .. } => true,
-        Form::Quoted => digit || symbol || v.chars().all(is_letter),
-        Form::Flag | Form::Bare => {
-            length >= 6
-                && letter
-                && (digit || symbol)
-                && (form == Form::Flag
-                    || !(identifier
-                        || compound
-                            && (v.contains('.') || v.starts_with(|c: char| c.is_ascii_digit()))))
-        }
+    if env {
+        return true;
     }
+    if quoted {
+        return digit || symbol || v.chars().all(is_letter);
+    }
+    let doubtful =
+        identifier || compound && (v.contains('.') || v.starts_with(|c: char| c.is_ascii_digit()));
+    length >= 6 && letter && (digit || symbol) && (flag || !doubtful)
 }
 
 /// An ASCII letter, or any other character that is no white space: no Unicode table to share.
@@ -397,10 +352,7 @@ const fn is_letter(c: char) -> bool {
 
 /// `****`, `xxxx`, `x-x-x`.
 fn is_mask(low: &str) -> bool {
-    let mut seen = low.chars();
-    let first = seen.next();
-    let second = low.chars().find(|&c| Some(c) != first);
-    seen.all(|c| Some(c) == first || Some(c) == second)
+    low.chars().collect::<HashSet<_>>().len() <= 2
 }
 
 /// A variable, a template, a path or a `scheme:` that says where the secret is.

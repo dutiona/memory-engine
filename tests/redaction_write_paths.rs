@@ -1712,6 +1712,7 @@ async fn consolidation_summaries_are_redacted() {
 /// A captured event (#1025): its prompt, tool input and result, final message and compaction
 /// summary are redacted in the payload, the memories and the activity, and counted.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one event of each kind, then every place a text lands
 async fn a_captured_event_redacts_its_texts() {
     use memory_engine::types::lifecycle::{
         Actor, Content, Delivery, NeutralRecord, Recorded, StopOutcome, ToolOutcome,

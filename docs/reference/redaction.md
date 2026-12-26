@@ -72,7 +72,7 @@ Two memories that differ only by a redacted secret become the same text, so a fo
 other out.
 
 **JSON.** In metadata, tool inputs and event payloads, every string and every object key takes the same rules (the
-denylist included where the path applies it): a key is content too, and it names its value for rules 4 and 6. Keys that redact to one text keep every member,
+denylist included where the path applies it): a key is content too. Keys that redact to one text keep every member,
 the later ones in key order renamed `~1`, `~2`, …. A key the core writes itself is the record's schema and is never
 rewritten, only its value: an event payload's own member names (they take every rule but the denylist), a stub's
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
@@ -94,32 +94,37 @@ an author who had not seen the rule, scored once, when the code was final:
 | Texts without a secret that lost words | 3 of 205 | 1.5 % | 0.3 to 4.2 % |
 | Secrets caught, by this rule alone | 83 of 105 | 79 % | 70 to 86 % |
 
-The three losses are a locale file (`password: "Kennwort"`), a policy (`password: rotate-90d`) and a validation pattern
-(`password: "^(?=.*[A-Z])…"`). The texts are set D of `tests/fixtures/password-assignments.jsonl`; sets B and C, by two other
+The three losses are a locale file (`password: "Kennwort"`), a policy (`password: rotate-90d`) and a file of validation
+patterns (`token: "^[a-f0-9]{40}$"`). The texts are set D of `tests/fixtures/password-assignments.jsonl`; sets B and C, by two other
 authors, were read while the rule was written and measure nothing. `password_assignment_rate` fails when a change damages one
 more text of any set or catches one secret fewer.
 
 **Definitions.** Digits, letter case and names are ASCII. A *letter* is an ASCII letter or any other character outside ASCII
-that is no white space. Lengths count characters. A *symbol* is one of `!@#$%^&*+?~`.
+that is no white space. *White space* is Unicode's `White_Space`, which leaves out U+001C to U+001F. Lengths count
+characters. A *symbol* is one of `!@#$%^&*+?~`.
 
 **Name.** A run of `[A-Za-z0-9_-]`, not right after `[REDACTED:`. It splits into words: upper-case letters that no lower-case
-one follows (`API` in `APIToken`), lower-case letters with at most one upper-case letter before them, digits. Digits at its
-end are dropped, and its last word decides, in any case:
+one follows (`API` in `APIToken`), lower-case letters with at most one upper-case letter before them, digits. Digits, `_` and
+`-` at its end are dropped, and its last word decides, in any case:
 
 - a password name: `password`, `passwd`, `pwd`, `mdp`, `passphrase`, a word that ends in `password` or `passwd`
   (`PGPASSWORD`), `passe` after `mot de`;
 - a token name: `token`, `secret`, `apikey`, `pass`, `sshpass`, `key` after `api`, `secret` or `access`. `pass` and `sshpass` are
   password names in the environment form.
 
-The words before the last one may also stand before the run, one space away (`API key`, `mot de passe`).
+The words before the last one may also stand before the run, as whole runs of letters one space away (`API key`, `mot de passe`).
 
-**Separator.** On the same line, after closing quotes, backslashes, `*` or `]`: `:`, `=`, `:=` or `=>`, but not `==` or `::`; or the
-space after a `--flag`. Spaces, tabs, U+00A0 and U+202F may surround it, and Markdown's `**` before a space is skipped.
+**Separator.** On the same line, after closing quotes (backticks included), backslashes, `*` or `]`: `:`, `=`, `:=` or
+`=>`, but not `==` or `::`; or the space after a `--flag`. Spaces, tabs, U+00A0 and U+202F may surround it, and
+Markdown's `**` before a space is skipped.
 
-**Value.** After a quote, which backslashes may escape: up to the same quote after as many backslashes, on the same line. Else up
-to white space, a quote or a backslash, or before one of `,;&|` that a new `name=` or `name:` follows, without trailing
-`,;.:)}]*>|`. Its form is *environment* (upper-case name, nothing around the `=`), *flag*, *quoted* or *bare*. Backticks are bare, and
-a command after an environment name. A name closed by a quote takes a quoted value only (`"password": 864000` is kept).
+**Value.** After a quote, which backslashes may escape: up to the same quote after as many backslashes, on the same
+line; quotes and backslashes stay. Else up to white space, a quote or a backslash, or before one of `,;&|` that a new
+assignment follows, without trailing `,;.:)}]*>|`. A new assignment is a letter or `_`, then name characters, dots and
+spaces up to a `=` or `:` (`User Id=`), within 40 characters, blanks before it included. Its form is *environment*
+(upper-case name, nothing around the `=`), quoted or not; else *quoted*, after a flag too; else *flag* or *bare*.
+Backticks are bare, and a command after an environment name. A name closed by a quote takes a quoted value only
+(`"password": 864000` is kept).
 
 **Never redacted:**
 
@@ -157,7 +162,7 @@ which reads like an interface message; a password that starts with a placeholder
 without a digit; typed declarations (`TOKEN: &str = "…"`), `["--password", "x"]`, arrays, and a `name:` and its `value:` on two lines.
 `-p hunter2`, `-u user:pw` and `Bearer x` are no assignment.
 
-**What it damages, by choice:** a variable with a digit (`password=value2`, which nothing separates from `hunter2`); one plain word in a
+**What it damages, by choice:** a pattern or a hyphenated word with a digit given to a password name, as above; a variable with a digit (`password=value2`, which nothing separates from `hunter2`); one plain word in a
 locale file, the price of `"password": "azerty"`; an interface message under `passphrase`; a long measure after a token name (`first
 token: 1234.56ms`).
 
