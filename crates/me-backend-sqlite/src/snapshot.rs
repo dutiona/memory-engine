@@ -254,9 +254,10 @@ pub fn write_to_file(
     Ok(())
 }
 
-/// Remove a snapshot whose content the caller's transaction is about to outdate in a way the
-/// fingerprint need not notice. Call it before the commit, so that a crash in between cannot leave
-/// it behind; the next open rebuilds from the store. A missing file is fine.
+/// Remove a snapshot that the caller's transaction outdates and the fingerprint need not notice.
+///
+/// Call it before the commit, so that a crash in between cannot leave the file behind; the next
+/// open rebuilds from the store. A missing file is fine.
 ///
 /// # Errors
 ///
