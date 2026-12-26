@@ -239,7 +239,8 @@ pub trait ConsolidationStore: Send + Sync {
 
     /// Commit one unit of the nightly job in one transaction: the deltas of `record.applied`,
     /// the dream-cycle mark of every memory of `record.read`, the mark of every segment of
-    /// `record.segments`, and the record itself. Returns the kept record's ID.
+    /// `record.segments`, and the record itself. Returns the kept record's ID and the record as
+    /// kept.
     ///
     /// The kept copy also says the base importance each rescoring replaced
     /// (`ReportedDelta::before`). What the record holds, refused or observed is kept and not
@@ -266,7 +267,7 @@ pub trait ConsolidationStore: Send + Sync {
         record: &me_types::types::nightly::UnitRecord,
         embed_dim: usize,
         upcaster_registry: &crate::upcaster::UpcasterRegistry,
-    ) -> Result<i64>;
+    ) -> Result<(i64, me_types::types::nightly::UnitRecord)>;
 
     /// Keep the record of a failed unit, alone: a unit can fail before it has a class. Returns
     /// the record's ID.

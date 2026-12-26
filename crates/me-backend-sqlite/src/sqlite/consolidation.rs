@@ -881,7 +881,7 @@ impl ConsolidationStore for SqliteBackend {
         record: &UnitRecord,
         embed_dim: usize,
         upcaster_registry: &crate::store::upcaster::UpcasterRegistry,
-    ) -> Result<i64> {
+    ) -> Result<(i64, UnitRecord)> {
         let mut record = record.clone();
         let upcaster_registry = upcaster_registry.clone();
         self.block_write(move |conn| {
@@ -912,7 +912,7 @@ impl ConsolidationStore for SqliteBackend {
             }
             let id = nightly::insert_unit(&tx, &record)?;
             tx.commit().map_err(StorageError::backend)?;
-            Ok(id)
+            Ok((id, record))
         })
         .await
     }
@@ -1688,6 +1688,7 @@ mod tests {
                 self.be
                     .commit_nightly_unit(self.class, record, DIM, &registry)
                     .await
+                    .map(|(id, _)| id)
             }
 
             /// Every row of every table.

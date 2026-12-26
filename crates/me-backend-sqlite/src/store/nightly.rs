@@ -45,6 +45,31 @@ pub(crate) fn insert_unit(conn: &Connection, record: &UnitRecord) -> Result<i64>
     Ok(conn.last_insert_rowid())
 }
 
+/// The units kept last, while they are of the run named `run`, in the order they were kept.
+///
+/// # Errors
+///
+/// `Serialization` when a row is not a record, `Storage` on a SQL failure.
+pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<(i64, UnitRecord)>> {
+    let mut stmt = conn
+        .prepare("SELECT id, run, report FROM nightly_units ORDER BY id DESC")
+        .map_err(classify)?;
+    let mut rows = stmt.query([]).map_err(classify)?;
+    let mut units = Vec::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        if row.get::<_, String>(1).map_err(classify)? != run {
+            break;
+        }
+        let report: String = row.get(2).map_err(classify)?;
+        units.push((
+            row.get(0).map_err(classify)?,
+            serde_json::from_str(&report)?,
+        ));
+    }
+    units.reverse();
+    Ok(units)
+}
+
 /// The Homes whose latest unit was full or failed, in scope ID order.
 ///
 /// # Errors

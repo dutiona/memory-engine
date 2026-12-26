@@ -1,0 +1,478 @@
+//! One unit of the nightly job (#1289, ADR-0022): [`MemoryEngine::prepare_unit`] reads and
+//! decides, [`MemoryEngine::commit_unit`] writes once. The run over the units is the server's.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use crate::cognitive::{CycleDelta, DefaultDreamCycle};
+use crate::error::{CycleError, Result, StorageError};
+use crate::storage::{FactFilter, TemporalFilter};
+use crate::traits::ConsolidationConfig;
+use crate::types::consolidation::NearPair;
+use crate::types::nightly::{
+    KeptUnit, NightlyRun, NoSummary, Observation, ReportedDelta, SegmentWork, UnitRecord,
+};
+use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
+
+use super::MemoryEngine;
+use super::embed_queue::open_status_connection;
+
+/// The config key of the job's last run.
+const LAST_RUN_KEY: &str = "nightly_last_run";
+/// How many near pairs one record keeps as observations.
+const MAX_OBSERVED_PAIRS: usize = 200;
+
+// The grounds a record gives. Each is a fixed phrase: a record holds no memory's text.
+const USER_WROTE_IT: &str = "it names a memory the user wrote";
+const RECORDED_OUTCOMES: &str = "recorded outcomes";
+const NO_GROUND_TO_RETIRE: &str =
+    "3 or more negative outcomes, no positive one; no accepted ground to retire";
+const IDENTICAL: &str = "identical text";
+const SIMILAR: &str = "similar, not identical";
+
+/// One unit read and decided, and not yet written: [`MemoryEngine::prepare_unit`] makes it and
+/// [`MemoryEngine::commit_unit`] writes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedUnit {
+    class: VisibilityClass,
+    record: UnitRecord,
+}
+
+impl PreparedUnit {
+    /// What the commit will keep, less what it adds: the segments, the end time and the
+    /// importance each rescoring replaces. Uncommitted, it is a dry run's report.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
+    /// assert_eq!(unit.record().home, p);
+    /// assert!(unit.record().read.is_empty()); // the project holds nothing yet
+    /// # });
+    /// ```
+    #[must_use]
+    pub const fn record(&self) -> &UnitRecord {
+        &self.record
+    }
+}
+
+impl MemoryEngine {
+    /// Read one unit of the nightly job over `class` and decide what its record says; nothing is
+    /// written. `run` is when the run began, which names it.
+    ///
+    /// The unit reads what [`run_unit_cycle`](Self::run_unit_cycle) reads with a
+    /// [`DefaultDreamCycle`], then lists the [near pairs](Self::near_pairs_of) of those
+    /// memories. A rescoring and an outcome tag are to be applied; a promotion, and the
+    /// retirement of a captured copy whose text is identical up to whitespace and case, are held;
+    /// the rest is observed or refused. No text of a memory enters the record.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine, `CycleError::UnsupportedDelta` for a delta
+    /// that no rule places, or a store or cycle error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
+    /// assert!(unit.record().held.is_empty());
+    /// # });
+    /// ```
+    pub async fn prepare_unit(
+        &self,
+        class: VisibilityClass,
+        run: Timestamp,
+    ) -> Result<PreparedUnit> {
+        let mut record = blank_record(run, class.home());
+        let unit = self
+            .run_unit_cycle(class, &DefaultDreamCycle::with_defaults())
+            .await?;
+        let report = unit.report();
+        record.backend.clone_from(&report.metadata.method_version);
+        record.read.clone_from(&report.metadata.processed_ids);
+        record.more = unit.more();
+        record.refused = unit
+            .refused()
+            .iter()
+            .map(|delta| reported(delta.clone(), USER_WROTE_IT))
+            .collect();
+        for delta in &report.deltas {
+            match delta {
+                delta if delta.applies_unreviewed() => record
+                    .applied
+                    .push(reported(delta.clone(), RECORDED_OUTCOMES)),
+                CycleDelta::Promote { provenance, .. } => {
+                    let ground = format!(
+                        "the most important of {} similar memories",
+                        provenance.source_count
+                    );
+                    record.held.push(reported(delta.clone(), ground));
+                }
+                CycleDelta::Quarantine { fact_id, .. } => record.observed.push(Observation {
+                    facts: vec![*fact_id],
+                    similarity: None,
+                    ground: NO_GROUND_TO_RETIRE.into(),
+                }),
+                _ => return Err(CycleError::UnsupportedDelta.into()),
+            }
+        }
+        if !record.read.is_empty() {
+            self.add_near_pairs(class, &mut record).await?;
+        }
+        Ok(PreparedUnit { class, record })
+    }
+
+    /// Add to `record` what the near pairs of the memories it read say.
+    async fn add_near_pairs(&self, class: VisibilityClass, record: &mut UnitRecord) -> Result<()> {
+        let config = ConsolidationConfig::default();
+        let listed = self.near_pairs_of(class, &config, &record.read).await?;
+        record.pairs_complete = listed.complete;
+        let named: BTreeSet<FactId> = listed
+            .pairs
+            .iter()
+            .flat_map(|pair| [pair.older, pair.newer])
+            .collect();
+        // Read after the listing: a memory moved or retired since then is not found.
+        let filter = FactFilter::new()
+            .scope_ids([class.home()])
+            .temporal(TemporalFilter::AsOf(Timestamp::now()));
+        let members = self
+            .storage
+            .get_facts(&named.into_iter().collect::<Vec<_>>(), &filter)
+            .await?;
+        sort_pairs(record, &listed.pairs, &members);
+        Ok(())
+    }
+
+    /// Write a prepared unit in one transaction and return it as kept, with its ID: the rescorings and
+    /// outcome tags, the marks of the memories it read, the marks of the segments in `finished`
+    /// and the record itself. `finished` names each segment with how it ended without a summary.
+    ///
+    /// The held proposals are kept, not acted on.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written on any error. `MemoryError::ReadOnly` on a read-only engine;
+    /// [`CycleError::OutsideClass`] when a memory the unit read is no longer filed at its Home;
+    /// `CycleError::UnknownFact` or `AlreadyExpired` when a memory it rescores is gone;
+    /// `MemoryError::NotFound` when a segment is not one that ended and has no mark;
+    /// `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
+    /// let (_id, kept) = engine.commit_unit(&unit, &[]).await.unwrap();
+    /// assert!(kept.segments.is_empty());
+    /// # });
+    /// ```
+    pub async fn commit_unit(
+        &self,
+        unit: &PreparedUnit,
+        finished: &[(i64, Option<NoSummary>)],
+    ) -> Result<KeptUnit> {
+        self.ensure_writable()?;
+        let mut record = unit.record.clone();
+        record.segments = finished.iter().map(|&(segment, _)| segment).collect();
+        record.no_summary = finished
+            .iter()
+            .filter_map(|&(segment, how)| Some((segment, how?)))
+            .collect();
+        record.ended_at = Timestamp::now();
+        self.storage
+            .commit_nightly_unit(unit.class, &record, self.embed_dim, &self.upcaster_registry)
+            .await
+    }
+
+    /// Keep the record of a unit of `run` over the scope `home` that failed, so that the next run
+    /// takes that Home again; returns the record's ID. `class_of_error` names the kind of error:
+    /// its message may quote a memory, so it is not kept.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    ///
+    /// engine.fail_unit(p, Timestamp::now(), "storage").await.unwrap();
+    /// assert_eq!(engine.nightly_backlog().await.unwrap(), [p]);
+    /// # });
+    /// ```
+    pub async fn fail_unit(
+        &self,
+        home: i64,
+        run: Timestamp,
+        class_of_error: &'static str,
+    ) -> Result<i64> {
+        self.ensure_writable()?;
+        let mut record = blank_record(run, home);
+        record.failed = Some(class_of_error.to_owned());
+        self.storage.keep_failed_unit(&record).await
+    }
+
+    /// The IDs of the ended lifecycle segments the nightly job has not marked, in ID order.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// assert!(engine.pending_segments().await.unwrap().is_empty());
+    /// # });
+    /// ```
+    pub async fn pending_segments(&self) -> Result<Vec<i64>> {
+        self.storage.pending_segments().await
+    }
+
+    /// What the ended segment `id` asks of the nightly job: the Homes it touched, whether one of
+    /// its memories still waits for a vector, and whether it ended without a summary.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::NotFound` when no segment has this ID, `MemoryError::Storage` on a backend
+    /// failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let err = engine.segment_work(7).await.unwrap_err();
+    /// assert!(matches!(err, memory_engine::MemoryError::NotFound(_)));
+    /// # });
+    /// ```
+    pub async fn segment_work(&self, id: i64) -> Result<SegmentWork> {
+        self.storage.segment_work(id).await
+    }
+
+    /// The scope IDs of the Homes whose latest kept unit was full or failed, in ID order.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// assert!(engine.nightly_backlog().await.unwrap().is_empty());
+    /// # });
+    /// ```
+    pub async fn nightly_backlog(&self) -> Result<Vec<i64>> {
+        self.storage.nightly_backlog().await
+    }
+
+    /// Keep `run` as the job's last run, in place of the one before.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::Timestamp;
+    /// use memory_engine::types::nightly::{NightlyRun, NightlyTrigger};
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let run = NightlyRun {
+    ///     run: Timestamp::now(),
+    ///     trigger: NightlyTrigger::Request,
+    ///     ended_at: None,
+    ///     waiting: 0,
+    /// };
+    /// engine.keep_nightly_run(&run).await.unwrap();
+    /// # });
+    /// ```
+    pub async fn keep_nightly_run(&self, run: &NightlyRun) -> Result<()> {
+        self.ensure_writable()?;
+        let value = serde_json::to_string(run)?;
+        self.storage.set_config(LAST_RUN_KEY, &value).await
+    }
+}
+
+/// The job's last run and the units it kept, in the order it kept them; `None` before the first
+/// run. Read through one read-only connection, like
+/// [`read_quarantined`](crate::read_quarantined): no engine, no store lock, no migration.
+///
+/// # Errors
+///
+/// Returns `MemoryError::Storage` if the file cannot be opened read-only,
+/// `MemoryError::Migration` if its schema version is not this binary's, and
+/// `MemoryError::Serialization` if a kept value is not one this binary reads.
+///
+/// # Examples
+///
+/// ```
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// let dir = tempfile::tempdir().unwrap();
+/// let db = dir.path().join("memory.db");
+/// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
+/// engine.close().await?;
+///
+/// assert_eq!(memory_engine::read_last_nightly(&db)?, None);
+/// # Ok::<(), memory_engine::MemoryError>(())
+/// # }).unwrap();
+/// ```
+pub fn read_last_nightly(db: &Path) -> Result<Option<(NightlyRun, Vec<KeptUnit>)>> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    let Some(value) = crate::store::schema::get_config(&tx, LAST_RUN_KEY)? else {
+        return Ok(None);
+    };
+    let last: NightlyRun = serde_json::from_str(&value)?;
+    let units = crate::store::nightly::latest_units(&tx, &run_name(last.run))?;
+    Ok(Some((last, units)))
+}
+
+/// How a run is named in its units' rows.
+fn run_name(run: Timestamp) -> String {
+    run.to_utc_micros()
+}
+
+/// The record of a unit of `run` over `home` that has read and decided nothing.
+fn blank_record(run: Timestamp, home: i64) -> UnitRecord {
+    let now = Timestamp::now();
+    UnitRecord {
+        run: run_name(run),
+        home,
+        backend: DefaultDreamCycle::METHOD_VERSION.to_owned(),
+        started_at: now,
+        ended_at: now,
+        failed: None,
+        read: Vec::new(),
+        more: false,
+        segments: Vec::new(),
+        no_summary: Vec::new(),
+        applied: Vec::new(),
+        held: Vec::new(),
+        refused: Vec::new(),
+        observed: Vec::new(),
+        observed_total: 0,
+        pairs_complete: true,
+    }
+}
+
+fn reported(delta: CycleDelta, ground: impl Into<String>) -> ReportedDelta {
+    ReportedDelta {
+        delta,
+        ground: ground.into(),
+        before: None,
+    }
+}
+
+/// A text without its layout and case: what two copies of one memory share.
+fn folded(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Hold the retirement of each identical copy and observe the other pairs (ADR-0022 §5).
+/// `members` holds the pairs' memories as read after the listing: a pair without one is dropped.
+fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<FactId, Fact>) {
+    let read: HashSet<FactId> = record.read.iter().copied().collect();
+    // A pair is reported by the unit that reads its later member: until then one has no mark.
+    let counts =
+        |fact: &Fact| read.contains(&fact.id) || fact.metadata.get("dream_cycle").is_some();
+    // The copy to keep ranks first: the user's, then the one valid first.
+    let rank = |fact: &Fact| {
+        let captured = MemoryKind::of(fact).is_captured();
+        (captured, fact.t_valid.unwrap_or(fact.t_created), fact.id)
+    };
+    let texts: HashMap<FactId, String> = members
+        .iter()
+        .map(|(&id, fact)| (id, folded(&fact.content)))
+        .collect();
+    let mut kept: HashMap<&str, &Fact> = HashMap::new();
+    let mut retired: BTreeMap<FactId, &str> = BTreeMap::new();
+    let mut observed: Vec<(&NearPair, &str)> = Vec::new();
+    for pair in pairs {
+        let (Some(older), Some(newer)) = (members.get(&pair.older), members.get(&pair.newer))
+        else {
+            continue;
+        };
+        if !counts(older) || !counts(newer) {
+            continue;
+        }
+        let text = texts[&older.id].as_str();
+        if text != texts[&newer.id] {
+            observed.push((pair, SIMILAR));
+            continue;
+        }
+        let (keep, copy) = if rank(older) < rank(newer) {
+            (older, newer)
+        } else {
+            (newer, older)
+        };
+        let best = kept.entry(text).or_insert(keep);
+        if rank(keep) < rank(best) {
+            *best = keep;
+        }
+        // A copy the user wrote ranks behind another only when that one is the user's too.
+        if MemoryKind::of(copy).is_captured() {
+            retired.insert(copy.id, text);
+        } else {
+            observed.push((pair, IDENTICAL));
+        }
+    }
+    record
+        .held
+        .extend(retired.into_iter().map(|(old_id, text)| {
+            let new_id = kept[text].id;
+            reported(CycleDelta::Supersede { old_id, new_id }, IDENTICAL)
+        }));
+    record.observed_total = record.observed.len() + observed.len();
+    observed.sort_by(|(a, _), (b, _)| b.similarity.total_cmp(&a.similarity));
+    record.observed.extend(
+        observed
+            .into_iter()
+            .take(MAX_OBSERVED_PAIRS)
+            .map(|(pair, ground)| Observation {
+                facts: vec![pair.older, pair.newer],
+                similarity: Some(pair.similarity),
+                ground: ground.into(),
+            }),
+    );
+}

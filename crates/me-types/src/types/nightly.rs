@@ -89,6 +89,30 @@ pub struct Observation {
     pub ground: String,
 }
 
+/// A kept unit: the ID of its `nightly_units` row and its record. With its position in `held`,
+/// the ID addresses a proposal.
+pub type KeptUnit = (i64, UnitRecord);
+
+/// The job's last run, as the store keeps it under one `config` value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightlyRun {
+    /// When the run started, which names it among the units' rows.
+    pub run: Timestamp,
+    pub trigger: NightlyTrigger,
+    /// `None` while the run is going, and after one that did not finish.
+    pub ended_at: Option<Timestamp>,
+    /// How many segments it left waiting on the embedding queue.
+    pub waiting: usize,
+}
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NightlyTrigger {
+    Schedule,
+    Request,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
