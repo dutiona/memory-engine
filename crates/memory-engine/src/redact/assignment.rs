@@ -245,7 +245,7 @@ fn value(text: &str, start: usize, end: usize) -> Option<(usize, usize, Form)> {
 /// The start of the closing quote's escape: the same quote after as many backslashes.
 fn closing_quote(text: &str, from: usize, quote: char, escapes: usize) -> Option<usize> {
     let mut run = 0;
-    for (i, c) in text[from..].char_indices().take(MAX_SCAN) {
+    for (i, c) in text[from..].char_indices().take(MAX_SCAN + escapes) {
         if c == '\n' {
             return None;
         }
