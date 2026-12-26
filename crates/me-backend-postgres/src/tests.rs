@@ -703,7 +703,7 @@ async fn a_first_write_that_loses_the_race_answers_as_the_second() {
                 async move { be.record_embedding_fingerprint_if_absent(&loser, DIM).await },
             )
         };
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !scalar_bool(
                 &be,
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
@@ -711,7 +711,7 @@ async fn a_first_write_that_loses_the_race_answers_as_the_second() {
             )
             .await
             {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
