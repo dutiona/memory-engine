@@ -66,7 +66,7 @@ fn check_score(
     adjustment: i16,
     expired_in_report: &HashSet<i64>,
 ) -> Result<()> {
-    if adjustment.abs() > MAX_ADJUSTMENT {
+    if adjustment.unsigned_abs() > MAX_ADJUSTMENT.unsigned_abs() {
         return Err(MemoryError::Cycle(CycleError::AdjustmentOutOfRange {
             fact_id,
             adjustment,
@@ -1351,6 +1351,40 @@ mod tests {
         assert!(
             facts.iter().all(|f| f.t_expired.is_none()),
             "the synthesize's source stays active"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_cycle_deltas_refuses_the_lowest_adjustment() {
+        use me_storage::graph::FactGraph as _;
+        use me_types::error::CycleError;
+        use me_types::types::cycle_report::CycleDelta;
+        let (be, _pool, _, fact_id) = forgotten_twin_store();
+        let before = be.get_fact(fact_id).await.unwrap();
+        // `i16::MIN` has no positive counterpart: a bound on its `abs()` overflows.
+        let err = be
+            .apply_cycle_deltas_atomic(
+                &report(vec![CycleDelta::AdjustScore {
+                    fact_id,
+                    adjustment: i16::MIN,
+                }]),
+                DIM,
+                &UpcasterRegistry::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MemoryError::Cycle(CycleError::AdjustmentOutOfRange { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            be.get_fact(fact_id).await.unwrap(),
+            before,
+            "nothing written"
         );
     }
 
