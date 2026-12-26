@@ -6,7 +6,9 @@
 //! Write paths call [`scrub`], which repeats passes until one changes nothing: one pass can
 //! leave a remainder the next one catches.
 //!
-//! Detectors, in priority order (an earlier one wins an overlap):
+//! Private keys go first, each as one block (`private-key`, #1319): a match of another rule inside
+//! a key's body must not save the rest. Then the detectors, in priority order (an earlier one
+//! wins an overlap):
 //! 0. the author's denylist (the inputs of bootstrap and of the backfill route, #1026);
 //! 1. `machine-token`: `me_` and 32 base62 characters, with no `[0-9A-Za-z_]` on either side
 //!    (ADR-0020 §4);
@@ -14,7 +16,8 @@
 //!    (a `SG.` or `eyJ` token needs a dot past its prefix);
 //! 3. `connection-string-password`: the password of a `user:pass@` URL authority;
 //! 4. `hex-secret`: a run of 32+ hex digits whose preceding word holds a secret key word;
-//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more;
+//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more, but not
+//!    in a certificate, a public key or a signature that has both its markers;
 //! 6. `password-assignment`: the value given to a password or token name (`password: v`,
 //!    `PASSWORD=v`, `--password v`). Last, so it changes nothing an older rule already took.
 //!
@@ -34,6 +37,7 @@ use crate::error::{ConflictError, MemoryError, Result};
 use crate::types::OutcomeClass;
 
 mod assignment;
+mod pem;
 mod sensitive_path;
 pub use sensitive_path::is_sensitive_path;
 
@@ -83,7 +87,6 @@ const SECRET_PREFIXES: &[(&str, &str, Body)] = &[
     ("google-api-key", "AIza", Body::Token),
     ("slack-token", "xoxb-", Body::Token),
     ("slack-token", "xoxp-", Body::Token),
-    ("private-key-header", "-----BEGIN", Body::Token),
     ("jwt", "eyJ", Body::Token),
     ("sendgrid", "SG.", Body::Token),
     ("huggingface-token", "hf_", Body::Base62),
@@ -276,13 +279,12 @@ const fn is_link_byte(b: u8) -> bool {
         )
 }
 
-/// `scheme://` plus link characters, and each link's body: what follows its `://`, or its
-/// userinfo's last `@`. The userinfo is left out of both, so it stays subject to every rule. Only
-/// a match that starts in a body is exempt: one that starts before it, in the scheme or glued to
+/// The body of each link (`scheme://` plus link characters): what follows its `://`, or its
+/// userinfo's last `@`. The userinfo is left out, so it stays subject to every rule. Only a
+/// match that starts in a body is exempt: one that starts before it, in the scheme or glued to
 /// it (`AKIA…https://`, `ghp_…/https://`), is not the link's content.
-fn links(text: &str) -> (Spans, Spans) {
+fn links(text: &str) -> Spans {
     let b = text.as_bytes();
-    let mut links = Spans::default();
     let mut bodies = Spans::default();
     let mut pos = 0;
     while let Some(rel) = text[pos..].find("://") {
@@ -312,19 +314,15 @@ fn links(text: &str) -> (Spans, Spans) {
                 .find(|&k| matches!(b[k], b'/' | b'?' | b'#'))
                 .unwrap_or(end);
             if let Some(at) = text[sep + 3..authority_end].rfind('@') {
-                links.add(start, sep + 3, "link");
-                links.add(sep + 3 + at, end, "link");
                 bodies.add(sep + 3 + at, end, "link");
             } else {
-                links.add(start, end, "link");
                 bodies.add(sep + 3, end, "link");
             }
         }
         pos = end.max(sep + 3);
     }
-    links.flush();
     bodies.flush();
-    (links, bodies)
+    bodies
 }
 
 // ── Detectors ────────────────────────────────────────────────────────────────
@@ -355,7 +353,9 @@ fn detect_denylist(text: &str, denylist: &[String], spans: &mut Spans) {
         }
     }
     for (s, e) in merged {
-        spans.add(s, e, "denylist");
+        if !spans.overlaps(s, e) {
+            spans.add(s, e, "denylist");
+        }
     }
     spans.flush();
 }
@@ -368,6 +368,9 @@ const FIXED_RULES: &[&str] = &[
     "hex-secret",
     "high-entropy",
     "password-assignment",
+    "private-key",
+    // Stored before the rule took the whole block.
+    "private-key-header",
 ];
 
 /// The start of a placeholder this engine emits, `[REDACTED:<rule>]` for one of its own rules,
@@ -432,13 +435,12 @@ fn detect_machine_token(text: &str, spans: &mut Spans) {
     spans.flush();
 }
 
-fn detect_provider_prefix(text: &str, spans: &mut Spans, links: &Spans, link_bodies: &Spans) {
+fn detect_provider_prefix(text: &str, spans: &mut Spans, link_bodies: &Spans) {
     let b = text.as_bytes();
     let bodies = Runs::new(text, |c| {
         c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=')
     });
     let dots = positions(text, '.');
-    let newlines = positions(text, '\n');
     for &(rule, prefix, class) in SECRET_PREFIXES {
         let mut pos = 0;
         while let Some(rel) = text[pos..].find(prefix) {
@@ -449,39 +451,24 @@ fn detect_provider_prefix(text: &str, spans: &mut Spans, links: &Spans, link_bod
             {
                 continue;
             }
-            let end = if prefix == "-----BEGIN" {
-                let j = newlines.partition_point(|&n| n < start);
-                let mut end = newlines.get(j).copied().unwrap_or(text.len());
-                if end > start && b[end - 1] == b'\r' {
-                    end -= 1;
+            let body = start + prefix.len();
+            let end = match class {
+                Body::Token => bodies.run_at(body).map_or(body, |(_, e)| e),
+                Body::Base62 => {
+                    body + b[body..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .count()
                 }
-                // A link on the line ends the header's span.
-                let k = links.starts.partition_point(|&s| s <= start);
-                if k < links.starts.len() && links.starts[k] < end {
-                    end = links.starts[k];
-                }
-                end
-            } else {
-                let body = start + prefix.len();
-                let end = match class {
-                    Body::Token => bodies.run_at(body).map_or(body, |(_, e)| e),
-                    Body::Base62 => {
-                        body + b[body..]
-                            .iter()
-                            .take_while(|c| c.is_ascii_alphanumeric())
-                            .count()
-                    }
-                };
-                // A SendGrid key and a JWT are dotted: the dot must lie past the prefix.
-                let dotless =
-                    || dots.partition_point(|&d| d < end) == dots.partition_point(|&d| d < body);
-                if end - start < MIN_PREFIXED_SECRET_LEN
-                    || (matches!(prefix, "SG." | "eyJ") && dotless())
-                {
-                    continue;
-                }
-                end
             };
+            // A SendGrid key and a JWT are dotted: the dot must lie past the prefix.
+            let dotless =
+                || dots.partition_point(|&d| d < end) == dots.partition_point(|&d| d < body);
+            if end - start < MIN_PREFIXED_SECRET_LEN
+                || (matches!(prefix, "SG." | "eyJ") && dotless())
+            {
+                continue;
+            }
             if !spans.overlaps(start, end) && !link_bodies.holds(start) {
                 spans.add(start, end, rule);
             }
@@ -640,7 +627,7 @@ const fn is_secret_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
 }
 
-fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans) {
+fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans, public: &Spans) {
     let tokens = Runs::new(text, |c| {
         !(c.is_whitespace() || ENTROPY_SPLIT_CHARS.contains(&c))
     });
@@ -654,6 +641,7 @@ fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans) {
             && shannon_entropy(token) >= HIGH_ENTROPY_BITS
             && !spans.overlaps(start, end)
             && !link_bodies.holds(start)
+            && !public.holds(start)
         {
             spans.add(start, end, "high-entropy");
         }
@@ -664,19 +652,28 @@ fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans) {
 // ── Passes ───────────────────────────────────────────────────────────────────
 
 fn collect(text: &str, denylist: &[String]) -> Spans {
-    let (links, link_bodies) = links(text);
-    let mut spans = Spans::default();
+    let link_bodies = links(text);
+    let blocks = pem::detect(text);
+    let (mut spans, mut public) = (Spans::default(), Spans::default());
+    for (start, end) in blocks.private {
+        spans.add(start, end, "private-key");
+    }
+    spans.flush();
+    for (start, end) in blocks.public {
+        public.add(start, end, "public");
+    }
+    public.flush();
     if !denylist.is_empty() {
         detect_denylist(text, denylist, &mut spans);
     }
     detect_machine_token(text, &mut spans);
-    detect_provider_prefix(text, &mut spans, &links, &link_bodies);
+    detect_provider_prefix(text, &mut spans, &link_bodies);
     for (start, end) in detect_url_credential(text, &spans) {
         spans.add(start, end, "connection-string-password");
     }
     spans.flush();
     detect_hex_in_context(text, &mut spans, &link_bodies);
-    detect_high_entropy(text, &mut spans, &link_bodies);
+    detect_high_entropy(text, &mut spans, &link_bodies, &public);
     for (start, end) in assignment::detect(text) {
         if !spans.overlaps(start, end) && !link_bodies.holds(start) {
             spans.add(start, end, "password-assignment");
