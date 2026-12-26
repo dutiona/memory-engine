@@ -16,6 +16,7 @@ use crate::traits::{
     ConsolidationConfig, ConsolidationStats, EmbeddingProvider, SummarizableContent,
     SummaryGenerator,
 };
+use crate::types::FactId;
 
 use super::MemoryEngine;
 
@@ -116,6 +117,48 @@ impl MemoryEngine {
         config: &ConsolidationConfig,
     ) -> Result<crate::types::consolidation::NearPairs> {
         me_consolidate::near_pairs(self.mem_ctx(), class, config).await
+    }
+
+    /// [`near_pairs`](Self::near_pairs) restricted to the pairs with a member in `members`: what a
+    /// pass over some memories of a class has to look at. An older memory outside `members` is
+    /// still listed beside the member it is near.
+    ///
+    /// Each member is compared with every memory `near_pairs` compares, and no other two
+    /// memories are, so the comparisons grow with the members, not with the Home squared. An id
+    /// that `near_pairs` would not compare is in no pair.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Conflict` if `config` fails validation, or a storage error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::{ConsolidationConfig, MemoryEngine};
+    ///
+    /// let engine = MemoryEngine::builder(4).build().unwrap();
+    /// let p = engine.ensure_scope_path("user:alice/project:p").await.unwrap();
+    /// let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+    /// let class = engine.visibility_class(p, alice).await.unwrap();
+    ///
+    /// let read = [1, 2];
+    /// let near = engine
+    ///     .near_pairs_of(class, &ConsolidationConfig::default(), &read)
+    ///     .await
+    ///     .unwrap();
+    /// for pair in &near.pairs {
+    ///     assert!(read.contains(&pair.older) || read.contains(&pair.newer));
+    /// }
+    /// # });
+    /// ```
+    pub async fn near_pairs_of(
+        &self,
+        class: crate::types::VisibilityClass,
+        config: &ConsolidationConfig,
+        members: &[FactId],
+    ) -> Result<crate::types::consolidation::NearPairs> {
+        me_consolidate::near_pairs_of(self.mem_ctx(), class, config, members).await
     }
 }
 

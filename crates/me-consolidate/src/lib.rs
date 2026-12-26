@@ -37,6 +37,7 @@
 
 mod pipeline;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -47,7 +48,7 @@ use me_traits::{ConsolidationConfig, ConsolidationStats, EmbeddingProvider, Summ
 use me_types::error::Result;
 use me_types::limits::{MAX_FACTS_FOR_DEDUP, MAX_NEAR_PAIRS};
 use me_types::types::consolidation::NearPairs;
-use me_types::types::{Timestamp, VisibilityClass};
+use me_types::types::{FactId, Timestamp, VisibilityClass};
 
 /// List the near pairs of one visibility class: pass 1 as a candidate finder, which expires
 /// nothing (ADR-0022 §6).
@@ -65,7 +66,26 @@ pub async fn near_pairs(
     class: VisibilityClass,
     config: &ConsolidationConfig,
 ) -> Result<NearPairs> {
-    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP).await
+    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP, None).await
+}
+
+/// [`near_pairs`] restricted to the pairs with a member in `members`.
+///
+/// It loads the same memories and compares only each member with them, so its comparisons grow
+/// with the members times the Home, not with the Home squared. An id that `near_pairs` would not
+/// compare is in no pair.
+///
+/// # Errors
+///
+/// As [`near_pairs`].
+pub async fn near_pairs_of(
+    ctx: MemoryCtx<'_>,
+    class: VisibilityClass,
+    config: &ConsolidationConfig,
+    members: &[FactId],
+) -> Result<NearPairs> {
+    let members = members.iter().copied().collect();
+    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP, Some(members)).await
 }
 
 async fn near_pairs_capped(
@@ -73,6 +93,7 @@ async fn near_pairs_capped(
     class: VisibilityClass,
     config: &ConsolidationConfig,
     max_facts: usize,
+    members: Option<HashSet<FactId>>,
 ) -> Result<NearPairs> {
     ctx.ensure_open()?;
     config.validate()?;
@@ -98,7 +119,7 @@ async fn near_pairs_capped(
     }
     let threshold = config.dedup_threshold;
     tokio::task::spawn_blocking(move || {
-        pipeline::compute_near_pairs(facts, threshold, MAX_NEAR_PAIRS)
+        pipeline::compute_near_pairs(facts, threshold, MAX_NEAR_PAIRS, members.as_ref())
     })
     .await
     .map_err(spawn_join_err)
@@ -252,9 +273,13 @@ mod tests {
                 reopen_required: &reopen_required,
             };
             let config = ConsolidationConfig::default();
-            let over = near_pairs_capped(ctx, class, &config, 2).await.unwrap();
+            let over = near_pairs_capped(ctx, class, &config, 2, None)
+                .await
+                .unwrap();
             assert_eq!((over.pairs, over.complete), (Vec::new(), false));
-            let at = near_pairs_capped(ctx, class, &config, 3).await.unwrap();
+            let at = near_pairs_capped(ctx, class, &config, 3, None)
+                .await
+                .unwrap();
             assert_eq!((at.pairs.len(), at.complete), (3, true));
         });
     }

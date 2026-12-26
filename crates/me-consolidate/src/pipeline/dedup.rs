@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 #[cfg(test)]
 use me_types::types::Timestamp;
 // `Connection`/`Result`/`FactStore` are production-unused here since `apply_dedup`
@@ -67,33 +69,69 @@ fn near(a: &Fact, b: &Fact, threshold: f32) -> Option<f32> {
 /// finder, which decides nothing (ADR-0022 §6).
 ///
 /// `facts` holds unpinned facts, as pass 1 compares: a promoted copy has the vector of its source.
-/// Those without a vector are left out.
-pub fn compute_near_pairs(mut facts: Vec<Fact>, threshold: f32, max_pairs: usize) -> NearPairs {
+/// Those without a vector are left out. With `members`, only the pairs with a member are listed,
+/// and only the members are compared with the others.
+pub fn compute_near_pairs(
+    facts: Vec<Fact>,
+    threshold: f32,
+    max_pairs: usize,
+    members: Option<&HashSet<FactId>>,
+) -> NearPairs {
+    near_pairs_by(facts, max_pairs, members, |walked, other| {
+        near(walked, other, threshold)
+    })
+}
+
+/// [`compute_near_pairs`] over the comparison it is given, which a test counts.
+fn near_pairs_by(
+    mut facts: Vec<Fact>,
+    max_pairs: usize,
+    members: Option<&HashSet<FactId>>,
+    mut compare: impl FnMut(&Fact, &Fact) -> Option<f32>,
+) -> NearPairs {
     facts.retain(|fact| !fact.embedding.is_empty());
     facts.sort_unstable_by_key(|fact| std::cmp::Reverse(fact.id));
     let mut pairs = Vec::new();
-    for (i, newer) in facts.iter().enumerate() {
-        for older in &facts[i + 1..] {
-            let Some(similarity) = near(newer, older, threshold) else {
+    let mut complete = true;
+    'walk: for (i, walked) in facts.iter().enumerate() {
+        let others = match members {
+            None => &facts[i + 1..],
+            Some(members) if members.contains(&walked.id) => &facts[..],
+            Some(_) => continue,
+        };
+        for other in others {
+            // Not itself, and a pair of two members is the higher one's.
+            if members.is_some_and(|members| other.id >= walked.id && members.contains(&other.id)) {
+                continue;
+            }
+            let Some(similarity) = compare(walked, other) else {
                 continue;
             };
-            if pairs.len() == max_pairs {
-                return NearPairs {
-                    pairs,
-                    complete: false,
-                };
-            }
             pairs.push(NearPair {
-                older: older.id,
-                newer: newer.id,
+                older: walked.id.min(other.id),
+                newer: walked.id.max(other.id),
                 similarity,
             });
+            // The walk of every memory finds pairs newest first: one over the cap ends it.
+            if members.is_none() && pairs.len() > max_pairs {
+                break 'walk;
+            }
+            // The walk of the members does not, so it cuts as it goes.
+            if pairs.len() > max_pairs.saturating_mul(2) {
+                complete &= keep_newest(&mut pairs, max_pairs);
+            }
         }
     }
-    NearPairs {
-        pairs,
-        complete: true,
-    }
+    complete &= keep_newest(&mut pairs, max_pairs);
+    NearPairs { pairs, complete }
+}
+
+/// Keep the `max_pairs` newest pairs, newest first; `false` when one was dropped.
+fn keep_newest(pairs: &mut Vec<NearPair>, max_pairs: usize) -> bool {
+    pairs.sort_unstable_by_key(|pair| std::cmp::Reverse((pair.newer, pair.older)));
+    let all = pairs.len() <= max_pairs;
+    pairs.truncate(max_pairs);
+    all
 }
 
 /// `Expiry` and `DedupComputed` live in `me-types` as pure data; re-exported here so
@@ -375,7 +413,7 @@ mod tests {
     #[test]
     fn near_pairs_list_each_pair_once_newest_first() {
         let facts = vectors(&[&[1.0, 0.0], &[0.0, 1.0], &[1.0, 0.05], &[1.0, 0.0], &[]]);
-        let found = compute_near_pairs(facts, 0.9, NO_CAP);
+        let found = compute_near_pairs(facts, 0.9, NO_CAP, None);
         assert_eq!(ids(&found), [(3, 4), (1, 4), (1, 3)]);
         assert!(found.complete);
         assert!((found.pairs[1].similarity - 1.0).abs() < 1e-6);
@@ -383,15 +421,47 @@ mod tests {
 
         // The tolerance of pass 1: identical vectors are near at 1.0 whatever the rounding.
         let identical = vectors(&[&[1.0, 1.0, 3.0], &[1.0, 1.0, 3.0]]);
-        assert_eq!(ids(&compute_near_pairs(identical, 1.0, NO_CAP)), [(1, 2)]);
+        assert_eq!(
+            ids(&compute_near_pairs(identical, 1.0, NO_CAP, None)),
+            [(1, 2)]
+        );
     }
 
     #[test]
     fn near_pairs_stop_at_a_cap_and_say_so() {
         let same = || vectors(&[[1.0, 0.0].as_slice(); 3]);
-        let cut = compute_near_pairs(same(), 0.9, 2);
+        let cut = compute_near_pairs(same(), 0.9, 2, None);
         assert_eq!((ids(&cut), cut.complete), (vec![(2, 3), (1, 3)], false));
-        assert!(compute_near_pairs(same(), 0.9, 3).complete, "exactly three");
+        assert!(
+            compute_near_pairs(same(), 0.9, 3, None).complete,
+            "exactly three"
+        );
+    }
+
+    /// The restricted listing is the whole one filtered to the pairs with a member, found by
+    /// walking the members alone.
+    #[test]
+    fn only_the_members_are_walked() {
+        let same = || vectors(&[[1.0, 0.0].as_slice(); 100]);
+        let members = HashSet::from([2, 50, 51]);
+        let mut compared = Vec::new();
+        let found = near_pairs_by(same(), NO_CAP, Some(&members), |walked, other| {
+            compared.push((walked.id, other.id));
+            near(walked, other, 0.9)
+        });
+        assert!(compared.len() <= 3 * 99, "{} comparisons", compared.len());
+        assert!(
+            compared
+                .iter()
+                .all(|(walked, other)| members.contains(walked) && walked != other)
+        );
+
+        let mut expected = compute_near_pairs(same(), 0.9, NO_CAP, None).pairs;
+        expected.retain(|p| members.contains(&p.older) || members.contains(&p.newer));
+        assert_eq!(expected.len(), 3 * 99 - 3);
+        assert_eq!((&found.pairs, found.complete), (&expected, true));
+        let cut = compute_near_pairs(same(), 0.9, 3, Some(&members));
+        assert_eq!((cut.pairs, cut.complete), (expected[..3].to_vec(), false));
     }
 
     /// Load the active facts and run `local_dedup` over them — the orchestrator now
