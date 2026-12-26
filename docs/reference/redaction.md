@@ -87,7 +87,8 @@ written: a redacted variable name or sentence loses a memory's meaning. This sec
 ports; the shared fixture's `assign-` cases pin each clause.
 
 **The rate.** On 300 invented texts (code, configuration, shell, English and French prose, documentation placeholders) by
-an author who had not seen the rule, scored once, when the code was final:
+an author who had not seen the rule. This is the first score, taken before the review; the edges the review then fixed left
+it the same:
 
 | | Count | Rate | 95 % interval |
 |---|---|---|---|
