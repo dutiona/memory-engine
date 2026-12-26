@@ -19,11 +19,13 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::events::EventStore;
 use crate::store::facts::FactStore;
 use crate::store::lineage::LineageStore;
+use crate::store::nightly;
 use crate::store::summaries::SummaryStore;
 use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
 use me_types::error::{CycleError, MemoryError, Result};
-use me_types::types::cycle_report::{IMPORTANCE_STEP, MAX_ADJUSTMENT};
+use me_types::types::cycle_report::{CycleDelta, IMPORTANCE_STEP, MAX_ADJUSTMENT};
+use me_types::types::nightly::UnitRecord;
 use me_types::types::{
     ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
     NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
@@ -107,6 +109,50 @@ fn tag_outcome(
         sequence_id: 0,
         created_at: None,
     })?;
+    Ok(())
+}
+
+/// What a unit of the nightly job must pass before its commit writes (ADR-0022 §4).
+fn check_unit(store: &FactStore<'_>, class: VisibilityClass, record: &UnitRecord) -> Result<()> {
+    if record.home != class.home() {
+        return Err(CycleError::OutsideClass { fact_id: None }.into());
+    }
+    if !record.applied.iter().all(|r| r.delta.applies_unreviewed()) {
+        return Err(CycleError::NeedsApproval.into());
+    }
+    let read: HashSet<i64> = record.read.iter().copied().collect();
+    let was_read = |fact_id: i64| {
+        if read.contains(&fact_id) {
+            Ok(())
+        } else {
+            Err(CycleError::OutsideClass {
+                fact_id: Some(fact_id),
+            })
+        }
+    };
+    let nothing_expired = HashSet::new();
+    for reported in &record.applied {
+        match reported.delta {
+            CycleDelta::AdjustScore {
+                fact_id,
+                adjustment,
+            } => {
+                was_read(fact_id)?;
+                check_score(store, Some(class), fact_id, adjustment, &nothing_expired)?;
+            }
+            CycleDelta::TagOutcome { fact_id, .. } => {
+                was_read(fact_id)?;
+                let missing = CycleError::UnknownFact(fact_id);
+                let fact = named_fact(store, Some(class), fact_id, missing)?;
+                ensure_active(&fact, &nothing_expired)?;
+            }
+            _ => return Err(CycleError::UnsupportedDelta.into()),
+        }
+    }
+    for &fact_id in &record.read {
+        let missing = CycleError::UnknownFact(fact_id);
+        named_fact(store, Some(class), fact_id, missing)?;
+    }
     Ok(())
 }
 
@@ -269,7 +315,7 @@ impl ConsolidationStore for SqliteBackend {
         use crate::store::edges::EdgeStore;
         use crate::store::lineage::LineageStore;
         use crate::store::schema::{get_config, set_config};
-        use me_types::types::cycle_report::{ApplyResult, CycleDelta};
+        use me_types::types::cycle_report::ApplyResult;
         use me_types::types::{
             MemoryKind, NewEdge, NewLineageRecord, PromotionProvenance, RelationType,
         };
@@ -822,6 +868,70 @@ impl ConsolidationStore for SqliteBackend {
         self.hnsw_notify_insert(result.fact_id, &embedding)?;
 
         Ok((result, scope_ids_to_cache))
+    }
+
+    // -------------------------------------------------------------------------
+    // the nightly job (#1289)
+    // -------------------------------------------------------------------------
+
+    // ATOMIC WRITE — one unit: checked, then applied, marked and kept in one transaction.
+    async fn commit_nightly_unit(
+        &self,
+        class: VisibilityClass,
+        record: &UnitRecord,
+        embed_dim: usize,
+        upcaster_registry: &crate::store::upcaster::UpcasterRegistry,
+    ) -> Result<i64> {
+        let mut record = record.clone();
+        let upcaster_registry = upcaster_registry.clone();
+        self.block_write(move |conn| {
+            check_unit(&FactStore::new(conn, embed_dim), class, &record)?;
+
+            let now = Timestamp::now();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(StorageError::backend)?;
+            let facts = FactStore::new(&tx, embed_dim);
+            let events = EventStore::new(&tx, &upcaster_registry);
+            for reported in &mut record.applied {
+                match reported.delta {
+                    CycleDelta::AdjustScore {
+                        fact_id,
+                        adjustment,
+                    } => reported.before = Some(adjust_score(&facts, fact_id, adjustment)?),
+                    CycleDelta::TagOutcome { fact_id, outcome } => {
+                        tag_outcome(&events, fact_id, outcome, now)?;
+                    }
+                    _ => return Err(CycleError::UnsupportedDelta.into()),
+                }
+            }
+            // A unit's cycle is given no prior report, so it numbers itself 0.
+            facts.mark_dream_cycled(&record.read, 0, now)?;
+            for &segment in &record.segments {
+                nightly::mark_segment(&tx, segment, record.ended_at)?;
+            }
+            let id = nightly::insert_unit(&tx, &record)?;
+            tx.commit().map_err(StorageError::backend)?;
+            Ok(id)
+        })
+        .await
+    }
+
+    // WRITE
+    async fn keep_failed_unit(&self, record: &UnitRecord) -> Result<i64> {
+        if record.failed.is_none() || !record.applied.is_empty() {
+            return Err(MemoryError::Internal(
+                "a failed unit's record names its failure and applies nothing".into(),
+            ));
+        }
+        let record = record.clone();
+        self.block_write(move |c| nightly::insert_unit(c, &record))
+            .await
+    }
+
+    // READ
+    async fn nightly_backlog(&self) -> Result<Vec<i64>> {
+        self.block_read(nightly::backlog).await
     }
 }
 
@@ -1457,5 +1567,442 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(be.get_fact(result.fact_id).await.unwrap().content, "fresh");
+    }
+
+    // -------------------------------------------------------------------------
+    // #1289 — one unit of the nightly job
+    // -------------------------------------------------------------------------
+
+    mod nightly {
+        use std::sync::Arc;
+
+        use me_storage::consolidation::ConsolidationStore;
+        use me_storage::graph::FactGraph as _;
+        use me_storage::{EventLog as _, SchemaManager as _};
+        use me_types::error::{CycleError, MemoryError, Result};
+        use me_types::types::cycle_report::CycleDelta;
+        use me_types::types::nightly::{ReportedDelta, UnitRecord};
+        use me_types::types::{Outcome, Timestamp, VisibilityClass};
+        use rusqlite::params;
+
+        use super::{DIM, semantic};
+        use crate::SqliteBackend;
+        use crate::pool::ConnectionPool;
+        use crate::store::facts::FactStore;
+        use crate::store::scopes::ScopeStore;
+        use crate::store::upcaster::UpcasterRegistry;
+        use crate::test_util::tables;
+
+        const AT: &str = "2026-01-02T03:00:00Z";
+
+        /// Project P with two memories and an ended segment, beside a project Q with one.
+        struct Night {
+            be: SqliteBackend,
+            pool: Arc<ConnectionPool>,
+            class: VisibilityClass,
+            other_home: i64,
+            own: [i64; 2],
+            foreign: i64,
+            segment: i64,
+        }
+
+        impl Night {
+            #[allow(clippy::significant_drop_tightening)]
+            fn new() -> Self {
+                let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
+                let (class, other_home, own, foreign) = {
+                    let conn = pool.write();
+                    let scopes = ScopeStore::new(&conn);
+                    let path = |path: &str| scopes.ensure_path(path).unwrap();
+                    let user = path("user:alice");
+                    let (p, q) = (path("user:alice/project:p"), path("user:alice/project:q"));
+                    let class =
+                        VisibilityClass::of(&scopes.get(p).unwrap(), &scopes.get(user).unwrap())
+                            .unwrap();
+                    let file = |content: &str, scope_id: i64| {
+                        let mut fact = semantic(content);
+                        fact.scope_id = scope_id;
+                        FactStore::new(&conn, DIM).insert(&fact).unwrap()
+                    };
+                    let own = [file("own a", p), file("own b", p)];
+                    (class, q, own, file("of q", q))
+                };
+                let be =
+                    SqliteBackend::from_pool(Arc::clone(&pool), Arc::new(UpcasterRegistry::new()));
+                let mut night = Self {
+                    be,
+                    pool,
+                    class,
+                    other_home,
+                    own,
+                    foreign,
+                    segment: 0,
+                };
+                night.segment = night.add_segment("ended", true, false);
+                night
+            }
+
+            fn add_segment(&self, session: &str, ended: bool, marked: bool) -> i64 {
+                let conn = self.pool.write();
+                conn.execute(
+                    "INSERT INTO lifecycle_segments (machine, session_id, number, start_key,
+                            last_key, received_at, ended_by, ended_at, dreamt_at)
+                     VALUES ('laptop', ?1, 1, '', '', ?2, ?3, ?4, ?5)",
+                    params![
+                        session,
+                        AT,
+                        ended.then_some("idle"),
+                        ended.then_some(AT),
+                        marked.then_some(AT)
+                    ],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            }
+
+            /// The record of a unit that read both memories of P and decided nothing.
+            fn record(&self) -> UnitRecord {
+                let at: Timestamp = AT.parse().unwrap();
+                UnitRecord {
+                    run: AT.into(),
+                    home: self.class.home(),
+                    backend: "test".into(),
+                    started_at: at,
+                    ended_at: at,
+                    failed: None,
+                    read: self.own.to_vec(),
+                    more: false,
+                    segments: vec![self.segment],
+                    no_summary: Vec::new(),
+                    applied: Vec::new(),
+                    held: Vec::new(),
+                    refused: Vec::new(),
+                    observed: Vec::new(),
+                    observed_total: 0,
+                    pairs_complete: true,
+                }
+            }
+
+            async fn commit(&self, record: &UnitRecord) -> Result<i64> {
+                let registry = UpcasterRegistry::new();
+                self.be
+                    .commit_nightly_unit(self.class, record, DIM, &registry)
+                    .await
+            }
+
+            /// Every row of every table.
+            fn dump(&self) -> Vec<(String, Vec<String>)> {
+                tables(&self.pool.write())
+            }
+
+            /// Commit a record that must be refused, and check that no table changed.
+            async fn refused(&self, record: &UnitRecord) -> MemoryError {
+                let before = self.dump();
+                let err = self.commit(record).await.unwrap_err();
+                assert_eq!(self.dump(), before, "nothing is written: {err:?}");
+                err
+            }
+
+            /// The record kept as unit `id`, whose columns must say what it says.
+            fn kept(&self, id: i64) -> UnitRecord {
+                let (run, home, report): (String, i64, String) = self
+                    .pool
+                    .write()
+                    .query_row(
+                        "SELECT run, home, report FROM nightly_units WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                let record: UnitRecord = serde_json::from_str(&report).unwrap();
+                assert_eq!((run, home), (record.run.clone(), record.home));
+                record
+            }
+
+            fn dreamt_at(&self, segment: i64) -> Option<String> {
+                self.pool
+                    .write()
+                    .query_row(
+                        "SELECT dreamt_at FROM lifecycle_segments WHERE id = ?1",
+                        [segment],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            }
+
+            /// The `dream_cycle` marker of a memory, when it has one.
+            async fn mark(&self, fact_id: i64) -> Option<serde_json::Value> {
+                let fact = self.be.get_fact(fact_id).await.unwrap();
+                fact.metadata.get("dream_cycle").cloned()
+            }
+        }
+
+        fn reported(delta: CycleDelta) -> ReportedDelta {
+            ReportedDelta {
+                delta,
+                ground: "recorded outcomes".into(),
+                before: None,
+            }
+        }
+
+        fn rescore(fact_id: i64, adjustment: i16) -> ReportedDelta {
+            reported(CycleDelta::AdjustScore {
+                fact_id,
+                adjustment,
+            })
+        }
+
+        fn tag(fact_id: i64) -> ReportedDelta {
+            reported(CycleDelta::TagOutcome {
+                fact_id,
+                outcome: Outcome::Positive,
+            })
+        }
+
+        #[tokio::test]
+        async fn a_night_refuses_what_needs_approval() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.applied = vec![
+                rescore(night.own[0], 1),
+                reported(CycleDelta::Quarantine {
+                    fact_id: night.own[1],
+                    reason: "test".into(),
+                }),
+            ];
+            let err = night.refused(&record).await;
+            assert!(
+                matches!(err, MemoryError::Cycle(CycleError::NeedsApproval)),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_delta_on_a_memory_the_unit_did_not_read_is_refused() {
+            let night = Night::new();
+            let [read, unread] = night.own;
+            for delta in [rescore(unread, 1), tag(unread)] {
+                let mut record = night.record();
+                record.read = vec![read];
+                record.applied = vec![delta];
+                let err = night.refused(&record).await;
+                assert!(
+                    matches!(
+                        err,
+                        MemoryError::Cycle(CycleError::OutsideClass { fact_id: Some(id) })
+                            if id == unread
+                    ),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_unit_that_names_another_home_is_refused_whole() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.home = night.other_home;
+            record.applied = vec![rescore(night.own[0], 1)];
+            let err = night.refused(&record).await;
+            assert!(
+                matches!(
+                    err,
+                    MemoryError::Cycle(CycleError::OutsideClass { fact_id: None })
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_memory_that_is_unknown_or_filed_elsewhere_fails_the_unit() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.read.push(999);
+            let err = night.refused(&record).await;
+            assert!(
+                matches!(err, MemoryError::Cycle(CycleError::UnknownFact(999))),
+                "{err:?}"
+            );
+            let mut record = night.record();
+            record.read.push(night.foreign);
+            let err = night.refused(&record).await;
+            assert!(
+                matches!(
+                    err,
+                    MemoryError::Cycle(CycleError::OutsideClass { fact_id: Some(id) })
+                        if id == night.foreign
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_delta_on_a_retired_memory_fails_the_unit() {
+            let night = Night::new();
+            let retired = night.own[1];
+            FactStore::new(&night.pool.write(), DIM)
+                .expire(retired, Timestamp::now())
+                .unwrap();
+            for delta in [rescore(retired, 1), tag(retired)] {
+                let mut record = night.record();
+                record.applied = vec![delta];
+                let err = night.refused(&record).await;
+                assert!(
+                    matches!(
+                        err,
+                        MemoryError::Cycle(CycleError::AlreadyExpired(id)) if id == retired
+                    ),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_adjustment_beyond_the_maximum_fails_the_unit() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.applied = vec![rescore(night.own[0], 3)];
+            let err = night.refused(&record).await;
+            assert!(
+                matches!(
+                    err,
+                    MemoryError::Cycle(CycleError::AdjustmentOutOfRange { .. })
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_segment_that_is_not_pending_fails_the_unit_whole() {
+            let night = Night::new();
+            let open = night.add_segment("open", false, false);
+            let marked = night.add_segment("marked", true, true);
+            for segment in [open, marked, 999] {
+                let mut record = night.record();
+                record.applied = vec![rescore(night.own[0], 1)];
+                // A pending one first: its mark must be rolled back with the rest.
+                record.segments = vec![night.segment, segment];
+                let err = night.refused(&record).await;
+                assert!(
+                    matches!(err, MemoryError::NotFound(_)),
+                    "{segment}: {err:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_unit_whose_report_cannot_be_kept_applies_nothing() {
+            let night = Night::new();
+            night
+                .pool
+                .write()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_units BEFORE INSERT ON nightly_units
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+                .unwrap();
+            let mut record = night.record();
+            record.applied = vec![rescore(night.own[0], 1), tag(night.own[1])];
+            let err = night.refused(&record).await;
+            assert!(matches!(err, MemoryError::Storage(_)), "{err:?}");
+        }
+
+        #[tokio::test]
+        async fn an_applied_score_keeps_its_value_before() {
+            let night = Night::new();
+            let fact_id = night.own[0];
+            FactStore::new(&night.pool.write(), DIM)
+                .update_base_importance(fact_id, 0.98)
+                .unwrap();
+            let mut record = night.record();
+            record.applied = vec![rescore(fact_id, 2)];
+            let id = night.commit(&record).await.unwrap();
+            let after = night.be.get_fact(fact_id).await.unwrap().base_importance;
+            assert!((after - 1.0).abs() < f64::EPSILON, "{after}");
+            let before = night.kept(id).applied[0].before.unwrap();
+            assert!((before - 0.98).abs() < 1e-9, "{before}");
+            assert_eq!(record.applied[0].before, None, "the caller's is untouched");
+        }
+
+        #[tokio::test]
+        async fn a_unit_marks_what_it_read_and_leaves_the_stores_window() {
+            let night = Night::new();
+            let [kept, retired] = night.own;
+            // Retired since the unit read it, and no delta names it: it is marked all the same.
+            FactStore::new(&night.pool.write(), DIM)
+                .expire(retired, Timestamp::now())
+                .unwrap();
+            let mut record = night.record();
+            record.applied = vec![tag(kept)];
+            let id = night.commit(&record).await.unwrap();
+            let outcomes = night.be.count_outcome_signals(kept).await.unwrap();
+            assert_eq!(outcomes.positive, 1);
+            for fact_id in night.own {
+                assert_eq!(night.mark(fact_id).await.unwrap()["cycle_id"], 0);
+            }
+            assert_eq!(night.mark(night.foreign).await, None);
+            assert_eq!(night.kept(id), record);
+            for key in ["last_dream_cycle_at", "dream_cycle_history"] {
+                assert_eq!(night.be.get_config(key).await.unwrap(), None, "{key}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_unit_that_read_nothing_still_marks_its_segments() {
+            let night = Night::new();
+            let mut record = night.record();
+            record.read = Vec::new();
+            let id = night.commit(&record).await.unwrap();
+            assert_eq!(
+                night.dreamt_at(night.segment),
+                Some(record.ended_at.to_utc_micros())
+            );
+            assert_eq!(night.kept(id), record);
+            assert_eq!(night.mark(night.own[0]).await, None);
+        }
+
+        #[tokio::test]
+        async fn keep_failed_unit_keeps_only_a_failure() {
+            let night = Night::new();
+            let unfailed = night.record();
+            let mut applying = night.record();
+            applying.failed = Some("storage".into());
+            applying.applied = vec![rescore(night.own[0], 1)];
+            let before = night.dump();
+            for record in [&unfailed, &applying] {
+                let err = night.be.keep_failed_unit(record).await.unwrap_err();
+                assert!(matches!(err, MemoryError::Internal(_)), "{err:?}");
+            }
+            assert_eq!(night.dump(), before);
+
+            let mut failed = night.record();
+            failed.failed = Some("storage".into());
+            let id = night.be.keep_failed_unit(&failed).await.unwrap();
+            assert_eq!(night.kept(id), failed);
+            assert_eq!(night.dreamt_at(night.segment), None, "the row alone");
+            assert_eq!(night.mark(night.own[0]).await, None, "the row alone");
+        }
+
+        #[tokio::test]
+        async fn the_backlog_is_each_homes_latest_full_or_failed_unit() {
+            let night = Night::new();
+            let keep = |home: i64, more: bool, failed: Option<&str>| {
+                let mut record = night.record();
+                record.home = home;
+                record.more = more;
+                record.failed = failed.map(str::to_owned);
+                crate::store::nightly::insert_unit(&night.pool.write(), &record).unwrap();
+            };
+            keep(11, false, None);
+            keep(12, true, None);
+            keep(13, false, None);
+            keep(10, false, Some("storage"));
+            keep(10, false, None);
+            // Home 13's latest comes before home 11's: the answer is in Home order, not row order.
+            keep(13, false, Some("storage"));
+            keep(12, false, None);
+            keep(11, true, None);
+            assert_eq!(night.be.nightly_backlog().await.unwrap(), [11, 13]);
+        }
     }
 }

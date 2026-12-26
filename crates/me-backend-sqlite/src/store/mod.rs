@@ -16,6 +16,7 @@ pub mod fact_vectors;
 pub mod facts;
 pub mod lifecycle;
 pub mod lineage;
+pub mod nightly;
 pub mod redaction;
 pub mod schema;
 pub mod scopes;

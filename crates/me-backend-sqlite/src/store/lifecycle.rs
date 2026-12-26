@@ -1148,6 +1148,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::test_util::tables;
     use me_types::types::{EmbeddingFailure, EmbeddingFingerprint, FactType, NewEvent, NewFact};
 
     fn t0() -> Timestamp {
@@ -1558,35 +1559,6 @@ mod tests {
             [],
             "a call record of another machine"
         );
-    }
-
-    /// Every row of every table, as text, by table.
-    fn tables(conn: &Connection) -> Vec<(String, Vec<String>)> {
-        let names: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(std::result::Result::unwrap)
-            .collect();
-        names
-            .into_iter()
-            .map(|name| {
-                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
-                let columns = stmt.column_count();
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((0..columns)
-                            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
-                            .collect::<Vec<_>>()
-                            .join("|"))
-                    })
-                    .unwrap()
-                    .map(std::result::Result::unwrap)
-                    .collect();
-                (name, rows)
-            })
-            .collect()
     }
 
     /// A dry run leaves every table as it was, the scope tree and the queue included, and a
