@@ -614,7 +614,8 @@ under one sentence that says the items are claims an earlier session saved, not 
 **What the block retrieves.** At session start the query uses the text of the own Home's three newest eligible memories,
 cut to 1,024 bytes. Eligibility admits remembered memories of any length and final messages with at least four distinct
 case-folded alphanumeric words, using the same word splitter as full-text recall. Compaction summaries remain stored
-and available through `recall`.
+and available through `recall`. The seed holds a text once per kind: a copy of a newer memory of the same kind is
+skipped for the next text.
 
 Two searches run concurrently over the own Home and the user level. The durable search restricts candidates to
 Semantic facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types except
@@ -633,9 +634,15 @@ final messages. Each group keeps its order from the combined candidates, within 
 offered only on evidence of relevance to the seed: in a read that ran its vector search, a cosine at or above the vector
 floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding still waits in the queue (not one
 the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
-so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt. The log
-records the retrieval settings, the IDs that contributed seed text, and the eligibility and evidence decision for each
-candidate.
+so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
+
+Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
+copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
+one, then the one with the newest date. The others stay stored and are logged as `same text`. A text both Homes hold is
+shown for each.
+
+The log records the retrieval settings, the IDs that contributed seed text, and the decision for each candidate:
+eligibility, evidence and copy.
 
 **Budgets.** The clock starts when the body is complete. Retrieval has 2,500 ms and its query embed 2,000 ms; the
 handler has 3,000 ms, which leaves 100 ms under ADR-0020's 3,100 ms for the answer's own transport, and keeps the last
@@ -707,10 +714,11 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in
   `lanes` order), `null` for a channel that did not run; the vector time excludes the wait for the embedding. Each entry
   in `candidates` has the fact ID, rank, fused score and each channel's rank and raw score, plus `lanes`, `kind`,
-  `words`, `evidence` and `left_out`. The evidence is `seed`, `listing`, `vector`, `pending`, `full text` or null; the
-  exclusion reason is `compaction summary`, `below floor`, `below vector floor`, `no evidence`, `outside the two Homes`
-  or null. The row also holds the injected `items` (fact ID, position, bytes), the block's size and the status line. A
-  timed-out row has no seed and an empty candidate array.
+  `words`, `evidence`, `left_out` and, for a copy left out as `same text`, `same_as`: the ID that stands for it. The
+  evidence is `seed`, `listing`, `vector`, `pending`, `full text` or null; the exclusion reason is `compaction summary`,
+  `below floor`, `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds
+  the injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and
+  an empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.
