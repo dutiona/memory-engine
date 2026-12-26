@@ -9,10 +9,3 @@ description = "traits.rs doc prose 'consolidation/forget' trips the generic-api-
 paths = ['''src/traits\.rs''']
 regexTarget = "match"
 regexes = ['''consolidation/forget''']
-
-[[allowlists]]
-description = "the redactor's own test cases: invented secrets, whose escapes gitleaks 8.30 decodes"
-paths = [
-  '''tests/fixtures/redaction-cases\.jsonl''',
-  '''tests/fixtures/password-assignments\.jsonl''',
-]

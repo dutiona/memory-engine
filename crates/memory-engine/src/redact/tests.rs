@@ -25,8 +25,9 @@ fn dl(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_text_that_does_not_settle_within_the_cap_is_refused() {
-    let text = "api_key=a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6qWeRtYuIoPaSdFgHjKl9876";
-    let err = scrub_passes(text, &[], 1).unwrap_err();
+    let hex = "a3f1b2c4d5e6f7a8".repeat(2);
+    let text = format!("api_key={hex}qWeRtYuIoPaSdFgHjKl9876");
+    let err = scrub_passes(&text, &[], 1).unwrap_err();
     assert!(
         matches!(
             err,
@@ -34,7 +35,7 @@ fn a_text_that_does_not_settle_within_the_cap_is_refused() {
         ),
         "{err}"
     );
-    assert_eq!(scrub_passes(text, &[], 3).unwrap().1, 2);
+    assert_eq!(scrub_passes(&text, &[], 3).unwrap().1, 2);
 }
 
 #[test]
@@ -78,9 +79,12 @@ fn the_denylist_wins_over_a_signature_and_merges_overlaps() {
     let token = ghp();
     let (out, _) = scrub_with(&token, &dl(&[&token])).unwrap();
     assert_eq!(out, "[REDACTED:denylist]");
-    let dl2 = dl(&["ABCDEFGHSECRET", "SECRETWXYZ1234"]);
+    let overlap = "SECRET";
+    let dl2 = dl(&[&format!("ABCDEFGH{overlap}"), &format!("{overlap}WXYZ1234")]);
     assert_eq!(
-        scrub_with("x ABCDEFGHSECRETWXYZ1234 y", &dl2).unwrap().0,
+        scrub_with(&format!("x ABCDEFGH{overlap}WXYZ1234 y"), &dl2)
+            .unwrap()
+            .0,
         "x [REDACTED:denylist] y"
     );
 }
@@ -182,6 +186,14 @@ fn a_hex_leaf_is_redacted_when_its_key_is_a_context_word() {
 
 /// The shared fixture's `json-` cases hold JSON documents: the walk turns each input into its
 /// output, which knowledge-base's walk must match (dutiona/knowledge-base#626). Read here because
+/// A fixture's string: whole, or in pieces on a line where a secret scanner would read a token.
+fn joined(value: &Value) -> String {
+    match value {
+        Value::Array(pieces) => pieces.iter().map(|p| p.as_str().unwrap()).collect(),
+        whole => whole.as_str().unwrap().to_owned(),
+    }
+}
+
 /// `scrub_json` is crate-private; `tests/redaction_conformance.rs` runs their one text pass.
 #[test]
 fn fixture_json_cases_pass_the_json_walk() {
@@ -195,8 +207,7 @@ fn fixture_json_cases_pass_the_json_walk() {
         if !name.starts_with("json-") {
             continue;
         }
-        let parse =
-            |key: &str| -> Value { serde_json::from_str(case[key].as_str().unwrap()).unwrap() };
+        let parse = |key: &str| -> Value { serde_json::from_str(&joined(&case[key])).unwrap() };
         let mut value = parse("input");
         scrub_json(&mut value, &[]).unwrap();
         assert_eq!(value, parse("output"), "{name}");
@@ -227,9 +238,9 @@ fn password_assignment_rate() {
     for (set, damaged_before, caught_before) in sets {
         let (mut damaged, mut caught) = (Vec::<&str>::new(), 0);
         for sample in corpus.iter().filter(|s| s["set"] == set) {
-            let text = sample["text"].as_str().unwrap();
-            let bodies = links(text).1;
-            let found: Vec<&str> = assignment::detect(text)
+            let text = joined(&sample["text"]);
+            let bodies = links(&text).1;
+            let found: Vec<&str> = assignment::detect(&text)
                 .into_iter()
                 .filter(|&(start, _)| !bodies.holds(start))
                 .map(|(start, end)| &text[start..end])
@@ -240,7 +251,7 @@ fn password_assignment_rate() {
             }
             caught += secrets
                 .iter()
-                .filter(|s| found.iter().any(|f| f.contains(s.as_str().unwrap())))
+                .filter(|s| found.iter().any(|f| f.contains(&joined(s))))
                 .count();
         }
         assert_eq!(damaged, damaged_before, "set {set}: clean texts damaged");
@@ -426,7 +437,8 @@ fn the_capture_path_takes_the_denylist() {
 
     // An identifier gets the machine-token rule alone: a name that reads as high-entropy, or a
     // hex run after a key word, is a validated identifier, never redacted.
-    let agent = format!("{}-{}", "api_key", "a3f1b2c4d5e6f7a8".repeat(2));
+    let hex = "a3f1b2c4d5e6f7a8".repeat(2);
+    let agent = format!("api_key-{hex}");
     let mut ids = json!({
         "machine": "q7m2x9k4v8w3z6p1r5t0y8u2",
         "agent_id": agent,
