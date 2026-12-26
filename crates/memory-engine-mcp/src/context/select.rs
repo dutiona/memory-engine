@@ -13,7 +13,7 @@
 //! evidence. The seed's own memories and a listing are exempt.
 //!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
-//! (#1246): the log names the one shown for each of the others.
+//! (#1246): the log names the one that stands for each of the others.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -96,7 +96,7 @@ pub(super) struct Selection<'a> {
     /// order retrieved.
     pub offer: Vec<&'a Fact>,
     /// Every candidate as retrieved, in rank order, with its kind, its word count, why the block
-    /// may not show it and, for a copy of a text it shows once, the ID shown in `same_as`.
+    /// may not show it and, for a copy of another one's text, that one's ID in `same_as`.
     pub candidates: Value,
 }
 

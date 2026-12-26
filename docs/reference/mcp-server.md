@@ -714,11 +714,12 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   deadline. A served row's `channels_ms` holds each search's full-text and vector channel times (`lexical`, `vector`, in
   `lanes` order), `null` for a channel that did not run; the vector time excludes the wait for the embedding. Each entry
   in `candidates` has the fact ID, rank, fused score and each channel's rank and raw score, plus `lanes`, `kind`,
-  `words`, `evidence`, `left_out` and, for a copy left out as `same text`, `same_as`: the ID that stands for it. The
-  evidence is `seed`, `listing`, `vector`, `pending`, `full text` or null; the exclusion reason is `compaction summary`,
-  `below floor`, `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds
-  the injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and
-  an empty candidate array.
+  `words`, `evidence`, `left_out` and, for a copy left out as `same text`, `same_as`: the ID of the candidate that stands
+  for it, which is itself in `items` only when the slots and the block had room for it. The evidence is `seed`,
+  `listing`, `vector`, `pending`, `full text` or null; the exclusion reason is `compaction summary`, `below floor`,
+  `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds the injected
+  `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an empty
+  candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.
