@@ -19,7 +19,7 @@ use super::MemoryEngine;
 use super::embed_queue::open_status_connection;
 
 /// The config key of the job's last run.
-const LAST_RUN_KEY: &str = "nightly_last_run";
+pub const LAST_RUN_KEY: &str = "nightly_last_run";
 /// How many near pairs one record keeps as observations.
 const MAX_OBSERVED_PAIRS: usize = 200;
 

@@ -256,9 +256,9 @@ collection inside one read transaction, which in WAL mode is one snapshot of the
 commits while the export runs is in none of them, so a receipt never names an event the export lacks.
 
 A JSON export does not carry the recall log, the [nightly job](mcp-server.md#the-nightly-job)'s reports (`nightly_units`)
-or its marks on the segments. It does carry the `dream_cycle` mark of each memory a unit read and the job's last-run
-value. So after an `import` the ended segments are due again while their memories stay marked: the undecided proposals
-are gone, and `status` shows the last run with no unit. The SQLite export and the file backups keep them all.
+or its marks on the segments, and an `import` leaves the job's last-run value out. It does carry the `dream_cycle` mark of
+each memory a unit read. So after an `import` the ended segments are due again while their memories stay marked: the
+undecided proposals are gone, and `status` says the job never ran. The SQLite export and the file backups keep them all.
 
 #### `import <snapshot>` — Restore from Snapshot
 
