@@ -55,7 +55,11 @@ pub async fn run(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()>
     match answer.status() {
         StatusCode::OK => {}
         StatusCode::CONFLICT => anyhow::bail!("a run is already in progress"),
-        status => anyhow::bail!("the server answered {status}"),
+        // A failed run answers with the class of its error.
+        status => match answer.text().await.unwrap_or_default().trim() {
+            "" => anyhow::bail!("the server answered {status}"),
+            class => anyhow::bail!("the server answered {status}: {}", escape_controls(class)),
+        },
     }
     let report: RunReport = serde_json::from_slice(&answer.bytes().await?)
         .context("the server's answer is not a run report")?;
@@ -116,13 +120,18 @@ fn print_table(report: &RunReport, dry_run: bool) {
             continue;
         }
         println!(
-            "  {home}: {} read, {} applied, {} held, {} refused, {} observed{}",
+            "  {home}: {} read, {} applied, {} held, {} refused, {} observed{}{}",
             record.read.len(),
             record.applied.len(),
             record.held.len(),
             record.refused.len(),
             record.observed_total,
             if record.more { "; more to read" } else { "" },
+            if record.pairs_complete {
+                ""
+            } else {
+                "; near pairs not all listed"
+            },
         );
         let id = unit
             .id
@@ -173,6 +182,7 @@ fn print_plain(report: &RunReport) {
         println!("{key}.refused={}", record.refused.len());
         println!("{key}.observed={}", record.observed_total);
         println!("{key}.more={}", record.more);
+        println!("{key}.pairs_complete={}", record.pairs_complete);
         let class = record.failed.as_deref().map(escape_controls);
         println!("{key}.failed={}", class.unwrap_or_default());
         for (position, held) in record.held.iter().enumerate() {

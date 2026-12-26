@@ -584,6 +584,7 @@ nightly.unit.0.held=2
 nightly.unit.0.refused=0
 nightly.unit.0.observed=3
 nightly.unit.0.more=false
+nightly.unit.0.pairs_complete=true
 nightly.unit.0.failed=
 nightly.unit.0.held.0=promote memory {promoted}: the most important of 3 similar memories
 nightly.unit.0.held.1=retire memory 5 for memory 4: identical text
@@ -597,6 +598,7 @@ nightly.unit.1.held=0
 nightly.unit.1.refused=0
 nightly.unit.1.observed=0
 nightly.unit.1.more=false
+nightly.unit.1.pairs_complete=true
 nightly.unit.1.failed=storage
 "
     );

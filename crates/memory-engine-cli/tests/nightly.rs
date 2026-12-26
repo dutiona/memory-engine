@@ -279,6 +279,30 @@ async fn a_proxy_in_the_environment_is_ignored() {
 }
 
 #[tokio::test]
+async fn a_unit_whose_near_pairs_were_not_all_listed_says_so() {
+    let mut report = report(NightlyTrigger::Request, [Some(17), Some(18)]);
+    report.units[0].record.pairs_complete = false;
+    let answer = ResponseTemplate::new(200).set_body_json(&report);
+    let server = listener("/nightly/run", answer).await;
+    let port = server.address().port().to_string();
+
+    cli()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "5 observed; more to read; near pairs not all listed\n",
+        ));
+    cli()
+        .args(["--format", "plain", "nightly", "--operator-port", &port])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "nightly.unit.0.pairs_complete=false\nnightly.unit.0.failed=\n",
+        ));
+}
+
+#[tokio::test]
 async fn a_busy_and_an_absent_server_are_told_apart() {
     let refused = |port: u16, line: String| {
         cli()
@@ -306,6 +330,6 @@ async fn a_busy_and_an_absent_server_are_told_apart() {
     let failed = listener("/nightly/run", answer).await;
     refused(
         failed.address().port(),
-        "error: the server answered 500 Internal Server Error\n".into(),
+        "error: the server answered 500 Internal Server Error: storage\n".into(),
     );
 }
