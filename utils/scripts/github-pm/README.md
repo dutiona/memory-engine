@@ -25,14 +25,14 @@ utils/scripts/github-pm/
 │   └── epics.json                           # 9 single-parent epics → {title,area,state,existing_issue,members[]}
 ├── 00-backup.sh   01-sync-labels.sh   02-migrate-issues.sh   03-verify.sh
 ├── 04-delete-labels.sh   05-projects-fields.sh   06-add-items-fields.sh
-├── 07-epics.sh   08-retire-phase-labels.sh   12-render-workflow.sh
+├── 07-epics.sh   08-retire-phase-labels.sh
 ├── gen-issue-map.sh                          # emits issue-map.tsv from open-issues.json
 ├── restore.sh                                # rollback from backups/<ts>/
 ├── state.json                                # GENERATED+GITIGNORED: numbers + field/option IDs (regenerable)
 └── backups/                                  # GITIGNORED snapshots
 ```
 
-## Run order (00 → 12)
+## Run order (00 → 08)
 
 Source `lib.sh` is loaded by each script. Run from the repo root. Stop at the gate
 (`03-verify.sh`) before any destructive step.
@@ -49,12 +49,11 @@ Source `lib.sh` is loaded by each script. Run from the repo root. Stop at the ga
 | 06  | `06-add-items-fields.sh`    | C — items    | Add items (all open → Main; bug∨security → Triage; 11 critical-path + #221 + 9 epics → Roadmap); record `issue→item_id` TSVs; set Priority/Phase from `issue-map.tsv`.                                    |
 | 07  | `07-epics.sh`               | C — epics    | Resolve-or-create each umbrella; link open members via query-first `subissue_link` (`replaceParent:true`). Records `{child,priorParent}` rollback entries to `state.json.epic_links[]` only on `changed`. |
 | 08  | `08-retire-phase-labels.sh` | E — ship     | After Phase-field coverage confirmed: delete `phase-5 phase-5a phase-5b phase-6 deferred`; re-run `03-verify.sh --full` → exit 0.                                                                         |
-| 12  | `12-render-workflow.sh`     | D — workflow | Resolve `actions/add-to-project@v1` tag to a commit SHA; emit `.github/workflows/add-to-project.yml` SHA-pinned with literal project numbers from `projects.lock.json`. **INV-SECRET-FIRST.**             |
 
 > The numbering matches the plan's task IDs; `02-migrate-issues.sh` consumes the
 > `gen-issue-map.sh` output, and `06`/`07` consume `state.json` produced by `05`.
 
-## The seven invariants (asserted by every script)
+## The six invariants (asserted by every script)
 
 - **INV-OPEN-ONLY** — migration + epic-linking operate only on the **open** issue set
   (refreshed live); closed issues are read for the deletion-safety audit only and never
@@ -68,8 +67,6 @@ Source `lib.sh` is loaded by each script. Run from the repo root. Stop at the ga
   `03-verify.sh --type-area` exits 0.
 - **INV-CAPTURE** — project numbers/node-IDs + field/option IDs are read from API
   responses into `state.json` / `projects.lock.json`; never guessed or hard-coded.
-- **INV-SECRET-FIRST** — the workflow file is committed only after
-  `MEMORY_ENGINE_PROJECT_TOKEN` exists and passes a write pre-flight.
 - **INV-IDEMPOTENT** — every script re-run produces zero changes and exits 0.
 
 ## Rollback — `restore.sh`
@@ -93,7 +90,7 @@ What it restores:
   `deleteProjectV2 --confirm` (intentionally not auto-deleted).
 
 `state.json` and `backups/` are gitignored; `projects.lock.json` is committed (the
-durable record the workflow renders from).
+durable record of the boards' numbers and node IDs).
 
 ## Cross-repo reuse recipe
 

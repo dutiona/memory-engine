@@ -1,8 +1,8 @@
 # Project Management
 
-This repository is managed with a reproducible, label-routed **GitHub Projects-v2** system. Issues and PRs are classified by a canonical label taxonomy, then auto-routed onto three project boards. The tooling lives under `utils/scripts/github-pm/` as a desired-state reconciler: target facts are version-controlled manifests; idempotent module scripts converge GitHub to them (`query → diff → apply`), and `03-verify.sh` is the fail-loud acceptance gate.
+This repository is managed with a reproducible, label-routed **GitHub Projects-v2** system. Issues and PRs are classified by a canonical label taxonomy, and tracked on three project boards. The tooling lives under `utils/scripts/github-pm/` as a desired-state reconciler: target facts are version-controlled manifests; idempotent module scripts converge GitHub to them (`query → diff → apply`), and `03-verify.sh` is the fail-loud acceptance gate.
 
-The agent-facing labelling contract (what every issue MUST carry) is duplicated byte-identically into `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` under the `<!-- pm-contract:* -->` markers. This page is the operator's reference: the full taxonomy, the project/field schema, the token prerequisite, and the one-time UI steps that the GraphQL API cannot perform.
+The agent-facing labelling contract (what every issue MUST carry) is duplicated byte-identically into `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` under the `<!-- pm-contract:* -->` markers. This page is the operator's reference: the full taxonomy, the project/field schema, and the one-time UI steps that the GraphQL API cannot perform.
 
 Plan tracking issue: **#239**.
 
@@ -46,31 +46,15 @@ Three custom single-select fields are defined on each project via GraphQL (`upda
 
 ## The three projects + routing
 
-| Project                   | URL                        | Auto-add routing                                          |
+| Project                   | URL                        | Items                                                     |
 | ------------------------- | -------------------------- | --------------------------------------------------------- |
-| **Memory Engine — Main**  | `users/dutiona/projects/4` | Every issue and PR, on `opened` / `reopened` / `labeled`. |
+| **Memory Engine — Main**  | `users/dutiona/projects/4` | Every issue and PR.                                       |
 | **Bug & Security Triage** | `users/dutiona/projects/5` | Issues labeled `type:bug` **or** `type:security` (also).  |
 | **Roadmap**               | `users/dutiona/projects/6` | Curated — maintainers add items manually; not automatic.  |
 
-Routing is performed by the `Auto-add to projects` GitHub Action (`.github/workflows/add-to-project.yml`, `actions/add-to-project` pinned to a commit SHA). Because the trigger includes `labeled`, applying `type:bug` / `type:security` to an existing issue routes it to Triage after the fact. Routing keys entirely off labels, so correct `type:*` classification is what places an item on the right board.
+The boards fill themselves: each project's own auto-add workflow, in its **Workflows** settings, adds the items above. No job of this repository does. A GitHub Action used to (`add-to-project.yml`); it was removed with its renderer on 2026-12-26, because its token was refused on every run and the boards no longer needed it (#988). Triage is chosen by label, so a correct `type:*` is what places an issue there.
 
-## Token prerequisite: `MEMORY_ENGINE_PROJECT_TOKEN`
-
-There is a deliberate **two-token split**:
-
-- **Migration** (one-shot, ~96 open issues relabelled, fields back-filled, epics linked) runs **locally** with the operator's **CLI token** — a classic PAT that already has `repo` + `project` scope. It applies labels. This token is never stored in the repo.
-- **Runtime routing** (the Action) uses `MEMORY_ENGINE_PROJECT_TOKEN`, a **fine-grained PAT** scoped for the Action **only**. A PAT is required because the default `GITHUB_TOKEN` cannot write **user-owned** projects.
-
-Required scopes for `MEMORY_ENGINE_PROJECT_TOKEN` (least-privilege — it adds items, never writes labels):
-
-- Account permissions: **Projects: read and write**
-- Repository permissions: **Issues: read**, **Pull requests: read**, **Metadata: read** (explicitly **not** Issues: write)
-
-Set it once (paste; never commit):
-
-```bash
-gh secret set MEMORY_ENGINE_PROJECT_TOKEN -R dutiona/memory-engine
-```
+The reconciler scripts run **locally** with the operator's **CLI token**, a classic PAT with `repo` + `project` scope. It is never stored in the repository.
 
 ## One-time UI checklist (NOT API-writable)
 
@@ -80,6 +64,7 @@ The Projects-v2 GraphQL schema has **no** `createProjectV2View` / `updateProject
 
 In each project's **Workflows** settings, enable:
 
+- **Auto-add to project**, with the filter of the table above (Main and Triage)
 - **Item added → set `Status` = `Todo`**
 - **Issue/PR closed → set `Status` = `Done`**
 

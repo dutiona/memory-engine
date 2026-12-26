@@ -232,12 +232,12 @@ Resolve a node ID with: `gh api graphql -f query='query{repository(owner:"dution
 
 If you discover a problem unrelated to the issue you are working on (a side finding, an incidental bug, a follow-up), do NOT fold it into the current issue or PR. File a **separate** issue, give it its own `type:*` + `area:*` labels per this contract, and link it to the relevant epic (via `addSubIssue` if it belongs under one). Keep one logical concern per issue.
 
-### Project routing (automatic)
+### Project boards
 
-- **Memory Engine — Main** (`users/dutiona/projects/4`): every issue and PR is auto-added on open/reopen/label.
-- **Bug & Security Triage** (`users/dutiona/projects/5`): issues labeled `type:bug` or `type:security` are also auto-added.
+- **Memory Engine — Main** (`users/dutiona/projects/4`): every issue and PR.
+- **Bug & Security Triage** (`users/dutiona/projects/5`): issues labeled `type:bug` or `type:security`.
 - **Roadmap** (`users/dutiona/projects/6`): curated — items are added by maintainers, not automatically.
 
-Routing keys off the labels above, so getting `type:*` right is what places an issue on the correct board.
+The first two are filled by the boards' own auto-add workflows, in each project's settings; no job of this repository does it. Getting `type:*` right is what places an issue on the correct board.
 
 <!-- pm-contract:end -->
