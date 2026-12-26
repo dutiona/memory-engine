@@ -522,6 +522,7 @@ struct Code {
     structs: std::collections::BTreeMap<String, Vec<(String, syn::ItemStruct)>>,
     enums: std::collections::BTreeMap<String, Vec<(String, syn::ItemEnum)>>,
     fns: std::collections::BTreeMap<String, Vec<(String, syn::Signature)>>,
+    methods: std::collections::BTreeMap<String, Vec<syn::Signature>>,
 }
 
 impl Code {
@@ -543,6 +544,16 @@ impl Code {
                     .entry(e.ident.to_string())
                     .or_default()
                     .push((file.to_string(), e.clone())),
+                syn::Item::Impl(i) if i.trait_.is_none() => {
+                    for item in &i.items {
+                        if let syn::ImplItem::Fn(f) = item
+                            && matches!(f.vis, syn::Visibility::Public(_))
+                        {
+                            let name = f.sig.ident.to_string();
+                            self.methods.entry(name).or_default().push(f.sig.clone());
+                        }
+                    }
+                }
                 syn::Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => self
                     .fns
                     .entry(f.sig.ident.to_string())
@@ -701,10 +712,13 @@ fn rust_fences(page: &str) -> Result<Vec<(usize, String)>, String> {
     Ok(out)
 }
 
-/// Whether a line of `text` opens a trait or an impl, visibility and `unsafe` aside.
+/// Whether a line of `text` opens a `pub` item, a trait or an impl, visibility and `unsafe` aside.
 fn could_hold_a_signature(text: &str) -> bool {
     text.lines().any(|l| {
         let mut t = l.trim_start();
+        if t.starts_with("pub ") {
+            return true;
+        }
         while let Some(rest) = ["pub(crate) ", "pub ", "unsafe "]
             .iter()
             .find_map(|p| t.strip_prefix(p))
@@ -713,6 +727,39 @@ fn could_hold_a_signature(text: &str) -> bool {
         }
         t.starts_with("trait ") || t.starts_with("impl")
     })
+}
+
+/// The method a fence quotes alone, without a body: `pub async fn f(&self) -> T`.
+fn bare_method(text: &str) -> Option<syn::Signature> {
+    let quoted = text.trim().trim_end_matches(';');
+    let method = syn::parse_str::<syn::ImplItemFn>(&format!("{quoted} {{}}")).ok()?;
+    matches!(method.vis, syn::Visibility::Public(_)).then_some(method.sig)
+}
+
+/// A fence that is neither a file nor a block: a method quoted alone, a plan, or text to refuse.
+fn check_unparsed(code: &Code, at: &str, text: &str) -> (Vec<String>, usize) {
+    if text.starts_with("// Planned") {
+        return (Vec::new(), 0);
+    }
+    if let Some(sig) = bare_method(text) {
+        let name = sig.ident.to_string();
+        let real = code.methods.get(&name).map_or(&[][..], Vec::as_slice);
+        if real.iter().any(|r| shape(r) == shape(&sig)) {
+            return (Vec::new(), 1);
+        }
+        let error = format!(
+            "{at}: the guide says `{}` but the code says {:?}",
+            shape(&sig),
+            real.iter().map(shape).collect::<Vec<_>>()
+        );
+        return (vec![error], 1);
+    }
+    // F2: a fence that could hold a signature is never skipped.
+    if could_hold_a_signature(text) {
+        let error = format!("{at}: a fence holding a pub item, a trait or an impl does not parse");
+        return (vec![error], 0);
+    }
+    (Vec::new(), 0)
 }
 
 /// One fence against the code: the errors it holds and how many fns it checked.
@@ -724,17 +771,7 @@ fn check_fence(code: &Code, at: &str, body: &str) -> (Vec<String>, usize) {
     } else if let Ok(mut block) = syn::parse_str::<syn::Block>(&format!("{{\n{text}\n}}")) {
         items.visit_block_mut(&mut block);
     } else {
-        // F2: a fence that could hold a signature is never skipped.
-        return if could_hold_a_signature(&text) {
-            (
-                vec![format!(
-                    "{at}: a fence holding a trait or impl does not parse"
-                )],
-                0,
-            )
-        } else {
-            (Vec::new(), 0)
-        };
+        return check_unparsed(code, at, &text);
     }
     let mut errors = check_quoted(code, at, &text, &items);
     let mut checked = 0;
@@ -1218,7 +1255,8 @@ fn a_quoted_type_or_fn_that_drifted_fails() {
     let code = inline_code(
         "pub struct S { pub a: usize, pub b: Option<String>, hidden: u8 }
         pub enum E { One, #[default] Two(i64) }
-        pub fn f(x: &[f32]) -> f32 { 0.0 }",
+        pub fn f(x: &[f32]) -> f32 { 0.0 }
+        impl S { pub async fn m(&self, n: usize) -> u8 { 0 } }",
     );
     let check = |fence: &str| check_fence(&code, "inline", fence).0.len();
     assert_eq!(
@@ -1251,4 +1289,19 @@ fn a_quoted_type_or_fn_that_drifted_fails() {
     assert_eq!(check("pub enum E { One }"), 1, "a variant is missing");
     assert_eq!(check("pub fn f(a: &[f32]) -> f32 {\n    // the sum\n}"), 0);
     assert_eq!(check("pub fn f(a: &[f32]) -> f64 { 0.0 }"), 1);
+    assert_eq!(
+        check("pub async fn m(\n    &self,\n    n: usize, // how many\n) -> u8"),
+        0
+    );
+    assert_eq!(
+        check("pub async fn m(&self) -> u8"),
+        1,
+        "a parameter is missing"
+    );
+    assert_eq!(check("pub fn gone(&self)"), 1);
+    assert_eq!(
+        check("pub fn (broken"),
+        1,
+        "a pub item is never skipped unread"
+    );
 }
