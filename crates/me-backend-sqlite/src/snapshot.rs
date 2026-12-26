@@ -264,13 +264,13 @@ pub fn write_to_file(
 /// Remove a snapshot that the caller's transaction outdates and the fingerprint need not notice.
 ///
 /// Call it before the commit, so that a crash in between cannot leave the file behind; the next
-/// open rebuilds from the store. The directory is synced, or a power loss could bring the file
-/// back beside the commit. A missing file is fine.
+/// open rebuilds from the store. On Unix the directory is synced, or a power loss could bring the
+/// file back beside the commit. A missing file is fine, a missing directory is not.
 ///
 /// # Errors
 ///
 /// Returns `MemoryError::Storage` if the file exists and cannot be removed, or if its directory
-/// cannot be synced.
+/// cannot be opened and synced.
 pub fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -463,8 +463,8 @@ mod tests {
         assert!(!path.exists());
         remove(&path).unwrap();
         assert!(remove(&dir.path().join("gone/test.db.snapshot")).is_err());
-        // A store opened by a bare name: its directory is the current one.
-        remove(Path::new("no-such-1335.db.snapshot")).unwrap();
+        // A store opened by a bare name: its directory is the current one, not an empty path.
+        assert_eq!(directory(Path::new("test.db.snapshot")), Path::new("."));
     }
 
     #[test]
