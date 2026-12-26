@@ -16,8 +16,7 @@
 //!    (a `SG.` or `eyJ` token needs a dot past its prefix);
 //! 3. `connection-string-password`: the password of a `user:pass@` URL authority;
 //! 4. `hex-secret`: a run of 32+ hex digits whose preceding word holds a secret key word;
-//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more, but not
-//!    in a certificate, a public key or a signature that has both its markers;
+//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more;
 //! 6. `password-assignment`: the value given to a password or token name (`password: v`,
 //!    `PASSWORD=v`, `--password v`). Last, so it changes nothing an older rule already took.
 //!
@@ -369,7 +368,7 @@ const FIXED_RULES: &[&str] = &[
     "high-entropy",
     "password-assignment",
     "private-key",
-    // Stored before the rule took the whole block.
+    // What replaced a BEGIN line before the rule took the block: old texts hold it.
     "private-key-header",
 ];
 
@@ -627,7 +626,7 @@ const fn is_secret_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
 }
 
-fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans, public: &Spans) {
+fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans) {
     let tokens = Runs::new(text, |c| {
         !(c.is_whitespace() || ENTROPY_SPLIT_CHARS.contains(&c))
     });
@@ -641,7 +640,6 @@ fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans, publi
             && shannon_entropy(token) >= HIGH_ENTROPY_BITS
             && !spans.overlaps(start, end)
             && !link_bodies.holds(start)
-            && !public.holds(start)
         {
             spans.add(start, end, "high-entropy");
         }
@@ -653,16 +651,11 @@ fn detect_high_entropy(text: &str, spans: &mut Spans, link_bodies: &Spans, publi
 
 fn collect(text: &str, denylist: &[String]) -> Spans {
     let link_bodies = links(text);
-    let blocks = pem::detect(text);
-    let (mut spans, mut public) = (Spans::default(), Spans::default());
-    for (start, end) in blocks.private {
+    let mut spans = Spans::default();
+    for (start, end) in pem::detect(text) {
         spans.add(start, end, "private-key");
     }
     spans.flush();
-    for (start, end) in blocks.public {
-        public.add(start, end, "public");
-    }
-    public.flush();
     if !denylist.is_empty() {
         detect_denylist(text, denylist, &mut spans);
     }
@@ -673,7 +666,7 @@ fn collect(text: &str, denylist: &[String]) -> Spans {
     }
     spans.flush();
     detect_hex_in_context(text, &mut spans, &link_bodies);
-    detect_high_entropy(text, &mut spans, &link_bodies, &public);
+    detect_high_entropy(text, &mut spans, &link_bodies);
     for (start, end) in assignment::detect(text) {
         if !spans.overlaps(start, end) && !link_bodies.holds(start) {
             spans.add(start, end, "password-assignment");

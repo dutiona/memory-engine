@@ -100,6 +100,24 @@ fn a_denylisted_word_in_the_body_does_not_save_the_key() {
     assert_eq!(found, 1);
 }
 
+/// A captured tool text is redacted, then cut: a key longer than the cut leaves no line of it.
+#[test]
+fn a_key_longer_than_the_cut_leaves_no_line() {
+    let marker = |which: &str| format!("-----{which} RSA PRIVATE {}-----", "KEY");
+    let line = "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay".repeat(2);
+    let body = format!("{line}\n").repeat(25);
+    let text = format!(
+        "$ cat id_rsa\n{}\n{body}{}\n",
+        marker("BEGIN"),
+        marker("END")
+    );
+    assert!(text.len() > 3 * CAPTURE_CAP);
+    assert_eq!(
+        excerpt(&text).unwrap(),
+        "$ cat id_rsa\n[REDACTED:private-key]\n"
+    );
+}
+
 #[test]
 fn the_denylist_skips_short_literals_and_placeholders() {
     let text = "the cat sat on the mat";
