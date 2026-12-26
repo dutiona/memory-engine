@@ -494,6 +494,8 @@ struct Canaries {
     machine_token: String,
     password: String,
     hex: String,
+    /// Known only by its name: `password: …`, `--password …`, `{"password": …}`.
+    assigned: String,
 }
 
 impl Canaries {
@@ -503,6 +505,7 @@ impl Canaries {
             machine_token: format!("me_{}", "Zq7Xw3Rt9Lp2Vb6Nm4Kc8Hd1Fs5Gj0Ay"),
             password: format!("s3cr3t{}", "PassW0rdq"),
             hex: "a3f1b2c4d5e6f7a8".repeat(2),
+            assigned: format!("tr0ub4{}", "dorHorse"),
         }
     }
 
@@ -513,8 +516,23 @@ impl Canaries {
         )
     }
 
-    fn secrets(&self) -> [&str; 4] {
-        [&self.aws, &self.machine_token, &self.password, &self.hex]
+    /// A prompt and a tool input that give `assigned` in each form, and what is stored of them.
+    fn assignments(&self) -> (String, Value) {
+        let login = format!("login --password {} now", self.assigned);
+        (
+            format!("password: {}", self.assigned),
+            json!({ "command": self.text(), "login": login, "password": self.assigned }),
+        )
+    }
+
+    fn secrets(&self) -> [&str; 5] {
+        [
+            &self.aws,
+            &self.machine_token,
+            &self.password,
+            &self.hex,
+            &self.assigned,
+        ]
     }
 }
 
@@ -1731,13 +1749,12 @@ async fn a_captured_event_redacts_its_texts() {
                 .unwrap()
         }
     };
+    let (prompt, input) = c.assignments();
     let texts = [
-        Content::Prompt {
-            text: Some(c.text()),
-        },
+        Content::Prompt { text: Some(prompt) },
         Content::ToolUse {
             tool: "Bash".into(),
-            input: json!({ "command": c.text() }),
+            input,
             result: Some(c.text()),
             outcome: ToolOutcome::Success,
             paths: vec![],
@@ -1766,11 +1783,18 @@ async fn a_captured_event_redacts_its_texts() {
             .unwrap_or_else(|| panic!("no payload holds {name}"))
             .clone()
     };
-    assert_eq!(field("prompt"), SCRUBBED);
+    assert_eq!(field("prompt"), "password: [REDACTED:password-assignment]");
     assert_eq!(field("result"), SCRUBBED);
     assert_eq!(field("message"), SCRUBBED);
     assert_eq!(field("summary"), SCRUBBED);
-    assert_eq!(field("input")["command"], SCRUBBED);
+    assert_eq!(
+        field("input"),
+        json!({
+            "command": SCRUBBED,
+            "login": "login --password [REDACTED:password-assignment] now",
+            "password": "[REDACTED:password-assignment]",
+        })
+    );
     let memories: Vec<String> = store
         .engine
         .list_active_facts(None)
@@ -1790,9 +1814,9 @@ async fn a_captured_event_redacts_its_texts() {
     assert!(args.contains(SCRUBBED), "{args}");
     assert_eq!(result, SCRUBBED);
     drop(conn);
-    // Four secrets in each of five texts: the prompt, the input, the result, the message and
-    // the summary.
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 20);
+    // Four secrets in each of four texts, the command, the result, the message and the summary,
+    // and one in the prompt and in each of the input's two other members.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4 * 4 + 3);
     assert_store_files_clean(dir.path(), &c);
 }
 
@@ -1999,18 +2023,15 @@ async fn an_import_redacts_with_the_denylist() {
             },
         })
     };
+    let (prompt, mut input) = c.assignments();
+    input["command"] = json!(text);
     let items = vec![
-        event(
-            1,
-            Content::Prompt {
-                text: Some(text.clone()),
-            },
-        ),
+        event(1, Content::Prompt { text: Some(prompt) }),
         event(
             2,
             Content::ToolUse {
                 tool: "Bash".into(),
-                input: json!({ "command": text }),
+                input,
                 result: Some(text.clone()),
                 outcome: ToolOutcome::Success,
                 paths: vec![],
@@ -2076,11 +2097,18 @@ async fn an_import_redacts_with_the_denylist() {
             .unwrap_or_else(|| panic!("no payload holds {name}"))
             .clone()
     };
-    assert_eq!(field("prompt"), scrubbed);
+    assert_eq!(field("prompt"), "password: [REDACTED:password-assignment]");
     assert_eq!(field("result"), scrubbed);
     assert_eq!(field("message"), scrubbed);
     assert_eq!(field("summary"), scrubbed);
-    assert_eq!(field("input")["command"], scrubbed);
+    assert_eq!(
+        field("input"),
+        json!({
+            "command": scrubbed,
+            "login": "login --password [REDACTED:password-assignment] now",
+            "password": "[REDACTED:password-assignment]",
+        })
+    );
     let mut memories: Vec<Fact> = store.engine.list_active_facts(None).await.unwrap();
     memories.sort_by_key(|f| f.id);
     let texts: Vec<&str> = memories.iter().map(|f| f.content.as_str()).collect();
@@ -2088,12 +2116,12 @@ async fn an_import_redacts_with_the_denylist() {
     assert_eq!(texts, [&scrubbed, &scrubbed, &remembered]);
     assert_eq!(memories[2].metadata["description"], scrubbed);
     let (dir, db) = store.close().await;
-    // Four secrets and the literal in each of the five event texts, in the memory and in its
-    // description; a canary and the literal in each of the four cwds and in the source the
+    // Four secrets and the literal in each of four event texts, in the memory and in its
+    // description; an assigned password in the prompt and in two members of the input; a canary and the literal in each of the four cwds and in the source the
     // memory's event stores (a transcript's events do not store it).
     assert_eq!(
         read_redaction_counts(&db).unwrap().redacted,
-        5 * 5 + 2 * 5 + 4 * 2 + 2
+        4 * 5 + 2 * 5 + 3 + 4 * 2 + 2
     );
     assert_store_files_clean(dir.path(), &c);
     for entry in std::fs::read_dir(dir.path()).unwrap() {
