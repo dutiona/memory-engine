@@ -4,7 +4,8 @@
 
 mod common;
 
-use common::{Reply, TestServer};
+use common::{DIM, Reply, TestServer};
+use memory_engine::types::{Duration, FactType, Timestamp};
 use serde_json::{Value, json};
 
 const PROJECT_KEY: &str = "github.com/example/project";
@@ -266,4 +267,102 @@ async fn a_memory_of_3000_bytes_is_unchanged() {
         .expect("3,001 bytes are cut");
     assert_eq!(cut["truncated"]["size"], 3_001);
     assert_eq!(cut["content"].as_str().unwrap().len(), 3_000);
+}
+
+/// A vector further from the mock embedder's query the larger `step` is.
+fn away(step: u16) -> Vec<f32> {
+    let mut vector = vec![0.25; DIM];
+    vector[0] += f32::from(step) * 0.05;
+    vector
+}
+
+/// A remembered memory of the bucket, `step` away from the query.
+async fn seed_away(server: &TestServer, content: &str, step: u16) -> i64 {
+    let kind = FactType::Semantic;
+    server
+        .seed_vector(Some(BUCKET), content, json!({}), kind, None, away(step))
+        .await
+}
+
+/// What a `recall` of `query` shows, and its call record.
+async fn searched(server: &TestServer, query: &str) -> (Vec<Value>, Value) {
+    let reply = recall(server, json!({ "query": query })).await;
+    assert!(!reply.is_error, "{reply:?}");
+    let results = reply.json()["results"].as_array().unwrap().clone();
+    (results, server.records().pop().unwrap().1)
+}
+
+fn ids(results: &[Value]) -> Vec<i64> {
+    results.iter().map(|r| r["id"].as_i64().unwrap()).collect()
+}
+
+/// #1297's reproduction: twelve copies of one text took nine places of ten.
+#[tokio::test]
+async fn a_text_is_shown_once_beside_the_other_memories() {
+    let server = TestServer::start().await;
+    let copy = json!({ "content": "never tag a release on a Friday" });
+    for _ in 0..12 {
+        let reply = server.tool("laptop", "remember", copy.clone()).await;
+        assert!(!reply.is_error, "{reply:?}");
+    }
+    server
+        .seed(Some("user:alice"), "tag a release from main", json!({}))
+        .await;
+    server.wait_drained().await;
+    let (results, _) = searched(&server, "tag a release").await;
+    let mut texts: Vec<_> = results.iter().map(|r| r["content"].clone()).collect();
+    texts.sort_by_key(ToString::to_string);
+    assert_eq!(
+        texts,
+        ["never tag a release on a Friday", "tag a release from main"]
+    );
+    assert!(
+        results.iter().all(|r| r.get("variants").is_none()),
+        "`forget` retracts a byte-identical copy with the one it names: {results:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_ids_to_forget_with_a_text_are_named() {
+    let server = TestServer::start().await;
+    let seed = async |content: &str, metadata: Value, days: i64| {
+        let filed = Some(Timestamp::now() - Duration::days(days));
+        let kind = FactType::Semantic;
+        server
+            .seed_as(Some(BUCKET), content, metadata, kind, filed)
+            .await
+    };
+    let shown = seed("Never tag on a Friday", json!({}), 2).await;
+    seed("Never tag on a Friday", json!({}), 3).await;
+    let spaced = seed("never  tag on a\nFRIDAY", json!({}), 4).await;
+    let captured = json!({ "capture": "final_message" });
+    let newest = seed("never tag on a friday", captured, 1).await;
+
+    let (results, _) = searched(&server, "friday").await;
+    assert_eq!(ids(&results), [shown]);
+    let mut variants: Vec<i64> = serde_json::from_value(results[0]["variants"].clone()).unwrap();
+    variants.sort_unstable();
+    assert_eq!(variants, [spaced, newest]);
+
+    for id in [shown, spaced, newest] {
+        let args = json!({ "id": id, "reason": "obsolete" });
+        let reply = server.tool("laptop", "forget", args).await;
+        assert_eq!(reply.body, "forgotten");
+    }
+    let (results, _) = searched(&server, "friday").await;
+    assert!(results.is_empty(), "a copy came back: {results:?}");
+}
+
+/// The session-start block shows remembered memories first; a search answers by relevance.
+#[tokio::test]
+async fn results_stay_in_relevance_order() {
+    let server = TestServer::start().await;
+    let captured = json!({ "capture": "final_message" });
+    let kind = FactType::Semantic;
+    let best = server
+        .seed_vector(Some(BUCKET), "kestrel", captured, kind, None, away(0))
+        .await;
+    let other = seed_away(&server, "a kestrel seen from the old lighthouse", 9).await;
+    let (results, _) = searched(&server, "kestrel").await;
+    assert_eq!(ids(&results), [best, other]);
 }

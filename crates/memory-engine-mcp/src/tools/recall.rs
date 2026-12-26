@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{CallContext, NOT_FOUND, passage, set_level};
+use crate::context::select::{self, Selection};
 use crate::embedding;
 use crate::home::Home;
 use crate::project::ProjectKey;
@@ -45,6 +46,8 @@ pub fn definition() -> Tool {
         "recall",
         "Search the memories this session can read with `query`: its project's (outside a project, this \
          machine's) and the user level's. Returns up to 10, each with its id, kind, scope, date and machine. \
+         A text that several memories of one scope hold comes once; `variants` lists the others found whose text \
+         differs from it in spacing or case only: `forget` does not retract them with it. \
          A memory over 3,000 bytes is cut to the passage that holds the most of the query's words, or to its \
          start. Or read one memory in full with `id` instead of `query`, up to 30,000 bytes a call. A result \
          with `truncated` is a part: it gives the bytes shown, the full size and, in `recall`, the arguments of \
@@ -178,7 +181,8 @@ fn channel(score: Option<ChannelScore>) -> Value {
 
 /// The results as the recall log keeps them (ADR-0020 section 9): each fact's ID, its 1-based
 /// position, its fused score and each channel's rank and score. The context build logs its
-/// candidates the same way.
+/// candidates the same way. Both log a copy of a text that is shown once with the ID that stands
+/// for it.
 pub fn results_log(results: &[SearchResult]) -> Value {
     results
         .iter()
@@ -278,38 +282,83 @@ async fn search(
         return Ok((answer.to_string(), detail));
     };
     let response = response.map_err(|e| e.to_string())?;
-    detail.insert("results".to_owned(), results_log(&response.results));
-    // Finding the passages is CPU work on the memories' whole texts.
-    let shown = tokio::task::spawn_blocking(move || {
-        response
-            .results
-            .into_iter()
-            .map(|r| {
-                let shown = passage::passage(&r.fact.content, &passage_query, ITEM_BYTES);
-                (r.fact, shown)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    // Folding the texts and finding the passages is CPU work on the memories' whole texts.
+    let (shown, log) =
+        tokio::task::spawn_blocking(move || once_each(&response.results, &passage_query))
+            .await
+            .map_err(|e| e.to_string())?;
+    detail.insert("results".to_owned(), log);
     let mut results = Vec::new();
     let mut cut = Vec::new();
-    for (fact, shown) in &shown {
+    for Shown {
+        fact,
+        shown,
+        variants,
+    } in &shown
+    {
         let home = super::holder(ctx, fact, &homes)
             .ok_or_else(|| format!("fact {} is outside the Homes read", fact.id))?;
         let next = call_args(fact.id, None, project.as_deref());
-        results.push(shape(fact, home.scope_label(), shown.clone(), Some(next)));
+        let mut result = shape(fact, home.scope_label(), shown.clone(), Some(next));
+        if !variants.is_empty() {
+            result["variants"] = json!(variants);
+        }
+        results.push(result);
         if shown.len() < fact.content.len() {
             cut.push(json!({ "id": fact.id, "from": shown.start, "to": shown.end }));
         }
     }
-    let fact_ids: Vec<i64> = shown.iter().map(|(fact, _)| fact.id).collect();
+    let fact_ids: Vec<i64> = shown.iter().map(|s| s.fact.id).collect();
     detail.insert("fact_ids".to_owned(), json!(fact_ids));
     if !cut.is_empty() {
         detail.insert("cut".to_owned(), cut.into());
     }
     answer["results"] = results.into();
     Ok((answer.to_string(), detail))
+}
+
+/// A memory the answer shows.
+struct Shown {
+    fact: Fact,
+    /// The bytes of its text shown.
+    shown: Range<usize>,
+    /// The other memories read whose text differs from this one in spacing or case only.
+    variants: Vec<i64>,
+}
+
+/// The session-start block's copy rule (#1246) over `results`: each text of a Home once, at the
+/// rank of its best copy.
+fn one_per_text(results: &[SearchResult]) -> Selection<'_> {
+    let facts = results.iter().map(|r| &r.fact);
+    select::offer(results_log(results), facts, 0, RESULTS)
+}
+
+/// What the answer shows of `results`, and what the call record keeps of them: the memories shown
+/// and the copies they stand for.
+fn once_each(results: &[SearchResult], query: &str) -> (Vec<Shown>, Value) {
+    let Selection { offer, candidates } = one_per_text(results);
+    let Value::Array(mut log) = candidates else {
+        unreachable!("a results log is an array")
+    };
+    let shown: Vec<Shown> = offer
+        .into_iter()
+        .map(|fact| Shown {
+            fact: fact.clone(),
+            shown: passage::passage(&fact.content, query, ITEM_BYTES),
+            variants: log
+                .iter()
+                .zip(results)
+                .filter(|(entry, r)| entry["same_as"] == fact.id && r.fact.content != fact.content)
+                .map(|(_, r)| r.fact.id)
+                .collect(),
+        })
+        .collect();
+    log.retain(|entry| {
+        shown
+            .iter()
+            .any(|s| entry["id"] == s.fact.id || entry["same_as"] == s.fact.id)
+    });
+    (shown, Value::Array(log))
 }
 
 /// Run `search_query`, with the embedding of `query` when the embedder gives one in time:

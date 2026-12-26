@@ -140,6 +140,46 @@ async fn the_served_digest_survives_the_event_scrub() {
     );
 }
 
+/// A copy is not shown, and the record says which memory stands for it (#1297).
+#[tokio::test]
+async fn copies_are_logged_with_the_memory_that_stands_for_them() {
+    let server = TestServer::start().await;
+    let mut copies = Vec::new();
+    for content in [
+        "kestrel nests here",
+        "Kestrel nests here",
+        "kestrel nests here",
+        "kestrel on the cliff",
+        "kestrel in the wind",
+    ] {
+        let id = server
+            .seed(Some("unscoped:laptop"), content, json!({}))
+            .await;
+        if content.ends_with("nests here") {
+            copies.push(id);
+        }
+    }
+    let reply = server
+        .tool("laptop", "recall", json!({ "query": "kestrel" }))
+        .await;
+    assert!(!reply.is_error, "{reply:?}");
+    let record = server.records().pop().unwrap().1;
+    let shown = record["fact_ids"].as_array().unwrap();
+    assert_eq!(shown.len(), 3, "{record}");
+    let results = record["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5, "{record}");
+    let newest = copies.pop().unwrap();
+    assert!(shown.contains(&json!(newest)), "{record}");
+    for entry in results {
+        if copies.contains(&entry["id"].as_i64().unwrap()) {
+            assert_eq!(entry["left_out"], "same text", "{entry}");
+            assert_eq!(entry["same_as"], newest, "{entry}");
+        } else {
+            assert!(entry.get("same_as").is_none(), "{entry}");
+        }
+    }
+}
+
 /// The query `docs/reference/recall-log.sql` documents runs against the schema, so it cannot drift
 /// from it: two main-agent prompts, one subagent prompt and one linked `recall` call in a session.
 #[tokio::test]
