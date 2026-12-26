@@ -1032,6 +1032,43 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_reconstruction_cut_short_leaves_no_old_index() {
+            // Every vector changes and no value of the fingerprint does, so a crash before the
+            // next clean stop would reopen on the old model's index, were the snapshot kept.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.db");
+            let engine = MemoryEngine::builder(DIM)
+                .path(&path)
+                .search_config(SearchConfig { ann_threshold: 0 })
+                .build()
+                .unwrap();
+            let old: Arc<dyn EmbeddingProvider> = Arc::new(TagEmbedder {
+                model: "old",
+                value: 0.1,
+                dim: DIM,
+            });
+            let new: Arc<dyn EmbeddingProvider> = Arc::new(TagEmbedder {
+                model: "new",
+                value: 0.9,
+                dim: DIM,
+            });
+            for c in ["a", "b", "c"] {
+                engine.add_fact(&req(c), old.clone(), None).await.unwrap();
+            }
+            assert!(engine.flush_snapshot().await.unwrap());
+            let sidecar = crate::engine::snapshot::snapshot_path(&path);
+            assert!(sidecar.exists());
+
+            engine
+                .reconstruct(&EmbeddingFingerprint::new("new", "test", DIM), &new)
+                .await
+                .unwrap();
+            drop(engine); // no clean stop: nothing writes a new snapshot
+
+            assert!(!sidecar.exists(), "the old model's index is gone");
+        }
+
+        #[tokio::test]
         async fn different_dim_reconstruct_fences_and_skips_rebuild() {
             // #742 preserved under ann: a different-dim reconstruction takes the FENCE
             // arm, never the same-dim rebuild arm (which would read D′-wide blobs at the
