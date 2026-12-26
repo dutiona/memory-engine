@@ -343,7 +343,7 @@ async fn the_gate_holds_while_each_querys_best_fact_waits() {
 }
 
 /// A retriever that ignores validity returns what the engine returns for the corpus stripped of its validity
-/// bounds: valid time is judged after fusion, when candidates are read back, so stripping it changes nothing else.
+/// bounds: valid time only decides which facts each channel ranks (#1243), so stripping it changes nothing else.
 #[tokio::test]
 async fn gate_fails_when_the_temporal_filter_is_disabled() {
     let corpus = golden_corpus();
