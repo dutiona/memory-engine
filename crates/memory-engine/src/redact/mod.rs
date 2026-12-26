@@ -14,7 +14,9 @@
 //!    (a `SG.` or `eyJ` token needs a dot past its prefix);
 //! 3. `connection-string-password`: the password of a `user:pass@` URL authority;
 //! 4. `hex-secret`: a run of 32+ hex digits whose preceding word holds a secret key word;
-//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more.
+//! 5. `high-entropy`: a token of 20+ characters of the secret charset at 4.3 bits or more;
+//! 6. `password-assignment`: the value given to a password or token name (`password: v`,
+//!    `PASSWORD=v`, `--password v`). Last, so it changes nothing an older rule already took.
 //!
 //! A link (`scheme://` and RFC 3986 characters but `'(),;`) is exempt from every rule but
 //! 0, 1 and 3, and its userinfo is not part of it (owner ruling, 2026-11-17). The exemption
@@ -31,6 +33,7 @@ use serde_json::{Map, Value};
 use crate::error::{ConflictError, MemoryError, Result};
 use crate::types::OutcomeClass;
 
+mod assignment;
 mod sensitive_path;
 pub use sensitive_path::is_sensitive_path;
 
@@ -364,6 +367,7 @@ const FIXED_RULES: &[&str] = &[
     "connection-string-password",
     "hex-secret",
     "high-entropy",
+    "password-assignment",
 ];
 
 /// The start of a placeholder this engine emits, `[REDACTED:<rule>]` for one of its own rules,
@@ -673,6 +677,12 @@ fn collect(text: &str, denylist: &[String]) -> Spans {
     spans.flush();
     detect_hex_in_context(text, &mut spans, &link_bodies);
     detect_high_entropy(text, &mut spans, &link_bodies);
+    for (start, end) in assignment::detect(text) {
+        if !spans.overlaps(start, end) && !link_bodies.holds(start) {
+            spans.add(start, end, "password-assignment");
+        }
+    }
+    spans.flush();
     spans
 }
 

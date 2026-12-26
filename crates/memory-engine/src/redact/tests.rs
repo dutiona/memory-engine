@@ -205,6 +205,61 @@ fn fixture_json_cases_pass_the_json_walk() {
     assert!(seen > 0, "the fixture holds no json- case");
 }
 
+// ── Password assignments ─────────────────────────────────────────────────────
+
+/// The rate of #1186's rule on the synthetic corpus, by the new rule alone: for each set, the clean
+/// texts it damages and how many of the set's secrets it catches. A rule change that damages one
+/// more text or catches one secret fewer fails here; `docs/reference/redaction.md` states the figures.
+#[test]
+fn password_assignment_rate() {
+    let sets: [(&str, &[&str], usize); 2] = [("B", &[], 108), ("C", &[], 80)];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/password-assignments.jsonl");
+    let corpus: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (set, damaged_before, caught_before) in sets {
+        let (mut damaged, mut caught) = (Vec::<&str>::new(), 0);
+        for sample in corpus.iter().filter(|s| s["set"] == set) {
+            let text = sample["text"].as_str().unwrap();
+            let bodies = links(text).1;
+            let found: Vec<&str> = assignment::detect(text)
+                .into_iter()
+                .filter(|&(start, _)| !bodies.holds(start))
+                .map(|(start, end)| &text[start..end])
+                .collect();
+            let secrets = sample["secrets"].as_array().unwrap();
+            if secrets.is_empty() && !found.is_empty() {
+                damaged.push(sample["id"].as_str().unwrap());
+            }
+            caught += secrets
+                .iter()
+                .filter(|s| found.iter().any(|f| f.contains(s.as_str().unwrap())))
+                .count();
+        }
+        assert_eq!(damaged, damaged_before, "set {set}: clean texts damaged");
+        assert!(
+            caught >= caught_before,
+            "set {set}: {caught} secrets caught"
+        );
+    }
+}
+
+/// The shared fixture cannot hold these: its encoding leaves such a name readable, and the file
+/// must scrub to itself.
+#[test]
+fn a_camel_case_name_takes_a_quoted_value() {
+    for name in ["dbPassword", "PGPASSWORD", "clientSecret", "x-apiKey"] {
+        let text = format!("{name}: \"Zx9kkLm2\"");
+        assert_eq!(
+            redact(&text).0,
+            format!("{name}: \"[REDACTED:password-assignment]\"")
+        );
+    }
+}
+
 // ── Provenance ───────────────────────────────────────────────────────────────
 
 fn provenance(root: &str, key: &Value) -> Value {
