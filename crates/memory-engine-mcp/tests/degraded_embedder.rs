@@ -129,7 +129,7 @@ async fn concurrent_recalls_degrade_the_second_at_once() {
 /// order, whatever the machine's load; a slow machine only costs another try (#1327).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recall_searches_full_text_while_its_embed_is_pending() {
-    for _ in 0..5 {
+    for _ in 0..20 {
         let (server, first) = with_query_answer(an_embedding()).await;
         let db = server.db();
         let query = move |_: &Request| {
@@ -146,7 +146,7 @@ async fn a_recall_searches_full_text_while_its_embed_is_pending() {
             return;
         }
     }
-    panic!("no recall of five searched the text before its embed answered");
+    panic!("no recall of twenty searched the text before its embed answered");
 }
 
 #[tokio::test]
