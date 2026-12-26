@@ -23,7 +23,8 @@ pub trait Lifecycle: Send + Sync {
     /// [`DeliveryWrite`] carries, in one transaction.
     ///
     /// The key is read first, under the write lock: a held key answers
-    /// [`Applied::Duplicate`] (same digest) or [`Applied::Collision`] (another) and writes
+    /// [`Applied::Duplicate`] (same digest, or an imported subagent entry read from the
+    /// other file that records it) or [`Applied::Collision`] (another) and writes
     /// nothing, whatever `write` holds. Otherwise `write` is applied: [`DeliveryWrite::Check`]
     /// answers [`Applied::Absent`] and writes nothing; a quarantine stores its metadata under
     /// the key; a capture stores the event, its activity, its memory (queued for its vector) and

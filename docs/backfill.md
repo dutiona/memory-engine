@@ -203,6 +203,8 @@ No source is deleted before its ingestion and a verified backup taken after it.
 - A synthetic user entry the transcript does not mark (neither `isMeta` nor an interrupt marker) imports as a prompt,
   in the event log only.
 - A resume within 30 minutes stays in one segment, where live capture would have split it.
+- A subagent's entry recorded in two files can still answer 409 when the server's redaction rules or the denylist changed
+  between the two uploads: the stored copy no longer reads the same.
 - A fork copied into the same file under another Claude Code version answers 409: its entries keep their IDs and their
   digests differ.
 - An `erase` of the first machine takes a memory a second machine's copy reinforced.

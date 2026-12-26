@@ -190,8 +190,57 @@ fn yields(
         .then_some(Applied::Superseded)
 }
 
+/// What a stored event says of its recording rather than of what happened: where and by which
+/// client it was read, the `agentId`, which Claude Code gives a subagent's entry anew in each of the
+/// two files that record it, and the call link this store adds at the insert (#1187).
+const RECORDING: [&str; 6] = [
+    "agent_id",
+    "client_version",
+    "cwd",
+    "project",
+    "seq",
+    LINKED_CALL_EVENT,
+];
+
+/// Whether an imported subagent `capture` is the event its key already holds, read from another file:
+/// the stored payloads are equal, both redacted and cut, but for [`RECORDING`]. A live capture keys on
+/// its own request body, so it never asks.
+fn is_the_held_copy(
+    tx: &Transaction<'_>,
+    key: &ReceiptKey<'_>,
+    write: &DeliveryWrite,
+) -> Result<bool> {
+    let DeliveryWrite::Capture(capture) = write else {
+        return Ok(false);
+    };
+    let new = &capture.event;
+    if new.source == "lifecycle" || new.payload["actor"] != "subagent" {
+        return Ok(false);
+    }
+    let held: Option<String> = tx
+        .query_row(
+            "SELECT e.payload FROM lifecycle_receipts r JOIN events e ON e.id = r.event_row
+              WHERE r.machine = ?1 AND r.event_id = ?2 AND e.source = ?3",
+            params![key.machine, key.event_id, new.source],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(classify)?;
+    let what_happened = |payload: &Value| {
+        let mut members = payload.as_object().cloned().unwrap_or_default();
+        for name in RECORDING {
+            members.remove(name);
+        }
+        members
+    };
+    Ok(held
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|held| what_happened(&held) == what_happened(&new.payload)))
+}
+
 /// Apply one delivery inside `tx`: the key is read first, and a held key answers
-/// [`Applied::Duplicate`] (same digest) or [`Applied::Collision`] (another) and writes nothing.
+/// [`Applied::Duplicate`] (same digest, or a subagent's entry read from its other file) or
+/// [`Applied::Collision`] (another) and writes nothing.
 /// Then a capture `answer`ed by [`yields`] writes nothing and answers that.
 fn apply_one(
     tx: &Transaction<'_>,
@@ -210,7 +259,8 @@ fn apply_one(
         .optional()
         .map_err(classify)?;
     if let Some(digest) = held {
-        return Ok(if digest[..] == key.body_sha256[..] {
+        let duplicate = digest[..] == key.body_sha256[..] || is_the_held_copy(tx, key, write)?;
+        return Ok(if duplicate {
             Applied::Duplicate
         } else {
             Applied::Collision
@@ -1364,6 +1414,79 @@ mod tests {
             None,
             "not an MCP record"
         );
+    }
+
+    /// #1187: only an imported subagent's capture is compared with the event its key holds, and only
+    /// what happened counts: not the agent's ID, nor the link to an MCP call the first insert added.
+    #[test]
+    fn a_subagents_capture_read_from_its_other_file_is_a_duplicate() {
+        let h = Harness::new();
+        let call = "aaaaaaaaaaaaaaaa";
+        call_record(&h, "mcp", call, "laptop");
+        let deliver = |id: &str, source: &str, actor: &str, digest: u8, result: &str| {
+            let mut event = event("s");
+            event.event_type = EventType::ToolCall;
+            event.source = source.to_owned();
+            event.payload = json!({
+                "machine": "laptop", "event_id": id, "seq": digest, "actor": actor,
+                "agent_id": format!("a-{digest}"), "result": result,
+            });
+            let capture = CaptureWrite {
+                home: "p".to_owned(),
+                event,
+                session_id: "s".to_owned(),
+                key: key(0, id),
+                kind: Kind::ToolUse,
+                main_turn: false,
+                boundary: false,
+                final_message: false,
+                activity: None,
+                fact: None,
+                call: Some(call.to_owned()),
+                copy: false,
+            };
+            let receipt = ReceiptKey {
+                machine: "laptop",
+                event_id: id,
+                body_sha256: &[digest; 32],
+                received_at: t0(),
+            };
+            let write = DeliveryWrite::Capture(Box::new(capture));
+            record_delivery(&h.conn, &h.registry, 4, &receipt, &write).unwrap()
+        };
+
+        for (id, source, actor) in [
+            ("import", "backfill", "subagent"),
+            ("main", "backfill", "main"),
+            ("live", "lifecycle", "subagent"),
+        ] {
+            let first = deliver(id, source, actor, 1, "same");
+            assert!(matches!(first, Applied::Stored { .. }), "{id}: {first:?}");
+        }
+        let links: i64 = h
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE json_extract(payload, '$.linked_call_event') > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 3, "each stored event gained its link");
+        for (id, source, actor, result, want) in [
+            ("import", "backfill", "subagent", "same", Applied::Duplicate),
+            (
+                "import",
+                "backfill",
+                "subagent",
+                "other",
+                Applied::Collision,
+            ),
+            ("main", "backfill", "main", "same", Applied::Collision),
+            ("live", "lifecycle", "subagent", "same", Applied::Collision),
+        ] {
+            let second = deliver(id, source, actor, 2, result);
+            assert_eq!(second, want, "{id}, with the {result} result");
+        }
     }
 
     /// A tool capture of `machine` linked to `call`, with the client time `secs`.
