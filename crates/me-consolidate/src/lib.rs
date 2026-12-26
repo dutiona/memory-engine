@@ -147,7 +147,7 @@ async fn near_pairs_capped(
 /// 2. **Compute** (no lock): run dedup/cluster/global, including all consumer IO,
 ///    against the snapshot — producing a `ConsolidationPlan` of pure data.
 /// 3. **Write** (brief lock, one transaction): apply the plan atomically, then
-///    rebuild the graph if dedup expired anything.
+///    drop the expired facts' edges from the graph.
 ///
 /// Atomicity is preserved (a consumer failure aborts in the compute phase, before any
 /// write; the apply is all-or-nothing), but other engine writers — and, for an
@@ -221,13 +221,15 @@ pub async fn consolidate(
     // Phase 3 — WRITE: apply atomically below the seam. `apply_plan` returns the
     // ids it *actually* expired (a concurrent writer may have pre-empted some in
     // the read→compute gap) and fires the HNSW `notify_expire` internally (Stage
-    // B), so the engine rebuilds its in-memory graph off the real change set only.
+    // B), so the in-memory graph follows the real change set only.
     let (stats, expired_ids) = ctx.storage.apply_plan(plan).await?;
     if !expired_ids.is_empty() {
-        // Rebuild the in-memory graph from the active edge set (port read first,
-        // then take the write guard — no guard held across `.await`).
-        let edges = ctx.storage.list_active_edges().await?;
-        *graph.write() = MemoryGraph::from_active_edges(&edges);
+        // In place, never rebuilt from a read of the store's edges: that read cannot hold the
+        // guard, so an edge another writer mirrored after it would be lost (#860).
+        let mut graph = graph.write();
+        for &id in &expired_ids {
+            graph.remove_edges_by_fact(id);
+        }
     }
 
     Ok(stats)
@@ -239,13 +241,24 @@ mod tests {
 
     use me_backend_sqlite::pool::ConnectionPool;
     use me_backend_sqlite::sqlite::SqliteBackend;
+    use me_index::EdgeData;
     use me_storage::{StorageBackend, UpcasterRegistry};
-    use me_types::types::{FactType, NewFact};
+    use me_traits::SummarizableContent;
+    use me_traits::test_util::MockEmbedder;
+    use me_types::types::{FactType, NewFact, RelationType};
     use serde_json::json;
 
     use super::*;
 
     const DIM: usize = 4;
+
+    struct Joined;
+
+    impl SummaryGenerator for Joined {
+        fn summarize(&self, items: &[SummarizableContent<'_>]) -> Result<String> {
+            Ok(items.iter().map(|i| i.text).collect::<Vec<_>>().join(" + "))
+        }
+    }
 
     /// An empty store, and the class of one project of one user.
     async fn project() -> (Arc<dyn StorageBackend>, VisibilityClass) {
@@ -332,5 +345,61 @@ mod tests {
         let mut pairs: Vec<_> = found.pairs.iter().map(|p| (p.older, p.newer)).collect();
         pairs.sort_unstable();
         assert_eq!(pairs, [(a, b), (a, done), (b, done)]);
+    }
+
+    /// A consolidation touches only its losers' edges. The graph here holds an edge the store does
+    /// not list, as when another writer commits and mirrors one between a read of the store's edges
+    /// and a swap of the graph: rebuilding from that read would drop it until the next open (#860).
+    #[tokio::test]
+    async fn an_edge_mirrored_while_dedup_applies_stays_in_the_graph() {
+        let (storage, _) = project().await;
+        let mut ids = Vec::new();
+        for (content, axis) in [("a", 0), ("a again", 0), ("b", 1), ("c", 2)] {
+            let mut vector = vec![0.0; DIM];
+            vector[axis] = 1.0;
+            let fact = NewFact::builder(content, vector, FactType::Episodic).build();
+            ids.push(storage.insert_fact(&fact).await.unwrap());
+        }
+        let edge = |edge_id| EdgeData {
+            edge_id,
+            relation_type: RelationType::CoSession,
+            weight: 1.0,
+        };
+        let mut mirrored = MemoryGraph::new();
+        mirrored.add_edge(ids[0], ids[2], edge(1));
+        mirrored.add_edge(ids[1], ids[2], edge(2));
+        mirrored.add_edge(ids[2], ids[3], edge(3));
+        let graph = RwLock::new(mirrored);
+        let reopen_required = AtomicUsize::new(0);
+        let ctx = MemoryCtx {
+            storage: &storage,
+            embed_dim: DIM,
+            read_only: false,
+            reopen_required: &reopen_required,
+        };
+
+        let stats = consolidate(
+            ctx,
+            &graph,
+            Arc::new(Joined),
+            Arc::new(MockEmbedder::new(DIM)),
+            &ConsolidationConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.duplicates_removed, 1);
+        let survivor = storage.list_active_facts(None).await.unwrap();
+        let survivor = survivor
+            .iter()
+            .map(|f| f.id)
+            .find(|id| ids[..2].contains(id));
+        let survivor = survivor.unwrap();
+        let loser = ids[0] + ids[1] - survivor;
+        let graph = graph.read();
+        assert_eq!(graph.neighbors(loser), Vec::<i64>::new());
+        assert_eq!(graph.neighbors(survivor), vec![ids[2]]);
+        assert_eq!(graph.neighbors(ids[2]), vec![ids[3]]);
+        drop(graph);
     }
 }

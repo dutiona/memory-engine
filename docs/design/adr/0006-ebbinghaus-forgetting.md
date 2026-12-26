@@ -63,7 +63,7 @@ Normalization uses `ln_1p` for numerical accuracy near zero, with named ceiling 
 
 - Phase 3b plans `is_pinned` flag and `PersistenceClassifier` trait to mark unforgettable facts, providing a hard override for the scoring system.
 - Phase 4 plans materialized importance scores on facts for fast retrieval without recomputation.
-- Graph rebuild is performed after consolidation (ADR-0005), keeping the graph consistent before forgetting runs.
+- The graph is updated after consolidation (ADR-0005), keeping the graph consistent before forgetting runs.
 
 ## Amendment (2026-11-22, #1089)
 
