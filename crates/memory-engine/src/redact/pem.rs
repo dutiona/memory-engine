@@ -89,11 +89,13 @@ fn is_body(between: &str) -> bool {
     lines > 0 && lines * 2 >= between.chars().count()
 }
 
-/// The length of a key's full lines at the start of `rest`, which holds no END marker.
+/// The length of a key's full lines at the start of `rest`, which holds no END marker. A link
+/// before a line means that the marker was only named.
 fn cut(rest: &str) -> Option<usize> {
     let mut len = None;
     for (start, end) in runs(rest) {
-        if rest[len.unwrap_or(0)..start].chars().count() > GAP {
+        let gap = &rest[len.unwrap_or(0)..start];
+        if gap.chars().count() > GAP || gap.contains("://") {
             break;
         }
         if end - start >= FULL {

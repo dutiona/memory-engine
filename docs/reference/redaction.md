@@ -47,7 +47,7 @@ providers document one, so an identifier such as `npm_config_user_agent` stays r
 Never redacted:
 
 - Email addresses.
-- Link contents (`scheme://` and the RFC 3986 characters but `'(),;`), query keys included: only rules 0, 1 and 3
+- Link contents (`scheme://` and the RFC 3986 characters but `'(),;`), query keys included: only private keys and rules 0, 1 and 3
   apply to a match that starts in a link's body, after its `://`, and its userinfo is not part of it (owner ruling,
   2026-11-17). A token glued to a URL with no separator (`AKIA…https://`, `ghp_…/https://`) starts before the body,
   so it is redacted; its placeholder then keeps the link, so a later pass leaves the link's content alone (only a
@@ -84,20 +84,20 @@ A private key becomes one `[REDACTED:private-key]`. The rule runs before every o
 inside a key's body would otherwise save the rest of it. knowledge-base ports this section, and the shared fixture's `key-`
 cases pin it.
 
-A *marker* is `-----BEGIN L-----` or `-----END L-----`, anywhere on its line, where `L` is 1 to 64 letters, digits and spaces. It
+A *marker* is `-----BEGIN L-----` or `-----END L-----`, anywhere on its line, where `L` is 1 to 64 ASCII letters, digits and spaces. It
 is private when `L` holds `PRIVATE KEY`: RSA, EC, PKCS#8, OpenSSH and PGP keys. A *run* is as many `[A-Za-z0-9+/=]` as follow one
 another. Lengths count characters.
 
 - **A whole key** is a private BEGIN whose next marker is a private END. It is taken with both markers when its runs of 16 or
-  more make up at least half of what stands between them, so indentation, line numbers, a diff's `+`, armor headers and line
-  breaks written as escapes change nothing, and prose or code that only names both markers stays.
+  more make up at least half of what stands between them. Indentation, line numbers, a diff's `+`, armor headers and line
+  breaks written as escapes do not outweigh a key's lines; prose or code that only names both markers does, and stays.
 - **A key cut short** has no END. Its BEGIN is taken with the runs of 40 or more that follow it, each within 16 characters of
-  the last.
+  the last and with no `://` before it.
 
-A marker alone is no secret and stays. **Left by choice:** the last line of a cut key when it is under 40 characters; a cut
+It applies inside a link too: a key glued to one is still a key. A marker alone is no secret and stays. **Left by choice:** the last line of a cut key when it is under 40 characters; a cut
 key with armor headers; a piece of a key without its BEGIN, whose long lines `high-entropy` judges; PuTTY's `.ppk` and OpenVPN's
-static keys, judged the same way. **Taken by choice:** a sample key, a drawn body (`AAAA…`) included. A certificate's or a
-public key's long lines read as `high-entropy`, though they are no secret.
+static keys, judged the same way. **Taken by choice:** a sample key, a drawn body (`AAAA…`) included. A certificate's, a public
+key's or a signature's long lines read as `high-entropy`, though they are no secret.
 
 ## Password assignments
 
