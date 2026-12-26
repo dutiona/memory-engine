@@ -23,7 +23,7 @@ tokio-postgres = { version = "0.7", default-features = false }
 deadpool-postgres = "0.14"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # Live-PG harness (#633): the gated `tests` module spins up a throwaway Postgres (the
 # `pgvector/pgvector` image, for `CREATE EXTENSION vector`). Dev-only, but still
 # license-scanned by `cargo deny` (graph all-features = true). Every PG test is

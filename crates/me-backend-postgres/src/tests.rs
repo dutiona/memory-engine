@@ -670,6 +670,67 @@ async fn fingerprint_record_load_and_mismatch_semantics() {
     ));
 }
 
+/// #807: two first writes race. The loser waits for the winner's row, then answers as if it had
+/// come second: the stored identity when they agree, `EmbeddingModelMismatch` when they do not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Docker/Postgres testcontainer; run with --ignored"]
+async fn a_first_write_that_loses_the_race_answers_as_the_second() {
+    let (_c, _url, be) = migrated_backend().await;
+    let be = std::sync::Arc::new(be);
+    let winner = EmbeddingFingerprint::new("model-a", "tei", DIM);
+    let other = EmbeddingFingerprint::new("model-b", "ollama", DIM);
+    for loser in [&winner, &other] {
+        // The winner's row, inserted and not yet committed: the loser reads no identity, then
+        // meets the row on the unique index.
+        let mut session = be.pool.get().await.expect("session");
+        let tx = session.transaction().await.expect("begin");
+        tx.batch_execute(
+            "INSERT INTO embedding_spaces (name, model, provider, dim) \
+             VALUES ('default', 'model-a', 'tei', 4)",
+        )
+        .await
+        .expect("the winner's write");
+        let racing = {
+            let (be, loser) = (std::sync::Arc::clone(&be), loser.clone());
+            tokio::spawn(
+                async move { be.record_embedding_fingerprint_if_absent(&loser, DIM).await },
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !scalar_bool(
+                &be,
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'INSERT INTO embedding_spaces%')",
+            )
+            .await
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the loser waits on the winner's row");
+        tx.commit().await.expect("commit");
+
+        let answer = racing.await.expect("join");
+        if *loser == winner {
+            assert_eq!(answer.expect("the same identity"), winner);
+        } else {
+            assert!(
+                matches!(answer, Err(MemoryError::EmbeddingModelMismatch { .. })),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(
+            be.load_embedding_fingerprint().await.expect("load"),
+            Some(winner.clone()),
+            "the winner's identity stands"
+        );
+        be.raw_exec("DELETE FROM embedding_spaces")
+            .await
+            .expect("reset");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker/Postgres testcontainer; run with --ignored"]
 async fn fingerprint_dim_guard_on_first_write() {

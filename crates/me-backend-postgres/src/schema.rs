@@ -91,8 +91,7 @@ impl SchemaManager for PgBackend {
         self.with_client(|client| async move {
             // Mirrors `store::embedding_meta::record_if_absent`: write-once, the #614
             // mismatch check on the present-branch, and the dimension guard on the
-            // absent-branch. A concurrent first-write race is bounded structurally by the
-            // single-active partial unique index (a losing INSERT errors, never corrupts).
+            // absent-branch.
             if let Some(stored) = load_fingerprint(&client).await? {
                 stored.ensure_matches(&candidate)?;
                 return Ok(stored);
@@ -103,8 +102,14 @@ impl SchemaManager for PgBackend {
                     actual: candidate.dim,
                 });
             }
-            store_fingerprint(&client, &candidate).await?;
-            Ok(candidate)
+            // A concurrent first write may win between the read above and this insert (#807):
+            // the insert waits for it, writes nothing, and the row that stands is checked.
+            insert_active(&client, &candidate, "ON CONFLICT DO NOTHING").await?;
+            let stored = load_fingerprint(&client).await?.ok_or_else(|| {
+                MemoryError::Internal("no active embedding space after its first write".into())
+            })?;
+            stored.ensure_matches(&candidate)?;
+            Ok(stored)
         })
         .await
     }
@@ -285,15 +290,7 @@ async fn load_fingerprint(client: &Client) -> Result<Option<EmbeddingFingerprint
 /// Persist the active identity (the PG analogue of `embedding_spaces::upsert_active_fingerprint`):
 /// re-stamp the active row in place; if none exists, seed the canonical `default` active row.
 async fn store_fingerprint(client: &Client, fp: &EmbeddingFingerprint) -> Result<()> {
-    let dim = i64::try_from(fp.dim)
-        .map_err(|_| MemoryError::Internal("embedding fingerprint dim overflows i64".into()))?;
-    let base = fp
-        .matryoshka_base_dim
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| {
-            MemoryError::Internal("embedding fingerprint matryoshka_base_dim overflows i64".into())
-        })?;
+    let (dim, base) = dims(fp)?;
     let updated = client
         .execute(
             "UPDATE embedding_spaces \
@@ -304,24 +301,51 @@ async fn store_fingerprint(client: &Client, fp: &EmbeddingFingerprint) -> Result
         .await
         .map_err(pg_err)?;
     if updated == 0 {
-        client
-            .execute(
-                "INSERT INTO embedding_spaces \
-                 (name, model, provider, dim, matryoshka_base_dim, element_type, status) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 'active')",
-                &[
-                    &EmbeddingSpace::DEFAULT_NAME,
-                    &fp.model,
-                    &fp.provider,
-                    &dim,
-                    &base,
-                    &fp.element_type,
-                ],
-            )
-            .await
-            .map_err(pg_err)?;
+        insert_active(client, fp, "").await?;
     }
     Ok(())
+}
+
+/// Seed the canonical `default` active row; `on_conflict` is the statement's conflict clause.
+async fn insert_active(
+    client: &Client,
+    fp: &EmbeddingFingerprint,
+    on_conflict: &str,
+) -> Result<()> {
+    let (dim, base) = dims(fp)?;
+    client
+        .execute(
+            &format!(
+                "INSERT INTO embedding_spaces \
+                 (name, model, provider, dim, matryoshka_base_dim, element_type, status) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 'active') {on_conflict}"
+            ),
+            &[
+                &EmbeddingSpace::DEFAULT_NAME,
+                &fp.model,
+                &fp.provider,
+                &dim,
+                &base,
+                &fp.element_type,
+            ],
+        )
+        .await
+        .map_err(pg_err)?;
+    Ok(())
+}
+
+/// The two dimensions of `fp` as the `BIGINT` columns hold them.
+fn dims(fp: &EmbeddingFingerprint) -> Result<(i64, Option<i64>)> {
+    let dim = i64::try_from(fp.dim)
+        .map_err(|_| MemoryError::Internal("embedding fingerprint dim overflows i64".into()))?;
+    let base = fp
+        .matryoshka_base_dim
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| {
+            MemoryError::Internal("embedding fingerprint matryoshka_base_dim overflows i64".into())
+        })?;
+    Ok((dim, base))
 }
 
 /// Refuse a fingerprint that carries a served artifact: Postgres has no columns for it
