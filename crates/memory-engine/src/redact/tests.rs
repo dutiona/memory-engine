@@ -209,10 +209,15 @@ fn fixture_json_cases_pass_the_json_walk() {
 
 /// The rate of #1186's rule on the synthetic corpus, by the new rule alone: for each set, the clean
 /// texts it damages and how many of the set's secrets it catches. A rule change that damages one
-/// more text or catches one secret fewer fails here; `docs/reference/redaction.md` states the figures.
+/// more text or catches one secret fewer fails here. D's figures are its first score, which
+/// `docs/reference/redaction.md` publishes.
 #[test]
 fn password_assignment_rate() {
-    let sets: [(&str, &[&str], usize); 2] = [("B", &[], 108), ("C", &[], 80)];
+    let sets: [(&str, &[&str], usize); 3] = [
+        ("B", &[], 108),
+        ("C", &[], 80),
+        ("D", &["k021", "k119", "k155"], 83),
+    ];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/password-assignments.jsonl");
     let corpus: Vec<Value> = std::fs::read_to_string(path)

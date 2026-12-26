@@ -17,6 +17,7 @@ overlap.
 | 3 | `connection-string-password` | The password of a `user:pass@` URL authority. |
 | 4 | `hex-secret` | A run of 32 or more hex digits whose preceding word holds a secret key word (`key`, `token`, `secret`, `password`, …); in a JSON value, the member's key counts as that word. |
 | 5 | `high-entropy` | A token of 20 or more characters of the secret charset at 4.3 bits per character or more. |
+| 6 | `password-assignment` | The value given to a password or token name: `password: v`, `PASSWORD=v`, `--password v`, `{"password": "v"}` ([below](#password-assignments), #1186). |
 
 | Rule | Prefixes | Body |
 |---|---|---|
@@ -71,12 +72,97 @@ Two memories that differ only by a redacted secret become the same text, so a fo
 other out.
 
 **JSON.** In metadata, tool inputs and event payloads, every string and every object key takes the same rules (the
-denylist included where the path applies it): a key is content too. Keys that redact to one text keep every member,
+denylist included where the path applies it): a key is content too, and it names its value for rules 4 and 6. Keys that redact to one text keep every member,
 the later ones in key order renamed `~1`, `~2`, …. A key the core writes itself is the record's schema and is never
 rewritten, only its value: an event payload's own member names (they take every rule but the denylist), a stub's
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
 `memory_type`, `route`); any other metadata key, nested ones included, is the caller's and is redacted. A tool input's
 own keys are scrubbed when the call is captured.
+
+## Password assignments
+
+A password a person chose has no format to recognise, only the name it is given to. Rule 6 reads that name and judges the
+value. It runs last, so nothing an older rule takes changes its placeholder, and when a text is in doubt it stays as
+written: a redacted variable name or sentence loses a memory's meaning. This section is the rule, which knowledge-base
+ports; the shared fixture's `assign-` cases pin each clause.
+
+**The rate.** On 300 invented texts (code, configuration, shell, English and French prose, documentation placeholders) by
+an author who had not seen the rule, scored once, when the code was final:
+
+| | Count | Rate | 95 % interval |
+|---|---|---|---|
+| Texts without a secret that lost words | 3 of 205 | 1.5 % | 0.3 to 4.2 % |
+| Secrets caught, by this rule alone | 83 of 105 | 79 % | 70 to 86 % |
+
+The three losses are a locale file (`password: "Kennwort"`), a policy (`password: rotate-90d`) and a validation pattern
+(`password: "^(?=.*[A-Z])…"`). The texts are set D of `tests/fixtures/password-assignments.jsonl`; sets B and C, by two other
+authors, were read while the rule was written and measure nothing. `password_assignment_rate` fails when a change damages one
+more text of any set or catches one secret fewer.
+
+**Definitions.** Digits, letter case and names are ASCII. A *letter* is an ASCII letter or any other character outside ASCII
+that is no white space. Lengths count characters. A *symbol* is one of `!@#$%^&*+?~`.
+
+**Name.** A run of `[A-Za-z0-9_-]`, not right after `[REDACTED:`. It splits into words: upper-case letters that no lower-case
+one follows (`API` in `APIToken`), lower-case letters with at most one upper-case letter before them, digits. Digits at its
+end are dropped, and its last word decides, in any case:
+
+- a password name: `password`, `passwd`, `pwd`, `mdp`, `passphrase`, a word that ends in `password` or `passwd`
+  (`PGPASSWORD`), `passe` after `mot de`;
+- a token name: `token`, `secret`, `apikey`, `pass`, `sshpass`, `key` after `api`, `secret` or `access`. `pass` and `sshpass` are
+  password names in the environment form.
+
+The words before the last one may also stand before the run, one space away (`API key`, `mot de passe`).
+
+**Separator.** On the same line, after closing quotes, backslashes, `*` or `]`: `:`, `=`, `:=` or `=>`, but not `==` or `::`; or the
+space after a `--flag`. Spaces, tabs, U+00A0 and U+202F may surround it, and Markdown's `**` before a space is skipped.
+
+**Value.** After a quote, which backslashes may escape: up to the same quote after as many backslashes, on the same line. Else up
+to white space, a quote or a backslash, or before one of `,;&|` that a new `name=` or `name:` follows, without trailing
+`,;.:)}]*>|`. Its form is *environment* (upper-case name, nothing around the `=`), *flag*, *quoted* or *bare*. Backticks are bare, and
+a command after an environment name. A name closed by a quote takes a quoted value only (`"password": 864000` is kept).
+
+**Never redacted:**
+
+- a value under 4 or over 512 characters, of at most two distinct characters, without a letter or digit, or that ends in an ellipsis;
+- a reference: it starts with one of `$ % < { [ ( /`, with `./`, `../` or `~/`, or with two or more lower-case letters, a colon
+  and no space (`arn:…`);
+- a placeholder: it holds, where no ASCII letter precedes it, `your`, `votre`, `change`, `example`, `exemple`, `placeholder`,
+  `replace`, `todo` or `redacted`, so any rule's own placeholder too;
+- a value whose leading `[A-Za-z0-9-]`, hyphens dropped, is `true`, `false`, `null`, `none`, `undefined`, `required`, `optional`, `string`,
+  `text`, `boolean`, `number`, `integer`, `unknown`, `hidden`, `disabled`, `enabled`, `empty`, `prompt`, `sha256`, `sha512`, `bcrypt`, `scrypt`,
+  `argon2id` or `pbkdf2`;
+- a value that holds `passw`, `secret`, `token` or `de passe`, unless it has a digit and is quoted, or has a digit and a symbol under a
+  password name.
+
+**Otherwise redacted when:**
+
+- it holds white space, or `\n`, `\r` or `\t` written as escapes: only quoted, in the environment form of a password name or under
+  `passphrase`;
+- it is all digits: 6 or more, under a password name;
+- it is unquoted: it holds none of `(`, `[`, `<`, and as a flag's or bare value starts with none of `&*!@~-=:|?>`;
+- under a token name: 8 characters or more with a letter and a digit, no identifier with `_`, no compound;
+- under a password name: any value in the environment form; quoted with a digit or a symbol, or all letters; after a flag or bare, 6
+  characters or more with a letter and a digit or symbol, and when bare no identifier with `_` and no compound that holds a `.` or starts
+  with a digit.
+
+A *compound* is lower-case words with at most three digits at their ends, joined by `-`, `.` or `_` (`color.accent.500`,
+`12-character`).
+
+**In JSON**, a member's key is the name and its string the quoted value, read after the older rules had their turn. Numbers, arrays
+and nested objects under a password name are walked as any other.
+
+**What it leaves, by choice:** an unquoted plain word or phrase (`password: otterpop`); a quoted phrase under a plain `password` name,
+which reads like an interface message; a password that starts with a placeholder word (`changeit77`); quoted words joined by `-`, `_` or
+`.` with neither digit nor symbol; a bare value with `_` or a leading symbol; digits under 6 or under `pass`; a token under 8 characters or
+without a digit; typed declarations (`TOKEN: &str = "…"`), `["--password", "x"]`, arrays, and a `name:` and its `value:` on two lines.
+`-p hunter2`, `-u user:pw` and `Bearer x` are no assignment.
+
+**What it damages, by choice:** a variable with a digit (`password=value2`, which nothing separates from `hunter2`); one plain word in a
+locale file, the price of `"password": "azerty"`; an interface message under `passphrase`; a long measure after a token name (`first
+token: 1234.56ms`).
+
+Rows stored before this rule keep their values. A memory forgotten before it no longer matches its tombstone if its text held an
+assignment, since the same text now redacts to another one.
 
 ## The denylist's reach
 
