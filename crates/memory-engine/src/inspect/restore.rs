@@ -2644,32 +2644,13 @@ mod tests {
 
     // --- NotImplemented compression arms when feature disabled (#466) ---
     //
-    // These tests exercise the `#[cfg(not(feature = "compress-*"))]` arms of
-    // `read_gzip` / `read_zstd`, which return `MemoryError::NotImplemented`. They are
-    // gated on the feature being DISABLED, so they compile and run ONLY under a build
-    // without that compress feature (e.g. the default-feature `cargo test`).
-    //
-    // ⚠️ CI CAVEAT: this repo's CI runs tests solely via `cargo test --workspace
-    // --all-features` (see .github/workflows/ci.yml). Under `--all-features` both
-    // compress features are ON, so these `cfg(not(...))` tests are compiled OUT and
-    // NEVER execute in CI — they guard the NotImplemented arms only under a build
-    // WITHOUT the compress features (a local default-feature `cargo test`, NOT the
-    // `--all-features` CI job). This is the known "default-features test masked by
-    // --all-features" gap (#466 explicitly flags it). A follow-up `area:build` issue
-    // tracks adding a no-compress (default-features) CI test job so these arms run in
-    // CI too; closing it here is out of scope for this test-coverage PR. The tests are
-    // kept (not deleted): they are valid and DO run under a default `cargo test`.
+    // Compiled only without the compress feature: the gate's default-feature run
+    // (`cargo test -p memory-engine`, #898) executes them, `--all-features` cannot.
 
     /// gzip magic on a snapshot file, with `compress-gzip` disabled, must surface a
     /// clear [`MemoryError::NotImplemented`] (not a serde/Io error). Mutation-proof:
     /// asserts the variant AND that the message names "gzip" — a regression that
     /// returned a generic error or mislabelled the format fails the match/contains.
-    ///
-    /// Runs ONLY under a build *without* `compress-gzip` (the `cfg(not(...))` gate) —
-    /// i.e. a default-feature `cargo test`, NOT the `--all-features` CI job, which
-    /// enables the feature and compiles this test OUT. A follow-up `area:build` issue
-    /// tracks adding a no-compress (default-features) CI test job so this arm is
-    /// covered in CI too. See the section comment above for the full caveat.
     #[cfg(not(feature = "compress-gzip"))]
     #[test]
     fn read_snapshot_gzip_without_feature_is_not_implemented() {
@@ -2686,12 +2667,6 @@ mod tests {
 
     /// zstd magic on a snapshot file, with `compress-zstd` disabled, must surface a
     /// clear [`MemoryError::NotImplemented`] naming "zstd".
-    ///
-    /// Runs ONLY under a build *without* `compress-zstd` (the `cfg(not(...))` gate) —
-    /// i.e. a default-feature `cargo test`, NOT the `--all-features` CI job, which
-    /// enables the feature and compiles this test OUT. A follow-up `area:build` issue
-    /// tracks adding a no-compress (default-features) CI test job so this arm is
-    /// covered in CI too. See the section comment above for the full caveat.
     #[cfg(not(feature = "compress-zstd"))]
     #[test]
     fn read_snapshot_zstd_without_feature_is_not_implemented() {

@@ -26,6 +26,7 @@ cargo fmt --all --check                                                # Format
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # Clippy (deny warnings)
 cargo build --workspace --all-features                                 # Build (all features)
 cargo test  --workspace --all-features                                 # Test — --all-features is mandatory, or ann/archive/eval tests never run
+cargo test -p memory-engine                                            # Test the facade at default features: the cfg(not(feature)) tests run only here (#898)
 cargo check -p memory-engine                                           # Facade-alone, default features — the TRUE archive-OFF gate (#978)
 cargo check -p memory-engine --no-default-features --features backend-sqlite  # Facade-alone, no-default
 cargo check --locked --all-targets --all-features -p me-backend-postgres -p memory-engine-embed  # Mixed backend packages: one feature set unified across sqlite and postgres (#1224)
