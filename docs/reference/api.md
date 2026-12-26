@@ -73,7 +73,6 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | -------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `ensure_scope_path`  | `async (&self, path: &str) -> Result<i64>`          | Create any missing segment of a scope path and return the leaf's id. Refused on a read-only engine. |
 | `resolve_scope_path` | `(&self, path: &str) -> Option<i64>`          | The read-only twin: the path's id from the cached scope tree, or `None`. Never creates a node.      |
-| `scope_path`         | `(&self, id: i64) -> Option<String>`          | The inverse: the scope's path from the same tree, or `None` for an id it does not hold.              |
 
 ### Store lock
 
@@ -137,7 +136,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `consolidate` | `async (&self, generator: Arc<dyn SummaryGenerator>, embedder: Arc<dyn EmbeddingProvider>, config: &ConsolidationConfig) -> Result<ConsolidationStats>` | Run three-pass consolidation: local dedup, cluster fusion, global integration. The generator produces summary text; the embedder projects it into the fact vector space. Rebuilds graph if duplicates were removed. |
 | `near_pairs` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig) -> Result<NearPairs>` | List the near pairs of one visibility class, newest memories first, and expire nothing (#1277). |
-| `near_pairs_of` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig, members: &[FactId]) -> Result<NearPairs>` | `near_pairs` restricted to the pairs with a member in `members`: the comparisons grow with the members times the Home, not the Home squared. |
+| `near_pairs_of` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig, members: &[FactId]) -> Result<NearPairs>` | `near_pairs` restricted to the pairs of a member of `members` with another member or a memory a cycle already processed: the comparisons grow with the members times the Home, not the Home squared. |
 | `visibility_class` | `async (&self, home: i64, user: i64) -> Result<VisibilityClass>` | The class of a Home (the user's scope, a project under it, a machine's bucket), checked against the stored scopes. |
 | `run_unit_cycle` | `async (&self, class: VisibilityClass, cycle: &dyn DreamCycle) -> Result<UnitReport>` | Run a dream cycle over one class and return its unapplied report ([dream cycle](../advanced/dream-cycle.md)). |
 | `apply_unit_report` | `async (&self, unit: &UnitReport) -> Result<ApplyResult>` | Apply a unit's report inside its class, or refuse it whole. |
@@ -159,13 +158,14 @@ The record types are in `types::nightly` (namespaced, never flat).
 | `prepare_unit` | `async (&self, class: VisibilityClass, run: Timestamp) -> Result<PreparedUnit>` | Run one unit over `class` with the deterministic cycle and list the near pairs of the memories it read; write nothing. `run` is when the run began, which names it. |
 | `PreparedUnit::record` | `(&self) -> &UnitRecord` | What the unit read and decided. |
 | `PreparedUnit::finishing` | `(&self, finished: &[(i64, Option<NoSummary>)]) -> UnitRecord` | The record as a commit that finishes the segments `finished` would keep it, less the importance each rescoring replaces: what a dry run reports. |
-| `commit_unit` | `async (&self, unit: &PreparedUnit, finished: &[(i64, Option<NoSummary>)]) -> Result<KeptUnit>` | Write the rescorings and outcome tags, the `dream_cycle` marks, the marks of the finished segments and the record in one transaction. Held proposals are kept, not acted on. |
+| `commit_unit` | `async (&self, unit: &PreparedUnit, finished: &[(i64, Option<NoSummary>)]) -> Result<RunUnit>` | Write the rescorings and outcome tags, the `dream_cycle` marks, the marks of the finished segments and the record in one transaction. Held proposals are kept, not acted on. |
 | `failed_unit` | `(home: i64, run: Timestamp, class_of_error: &'static str) -> UnitRecord` | The record of a unit that failed, unwritten; it holds the class of the error, never a message. |
-| `fail_unit` | `async (&self, home: i64, run: Timestamp, class_of_error: &'static str) -> Result<KeptUnit>` | Keep that record, so that the next run takes the Home again. |
+| `fail_unit` | `async (&self, home: i64, run: Timestamp, class_of_error: &'static str) -> Result<RunUnit>` | Keep that record, so that the next run takes the Home again. |
 | `pending_segments` | `async (&self) -> Result<Vec<i64>>` | The IDs of the ended lifecycle segments the job has not marked. |
 | `segment_work` | `async (&self, id: i64) -> Result<SegmentWork>` | What an ended segment asks of the job: its Homes, whether a memory of it waits for its vector, and whether it ended without a summary. `NotFound` when no segment has this ID. |
 | `nightly_backlog` | `async (&self) -> Result<Vec<i64>>` | The Homes whose latest kept unit was full or failed. |
 | `keep_nightly_run` | `async (&self, run: &NightlyRun) -> Result<()>` | Keep `run` as the job's last run, in place of the one before. |
+| `nightly_names` | `async (&self, units: &[RunUnit]) -> Result<RunNames>` | The names a report gives what `units` point at: each Home's scope path and the session of each segment without a summary. |
 | `read_last_nightly` | `(db: &Path) -> Result<Option<RunReport>>` (free function) | The last run with its units and the names of their Homes and segments, `None` before a first run, through one read-only SQLite connection: builds no engine, takes no lock, never migrates. |
 
 ### Pruning

@@ -184,8 +184,8 @@ following no redirect, so it runs on the server's host or in its container, and 
   `MEMORY_MCP_OPERATOR_PORT`.
 
 The command waits as long as the run takes; a first run is long. It exits 0 with a report, and 1 with one line when a run
-is already in progress, when no server answers, or when the server answers anything else (`the server answered <status>`;
-the server's log has the class of the error).
+is already in progress, when no server answers, or when the server answers anything else (`the server answered <status>`,
+followed by the class of the error when the run failed).
 
 ```text
 nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segments marked, 1 waiting; 2 units, 1 failed
@@ -213,10 +213,9 @@ nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segme
 | `units` | `[{id, record}]`; `id` is `null` in a dry run. `record` holds `run`, `home`, `backend`, `started_at`, `ended_at`, `failed`, `read` (memory IDs), `more`, `segments`, `no_summary`, `applied`, `held`, `refused`, `observed`, `observed_total` and `pairs_complete` |
 | `names` | `{homes, segments}`: each Home's scope path by scope ID, and `{machine, session_id, number}` of each segment without a summary by row ID |
 
-`--format plain` prints `nightly.run`, `nightly.trigger`, `nightly.ended_at`, `nightly.segments`, `nightly.waiting`,
-`nightly.units` and `nightly.failed`, then for unit `n`: `nightly.unit.<n>.id`, `.home`, `.home_path`, `.read`,
-`.applied`, `.held`, `.refused`, `.observed`, `.more` and `.failed`, one `.held.<position>` per proposal and one
-`.no_summary.<segment row id>` per segment without a summary.
+`--format plain` prints the run's values as `nightly.<key>=` lines, then each unit's as `nightly.unit.<n>.<key>=`:
+the unit's ID, its Home and the Home's path, the counts of the table format, `more`, `pairs_complete` and `failed`, one
+`.held.<position>` per proposal and one `.no_summary.<segment row id>` per segment without a summary.
 
 `status` shows the last run only. The held proposals of every run stay in the `nightly_units` table, and until a command
 reads them this query lists them, read-only, beside a running server:

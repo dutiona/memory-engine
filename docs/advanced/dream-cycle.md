@@ -66,10 +66,8 @@ since the run: run the unit again. A `Promote` is filed at the Home, not at root
 window, history and caller-write cursor are neither read nor moved. It applies every delta it is
 given, retirements of captured memories included: calling it is the approval.
 
-The server's nightly job does not call it. `prepare_unit` runs a unit with `DefaultDreamCycle`, lists
-the near pairs of the memories it read (`near_pairs_of`) and sorts the deltas into applied, held,
-refused and observed; `commit_unit` writes the rescorings and outcome tags, the marks and the report in
-one transaction. Promotions and retirements wait in the report as held proposals.
+The server's nightly job does not call it: it applies only rescorings and outcome tags, and holds the
+rest as proposals ([the nightly job](../reference/mcp-server.md#the-nightly-job)).
 
 ## Caller-write deferral (#209)
 

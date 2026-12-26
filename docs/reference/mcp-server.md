@@ -56,7 +56,7 @@ MEMORY_MCP_LISTEN=127.0.0.1:<port> MEMORY_MCP_TOKEN_FILE=/path/to/tokens MEMORY_
 | `--embed-urls` | `MEMORY_MCP_EMBED_URLS` | An ordered list of embedder URLs, comma-separated, spaces around a comma ignored; a comma inside a URL is written `%2C`. Overrides the `[embedding]` URL (`endpoint` or `endpoints`) whole. Never beside `--embed-url` / `MEMORY_MCP_EMBED_URL`: the server refuses to start, naming both (the embedder list, under Configuration) |
 | `--embed-query-instruction` | `MEMORY_MCP_EMBED_QUERY_INSTRUCTION` | Overrides `query_instruction`; `''` for a symmetric model |
 | `--embed-artifact-sha256`, `--embed-pooling`, `--embed-normalization`, `--embed-max-input-tokens` | `MEMORY_MCP_EMBED_ARTIFACT_SHA256`, `_POOLING`, `_NORMALIZATION`, `_MAX_INPUT_TOKENS` | Override the served-artifact keys (below) |
-| `--nightly-at HH:MM` | `MEMORY_MCP_NIGHTLY_AT` | Turn [the nightly job](#the-nightly-job) on and run it every day at this time, UTC |
+| `--nightly-at HH:MM` | `MEMORY_MCP_NIGHTLY_AT` | Turn [the nightly job](#the-nightly-job) on and run it every day at this time, **UTC**, from `00:00` to `23:59`, in exactly that form |
 | `--operator-port` | `MEMORY_MCP_OPERATOR_PORT` | The job's port on `127.0.0.1`, 8098 by default. Given without `--nightly-at`, by flag or variable, the server refuses to start |
 | — | `RUST_LOG` | The log filter, on stderr. Unset: WARN for every crate. A bare level (`RUST_LOG=debug`) applies to every crate, dependencies included (hyper, rusqlite, tokio). A crate directive (`RUST_LOG=memory_engine_mcp=debug`) raises that crate only; every other crate stays at WARN |
 
@@ -984,13 +984,9 @@ store and refuses one this server has written. The server has no summary generat
 
 #### Turning it on and off
 
-| Setting | Meaning |
-|---|---|
-| `--nightly-at HH:MM` / `MEMORY_MCP_NIGHTLY_AT` | The daily time of the run, **UTC**, from `00:00` to `23:59`, in exactly that form |
-| `--operator-port` / `MEMORY_MCP_OPERATOR_PORT` | The port of the [operator listener](#the-nightly-job), 8098 by default |
-
-The port is bound before the store opens: a taken one refuses to start and migrates nothing. With the job on, the server
-creates the owner's `user:` scope at its start.
+`--nightly-at` turns the job on and `--operator-port` names the port of its [operator listener](#the-operator-listener);
+both are in the table of flags above. The port is bound before the store opens: a taken one refuses to start and
+migrates nothing. With the job on, the server creates the owner's `user:` scope at its start.
 
 The server reads the clock every 30 seconds. A time that passed while the server was stopped is **not caught up**; a host
 that was suspended over it runs the job when it wakes. Only one run goes at a time, dry runs included: a scheduled time
@@ -1075,8 +1071,8 @@ server write (rescorings, marks, reports) and read a report's scope paths, machi
 with its own network, only a process inside it reaches the port. With host networking, every local user and process of
 the host does.
 
-The server logs each unit's failure at WARN. Its start and end lines are INFO, shown with
-`RUST_LOG=memory_engine_mcp=info`.
+The server logs each unit's failure at WARN. The line that ends a run is INFO, shown with
+`RUST_LOG=memory_engine_mcp=info`; a run's start has no line.
 
 #### Limits
 
@@ -1090,10 +1086,13 @@ The server logs each unit's failure at WARN. Its start and end lines are INFO, s
 - A unit over a scope that is no Home of the owner (the root, a nested legacy scope) fails every night with class
   `conflict`. Its segment stays unmarked, and each run adds rows to `nightly_units`.
 - A segment whose events were all erased has no Home, so it is never marked.
-- An error that is no unit's own ends the run, such as a read of a segment's work that fails for another reason than
-  "not found". `status` then says `did not finish`. It says the same while a run is still going.
+- An error that is no unit's own ends the run, such as any error reading a segment's work. `status` then says
+  `did not finish`. It says the same while a run is still going.
 - No retention rule prunes `nightly_units`.
-- A dry run keeps nothing, so its proposals have no address: they read `dry/<position>`.
+- A copy can be proposed twice. When the user writes a text that captured copies already hold, the unit that reads it
+  proposes each captured copy for retirement in its favour, also one that an earlier run proposed for another copy.
+- Near pairs are listed between a memory the unit read and one it read or an earlier unit processed. A memory is
+  compared with a later one by the unit that reads the later one.
 
 ### Architecture
 
