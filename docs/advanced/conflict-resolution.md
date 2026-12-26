@@ -64,9 +64,9 @@ pub struct ConflictResolution {
 ## Usage
 
 ```rust
+use memory_engine::error::Result;
 use memory_engine::traits::{ConflictArbiter, CrudDecision};
 use memory_engine::types::{Fact, FactType, NewFact};
-use memory_engine::error::Result;
 
 struct RecencyArbiter;
 

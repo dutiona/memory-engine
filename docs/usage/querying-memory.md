@@ -37,7 +37,7 @@ Each [`SearchResult`](../../crates/me-types/src/types/search.rs) holds the `fact
 ## Basic example
 
 ```rust
-use memory_engine::search::{SearchQuery, SearchMode};
+use memory_engine::search::{SearchMode, SearchQuery};
 
 let query = SearchQuery::new(SearchMode::Hybrid, 10)
     .text("memory safety")

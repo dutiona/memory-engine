@@ -32,7 +32,6 @@ let engine = MemoryEngine::builder(384)
     .read_only(true)
     .read_pool_size(2)
     .build()?;
-# Ok::<(), memory_engine::MemoryError>(())
 ```
 
 ## `EngineConfig` field mutation → `with_*`

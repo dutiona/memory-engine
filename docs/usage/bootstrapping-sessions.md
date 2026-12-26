@@ -7,74 +7,48 @@ This pipeline is the embedded library's, run on a store no server holds (`memory
 ## Quick start
 
 ```rust
-# use std::io::Cursor;
-# use std::sync::Arc;
-# use memory_engine::{MemoryEngine, MemoryError};
-# use memory_engine::bootstrap::{KeywordExtractor, BootstrapConfig};
-# use memory_engine::EmbeddingProvider;
-# use memory_engine::EmbeddingFingerprint;
-#
-# struct MyEmbedder;
-# impl EmbeddingProvider for MyEmbedder {
-#     fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-#         Ok(vec![0.0; 384])
-#     }
-#     fn fingerprint(&self) -> EmbeddingFingerprint {
-#         EmbeddingFingerprint::new("mock", "test", 384)
-#     }
-# }
-#
+use std::io::Cursor;
+use std::sync::Arc;
+
+use memory_engine::bootstrap::{BootstrapConfig, KeywordExtractor};
+use memory_engine::{EmbeddingProvider, MemoryEngine};
+
 let engine = MemoryEngine::builder(384).build()?;
-let extractor = KeywordExtractor;
+let embedder: Arc<dyn EmbeddingProvider> = Arc::new(MyEmbedder); // your model
 let config = BootstrapConfig::default();
 
-// Bootstrap a single session log
-let jsonl_data = std::fs::read("~/.claude/projects/.../session.jsonl")?;
-let reader = Cursor::new(jsonl_data);
-let report = engine.bootstrap_session(
-    reader,
-    Arc::new(MyEmbedder),
-    Arc::new(extractor),
-    &config,
-    None, // no auto-pin classifier
-)
-.await?;
+// Bootstrap a single session log, such as a copy of ~/.claude/projects/<project>/<session>.jsonl
+let jsonl_data = std::fs::read("session.jsonl")?;
+let report = engine
+    .bootstrap_session(
+        Cursor::new(jsonl_data),
+        Arc::clone(&embedder),
+        Arc::new(KeywordExtractor),
+        &config,
+        None, // no auto-pin classifier
+    )
+    .await?;
 
-println!("Processed {} sessions, created {} facts",
-    report.sessions_processed, report.facts_created);
+println!(
+    "Processed {} sessions, created {} facts",
+    report.sessions_processed, report.facts_created
+);
 ```
 
 To bootstrap an entire directory of session logs at once:
 
 ```rust
-# use std::path::Path;
-# use std::sync::Arc;
-# use memory_engine::{MemoryEngine, MemoryError};
-# use memory_engine::bootstrap::{KeywordExtractor, BootstrapConfig};
-# use memory_engine::EmbeddingProvider;
-# use memory_engine::EmbeddingFingerprint;
-#
-# struct MyEmbedder;
-# impl EmbeddingProvider for MyEmbedder {
-#     fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-#         Ok(vec![0.0; 384])
-#     }
-#     fn fingerprint(&self) -> EmbeddingFingerprint {
-#         EmbeddingFingerprint::new("mock", "test", 384)
-#     }
-# }
-#
-# let engine = MemoryEngine::builder(384).build()?;
-# let extractor = KeywordExtractor;
-# let config = BootstrapConfig::default();
-let report = engine.bootstrap_directory(
-    Path::new("~/.claude/projects/my-project/sessions/"),
-    Arc::new(MyEmbedder),
-    Arc::new(extractor),
-    &config,
-    None,
-)
-.await?;
+use std::path::Path;
+
+let report = engine
+    .bootstrap_directory(
+        Path::new("sessions"),
+        Arc::clone(&embedder),
+        Arc::new(KeywordExtractor),
+        &config,
+        None,
+    )
+    .await?;
 ```
 
 `bootstrap_directory` discovers `*.jsonl` files at any depth (skipping subdirectories like `subagents/`) and processes each independently. Individual session failures are logged and skipped -- they do not abort the batch.
@@ -84,12 +58,11 @@ let report = engine.bootstrap_directory(
 The default `KeywordExtractor` maps episode categories and outcomes to fact types using hard-coded rules. For higher-quality extraction, implement the `SessionExtractor` trait with an LLM:
 
 ```rust
-# use memory_engine::error::Result;
-# use memory_engine::types::FactType;
-# use memory_engine::bootstrap::{
-#     SessionExtractor, ExtractedFact, CandidateEpisode, EpisodeCategory, SessionOutcome,
-# };
-#
+use memory_engine::bootstrap::{
+    CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
+};
+use memory_engine::error::Result;
+
 struct LlmExtractor {
     client: reqwest::blocking::Client,
     api_key: String,
@@ -117,10 +90,13 @@ The extractor receives a `CandidateEpisode` (pre-filtered turns with matched key
 `BootstrapConfig` controls the pipeline:
 
 ```rust
-# use memory_engine::bootstrap::BootstrapConfig;
-let mut config = BootstrapConfig::default();
-config.scope = Some("project:my-app".into());
-config.max_turns = 100;
+use memory_engine::bootstrap::BootstrapConfig;
+
+let config = BootstrapConfig {
+    scope: Some("project:my-app".into()),
+    max_turns: 100,
+    ..Default::default()
+};
 ```
 
 | Field               | Type             | Default                                   | Description                                                                                                 |

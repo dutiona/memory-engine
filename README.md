@@ -18,7 +18,7 @@ Provides 5 core primitives for agent long-term memory:
 Built on SQLite (WAL mode) with zero network or LLM dependencies in the core crate.
 Consumers bring their own embedding model, summarizer, and conflict resolver via traits.
 
-Part of a [four-layer cognitive architecture](https://github.com/dutiona/autonomous-agent-project) research project. Companion to [knowledge-base](https://github.com/dutiona/knowledge-base) (Python MCP server, Knowledge layer).
+Part of a [four-layer cognitive architecture](https://dutiona.github.io/papers/missing-knowledge-layer/) research project. Companion to [knowledge-base](https://github.com/dutiona/knowledge-base) (Python MCP server, Knowledge layer).
 
 ## Quick Example
 

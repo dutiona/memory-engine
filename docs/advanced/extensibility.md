@@ -147,8 +147,8 @@ The default implementation returns `false` — opt-in, zero behavior change for 
 Implementation example:
 
 ```rust
-use memory_engine::traits::PersistenceClassifier;
 use memory_engine::ClassifierInput;
+use memory_engine::traits::PersistenceClassifier;
 
 struct KeywordPinner {
     keywords: Vec<String>,
@@ -184,8 +184,8 @@ The method is failable -- errors propagate as `MemoryError::Reranker`. All retur
 Implementation example:
 
 ```rust
-use memory_engine::traits::Reranker;
 use memory_engine::search::SearchResult;
+use memory_engine::traits::Reranker;
 
 struct CrossEncoderReranker {
     client: reqwest::blocking::Client,
@@ -229,7 +229,7 @@ let engine = MemoryEngine::builder(dim)
 
 // In-memory engine with reranker (for testing)
 let engine = MemoryEngine::builder(dim)
-    .reranker(Box::new(my_reranker))
+    .reranker(Box::new(another_reranker))
     .build()?;
 
 // Check active reranker

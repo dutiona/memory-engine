@@ -17,7 +17,8 @@
 //! #1160 adds two checks of the same kind. Every `trait X` and `impl X for T` in a
 //! guide's `rust` fence (README.md and `docs/`, less the dated records) must show
 //! X's own signatures, parameter names aside, and an `impl` every method X has no
-//! default for. Every `` `X` fields`` list in api.md must name exactly the public
+//! default for. A `pub` struct, enum or free fn a fence quotes must be the code's too: its
+//! public fields, its variants, its signature (#1179). Every `` `X` fields`` list in api.md must name exactly the public
 //! fields of the `pub struct X`, typed where a bullet gives a type. Both fail
 //! closed: an unreadable fence, an unknown trait, an unreadable list line or a run
 //! that checked nothing is an error, never a skip.
@@ -513,12 +514,15 @@ fn type_shape(ty: &syn::Type) -> String {
     ty.to_token_stream().to_string()
 }
 
-/// Every `pub trait` and `pub struct` of the repository's crates, by name, outside
-/// `#[cfg(test)]` modules: the code side of both #1160 checks.
+/// Every `pub` trait, struct, enum and free fn of the repository's crates, by name, outside
+/// `#[cfg(test)]` modules: the code side of the guide checks.
 #[derive(Default)]
 struct Code {
     traits: std::collections::BTreeMap<String, Vec<(String, syn::ItemTrait)>>,
     structs: std::collections::BTreeMap<String, Vec<(String, syn::ItemStruct)>>,
+    enums: std::collections::BTreeMap<String, Vec<(String, syn::ItemEnum)>>,
+    fns: std::collections::BTreeMap<String, Vec<(String, syn::Signature)>>,
+    methods: std::collections::BTreeMap<String, Vec<syn::Signature>>,
 }
 
 impl Code {
@@ -535,6 +539,26 @@ impl Code {
                     .entry(s.ident.to_string())
                     .or_default()
                     .push((file.to_string(), s.clone())),
+                syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => self
+                    .enums
+                    .entry(e.ident.to_string())
+                    .or_default()
+                    .push((file.to_string(), e.clone())),
+                syn::Item::Impl(i) if i.trait_.is_none() => {
+                    for item in &i.items {
+                        if let syn::ImplItem::Fn(f) = item
+                            && matches!(f.vis, syn::Visibility::Public(_))
+                        {
+                            let name = f.sig.ident.to_string();
+                            self.methods.entry(name).or_default().push(f.sig.clone());
+                        }
+                    }
+                }
+                syn::Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => self
+                    .fns
+                    .entry(f.sig.ident.to_string())
+                    .or_default()
+                    .push((file.to_string(), f.sig.clone())),
                 syn::Item::Mod(m) if !is_test_mod(m) => {
                     if let Some((_, nested)) = &m.content {
                         self.add(file, nested);
@@ -587,14 +611,54 @@ fn is_test_mod(m: &syn::ItemMod) -> bool {
     })
 }
 
-/// The `trait` and `impl … for` items anywhere in a parsed fence.
+/// An enum's variants as compared with a guide's: attributes and comments aside.
+fn variants(item: &syn::ItemEnum) -> Vec<String> {
+    struct NoAttributes;
+    impl VisitMut for NoAttributes {
+        fn visit_attributes_mut(&mut self, attributes: &mut Vec<syn::Attribute>) {
+            attributes.clear();
+        }
+    }
+    let mut item = item.clone();
+    NoAttributes.visit_item_enum_mut(&mut item);
+    Normalize.visit_item_enum_mut(&mut item);
+    item.variants
+        .iter()
+        .map(|v| v.to_token_stream().to_string())
+        .collect()
+}
+
+/// The `trait` and `impl … for` items anywhere in a parsed fence, and its `pub` structs, enums and
+/// fns: a type or fn of an example's own is not `pub`.
 #[derive(Default)]
 struct FenceItems {
     traits: Vec<syn::ItemTrait>,
     impls: Vec<(String, syn::ItemImpl)>,
+    structs: Vec<syn::ItemStruct>,
+    enums: Vec<syn::ItemEnum>,
+    fns: Vec<syn::Signature>,
 }
 
 impl VisitMut for FenceItems {
+    fn visit_item_struct_mut(&mut self, s: &mut syn::ItemStruct) {
+        if matches!(s.vis, syn::Visibility::Public(_)) {
+            self.structs.push(s.clone());
+        }
+    }
+
+    fn visit_item_enum_mut(&mut self, e: &mut syn::ItemEnum) {
+        if matches!(e.vis, syn::Visibility::Public(_)) {
+            self.enums.push(e.clone());
+        }
+    }
+
+    fn visit_item_fn_mut(&mut self, f: &mut syn::ItemFn) {
+        if matches!(f.vis, syn::Visibility::Public(_)) {
+            self.fns.push(f.sig.clone());
+        }
+        syn::visit_mut::visit_item_fn_mut(self, f);
+    }
+
     fn visit_item_trait_mut(&mut self, t: &mut syn::ItemTrait) {
         self.traits.push(t.clone());
     }
@@ -648,10 +712,13 @@ fn rust_fences(page: &str) -> Result<Vec<(usize, String)>, String> {
     Ok(out)
 }
 
-/// Whether a line of `text` opens a trait or an impl, visibility and `unsafe` aside.
+/// Whether a line of `text` opens a `pub` item, a trait or an impl, visibility and `unsafe` aside.
 fn could_hold_a_signature(text: &str) -> bool {
     text.lines().any(|l| {
         let mut t = l.trim_start();
+        if t.starts_with("pub ") {
+            return true;
+        }
         while let Some(rest) = ["pub(crate) ", "pub ", "unsafe "]
             .iter()
             .find_map(|p| t.strip_prefix(p))
@@ -660,6 +727,39 @@ fn could_hold_a_signature(text: &str) -> bool {
         }
         t.starts_with("trait ") || t.starts_with("impl")
     })
+}
+
+/// The method a fence quotes alone, without a body: `pub async fn f(&self) -> T`.
+fn bare_method(text: &str) -> Option<syn::Signature> {
+    let quoted = text.trim().trim_end_matches(';');
+    let method = syn::parse_str::<syn::ImplItemFn>(&format!("{quoted} {{}}")).ok()?;
+    matches!(method.vis, syn::Visibility::Public(_)).then_some(method.sig)
+}
+
+/// A fence that is neither a file nor a block: a method quoted alone, a plan, or text to refuse.
+fn check_unparsed(code: &Code, at: &str, text: &str) -> (Vec<String>, usize) {
+    if text.starts_with("// Planned") {
+        return (Vec::new(), 0);
+    }
+    if let Some(sig) = bare_method(text) {
+        let name = sig.ident.to_string();
+        let real = code.methods.get(&name).map_or(&[][..], Vec::as_slice);
+        if real.iter().any(|r| shape(r) == shape(&sig)) {
+            return (Vec::new(), 1);
+        }
+        let error = format!(
+            "{at}: the guide says `{}` but the code says {:?}",
+            shape(&sig),
+            real.iter().map(shape).collect::<Vec<_>>()
+        );
+        return (vec![error], 1);
+    }
+    // F2: a fence that could hold a signature is never skipped.
+    if could_hold_a_signature(text) {
+        let error = format!("{at}: a fence holding a pub item, a trait or an impl does not parse");
+        return (vec![error], 0);
+    }
+    (Vec::new(), 0)
 }
 
 /// One fence against the code: the errors it holds and how many fns it checked.
@@ -671,19 +771,9 @@ fn check_fence(code: &Code, at: &str, body: &str) -> (Vec<String>, usize) {
     } else if let Ok(mut block) = syn::parse_str::<syn::Block>(&format!("{{\n{text}\n}}")) {
         items.visit_block_mut(&mut block);
     } else {
-        // F2: a fence that could hold a signature is never skipped.
-        return if could_hold_a_signature(&text) {
-            (
-                vec![format!(
-                    "{at}: a fence holding a trait or impl does not parse"
-                )],
-                0,
-            )
-        } else {
-            (Vec::new(), 0)
-        };
+        return check_unparsed(code, at, &text);
     }
-    let mut errors = Vec::new();
+    let mut errors = check_quoted(code, at, &text, &items);
     let mut checked = 0;
     let shown = items
         .traits
@@ -760,6 +850,57 @@ fn check_fence(code: &Code, at: &str, body: &str) -> (Vec<String>, usize) {
         }
     }
     (errors, checked)
+}
+
+/// The `pub` structs, enums and fns a fence quotes, against the code's. A fence that shows a part of
+/// a struct says so with a `// ...` line, and one that shows a plan opens with `// Planned`.
+fn check_quoted(code: &Code, at: &str, text: &str, items: &FenceItems) -> Vec<String> {
+    let mut errors = Vec::new();
+    if text.starts_with("// Planned") {
+        return errors;
+    }
+    let partial = text.lines().any(|l| l.trim_start().starts_with("// ..."));
+    for quoted in &items.structs {
+        let fields = quoted
+            .fields
+            .iter()
+            .filter_map(|f| Some((f.ident.as_ref()?.to_string(), Some(type_shape(&f.ty)))))
+            .collect();
+        errors.extend(check_fields(
+            code,
+            at,
+            &quoted.ident.to_string(),
+            fields,
+            partial,
+        ));
+    }
+    for quoted in &items.enums {
+        let name = quoted.ident.to_string();
+        match Code::one(code.enums.get(&name), "enum", &name) {
+            Ok(Some(real)) if variants(real) == variants(quoted) => {}
+            Ok(Some(real)) => errors.push(format!(
+                "{at}: `{name}`: the guide says {:?} but the code says {:?}",
+                variants(quoted),
+                variants(real)
+            )),
+            Ok(None) => errors.push(format!("{at}: `{name}` is no pub enum of the workspace")),
+            Err(e) => errors.push(format!("{at}: {e}")),
+        }
+    }
+    for quoted in &items.fns {
+        let name = quoted.ident.to_string();
+        match Code::one(code.fns.get(&name), "fn", &name) {
+            Ok(Some(real)) if shape(real) == shape(quoted) => {}
+            Ok(Some(real)) => errors.push(format!(
+                "{at}: the guide says `{}` but the code says `{}`",
+                shape(quoted),
+                shape(real)
+            )),
+            Ok(None) => errors.push(format!("{at}: `{name}` is no free pub fn of the workspace")),
+            Err(e) => errors.push(format!("{at}: {e}")),
+        }
+    }
+    errors
 }
 
 /// The guides: README.md and `docs/**/*.md`, less the dated records (`design/`,
@@ -904,9 +1045,26 @@ fn field_lists(page: &str) -> Result<Vec<FieldList>, Vec<String>> {
     }
 }
 
-/// One list against its struct: exactly its `pub` named fields, typed alike.
+/// One api.md list against its struct.
 fn check_list(code: &Code, list: &FieldList) -> Vec<String> {
     let at = format!("api.md:{}", list.line);
+    check_fields(code, &at, &list.name, list.fields.clone(), false)
+}
+
+/// A struct as a page shows it: exactly the code's `pub` named fields, typed alike, or some of them
+/// when `partial`.
+fn check_fields(
+    code: &Code,
+    at: &str,
+    name: &str,
+    fields: Vec<(String, Option<String>)>,
+    partial: bool,
+) -> Vec<String> {
+    let list = FieldList {
+        line: 0,
+        name: name.to_string(),
+        fields,
+    };
     let item = match Code::one(code.structs.get(&list.name), "struct", &list.name) {
         Ok(Some(item)) => item,
         Ok(None) => {
@@ -946,7 +1104,7 @@ fn check_list(code: &Code, list: &FieldList) -> Vec<String> {
         }
     }
     for (name, _) in &public {
-        if !list.fields.iter().any(|(n, _)| n == name) {
+        if !partial && !list.fields.iter().any(|(n, _)| n == name) {
             errors.push(format!(
                 "{at}: the `{}` list omits its pub field `{name}`",
                 list.name
@@ -1090,4 +1248,60 @@ fn a_field_list_mismatch_fails() {
         "an inline list is refused"
     );
     assert_eq!(check("`C` fields:\n\n- `a`, `b` no dashes\n").len(), 1);
+}
+
+#[test]
+fn a_quoted_type_or_fn_that_drifted_fails() {
+    let code = inline_code(
+        "pub struct S { pub a: usize, pub b: Option<String>, hidden: u8 }
+        pub enum E { One, #[default] Two(i64) }
+        pub fn f(x: &[f32]) -> f32 { 0.0 }
+        impl S { pub async fn m(&self, n: usize) -> u8 { 0 } }",
+    );
+    let check = |fence: &str| check_fence(&code, "inline", fence).0.len();
+    assert_eq!(
+        check("pub struct S { pub a: usize, /* why */ pub b: Option<String> }"),
+        0
+    );
+    assert_eq!(
+        check("pub struct S { pub a: usize }"),
+        1,
+        "a field is missing"
+    );
+    assert_eq!(
+        check("pub struct S { pub a: u8, pub b: Option<String> }"),
+        1,
+        "another type"
+    );
+    assert_eq!(check("pub struct Gone { pub a: usize }"), 1);
+    let partial = "pub struct S {\n    // ... other fields ...\n    pub a: usize,\n}";
+    assert_eq!(check(partial), 0, "it says that it is a part");
+    assert_eq!(check(&partial.replace("usize", "u8")), 1);
+    assert_eq!(
+        check("// Planned: later.\npub struct Later { pub a: usize }"),
+        0
+    );
+    assert_eq!(check("struct S { own: u8 }"), 0, "an example's own type");
+    assert_eq!(
+        check("pub enum E {\n    One, // the first\n    Two(i64),\n}"),
+        0
+    );
+    assert_eq!(check("pub enum E { One }"), 1, "a variant is missing");
+    assert_eq!(check("pub fn f(a: &[f32]) -> f32 {\n    // the sum\n}"), 0);
+    assert_eq!(check("pub fn f(a: &[f32]) -> f64 { 0.0 }"), 1);
+    assert_eq!(
+        check("pub async fn m(\n    &self,\n    n: usize, // how many\n) -> u8"),
+        0
+    );
+    assert_eq!(
+        check("pub async fn m(&self) -> u8"),
+        1,
+        "a parameter is missing"
+    );
+    assert_eq!(check("pub fn gone(&self)"), 1);
+    assert_eq!(
+        check("pub fn (broken"),
+        1,
+        "a pub item is never skipped unread"
+    );
 }
