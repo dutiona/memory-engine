@@ -25,6 +25,8 @@
 //! new provider rejects (#1081) keeps `X''` and its queue row through the promote,
 //! which swaps only the facts that have a populating vector.
 
+use std::path::Path;
+
 use me_types::error::StorageError;
 use rusqlite::{Connection, params};
 
@@ -185,6 +187,9 @@ pub fn count_unbackfilled(conn: &Connection, space_id: &str) -> Result<usize> {
 ///    `facts.embedding`; the active space's vectors never live in `fact_vectors`), and
 ///    drop the deferred-embedding queue rows of the facts that now hold a vector: a waiting
 ///    or failed one the backfill embedded leaves it, one still without a vector keeps it.
+/// 6. **Remove** the snapshot file `sidecar`, if any: it may hold an index of the replaced
+///    vectors, and a same-dimension promote changes no value of its fingerprint. In every
+///    build, because an `ann` build may have written the file that another one outdates.
 ///
 /// Returns a [`PromoteOutcome`] carrying the swapped-fact count, the deprecated
 /// old space's name, and the new active fingerprint. `stragglers_caught` is `0`
@@ -194,8 +199,13 @@ pub fn count_unbackfilled(conn: &Connection, space_id: &str) -> Result<usize> {
 ///
 /// Returns [`MemoryError::Internal`] if there is no active space, the populating
 /// space is absent or not `populating`, or the completeness gate fails, or
-/// [`MemoryError::Storage`] on a write failure (which rolls the transaction back).
-pub fn promote_space(conn: &Connection, populating: &str) -> Result<PromoteOutcome> {
+/// [`MemoryError::Storage`] on a write failure or if the snapshot cannot be removed
+/// (either rolls the transaction back).
+pub fn promote_space(
+    conn: &Connection,
+    populating: &str,
+    sidecar: Option<&Path>,
+) -> Result<PromoteOutcome> {
     let tx = conn
         .unchecked_transaction()
         .map_err(StorageError::backend)?;
@@ -287,6 +297,11 @@ pub fn promote_space(conn: &Connection, populating: &str) -> Result<PromoteOutco
     // Every vector is new (#1080): dedup compares every fact again, and a plan computed in
     // the old space is discarded.
     crate::store::facts::rewind_dedup_watermark(&tx, 1)?;
+
+    // (6) Last before the commit.
+    if let Some(sidecar) = sidecar {
+        crate::snapshot::remove(sidecar)?;
+    }
 
     tx.commit().map_err(StorageError::backend)?;
 
@@ -593,7 +608,7 @@ mod tests {
         // Facts start with [0;DIM]; backfill the shadow with the distinct [1;DIM].
         backfill_all(&conn, SPACE, &ids, 1.0);
 
-        let outcome = promote_space(&conn, SPACE).expect("promote");
+        let outcome = promote_space(&conn, SPACE, None).expect("promote");
         assert_eq!(outcome.promoted, 3);
         assert_eq!(outcome.deprecated_space, "default");
         assert_eq!(outcome.new_fingerprint.model, "model-b");
@@ -635,7 +650,7 @@ mod tests {
         let waiting = crate::test_util::seed_without_vector(&conn, "waiting");
         backfill_all(&conn, SPACE, &[embedded, waiting], 1.0);
 
-        promote_space(&conn, SPACE).expect("promote");
+        promote_space(&conn, SPACE, None).expect("promote");
 
         let retained: Vec<i64> = conn
             .prepare("SELECT fact_id FROM fact_vectors WHERE space_id = 'default'")
@@ -664,7 +679,7 @@ mod tests {
         let rejected = crate::test_util::seed_without_vector(&conn, "rejected");
         backfill_all(&conn, SPACE, &[embedded, accepted], 1.0);
 
-        let outcome = promote_space(&conn, SPACE).expect("promote");
+        let outcome = promote_space(&conn, SPACE, None).expect("promote");
 
         assert_eq!(outcome.promoted, 2);
         assert_eq!(outcome.without_vector, [rejected]);
@@ -701,7 +716,7 @@ mod tests {
             .collect();
         backfill_all(&conn, SPACE, &ids[0..1], 1.0); // only 1 of 3 backfilled
 
-        let err = promote_space(&conn, SPACE).expect_err("incomplete");
+        let err = promote_space(&conn, SPACE, None).expect_err("incomplete");
         assert!(matches!(err, MemoryError::Internal(_)), "got {err:?}");
         // No mutation: still one active = default, facts.embedding untouched.
         assert_eq!(
@@ -736,7 +751,7 @@ mod tests {
             .collect();
         write_backfill_batch(&conn, "wide", &wide_rows).expect("backfill wide");
 
-        let outcome = promote_space(&conn, "wide").expect("promote allows different dim");
+        let outcome = promote_space(&conn, "wide", None).expect("promote allows different dim");
         assert_eq!(outcome.promoted, 2);
         assert_eq!(outcome.new_fingerprint.dim, DIM * 2);
 
@@ -789,7 +804,7 @@ mod tests {
         )
         .expect("install trigger");
 
-        let err = promote_space(&conn, SPACE).expect_err("mid-tx failure");
+        let err = promote_space(&conn, SPACE, None).expect_err("mid-tx failure");
         assert!(
             matches!(
                 err,
@@ -856,7 +871,7 @@ mod tests {
     fn promote_errors_when_populating_space_absent() {
         let conn = fresh_conn();
         set_active(&conn, "model-a");
-        let err = promote_space(&conn, "ghost").expect_err("absent");
+        let err = promote_space(&conn, "ghost", None).expect_err("absent");
         assert!(matches!(err, MemoryError::Internal(_)), "got {err:?}");
     }
 

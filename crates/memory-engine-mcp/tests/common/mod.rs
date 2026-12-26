@@ -1651,6 +1651,21 @@ impl Drop for ServerProcess {
     }
 }
 
+/// Store a copy of fact `template` without a vector, so that only a full-text search
+/// finds it.
+pub fn copy_without_vector(db: &std::path::Path, template: i64) {
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx = conn.transaction().unwrap();
+    copy_fact(&tx, template, 1, "' copied'", None, false);
+    tx.execute(
+        "UPDATE facts SET embedding = X'' WHERE id = last_insert_rowid()",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
 /// Insert `rows` copies of fact `template`, all created long ago. A copy's text ends with
 /// `suffix`, an SQL expression that may read the copy's number `x`; it keeps the template's metadata unless `metadata` replaces it, and it is pinned
 /// when `pinned` or when the template is.
