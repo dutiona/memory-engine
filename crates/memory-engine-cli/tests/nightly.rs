@@ -1,12 +1,14 @@
 //! `nightly` asks the running server and opens no store (#1289). A `wiremock` server stands for
 //! the server's operator listener and answers with the types the server serializes.
 
+use std::collections::BTreeMap;
 use std::net::TcpListener;
 
 use assert_cmd::Command;
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, ReportedDelta, RunReport, RunUnit, UnitRecord,
+    NightlyRun, NightlyTrigger, NoSummary, ReportedDelta, RunNames, RunReport, RunUnit,
+    SegmentName, UnitRecord,
 };
 use memory_engine::{CycleDelta, MemoryEngine, PromotionProvenance, StoreLock};
 use predicates::prelude::*;
@@ -14,14 +16,14 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// The plan's sample, with each Home and segment by its ID: the report holds nothing else.
+/// The plan's sample, verbatim.
 const SAMPLE: &str = "\
 nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segments marked, 1 waiting; 2 units, 1 failed
-  home 3: 41 read, 0 applied, 2 held, 0 refused, 5 observed; more to read
+  user:alice/project:p: 41 read, 0 applied, 2 held, 0 refused, 5 observed; more to read
     held 17/0: promote memory 812: the most important of 4 similar memories
     held 17/1: retire memory 77 for memory 45: identical text
-    no summary: segment 3: ended on an error
-  home 4: failed: storage
+    no summary: session 0b6c1f on laptop, segment 3: ended on an error
+  unscoped:laptop: failed: storage
 ";
 
 /// The CLI with no store, port or proxy inherited from the environment.
@@ -146,6 +148,20 @@ fn report(trigger: NightlyTrigger, ids: [Option<i64>; 2]) -> RunReport {
                 record: second,
             },
         ],
+        names: RunNames {
+            homes: BTreeMap::from([
+                (3, "user:alice/project:p".into()),
+                (4, "unscoped:laptop".into()),
+            ]),
+            segments: BTreeMap::from([(
+                3,
+                SegmentName {
+                    machine: "laptop".into(),
+                    session_id: "0b6c1f".into(),
+                    number: 3,
+                },
+            )]),
+        },
     }
 }
 
@@ -197,6 +213,15 @@ async fn a_dry_run_asks_for_a_dry_run() {
     report.run.ended_at = Some(Timestamp::from_ymd_hms(2026, 12, 27, 0, 1, 0).unwrap());
     // What came over the network does not reach the terminal as it is.
     report.units[1].record.failed = Some("storage\u{1b}[2J".into());
+    report.names.homes = BTreeMap::from([(3, "user:\u{1b}[2J".into())]);
+    let segment = report.names.segments.get_mut(&3).unwrap();
+    segment.session_id = "0b\u{1b}6c".into();
+    segment.machine = "lap\ntop".into();
+    // A Home and a segment the report does not name go by their IDs.
+    report.units[0]
+        .record
+        .no_summary
+        .push((9, NoSummary::WentOn));
     let answer = ResponseTemplate::new(200).set_body_json(&report);
     let server = listener("/nightly/dry-run", answer).await;
 
@@ -217,6 +242,13 @@ async fn a_dry_run_asks_for_a_dry_run() {
         ))
         .stdout(predicate::str::contains(
             "    held dry/1: retire memory 77 for memory 45: identical text\n",
+        ))
+        .stdout(predicate::str::contains(r"  user:\u{1b}[2J: 41 read, "))
+        .stdout(predicate::str::contains(
+            r"    no summary: session 0b\u{1b}6c on lap\ntop, segment 3: ended on an error",
+        ))
+        .stdout(predicate::str::contains(
+            "    no summary: segment row 9: ended with no final message\n",
         ))
         .stdout(predicate::str::contains(
             r"  home 4: failed: storage\u{1b}[2J",

@@ -10,7 +10,8 @@ use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    KeptUnit, NightlyRun, NoSummary, Observation, ReportedDelta, SegmentWork, UnitRecord,
+    KeptUnit, NightlyRun, NoSummary, Observation, ReportedDelta, RunReport, RunUnit, SegmentWork,
+    UnitRecord,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -376,8 +377,10 @@ impl MemoryEngine {
     }
 }
 
-/// The job's last run and the units it kept, in the order it kept them; `None` before the first
-/// run. Read through one read-only connection, like
+/// The job's last run as the store holds it; `None` before the first run.
+///
+/// The units are those it kept, in the order it kept them, with the names of their Homes and
+/// segments as the store has them now. Read through one read-only connection, like
 /// [`read_quarantined`](crate::read_quarantined): no engine, no store lock, no migration.
 ///
 /// # Errors
@@ -390,16 +393,32 @@ impl MemoryEngine {
 ///
 /// ```
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// use memory_engine::types::Timestamp;
+/// use memory_engine::types::nightly::{NightlyRun, NightlyTrigger};
+///
 /// let dir = tempfile::tempdir().unwrap();
 /// let db = dir.path().join("memory.db");
 /// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
-/// engine.close().await?;
-///
 /// assert_eq!(memory_engine::read_last_nightly(&db)?, None);
+///
+/// let home = engine.ensure_scope_path("user:alice").await?;
+/// let run = NightlyRun {
+///     run: Timestamp::now(),
+///     trigger: NightlyTrigger::Request,
+///     ended_at: None,
+///     waiting: 0,
+/// };
+/// engine.keep_nightly_run(&run).await?;
+/// engine.fail_unit(home, run.run, "storage").await?;
+///
+/// let last = memory_engine::read_last_nightly(&db)?.unwrap();
+/// assert_eq!((last.run, last.units.len()), (run, 1));
+/// assert_eq!(last.names.homes[&home], "user:alice");
+/// engine.close().await?;
 /// # Ok::<(), memory_engine::MemoryError>(())
 /// # }).unwrap();
 /// ```
-pub fn read_last_nightly(db: &Path) -> Result<Option<(NightlyRun, Vec<KeptUnit>)>> {
+pub fn read_last_nightly(db: &Path) -> Result<Option<RunReport>> {
     let conn = open_status_connection(db)?;
     let tx = conn
         .unchecked_transaction()
@@ -408,9 +427,17 @@ pub fn read_last_nightly(db: &Path) -> Result<Option<(NightlyRun, Vec<KeptUnit>)
     let Some(value) = crate::store::schema::get_config(&tx, LAST_RUN_KEY)? else {
         return Ok(None);
     };
-    let last: NightlyRun = serde_json::from_str(&value)?;
-    let units = crate::store::nightly::latest_units(&tx, &run_name(last.run))?;
-    Ok(Some((last, units)))
+    let run: NightlyRun = serde_json::from_str(&value)?;
+    let kept = crate::store::nightly::latest_units(&tx, &run_name(run.run))?;
+    let names = crate::store::nightly::names(&tx, &kept)?;
+    let units = kept
+        .into_iter()
+        .map(|(id, record)| RunUnit {
+            id: Some(id),
+            record,
+        })
+        .collect();
+    Ok(Some(RunReport { run, units, names }))
 }
 
 /// How a run is named in its units' rows.

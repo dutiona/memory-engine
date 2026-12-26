@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use memory_engine::types::Timestamp;
-use memory_engine::types::nightly::{RunReport, RunUnit};
+use memory_engine::types::nightly::RunReport;
 use serde::Serialize;
 
 use super::nightly;
@@ -46,16 +46,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
-    let nightly = memory_engine::read_last_nightly(db)?.map(|(run, units)| RunReport {
-        run,
-        units: units
-            .into_iter()
-            .map(|(id, record)| RunUnit {
-                id: Some(id),
-                record,
-            })
-            .collect(),
-    });
+    let nightly = memory_engine::read_last_nightly(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,

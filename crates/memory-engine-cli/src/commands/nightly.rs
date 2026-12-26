@@ -4,7 +4,9 @@
 use anyhow::Context as _;
 use memory_engine::CycleDelta;
 use memory_engine::types::Timestamp;
-use memory_engine::types::nightly::{NightlyTrigger, NoSummary, ReportedDelta, RunReport};
+use memory_engine::types::nightly::{
+    NightlyTrigger, NoSummary, ReportedDelta, RunNames, RunReport,
+};
 use reqwest::{Client, StatusCode, redirect};
 
 use super::status::escape_controls;
@@ -107,13 +109,14 @@ fn print_table(report: &RunReport, dry_run: bool) {
     );
     for unit in &report.units {
         let record = &unit.record;
-        let home = record.home;
+        let home = home_path(&report.names, record.home)
+            .unwrap_or_else(|| format!("home {}", record.home));
         if let Some(class) = &record.failed {
-            println!("  home {home}: failed: {}", escape_controls(class));
+            println!("  {home}: failed: {}", escape_controls(class));
             continue;
         }
         println!(
-            "  home {home}: {} read, {} applied, {} held, {} refused, {} observed{}",
+            "  {home}: {} read, {} applied, {} held, {} refused, {} observed{}",
             record.read.len(),
             record.applied.len(),
             record.held.len(),
@@ -132,7 +135,10 @@ fn print_table(report: &RunReport, dry_run: bool) {
                 NoSummary::WentOn => "ended with no final message",
                 NoSummary::Error => "ended on an error",
             };
-            println!("    no summary: segment {segment}: {how}");
+            println!(
+                "    no summary: {}: {how}",
+                segment_name(&report.names, segment)
+            );
         }
     }
 }
@@ -159,6 +165,8 @@ fn print_plain(report: &RunReport) {
         let id = unit.id.map(|id| id.to_string()).unwrap_or_default();
         println!("{key}.id={id}");
         println!("{key}.home={}", record.home);
+        let path = home_path(&report.names, record.home).unwrap_or_default();
+        println!("{key}.home_path={path}");
         println!("{key}.read={}", record.read.len());
         println!("{key}.applied={}", record.applied.len());
         println!("{key}.held={}", record.held.len());
@@ -175,9 +183,30 @@ fn print_plain(report: &RunReport) {
                 NoSummary::WentOn => "went_on",
                 NoSummary::Error => "error",
             };
-            println!("{key}.no_summary.{segment}={how}");
+            let name = segment_name(&report.names, segment);
+            println!("{key}.no_summary.{segment}={name}: {how}");
         }
     }
+}
+
+/// The scope path of the Home `id`, when the report names it.
+fn home_path(names: &RunNames, id: i64) -> Option<String> {
+    names.homes.get(&id).map(|path| escape_controls(path))
+}
+
+/// The session and number of the segment `id`, or its row ID when the report does not name it.
+fn segment_name(names: &RunNames, id: i64) -> String {
+    names.segments.get(&id).map_or_else(
+        || format!("segment row {id}"),
+        |name| {
+            format!(
+                "session {} on {}, segment {}",
+                escape_controls(&name.session_id),
+                escape_controls(&name.machine),
+                name.number
+            )
+        },
+    )
 }
 
 /// The segments the run's units marked, and how many of the units failed.

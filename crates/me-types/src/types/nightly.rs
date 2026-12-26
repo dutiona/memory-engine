@@ -1,6 +1,8 @@
 //! The nightly derived job's vocabulary (#1289): what an ended segment asks of the night, and
 //! what the night keeps of each unit it ran.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::cycle_report::CycleDelta;
@@ -11,6 +13,11 @@ use crate::types::{FactId, Timestamp};
 pub struct SegmentWork {
     /// The segment's row ID.
     pub segment: i64,
+    /// The machine of its session.
+    pub machine: String,
+    pub session_id: String,
+    /// Its number within its session.
+    pub number: i64,
     /// The scopes of its events and the current scopes of the active memories made from them,
     /// sorted, each once.
     pub homes: Vec<i64>,
@@ -112,6 +119,28 @@ pub struct RunReport {
     pub run: NightlyRun,
     /// One unit per Home, in the order they ran.
     pub units: Vec<RunUnit>,
+    /// The names of what the records point at by ID.
+    #[serde(default)]
+    pub names: RunNames,
+}
+
+/// The names that go with a report and never into a kept row: a record holds no scope path,
+/// machine or session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunNames {
+    /// The scope path of each unit's Home, while the scope exists.
+    pub homes: BTreeMap<i64, String>,
+    /// The segments that some unit lists in `no_summary`, by row ID.
+    pub segments: BTreeMap<i64, SegmentName>,
+}
+
+/// Which session a segment is of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentName {
+    pub machine: String,
+    pub session_id: String,
+    /// The segment's number within its session.
+    pub number: i64,
 }
 
 /// One unit of a run.

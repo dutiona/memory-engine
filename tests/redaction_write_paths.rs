@@ -247,6 +247,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("graph_has_node", "read"),
     ("get_config", "read"),
     ("resolve_scope_path", "read"),
+    ("scope_path", "read"),
     ("read_embed_queue_status", "read"),
     ("read_redaction_counts", "read"),
     ("read_quarantined", "read"),

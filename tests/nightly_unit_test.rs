@@ -2,12 +2,14 @@
 //! observes, and what its commit keeps.
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use memory_engine::error::{CycleError, MemoryError};
 use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, ReportedDelta, UnitRecord,
+    NightlyRun, NightlyTrigger, NoSummary, ReportedDelta, RunNames, RunUnit, SegmentName,
+    UnitRecord,
 };
 use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
@@ -21,6 +23,7 @@ use serde_json::json;
 const DIM: usize = 4;
 const USER: &str = "user:alice";
 const P: &str = "user:alice/project:p";
+const SESSION: &str = "session-0b6c1f";
 
 const E1: [f32; DIM] = [1.0, 0.0, 0.0, 0.0];
 const E2: [f32; DIM] = [0.0, 1.0, 0.0, 0.0];
@@ -106,7 +109,7 @@ impl Store {
             provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
         };
         let record = NeutralRecord {
-            session_id: "s".into(),
+            session_id: SESSION.into(),
             actor: Actor::Main,
             cwd: None,
             harness_version: None,
@@ -389,8 +392,12 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
     // The last run's units alone.
     let kept = nightly_run(run(2));
     store.engine.keep_nightly_run(&kept).await.unwrap();
-    let (last, units) = read_last_nightly(&store.db).unwrap().unwrap();
-    assert_eq!((last, units), (kept, vec![(2, second)]));
+    let last = read_last_nightly(&store.db).unwrap().unwrap();
+    let unit = |id, record| RunUnit {
+        id: Some(id),
+        record,
+    };
+    assert_eq!((last.run, last.units), (kept, vec![unit(2, second)]));
 
     // A failed unit puts its Home back on the backlog.
     let (id, failed) = store
@@ -405,8 +412,8 @@ async fn a_backlog_over_the_bound_is_taken_run_after_run() {
         .keep_nightly_run(&nightly_run(run(3)))
         .await
         .unwrap();
-    let (_, units) = read_last_nightly(&store.db).unwrap().unwrap();
-    assert_eq!(units, [(id, failed)], "kept as it is returned");
+    let units = read_last_nightly(&store.db).unwrap().unwrap().units;
+    assert_eq!(units, [unit(id, failed)], "kept as it is returned");
 }
 
 #[tokio::test]
@@ -455,7 +462,13 @@ async fn a_memory_moved_between_prepare_and_commit_fails_the_unit() {
 async fn no_memory_text_reaches_a_kept_report() {
     let store = Store::new().await;
     corpus(&store).await;
-    let record = store.unit(run(1)).await;
+    let segment = store.ended_segment().await;
+    let unit = store.prepare(run(1)).await;
+    let (_, record) = store
+        .engine
+        .commit_unit(&unit, &[(segment, Some(NoSummary::WentOn))])
+        .await
+        .unwrap();
     store
         .engine
         .keep_nightly_run(&nightly_run(run(1)))
@@ -464,12 +477,61 @@ async fn no_memory_text_reaches_a_kept_report() {
     // Every list a record can quote a memory in has an entry.
     assert!(!record.applied.is_empty() && !record.held.is_empty());
     assert!(!record.refused.is_empty() && !record.observed.is_empty());
+    assert_eq!(record.no_summary, [(segment, NoSummary::WentOn)]);
 
+    // Nor the names a report gives its Home and segment: those are read when it is shown.
     for sql in ["SELECT * FROM nightly_units", "SELECT * FROM config"] {
         let rows = format!("{:?}", store.rows(sql));
-        assert!(!rows.contains(SENTINEL), "{sql}: {rows}");
+        for text in [SENTINEL, SESSION, "laptop", P] {
+            assert!(!rows.contains(text), "{sql} holds {text}: {rows}");
+        }
     }
-    // The search can find it: the memories hold it.
+    // The search can find them: the memories and the segment hold them.
     let facts = format!("{:?}", store.rows("SELECT content FROM facts"));
     assert!(facts.contains(SENTINEL));
+    let segments = "SELECT machine, session_id FROM lifecycle_segments";
+    let segments = format!("{:?}", store.rows(segments));
+    assert!(segments.contains(SESSION) && segments.contains("laptop"));
+}
+
+#[tokio::test]
+async fn the_last_run_is_read_with_the_names_of_its_homes_and_segments() {
+    let store = Store::new().await;
+    let segment = store.ended_segment().await;
+    let home = store.class().await.home();
+    store
+        .engine
+        .keep_nightly_run(&nightly_run(run(1)))
+        .await
+        .unwrap();
+    let unit = store.prepare(run(1)).await;
+    store
+        .engine
+        .commit_unit(&unit, &[(segment, Some(NoSummary::WentOn))])
+        .await
+        .unwrap();
+    // A Home whose scope is gone has no name; the root, scope 1, reads as the engine writes it.
+    for home in [999, 1] {
+        store
+            .engine
+            .fail_unit(home, run(1), "storage")
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.engine.scope_path(1).as_deref(), Some("/"));
+
+    let last = read_last_nightly(&store.db).unwrap().unwrap();
+    let laptop = SegmentName {
+        machine: "laptop".into(),
+        session_id: SESSION.into(),
+        number: 1,
+    };
+    assert_eq!(last.units.len(), 3);
+    assert_eq!(
+        last.names,
+        RunNames {
+            homes: BTreeMap::from([(1, "/".to_owned()), (home, P.to_owned())]),
+            segments: BTreeMap::from([(segment, laptop)]),
+        }
+    );
 }

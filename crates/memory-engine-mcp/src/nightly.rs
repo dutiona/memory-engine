@@ -25,7 +25,7 @@ use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::{MemoryError, Result};
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, SegmentWork,
+    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentName, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -163,7 +163,34 @@ impl Nightly {
             dry_run,
             "the nightly run ended"
         );
-        Ok(Some(RunReport { run, units }))
+        let names = self.names(&units, segments);
+        Ok(Some(RunReport { run, units, names }))
+    }
+
+    /// The names of what `units` point at, from the engine's scope tree and the `segments` the
+    /// run read.
+    fn names(&self, units: &[RunUnit], segments: Vec<SegmentWork>) -> RunNames {
+        let records = units.iter().map(|unit| &unit.record);
+        let homes = records
+            .clone()
+            .filter_map(|record| Some((record.home, self.engine.scope_path(record.home)?)))
+            .collect();
+        let unsummarized: HashSet<i64> = records
+            .flat_map(|record| record.no_summary.iter().map(|&(segment, _)| segment))
+            .collect();
+        let segments = segments
+            .into_iter()
+            .filter(|work| unsummarized.contains(&work.segment))
+            .map(|work| {
+                let name = SegmentName {
+                    machine: work.machine,
+                    session_id: work.session_id,
+                    number: work.number,
+                };
+                (work.segment, name)
+            })
+            .collect();
+        RunNames { homes, segments }
     }
 
     /// The unit of `home`: read and, unless `dry_run`, committed with the segments `finished`.
@@ -468,6 +495,7 @@ fn settled<T>(done: std::result::Result<Result<T>, JoinError>) -> std::result::R
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -543,6 +571,13 @@ mod tests {
 
         /// The main agent's prompt at `home`, `secs` into the session `session`.
         async fn prompt(&self, home: &str, session: &str, secs: i64) {
+            let text = Some("go".into());
+            self.event(home, session, secs, Content::Prompt { text })
+                .await;
+        }
+
+        /// One event of the main agent at `home`, `secs` into the session `session`.
+        async fn event(&self, home: &str, session: &str, secs: i64, content: Content) {
             let at = Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
                 + memory_engine::types::Duration::seconds(secs);
             let delivery = Delivery {
@@ -563,9 +598,7 @@ mod tests {
                 actor: Actor::Main,
                 cwd: None,
                 harness_version: None,
-                content: Content::Prompt {
-                    text: Some("go".into()),
-                },
+                content,
             };
             self.engine()
                 .record_lifecycle_event(&delivery, Ok(record), &[])
@@ -655,15 +688,6 @@ mod tests {
             .collect()
     }
 
-    /// The report's units as the store keeps them.
-    fn kept(report: &RunReport) -> Vec<(i64, memory_engine::types::nightly::UnitRecord)> {
-        report
-            .units
-            .iter()
-            .map(|u| (u.id.unwrap(), u.record.clone()))
-            .collect()
-    }
-
     #[tokio::test]
     async fn no_step_begins_while_a_start_is_read() {
         let store = Store::new().await;
@@ -716,8 +740,8 @@ mod tests {
         assert_eq!(unit(&report, q).record.segments, [in_q]);
         assert_eq!(store.pending().await, [in_p]);
         assert_eq!(store.number(marked), 1, "the memory of Q alone");
-        let (_, units) = read_last_nightly(&store.db).unwrap().unwrap();
-        assert_eq!(units, kept(&report), "the failure is kept as answered");
+        let read = read_last_nightly(&store.db).unwrap();
+        assert_eq!(read, Some(report), "the failure is kept as answered");
 
         store.sql("DROP TRIGGER refuse_unit");
         let mut panicking = store.job.clone();
@@ -760,6 +784,31 @@ mod tests {
         assert_eq!(unit(&report, user).record.segments, [0_i64; 0]);
         assert_eq!(unit(&report, p).record.segments, segment);
         assert_eq!(store.pending().await, [0_i64; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_report_names_its_homes_and_the_segments_without_a_summary() {
+        let store = Store::new().await;
+        store.prompt(P, "s", 0).await;
+        // A session that only started calls for no summary: its segment is not named.
+        let started = Content::SessionStart { source: None };
+        store.event(P, "quiet", 0, started).await;
+        let segments = store.end_sessions().await;
+        assert_eq!(segments.len(), 2);
+        let laptop = SegmentName {
+            machine: "laptop".into(),
+            session_id: "s".into(),
+            number: 1,
+        };
+        let expected = RunNames {
+            homes: BTreeMap::from([(store.scope(P), P.to_owned())]),
+            segments: BTreeMap::from([(segments[0], laptop)]),
+        };
+
+        assert_eq!(ran(&store.job, true).await.names, expected, "dry");
+        let report = store.run().await;
+        assert_eq!(report.units[0].record.segments, segments);
+        assert_eq!(report.names, expected);
     }
 
     #[tokio::test]
@@ -840,8 +889,7 @@ mod tests {
             (&dry_p.segments, &dry_p.no_summary)
         );
         assert_eq!(dry_p.no_summary, [(dry_p.segments[0], NoSummary::WentOn)]);
-        let (last, units) = read_last_nightly(&store.db).unwrap().unwrap();
-        assert_eq!((last, units), (real.run.clone(), kept(&real)));
+        assert_eq!(read_last_nightly(&store.db).unwrap(), Some(real.clone()));
         // The last-run value is kept at the start and at the end.
         let ends: String = store
             .connection()

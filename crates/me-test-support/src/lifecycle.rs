@@ -334,6 +334,9 @@ pub async fn an_ended_segment_is_pending_with_its_work<F: ConformanceBackend>(f:
         be.segment_work(pending[0]).await.unwrap(),
         SegmentWork {
             segment: pending[0],
+            machine: "laptop".into(),
+            session_id: "s".into(),
+            number: 1,
             homes: vec![chain[0].id],
             waiting: true,
             no_summary: Some(NoSummary::WentOn),

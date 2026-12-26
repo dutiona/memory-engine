@@ -3,10 +3,10 @@
 
 use me_types::error::{MemoryError, Result};
 use me_types::types::Timestamp;
-use me_types::types::nightly::UnitRecord;
-use rusqlite::{Connection, params};
+use me_types::types::nightly::{RunNames, SegmentName, UnitRecord};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
-use super::classify;
+use super::{ScopeStore, classify};
 
 /// Mark segment `id` as run at `at`.
 ///
@@ -68,6 +68,50 @@ pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<(i64, UnitRecord
     }
     units.reverse();
     Ok(units)
+}
+
+/// The names of what `units` point at: each Home's scope path and the session of each segment
+/// without a summary. An ID whose row is gone has no entry.
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure.
+pub fn names(conn: &Connection, units: &[(i64, UnitRecord)]) -> Result<RunNames> {
+    let mut names = RunNames::default();
+    for (_, record) in units {
+        match ScopeStore::new(conn).chain(record.home) {
+            Ok(chain) => {
+                let labels: Vec<&str> = chain.iter().rev().map(|n| n.label.as_str()).collect();
+                // The chain stops below the root, which the engine writes "/".
+                let path = if labels.is_empty() {
+                    "/".to_owned()
+                } else {
+                    labels.join("/")
+                };
+                names.homes.insert(record.home, path);
+            }
+            Err(MemoryError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        for &(id, _) in &record.no_summary {
+            let name = conn
+                .query_row(
+                    "SELECT machine, session_id, number FROM lifecycle_segments WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(SegmentName {
+                            machine: row.get(0)?,
+                            session_id: row.get(1)?,
+                            number: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(classify)?;
+            names.segments.extend(name.map(|name| (id, name)));
+        }
+    }
+    Ok(names)
 }
 
 /// The Homes whose latest unit was full or failed, in scope ID order.

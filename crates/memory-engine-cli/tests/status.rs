@@ -1,11 +1,12 @@
 //! `status` reports the deferred-embedding queue through a read-only connection, without
 //! the engine (#1021): it takes no lock, never migrates, and changes nothing.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, UnitRecord,
+    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentName, UnitRecord,
 };
 use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
@@ -414,7 +415,7 @@ async fn ended_segment(engine: &MemoryEngine) -> i64 {
         provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
     };
     let prompt = NeutralRecord {
-        session_id: "s".into(),
+        session_id: "0b6c1f".into(),
         actor: Actor::Main,
         cwd: None,
         harness_version: None,
@@ -442,8 +443,6 @@ struct Night {
     report: RunReport,
     project: i64,
     other: i64,
-    /// The two copies of one text, the first stored first.
-    copies: [i64; 2],
     promoted: i64,
     segment: i64,
 }
@@ -456,7 +455,7 @@ async fn night() -> Night {
     for (home, path) in
         homes
             .iter_mut()
-            .zip(["user:alice", "user:alice/project:p", "user:alice/project:q"])
+            .zip(["user:alice", "user:alice/project:p", "unscoped:laptop"])
     {
         *home = engine.ensure_scope_path(path).await.unwrap();
     }
@@ -464,8 +463,9 @@ async fn night() -> Night {
     for text in ["we build with ninja", "ninja builds it", "use ninja"] {
         captured(&engine, text, [1.0, 0.0, 0.0, 0.0]).await;
     }
-    let first = captured(&engine, "the port is 8080", [0.0, 1.0, 0.0, 0.0]).await;
-    let again = captured(&engine, "the port is 8080", [0.0, 1.0, 0.0, 0.0]).await;
+    for _ in 0..2 {
+        captured(&engine, "the port is 8080", [0.0, 1.0, 0.0, 0.0]).await;
+    }
     let segment = ended_segment(&engine).await;
 
     let mut run = NightlyRun {
@@ -506,10 +506,23 @@ async fn night() -> Night {
         report: RunReport {
             run,
             units: vec![kept(id, record), kept(failed_id, failed)],
+            names: RunNames {
+                homes: BTreeMap::from([
+                    (project, "user:alice/project:p".into()),
+                    (other, "unscoped:laptop".into()),
+                ]),
+                segments: BTreeMap::from([(
+                    segment,
+                    SegmentName {
+                        machine: "laptop".into(),
+                        session_id: "0b6c1f".into(),
+                        number: 1,
+                    },
+                )]),
+            },
         },
         project,
         other,
-        copies: [first, again],
         promoted,
         segment,
     }
@@ -526,21 +539,22 @@ async fn status_shows_the_last_run_in_every_format() {
     let Night {
         project,
         other,
-        copies: [first, again],
         promoted,
         segment,
         ..
     } = night;
     let [unit, failed] = [0, 1].map(|i| night.report.units[i].id.unwrap());
 
+    // The plan's sample, line for line. The unit is the first row kept and the two copies the
+    // fourth and fifth memories; which of the three similar ones is promoted is the backend's.
     let table = format!(
         "\
 nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 1 segments marked, 1 waiting; 2 units, 1 failed
-  home {project}: 5 read, 0 applied, 2 held, 0 refused, 3 observed
-    held {unit}/0: promote memory {promoted}: the most important of 3 similar memories
-    held {unit}/1: retire memory {again} for memory {first}: identical text
-    no summary: segment {segment}: ended with no final message
-  home {other}: failed: storage
+  user:alice/project:p: 5 read, 0 applied, 2 held, 0 refused, 3 observed
+    held 1/0: promote memory {promoted}: the most important of 3 similar memories
+    held 1/1: retire memory 5 for memory 4: identical text
+    no summary: session 0b6c1f on laptop, segment 1: ended with no final message
+  unscoped:laptop: failed: storage
 "
     );
     let shown = stdout(cli(&night.db).arg("status"));
@@ -563,6 +577,7 @@ nightly.units=2
 nightly.failed=1
 nightly.unit.0.id={unit}
 nightly.unit.0.home={project}
+nightly.unit.0.home_path=user:alice/project:p
 nightly.unit.0.read=5
 nightly.unit.0.applied=0
 nightly.unit.0.held=2
@@ -571,10 +586,11 @@ nightly.unit.0.observed=3
 nightly.unit.0.more=false
 nightly.unit.0.failed=
 nightly.unit.0.held.0=promote memory {promoted}: the most important of 3 similar memories
-nightly.unit.0.held.1=retire memory {again} for memory {first}: identical text
-nightly.unit.0.no_summary.{segment}=went_on
+nightly.unit.0.held.1=retire memory 5 for memory 4: identical text
+nightly.unit.0.no_summary.{segment}=session 0b6c1f on laptop, segment 1: went_on
 nightly.unit.1.id={failed}
 nightly.unit.1.home={other}
+nightly.unit.1.home_path=unscoped:laptop
 nightly.unit.1.read=0
 nightly.unit.1.applied=0
 nightly.unit.1.held=0
