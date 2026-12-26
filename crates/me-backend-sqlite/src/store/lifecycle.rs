@@ -191,9 +191,16 @@ fn yields(
 }
 
 /// What a stored event says of its recording rather than of what happened: where and by which
-/// client it was read, and the `agentId`, which Claude Code gives a subagent's entry anew in each of
-/// the two files that record it (#1187).
-const RECORDING: [&str; 5] = ["agent_id", "client_version", "cwd", "project", "seq"];
+/// client it was read, the `agentId`, which Claude Code gives a subagent's entry anew in each of the
+/// two files that record it, and the call link this store adds at the insert (#1187).
+const RECORDING: [&str; 6] = [
+    "agent_id",
+    "client_version",
+    "cwd",
+    "project",
+    "seq",
+    LINKED_CALL_EVENT,
+];
 
 /// Whether an imported subagent `capture` is the event its key already holds, read from another file:
 /// the stored payloads are equal, both redacted and cut, but for [`RECORDING`]. A live capture keys on
@@ -1407,6 +1414,70 @@ mod tests {
             None,
             "not an MCP record"
         );
+    }
+
+    /// #1187: only an imported subagent's capture is compared with the event its key holds, and only
+    /// what happened counts: not the agent's ID, nor the link to an MCP call the first insert added.
+    #[test]
+    fn a_subagents_capture_read_from_its_other_file_is_a_duplicate() {
+        let h = Harness::new();
+        let call = "aaaaaaaaaaaaaaaa";
+        call_record(&h, "mcp", call, "laptop");
+        let deliver = |source: &str, actor: &str, agent: &str, digest: u8, result: &str| {
+            let mut event = event("s");
+            event.event_type = EventType::ToolCall;
+            event.source = source.to_owned();
+            event.payload = json!({
+                "machine": "laptop", "event_id": "e", "seq": digest, "actor": actor,
+                "agent_id": agent, "result": result,
+            });
+            let capture = CaptureWrite {
+                home: "p".to_owned(),
+                event,
+                session_id: "s".to_owned(),
+                key: key(0, "e"),
+                kind: Kind::ToolUse,
+                main_turn: false,
+                boundary: false,
+                final_message: false,
+                activity: None,
+                fact: None,
+                call: Some(call.to_owned()),
+                copy: false,
+            };
+            let receipt = ReceiptKey {
+                machine: "laptop",
+                event_id: "e",
+                body_sha256: &[digest; 32],
+                received_at: t0(),
+            };
+            let write = DeliveryWrite::Capture(Box::new(capture));
+            record_delivery(&h.conn, &h.registry, 4, &receipt, &write).unwrap()
+        };
+
+        let first = deliver("backfill", "subagent", "a-main", 1, "same");
+        assert!(matches!(first, Applied::Stored { .. }), "{first:?}");
+        let links: i64 = h
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE json_extract(payload, '$.linked_call_event') > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 1, "the stored event gained its link");
+        for (source, actor, result, want) in [
+            ("backfill", "subagent", "same", Applied::Duplicate),
+            ("backfill", "subagent", "other", Applied::Collision),
+            ("backfill", "main", "same", Applied::Collision),
+            ("lifecycle", "subagent", "same", Applied::Collision),
+        ] {
+            assert_eq!(
+                deliver(source, actor, "a-own", 2, result),
+                want,
+                "{source} {actor} {result}"
+            );
+        }
     }
 
     /// A tool capture of `machine` linked to `call`, with the client time `secs`.

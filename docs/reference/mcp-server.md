@@ -857,8 +857,8 @@ receipt, so they replay as `live_overlap` again, and rows still covered by anoth
 transcript adds only its new entries, a forked session file's repeated entries meet them as duplicates, and the same
 body under two names or two projects is two memories. Claude Code can record a subagent's entry twice, in its own file
 and in the main transcript, each under its own `agentId`, which is in the digest: when an imported subagent record meets
-its key with another digest, it is a duplicate if the stored event says the same (kind, time, agent type, client
-version, text, tool, input, result and outcome, as redacted and cut), and a collision otherwise (#1187). The first file
+its key with another digest, it is a duplicate if the stored event says the same (kind, time, agent type, Claude
+Code version, text, tool, input, result and outcome, as redacted and cut), and a collision otherwise (#1187). The first file
 uploaded gives the stored `agent_id`.
 A record's order key is its entry's time to the second, with `seq` its millisecond × 1,000 plus its rank among the file's
 records of that millisecond; the 1,001st record of one millisecond is refused and counted. A session the plugin

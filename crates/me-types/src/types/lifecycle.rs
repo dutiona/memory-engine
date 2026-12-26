@@ -516,7 +516,8 @@ pub struct CaptureWrite {
 pub enum Applied {
     /// A [`DeliveryWrite::Check`] found the key free; nothing was written.
     Absent,
-    /// The key is held with this body; nothing was written.
+    /// The key is held with this body, or with the same imported subagent entry read from the other
+    /// file that records it; nothing was written.
     Duplicate,
     /// The key is held with another body; nothing was written.
     Collision,
