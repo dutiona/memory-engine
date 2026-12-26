@@ -14,9 +14,7 @@ publish = false
 me-types = { path = "../me-types" }
 me-traits = { path = "../me-traits" } # ConsolidationConfig/Stats + SummaryGenerator/EmbeddingProvider vocab
 me-storage = { path = "../me-storage" } # StorageBackend port + MemoryCtx
-# `MemoryGraph::from_active_edges` — the post-apply in-memory graph rebuild the
-# extracted `consolidate` free fn performs when the plan expired anything (mirrors
-# the facade's pre-carve `engine/consolidation.rs` exactly).
+# `MemoryGraph` — the in-memory graph `consolidate` drops the expired facts' edges from.
 me-index = { path = "../me-index" }
 # `RwLock<MemoryGraph>` — the graph handle `consolidate` takes as an explicit
 # parameter (`MemoryCtx` carries no graph state), mirroring `me-archive`/`me-resolve`.
@@ -36,6 +34,8 @@ tracing = "0.1"
 # tests reach `store::{facts,summaries,schema,embedding_meta}` directly. A dev-dep
 # is not a production edge (mirrors `me-query`'s own dev-dependency on this crate).
 me-backend-sqlite = { path = "../me-backend-sqlite" }
+# `#[tokio::test]`: without it the crate's tests compile only in a workspace run.
+tokio = { version = "1", features = ["macros"] }
 # `MockEmbedder` (`me_traits::test_util`), used by every moved test that exercises
 # the cluster/global summarize+embed path.
 me-traits = { path = "../me-traits", features = ["test-util"] }
