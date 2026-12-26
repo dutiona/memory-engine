@@ -170,6 +170,24 @@ could still lose them while its row waited for the store's write lock
   it is: memories to keep, `none` (forget the kept block) or `last` (show it now). The bytes are in
   [the reference](../../reference/mcp-server.md#session-start-context), and the Claude Code client's rules in §12.
 
+### The #1246 amendment
+
+One text can be stored under several IDs: `remember` files a new memory at each call, and a session that repeats a
+final message captures it each time. The block showed every copy, up to 16 of one text, and three copies could fill the
+seed, so the search started from one text
+([#1246](https://github.com/dutiona/memory-engine/issues/1246)):
+
+- **One text, one place.** Memories of one Home whose text is the same after whitespace and case folding, the one stated
+  rule of [ADR-0022 §5](0022-nightly-derived-job.md#5-retiring-a-memory), take one place in the block. Never a
+  similarity score, and never across two Homes. Nothing is retired or changed: this is about what is shown.
+- **The copy shown** is, among those the block may offer, a remembered one before a captured one, then the one with the
+  newest date. Under its oldest date, a claim repeated after its correction would read as the claim that was corrected.
+  It stands in the place of the best-ranked copy.
+- **Copies take no slot.** Both searches' candidates are folded together before the general search's slots are counted.
+- **The log keeps every copy**, with the ID that stands for it (§9).
+- **The seed holds different texts.** It skips a text it already holds of the same kind. Per kind, because the seed's
+  memories need no evidence: a captured copy must not cost the remembered one its exemption.
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
@@ -523,7 +541,7 @@ A follow-up turns them on in the server, never as tools: after a segment ends, f
 
 Per-prompt recall stays off. Whether to switch it on is decided later, on data that cannot be collected after the fact. The server therefore logs these records from the first session. Each is redacted like every other write, with one reach per row: the injection row takes the signature rules and the author denylist, over its free texts and every leaf of its JSON columns; the model-recall row takes the signature rules only, its query included; an uptake row holds IDs and takes neither. Embedding inputs are exempt from the author denylist — the retrieval seed and `recall`'s query reach the embedder without it — since the denylist governs what is stored, answered and injected.
 
-- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the evidence policy and its vector floor, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count, its `evidence` of relevance (`seed`, `listing`, `vector`, `pending` or `full text`) and any exclusion (an eligibility one, else `below vector floor` or `no evidence`); a candidate served from the seed at the deadline has no score and the search membership `seed`. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
+- **Injection**, one per session-start event that was read. The first read writes it, and a repeated read writes nothing (§3). The row holds the start's machine and event ID, the session ID, the start source, the project key, the server time and the duration. Its retrieval settings record the mode, degraded cause, ADR-0015 embedding space, caps including the word floor, fusion parameters, the evidence policy and its vector floor, the searches used, the IDs that contributed seed text, when each stage of the read ended and how long each search channel took. Each candidate records its fact ID, rank, per-signal and fused scores, search membership, kind, distinct word count, its `evidence` of relevance (`seed`, `listing`, `vector`, `pending` or `full text`) and any exclusion (an eligibility one, else `below vector floor` or `no evidence`, else `same text` for a copy of another candidate's text, with `same_as` naming the candidate that stands for it, shown or not); a candidate served from the seed at the deadline has no score and the search membership `seed`. Each injected item records its fact ID, position and size. The row also records the block's size and the status line.
 - **Model recall**, one per `recall` call. The call record of §8, the redacted query, the `project` argument, the scope read, the retrieval settings, the results with their ranks, per-signal scores and fused scores, `cut` (the ID and the bytes shown of each memory the answer cut, #1280) and whether the answer was degraded. A read of one memory by its ID is not a search and is not counted: its call record holds `read`, the ID and the bytes shown (§8). The session ID is filled in when the call is linked.
 - **Uptake**, written when a segment ends. One row per main-agent completed stop of the segment, naming the session's injection whose session start has the greatest order key below the stop's, among the injections the server holds then. A late completed stop gets its row when it is applied. A row is never rewritten, and it names no injection when none is held.
 
@@ -572,7 +590,9 @@ memories their own candidate pool, and the unrestricted search also retrieves el
 summaries are excluded in the store, before ranking, from both searches and the seed. The word floor is not a store
 predicate: the unrestricted search reads three times its 20 slots and offers its first 20 eligible, so sub-floor
 messages take no slot, and every retrieved candidate stays in the log with its verdict. The block offers remembered
-memories first, then final messages, preserving the combined candidate order within each kind.
+memories first, then final messages, preserving the combined candidate order within each kind. Memories of one Home with
+the same text after whitespace and case folding take one place, and the seed holds a text once per kind (the #1246
+amendment).
 
 A retrieved memory is offered only on evidence of relevance to the seed (the #1241 amendment). In a read that ran its
 vector search, the evidence is a cosine at or above the vector floor, or a full-text match for a memory whose embedding
