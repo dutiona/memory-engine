@@ -223,6 +223,7 @@ path = "../../tests/api_doc_parity.rs"
 [[test]]
 name = "doc_examples_test"
 path = "../../tests/doc_examples_test.rs"
+required-features = ["compress-gzip", "compress-zstd"]
 
 # --- examples (top-level ../../examples/) ---
 [[example]]

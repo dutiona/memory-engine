@@ -30,11 +30,14 @@ and human-in-the-loop debugging.
 Aggregate counts across all tables, plus storage metrics.
 
 ```rust
-let stats = engine.statistics()?;
+let stats = engine.statistics().await?;
 println!("Active facts: {}", stats.facts.active);
 println!("Pinned facts: {}", stats.facts.pinned);
 println!("Due facts:    {}", stats.facts.due);
-println!("Edges:        {}/{} active/total", stats.edges.active, stats.edges.total);
+println!(
+    "Edges:        {}/{} active/total",
+    stats.edges.active, stats.edges.total
+);
 println!("DB size:      {} bytes", stats.storage.main_db_bytes);
 ```
 
@@ -55,16 +58,21 @@ when `list_due()` or `resume_context()` first returned the fact — `None` means
 has not yet been surfaced to any consumer.
 
 ```rust
-let explanation = engine.explain_fact(fact_id)?;
+use memory_engine::inspect::FactState;
+
+let explanation = engine.explain_fact(fact_id).await?;
 match &explanation.state {
     FactState::Active => println!("Alive and well"),
     FactState::Expired { reason } => println!("Expired: {reason:?}"),
     FactState::Pinned => println!("Pinned (never pruned)"),
-    FactState::Due { t_valid, surfaced_at } => {
-        println!("Due since {t_valid}, surfaced_at={surfaced_at:?}")
+    FactState::Due {
+        t_valid,
+        surfaced_at,
+    } => {
+        println!("Due since {t_valid}, surfaced_at={surfaced_at:?}");
     }
     FactState::Invalidated { t_invalid } => {
-        println!("Invalidated at {t_invalid}")
+        println!("Invalidated at {t_invalid}");
     }
 }
 println!("Scope: {}", explanation.scope_path);
@@ -86,7 +94,7 @@ The state is determined by the **first matching** rule:
 `FactProvenance` includes the originating event when the fact has a `source_event_id`:
 
 ```rust
-let explanation = engine.explain_fact(fact_id)?;
+let explanation = engine.explain_fact(fact_id).await?;
 if let Some(event) = &explanation.provenance.source_event {
     println!("Created from event {}: {:?}", event.id, event.event_type);
     println!("Payload: {}", event.payload);
@@ -117,7 +125,7 @@ sequence_id). This is intentional for inspection/debugging use cases.
 Reconstructs a fact's temporal lifecycle from its bi-temporal timestamps.
 
 ```rust
-let history = engine.fact_history(fact_id)?;
+let history = engine.fact_history(fact_id).await?;
 for entry in &history.timeline {
     println!("{}: {:?}", entry.timestamp, entry.kind);
 }
@@ -151,7 +159,7 @@ use memory_engine::inspect::types::{ReplayFilter, ReplayOrder};
 // `ReplayFilter` is `#[non_exhaustive]`, so construct via `default()` + fields.
 let mut filter = ReplayFilter::default();
 filter.id_range = Some((10, 50));
-let events = engine.replay_events(&filter)?;
+let events = engine.replay_events(&filter).await?;
 
 // Replay by time window with upcasted payloads
 let mut filter = ReplayFilter::default();
@@ -159,6 +167,7 @@ filter.since = Some(start);
 filter.until = Some(end);
 filter.upcast = true;
 filter.order = ReplayOrder::TimestampOrder;
+let events = engine.replay_events(&filter).await?;
 ```
 
 ### Filter options
@@ -200,16 +209,16 @@ Export the full engine state for backup, migration, or offline analysis.
 use memory_engine::inspect_types::DumpFormat;
 
 // JSON snapshot (works for both file-backed and in-memory)
-engine.dump_state(&DumpFormat::Json("snapshot.json".into()))?;
+engine.dump_state(&DumpFormat::Json("snapshot.json".into())).await?;
 
 // Gzip-compressed JSON (requires `compress-gzip` feature)
-engine.dump_state(&DumpFormat::JsonGzip("snapshot.json.gz".into()))?;
+engine.dump_state(&DumpFormat::JsonGzip("snapshot.json.gz".into())).await?;
 
 // Zstd-compressed JSON (requires `compress-zstd` feature)
-engine.dump_state(&DumpFormat::JsonZstd("snapshot.json.zst".into()))?;
+engine.dump_state(&DumpFormat::JsonZstd("snapshot.json.zst".into())).await?;
 
 // SQLite backup via VACUUM INTO (file-backed and in-memory)
-engine.dump_state(&DumpFormat::Sqlite("backup.db".into()))?;
+engine.dump_state(&DumpFormat::Sqlite("backup.db".into())).await?;
 ```
 
 ### Format comparison
@@ -234,19 +243,21 @@ no merge/additive semantics. This is a deliberate constraint: merging state is a
 sync problem deferred to future CRDT-based work.
 
 ```rust
-use memory_engine::engine::{EngineConfig, MemoryEngine};
 use std::path::Path;
+
+use memory_engine::engine::{EngineConfig, MemoryEngine};
 
 // Restore JSON snapshot into a new file-backed engine.
 // config.embed_dim must match the snapshot's embed_dim.
-let config = EngineConfig::new("restored.db".into(), 768);
-let engine = MemoryEngine::restore_json(Path::new("snapshot.json"), &config)?;
+let config = EngineConfig::new("restored.db".into(), 384);
+let restored = MemoryEngine::restore_json(Path::new("snapshot.json"), &config)?;
 
 // Restore into a new in-memory engine (auto-detects compression).
-let engine = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
+let restored = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
 
 // Restore from a SQLite backup (only accepts dump_sqlite() output).
-let engine = MemoryEngine::restore_sqlite(Path::new("backup.db"), &config)?;
+let config = EngineConfig::new("from_backup.db".into(), 384);
+let restored = MemoryEngine::restore_sqlite(Path::new("backup.db"), &config)?;
 ```
 
 **Constraints:**
@@ -271,17 +282,10 @@ directly from inside the caller's tokio runtime. There is no separate async wrap
 itself. (Construction — the builder and the `restore_*` family — stays synchronous.)
 
 ```rust
-use std::path::Path;
+// Inspect an existing engine.
+let stats = engine.statistics().await?;
+let explanation = engine.explain_fact(fact_id).await?;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Inspect an existing engine.
-    let stats = engine.statistics().await?;
-    let explanation = engine.explain_fact(id).await?;
-
-    // Restore into a fresh in-memory engine — synchronous (auto-detects compression).
-    let restored = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
-
-    Ok(())
-}
+// Restore into a fresh in-memory engine: synchronous (auto-detects compression).
+let restored = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
 ```

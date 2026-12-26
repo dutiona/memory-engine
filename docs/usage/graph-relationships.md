@@ -27,10 +27,12 @@ The optional `scope` parameter restricts the lookup to facts within a scope subt
 
 ```rust
 // Global lookup (backward-compatible):
-let new_edges = engine.link_session_facts("session-abc-123", None)?;
+let new_edges = engine.link_session_facts("session-abc-123", None).await?;
 
 // Scope-aware lookup (multi-tenant safe):
-let new_edges = engine.link_session_facts("session-abc-123", Some("user:alice"))?;
+let new_edges = engine
+    .link_session_facts("session-abc-123", Some("user:alice"))
+    .await?;
 println!("Created {new_edges} co-session edges");
 ```
 
@@ -101,7 +103,7 @@ Returns the outgoing neighbors of a fact (fact IDs reachable by following direct
 ```rust
 let neighbors = engine.graph_neighbors(fact_id);
 for neighbor_id in &neighbors {
-    let fact = engine.get_fact(*neighbor_id)?;
+    let fact = engine.get_fact(*neighbor_id).await?;
     println!("  -> {}: {}", neighbor_id, fact.content);
 }
 ```

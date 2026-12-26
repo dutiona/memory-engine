@@ -1,4 +1,4 @@
-//! The Rust examples of the README and of four guides, compiled and run (#1299): each page's example
+//! The Rust examples of the README and of seven guides, compiled and run (#1299): each page's example
 //! must be the code of this file, so an API change that breaks one fails here.
 #![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 #![allow(
@@ -57,6 +57,17 @@ mod readme {
     }
 }
 
+/// The examples that write files name them relative to the working directory, which is the process's:
+/// one directory for every test, so none moves another's.
+fn in_a_scratch_directory() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(&home).unwrap();
+        home
+    });
+}
+
 #[test]
 fn the_readme_example_runs() {
     readme::main().unwrap();
@@ -84,9 +95,7 @@ async fn the_quickstart_runs() -> Result<(), memory_engine::MemoryError> {
     use memory_engine::EmbeddingProvider;
     use quickstart::DummyEmbedder;
 
-    // The file-backed engine of step 2 is created in the working directory.
-    let home = tempfile::tempdir().unwrap();
-    std::env::set_current_dir(&home).unwrap();
+    in_a_scratch_directory();
     use std::path::PathBuf;
 
     use memory_engine::MemoryEngine;
@@ -334,6 +343,213 @@ async fn the_bi_temporal_guide_runs() -> Result<(), memory_engine::MemoryError> 
     Ok(())
 }
 
+/// An engine with two facts of one session, the second one's ID, and the times around them.
+async fn a_session() -> Result<
+    (
+        memory_engine::MemoryEngine,
+        i64,
+        [memory_engine::types::Timestamp; 2],
+    ),
+    memory_engine::MemoryError,
+> {
+    use std::sync::Arc;
+
+    use memory_engine::types::{EventType, NewEvent, Timestamp};
+    use memory_engine::{AddFactRequest, EmbeddingProvider, FactType, MemoryEngine};
+
+    let engine = MemoryEngine::builder(384).build()?;
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(quickstart::DummyEmbedder);
+    let start = Timestamp::now();
+    let mut fact_id = 0;
+    for content in ["one fact of the session", "another fact of it"] {
+        let event = NewEvent {
+            timestamp: start,
+            event_type: EventType::Interaction,
+            payload: serde_json::json!({}),
+            source: "chat".into(),
+            session_id: Some("session-abc-123".into()),
+            scope_id: 1,
+            origin_node_id: "local".into(),
+            sequence_id: 0,
+            created_at: None,
+        };
+        let request = AddFactRequest {
+            content: content.into(),
+            fact_type: FactType::Semantic,
+            source_event_id: Some(engine.ingest(&event).await?),
+            scope: Some("user:alice".into()),
+            opts: None,
+        };
+        fact_id = engine
+            .add_fact(&request, Arc::clone(&embedder), None)
+            .await?;
+    }
+    let end = Timestamp::now();
+    Ok((engine, fact_id, [start, end]))
+}
+
+#[tokio::test]
+async fn the_graph_and_forgetting_guides_run() -> Result<(), memory_engine::MemoryError> {
+    let (engine, fact_id, _) = a_session().await?;
+    // Global lookup (backward-compatible):
+    let new_edges = engine.link_session_facts("session-abc-123", None).await?;
+
+    // Scope-aware lookup (multi-tenant safe):
+    let new_edges = engine
+        .link_session_facts("session-abc-123", Some("user:alice"))
+        .await?;
+    println!("Created {new_edges} co-session edges");
+
+    let degree = engine.graph_degree(fact_id);
+    println!("Fact {fact_id} has {degree} connections");
+
+    let neighbors = engine.graph_neighbors(fact_id);
+    for neighbor_id in &neighbors {
+        let fact = engine.get_fact(*neighbor_id).await?;
+        println!("  -> {}: {}", neighbor_id, fact.content);
+    }
+
+    let component = engine.graph_component(fact_id);
+    println!("Component has {} facts", component.len());
+
+    let (nodes, edges) = engine.graph_stats();
+    println!("Graph: {nodes} nodes, {edges} edges");
+    assert_eq!((nodes, edges), (2, 2));
+
+    use std::collections::HashMap;
+
+    use memory_engine::PrunePolicy;
+    use memory_engine::types::FactType;
+
+    let mut overrides = HashMap::new();
+    overrides.insert(FactType::Episodic, 30.0); // 30-day half-life
+    overrides.insert(FactType::Procedural, 365.0); // 1-year half-life
+
+    let policy = PrunePolicy {
+        half_life_overrides: overrides,
+        ..PrunePolicy::default()
+    };
+
+    let policy = PrunePolicy {
+        min_importance: 0.3,
+        ..PrunePolicy::default()
+    };
+    let stats = engine.prune(&policy).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_inspection_guide_runs() -> Result<(), memory_engine::MemoryError> {
+    let (engine, fact_id, [start, end]) = a_session().await?;
+    in_a_scratch_directory();
+    let stats = engine.statistics().await?;
+    println!("Active facts: {}", stats.facts.active);
+    println!("Pinned facts: {}", stats.facts.pinned);
+    println!("Due facts:    {}", stats.facts.due);
+    println!(
+        "Edges:        {}/{} active/total",
+        stats.edges.active, stats.edges.total
+    );
+    println!("DB size:      {} bytes", stats.storage.main_db_bytes);
+
+    use memory_engine::inspect::FactState;
+
+    let explanation = engine.explain_fact(fact_id).await?;
+    match &explanation.state {
+        FactState::Active => println!("Alive and well"),
+        FactState::Expired { reason } => println!("Expired: {reason:?}"),
+        FactState::Pinned => println!("Pinned (never pruned)"),
+        FactState::Due {
+            t_valid,
+            surfaced_at,
+        } => {
+            println!("Due since {t_valid}, surfaced_at={surfaced_at:?}");
+        }
+        FactState::Invalidated { t_invalid } => {
+            println!("Invalidated at {t_invalid}");
+        }
+    }
+    println!("Scope: {}", explanation.scope_path);
+    println!("Graph degree: {}", explanation.graph_context.degree);
+
+    let explanation = engine.explain_fact(fact_id).await?;
+    if let Some(event) = &explanation.provenance.source_event {
+        println!("Created from event {}: {:?}", event.id, event.event_type);
+        println!("Payload: {}", event.payload);
+    }
+
+    let history = engine.fact_history(fact_id).await?;
+    for entry in &history.timeline {
+        println!("{}: {:?}", entry.timestamp, entry.kind);
+    }
+    // Output (sorted by timestamp):
+    // 2026-03-01T10:00:00Z: BecameValid
+    // 2026-03-01T12:00:00Z: Created
+    // 2026-03-02T00:00:00Z: BecameInvalid
+
+    use memory_engine::inspect::types::{ReplayFilter, ReplayOrder};
+
+    // Replay events 10–50 with raw payloads (no upcasting).
+    // `ReplayFilter` is `#[non_exhaustive]`, so construct via `default()` + fields.
+    let mut filter = ReplayFilter::default();
+    filter.id_range = Some((10, 50));
+    let events = engine.replay_events(&filter).await?;
+
+    // Replay by time window with upcasted payloads
+    let mut filter = ReplayFilter::default();
+    filter.since = Some(start);
+    filter.until = Some(end);
+    filter.upcast = true;
+    filter.order = ReplayOrder::TimestampOrder;
+    let events = engine.replay_events(&filter).await?;
+
+    use memory_engine::inspect_types::DumpFormat;
+
+    // JSON snapshot (works for both file-backed and in-memory)
+    engine
+        .dump_state(&DumpFormat::Json("snapshot.json".into()))
+        .await?;
+
+    // Gzip-compressed JSON (requires `compress-gzip` feature)
+    engine
+        .dump_state(&DumpFormat::JsonGzip("snapshot.json.gz".into()))
+        .await?;
+
+    // Zstd-compressed JSON (requires `compress-zstd` feature)
+    engine
+        .dump_state(&DumpFormat::JsonZstd("snapshot.json.zst".into()))
+        .await?;
+
+    // SQLite backup via VACUUM INTO (file-backed and in-memory)
+    engine
+        .dump_state(&DumpFormat::Sqlite("backup.db".into()))
+        .await?;
+
+    use std::path::Path;
+
+    use memory_engine::engine::{EngineConfig, MemoryEngine};
+
+    // Restore JSON snapshot into a new file-backed engine.
+    // config.embed_dim must match the snapshot's embed_dim.
+    let config = EngineConfig::new("restored.db".into(), 384);
+    let restored = MemoryEngine::restore_json(Path::new("snapshot.json"), &config)?;
+
+    // Restore into a new in-memory engine (auto-detects compression).
+    let restored = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
+
+    // Restore from a SQLite backup (only accepts dump_sqlite() output).
+    let config = EngineConfig::new("from_backup.db".into(), 384);
+    let restored = MemoryEngine::restore_sqlite(Path::new("backup.db"), &config)?;
+
+    // Inspect an existing engine.
+    let stats = engine.statistics().await?;
+    let explanation = engine.explain_fact(fact_id).await?;
+
+    // Restore into a fresh in-memory engine: synchronous (auto-detects compression).
+    let restored = MemoryEngine::restore_json_memory(Path::new("snapshot.json.gz"))?;
+    Ok(())
+}
+
 /// Code without its layout: no white space, no trailing comma, no visibility, which only this file
 /// needs.
 fn bare(code: &str) -> String {
@@ -365,12 +581,21 @@ fn every_example_of_the_pages_is_this_files_code() {
             "bi-temporal-semantics.md",
             include_str!("../docs/advanced/bi-temporal-semantics.md"),
         ),
+        (
+            "forgetting.md",
+            include_str!("../docs/advanced/forgetting.md"),
+        ),
+        (
+            "graph-relationships.md",
+            include_str!("../docs/usage/graph-relationships.md"),
+        ),
+        ("inspection.md", include_str!("../docs/usage/inspection.md")),
     ] {
         let mut examples = 0;
         for block in text.split("```rust\n").skip(1) {
             let code = block.split("\n```").next().unwrap();
-            // A type or a signature quoted from the crate, not an example.
-            if code.starts_with("pub ") {
+            // A type or a signature quoted from the crate, or the inside of an operation.
+            if code.starts_with("pub ") || !code.contains("engine") {
                 continue;
             }
             assert!(here.contains(&bare(code)), "{page} differs:\n{code}");

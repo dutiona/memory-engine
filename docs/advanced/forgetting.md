@@ -82,12 +82,13 @@ Different fact types can have different decay rates. Episodic memories (conversa
 
 ```rust
 use std::collections::HashMap;
-use memory_engine::types::FactType;
+
 use memory_engine::PrunePolicy;
+use memory_engine::types::FactType;
 
 let mut overrides = HashMap::new();
-overrides.insert(FactType::Episodic, 30.0);     // 30-day half-life
-overrides.insert(FactType::Procedural, 365.0);  // 1-year half-life
+overrides.insert(FactType::Episodic, 30.0); // 30-day half-life
+overrides.insert(FactType::Procedural, 365.0); // 1-year half-life
 
 let policy = PrunePolicy {
     half_life_overrides: overrides,
@@ -115,7 +116,7 @@ let policy = PrunePolicy {
     min_importance: 0.3,
     ..PrunePolicy::default()
 };
-let stats = engine.prune(&policy)?;
+let stats = engine.prune(&policy).await?;
 ```
 
 The pruning process:
