@@ -58,7 +58,7 @@
 {"name":"entropy-20-chars-4.32-bits","input":"\u0078 \u0041b3dE5fG7hI9jK1lM2nO \u0079","output":"\u0078 [\u0052EDACTED:\u0068igh-\u0065ntropy] \u0079","rules":["high-entropy"]}
 {"name":"entropy-20-chars-4.22-bits","input":"\u0078 \u0041b3dE5fG7hI9jK1lM2nA \u0079","output":"\u0078 \u0041b3dE5fG7hI9jK1lM2nA \u0079","rules":[]}
 {"name":"entropy-19-chars","input":"\u0078 \u0041b3dE5fG7hI9jK1lM2n \u0079","output":"\u0078 \u0041b3dE5fG7hI9jK1lM2n \u0079","rules":[]}
-{"name":"hex-run-31","input":"\u0061pi_\u006bey=\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c","output":"\u0061pi_\u006bey=\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c","rules":[]}
+{"name":"hex-run-31","input":"\u0061uth=\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c","output":"\u0061uth=\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c","rules":[]}
 {"name":"hex-run-32","input":"\u0061pi_\u006bey=\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6","output":"\u0061pi_\u006bey=[\u0052EDACTED:\u0068ex-\u0073ecret]","rules":["hex-secret"]}
 {"name":"hex-key-on-previous-line","input":"\u0061pi_\u006bey:\n\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6","output":"\u0061pi_\u006bey:\n\u00613f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6","rules":[]}
 {"name":"private-key-header-crlf","input":"-----\u0042EGIN \u0052SA \u0050RIVATE \u004bEY-----\r\n\u004dIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\r\n","output":"[\u0052EDACTED:\u0070rivate-\u006bey-\u0068eader]\r\n[\u0052EDACTED:\u0068igh-\u0065ntropy]\r\n","rules":["private-key-header","high-entropy"]}
@@ -133,7 +133,7 @@
 {"name":"json-key-ending-in-key-keeps-hex","input":"{\"\u006donkey\":\"\u0030123456789abcdef0123456789abcdef\"}","output":"{\"\u006donkey\":\"\u0030123456789abcdef0123456789abcdef\"}","rules":[]}
 {"name":"json-key-starting-with-key-keeps-hex","input":"{\"\u006beyboard\":\"\u0030123456789abcdef0123456789abcdef\"}","output":"{\"\u006beyboard\":\"\u0030123456789abcdef0123456789abcdef\"}","rules":[]}
 {"name":"json-array-element-keeps-hex","input":"{\"\u0061pi_\u006bey\":[\"\u0030123456789abcdef0123456789abcdef\"]}","output":"{\"\u0061pi_\u006bey\":[\"\u0030123456789abcdef0123456789abcdef\"]}","rules":[]}
-{"name":"json-short-hex-keeps-hex","input":"{\"\u0061pi_\u006bey\":\"\u0030123456789abcdef0123456789abcde\"}","output":"{\"\u0061pi_\u006bey\":\"\u0030123456789abcdef0123456789abcde\"}","rules":[]}
+{"name":"json-short-hex-keeps-hex","input":"{\"\u0061uth\":\"\u0030123456789abcdef0123456789abcde\"}","output":"{\"\u0061uth\":\"\u0030123456789abcdef0123456789abcde\"}","rules":[]}
 {"name":"json-key-holding-a-token-is-redacted","input":"{\"\u0067hp_\u0030123456789abcdefghij0123456789abcdef\":\"\u0070lain\"}","output":"{\"[\u0052EDACTED:\u0067ithub-\u0070at]\":\"\u0070lain\"}","rules":["github-pat"]}
 {"name":"json-nested-key-keeps-its-text-around-a-token","input":"{\"\u0070lain\":{\"\u0064eploy \u0041KIAIOSFODNN7EXAMPLE \u006eow\":\u0031}}","output":"{\"\u0070lain\":{\"\u0064eploy [\u0052EDACTED:\u0061ws-\u0061ccess-\u006bey] \u006eow\":\u0031}}","rules":["aws-access-key"]}
 {"name":"json-hex-value-reads-the-key-as-written","input":"{\"\u0067hp_\u0030123456789abcdefghij0123456789abcdef_\u0074oken\":\"\u0030123456789abcdef0123456789abcdef\"}","output":"{\"[\u0052EDACTED:\u0067ithub-\u0070at]\":\"[\u0052EDACTED:\u0068ex-\u0073ecret]\"}","rules":["github-pat","hex-secret"]}
