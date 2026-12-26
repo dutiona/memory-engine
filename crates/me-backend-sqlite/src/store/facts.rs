@@ -1393,7 +1393,7 @@ impl<'a> FactStore<'a> {
     /// Like [`Self::list_active_in_period`] but excludes facts already stamped with
     /// the `dream_cycle` marker — the cycle's input-selection query.
     ///
-    /// The exclusion is pushed into SQL (`json_extract(metadata, '$.dream_cycle') IS
+    /// The exclusion is pushed into SQL (`json_type(metadata, '$.dream_cycle') IS
     /// NULL`) so already-dream-cycled rows — and their embedding BLOBs — are never
     /// materialized, rather than fetched and discarded Rust-side.
     ///
