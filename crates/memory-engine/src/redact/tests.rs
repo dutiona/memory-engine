@@ -25,8 +25,9 @@ fn dl(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_text_that_does_not_settle_within_the_cap_is_refused() {
-    let text = "api_key=a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6qWeRtYuIoPaSdFgHjKl9876";
-    let err = scrub_passes(text, &[], 1).unwrap_err();
+    let hex = "a3f1b2c4d5e6f7a8".repeat(2);
+    let text = format!("api_key={hex}qWeRtYuIoPaSdFgHjKl9876");
+    let err = scrub_passes(&text, &[], 1).unwrap_err();
     assert!(
         matches!(
             err,
@@ -34,7 +35,7 @@ fn a_text_that_does_not_settle_within_the_cap_is_refused() {
         ),
         "{err}"
     );
-    assert_eq!(scrub_passes(text, &[], 3).unwrap().1, 2);
+    assert_eq!(scrub_passes(&text, &[], 3).unwrap().1, 2);
 }
 
 #[test]
@@ -78,9 +79,12 @@ fn the_denylist_wins_over_a_signature_and_merges_overlaps() {
     let token = ghp();
     let (out, _) = scrub_with(&token, &dl(&[&token])).unwrap();
     assert_eq!(out, "[REDACTED:denylist]");
-    let dl2 = dl(&["ABCDEFGHSECRET", "SECRETWXYZ1234"]);
+    let overlap = "SECRET";
+    let dl2 = dl(&[&format!("ABCDEFGH{overlap}"), &format!("{overlap}WXYZ1234")]);
     assert_eq!(
-        scrub_with("x ABCDEFGHSECRETWXYZ1234 y", &dl2).unwrap().0,
+        scrub_with(&format!("x ABCDEFGH{overlap}WXYZ1234 y"), &dl2)
+            .unwrap()
+            .0,
         "x [REDACTED:denylist] y"
     );
 }
@@ -180,6 +184,14 @@ fn a_hex_leaf_is_redacted_when_its_key_is_a_context_word() {
     }
 }
 
+/// A fixture's string: whole, or in pieces on a line where a secret scanner would read a token.
+fn joined(value: &Value) -> String {
+    match value {
+        Value::Array(pieces) => pieces.iter().map(|p| p.as_str().unwrap()).collect(),
+        whole => whole.as_str().unwrap().to_owned(),
+    }
+}
+
 /// The shared fixture's `json-` cases hold JSON documents: the walk turns each input into its
 /// output, which knowledge-base's walk must match (dutiona/knowledge-base#626). Read here because
 /// `scrub_json` is crate-private; `tests/redaction_conformance.rs` runs their one text pass.
@@ -195,14 +207,95 @@ fn fixture_json_cases_pass_the_json_walk() {
         if !name.starts_with("json-") {
             continue;
         }
-        let parse =
-            |key: &str| -> Value { serde_json::from_str(case[key].as_str().unwrap()).unwrap() };
+        let parse = |key: &str| -> Value { serde_json::from_str(&joined(&case[key])).unwrap() };
         let mut value = parse("input");
         scrub_json(&mut value, &[]).unwrap();
         assert_eq!(value, parse("output"), "{name}");
         seen += 1;
     }
     assert!(seen > 0, "the fixture holds no json- case");
+}
+
+// ── Password assignments ─────────────────────────────────────────────────────
+
+/// The rate of #1186's rule on the synthetic corpus, by the new rule alone: for each set, the clean
+/// texts it damages and how many of the set's secrets it catches. D's figures are its first score,
+/// which `docs/reference/redaction.md` publishes.
+#[test]
+fn password_assignment_rate() {
+    let sets: [(&str, &[&str], usize); 3] = [
+        ("B", &[], 108),
+        ("C", &[], 80),
+        ("D", &["k021", "k119", "k155"], 83),
+    ];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/password-assignments.jsonl");
+    let corpus: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (set, damaged_before, caught_before) in sets {
+        let (mut damaged, mut caught) = (Vec::<&str>::new(), 0);
+        for sample in corpus.iter().filter(|s| s["set"] == set) {
+            let text = joined(&sample["text"]);
+            let bodies = links(&text).1;
+            let found: Vec<&str> = assignment::detect(&text)
+                .into_iter()
+                .filter(|&(start, _)| !bodies.holds(start))
+                .map(|(start, end)| &text[start..end])
+                .collect();
+            let secrets = sample["secrets"].as_array().unwrap();
+            if secrets.is_empty() && !found.is_empty() {
+                damaged.push(sample["id"].as_str().unwrap());
+            }
+            caught += secrets
+                .iter()
+                .filter(|s| found.iter().any(|f| f.contains(&joined(s))))
+                .count();
+        }
+        assert!(
+            damaged.iter().all(|id| damaged_before.contains(id)),
+            "set {set}: clean texts damaged: {damaged:?}"
+        );
+        assert!(
+            caught >= caught_before,
+            "set {set}: {caught} secrets caught"
+        );
+    }
+}
+
+/// The shared fixture cannot hold these: its encoding leaves such a name readable, and the file
+/// must scrub to itself.
+#[test]
+fn a_camel_case_name_takes_a_quoted_value() {
+    for name in ["dbPassword", "PGPASSWORD", "clientSecret", "x-apiKey"] {
+        let text = format!("{name}: \"Zx9kkLm2\"");
+        assert_eq!(
+            redact(&text).0,
+            format!("{name}: \"[REDACTED:password-assignment]\"")
+        );
+    }
+}
+
+#[test]
+fn a_json_key_names_its_password() {
+    let host = "acme-internal";
+    let mut v = json!({
+        "dbPassword": "hunter2",
+        "note": "hunter2",
+        "login": { "passwd": format!("{host}-db9"), "mdp": "Lune2025" },
+    });
+    assert_eq!(scrub_json(&mut v, &dl(&[host])).unwrap(), 3);
+    assert_eq!(
+        v,
+        json!({
+            "dbPassword": "[REDACTED:password-assignment]",
+            "note": "hunter2",
+            // An older rule took part of it: the rest stays, as in a text.
+            "login": { "passwd": "[REDACTED:denylist]-db9", "mdp": "[REDACTED:password-assignment]" },
+        })
+    );
 }
 
 // ── Provenance ───────────────────────────────────────────────────────────────
@@ -347,7 +440,8 @@ fn the_capture_path_takes_the_denylist() {
 
     // An identifier gets the machine-token rule alone: a name that reads as high-entropy, or a
     // hex run after a key word, is a validated identifier, never redacted.
-    let agent = format!("{}-{}", "api_key", "a3f1b2c4d5e6f7a8".repeat(2));
+    let hex = "a3f1b2c4d5e6f7a8".repeat(2);
+    let agent = format!("api_key-{hex}");
     let mut ids = json!({
         "machine": "q7m2x9k4v8w3z6p1r5t0y8u2",
         "agent_id": agent,

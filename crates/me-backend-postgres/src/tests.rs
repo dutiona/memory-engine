@@ -17,6 +17,8 @@
 //! `PgBackend`) is the PG-live entry point #634/#635 reuse — and the thing #635 will
 //! promote to fill `PgFactory::make()` when it flips the conformance arm.
 
+use std::time::Duration;
+
 use me_storage::schema::SchemaManager;
 use me_types::error::MemoryError;
 use me_types::types::EmbeddingFingerprint;
@@ -29,15 +31,20 @@ use super::{PgBackend, pg_err};
 /// The harness embedding dimension — matches the conformance `fixtures::DIM`.
 const DIM: usize = 4;
 
+/// How long a container may take to be ready. On a loaded host the slowest start that succeeded took
+/// 142.5 s, and 51 of 55 failed starts were testcontainers' own 60 s limit (#1099).
+const START_LIMIT: Duration = Duration::from_secs(300);
+
 /// Start a `pgvector/pgvector:pg17` container and return it + its connection URL. The
 /// container handle MUST be kept in scope for the test's lifetime (drop = teardown).
 async fn start_pg() -> (ContainerAsync<Postgres>, String) {
     let container = Postgres::default()
         .with_name("pgvector/pgvector")
         .with_tag("pg17")
+        .with_startup_timeout(START_LIMIT)
         .start()
         .await
-        .expect("start pgvector container (is the Docker daemon running?)");
+        .expect("start pgvector container (is the Docker daemon running, or its host overloaded?)");
     let port = container
         .get_host_port_ipv4(5432)
         .await
@@ -696,7 +703,7 @@ async fn a_first_write_that_loses_the_race_answers_as_the_second() {
                 async move { be.record_embedding_fingerprint_if_absent(&loser, DIM).await },
             )
         };
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !scalar_bool(
                 &be,
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
@@ -704,7 +711,7 @@ async fn a_first_write_that_loses_the_race_answers_as_the_second() {
             )
             .await
             {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
