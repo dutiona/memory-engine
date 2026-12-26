@@ -4,9 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
+use memory_engine::types::nightly::{
+    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, UnitRecord,
+};
+use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
-    AddFactRequest, Backoff, EmbedderError, EmbeddingFingerprint, FactType, MemoryEngine,
-    MemoryError, NextEmbedding, Settled, StoreLock,
+    AddFactOptions, AddFactRequest, Backoff, CycleDelta, EmbedderError, EmbeddingFingerprint,
+    FactType, MemoryEngine, MemoryError, NextEmbedding, Settled, StoreLock,
 };
 use predicates::prelude::*;
 use tempfile::TempDir;
@@ -370,4 +374,254 @@ async fn status_reports_capture_skips_by_reason() {
         .assert()
         .success()
         .stdout(predicate::str::contains("skipped: task-notification 1"));
+}
+
+/// A project's memory, captured, with its vector.
+async fn captured(engine: &MemoryEngine, content: &str, vector: [f32; 4]) -> i64 {
+    let request = AddFactRequest {
+        content: content.into(),
+        fact_type: FactType::Semantic,
+        source_event_id: None,
+        scope: Some("user:alice/project:p".into()),
+        opts: Some(AddFactOptions {
+            metadata: Some(serde_json::json!({ "capture": "final_message" })),
+            ..AddFactOptions::default()
+        }),
+    };
+    let declared = EmbeddingFingerprint::new("mock", "test", 4);
+    engine
+        .add_fact_precomputed(&request, vector.to_vec(), &declared, None)
+        .await
+        .unwrap()
+}
+
+/// An ended segment of the project whose last prompt got no answer.
+async fn ended_segment(engine: &MemoryEngine) -> i64 {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+
+    let at = Timestamp::from_ymd_hms(2026, 12, 25, 9, 0, 0).unwrap();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        time: at,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: [0; 32],
+        body_size: 100,
+        received_at: at,
+        home: "user:alice/project:p".into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let prompt = NeutralRecord {
+        session_id: "s".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some("go".into()),
+        },
+    };
+    engine
+        .record_lifecycle_event(&delivery, Ok(prompt), &[])
+        .await
+        .unwrap();
+    let later = at + Duration::seconds(3600);
+    assert_eq!(engine.end_idle_segments(later).await.unwrap(), 1);
+    engine.pending_segments().await.unwrap()[0]
+}
+
+fn started() -> Timestamp {
+    Timestamp::from_ymd_hms(2026, 12, 26, 1, 15, 0).unwrap()
+}
+
+/// What a night kept, and the IDs its report names.
+struct Night {
+    _dir: TempDir,
+    db: PathBuf,
+    report: RunReport,
+    project: i64,
+    other: i64,
+    /// The two copies of one text, the first stored first.
+    copies: [i64; 2],
+    promoted: i64,
+    segment: i64,
+}
+
+/// A store whose job ran once: a unit of a project, which holds a promotion and a retirement and
+/// marks a segment, and a unit of another Home that failed.
+async fn night() -> Night {
+    let (dir, db, mut engine) = store(&[]).await;
+    let mut homes = [0; 3];
+    for (home, path) in
+        homes
+            .iter_mut()
+            .zip(["user:alice", "user:alice/project:p", "user:alice/project:q"])
+    {
+        *home = engine.ensure_scope_path(path).await.unwrap();
+    }
+    let [user, project, other] = homes;
+    for text in ["we build with ninja", "ninja builds it", "use ninja"] {
+        captured(&engine, text, [1.0, 0.0, 0.0, 0.0]).await;
+    }
+    let first = captured(&engine, "the port is 8080", [0.0, 1.0, 0.0, 0.0]).await;
+    let again = captured(&engine, "the port is 8080", [0.0, 1.0, 0.0, 0.0]).await;
+    let segment = ended_segment(&engine).await;
+
+    let mut run = NightlyRun {
+        run: started(),
+        trigger: NightlyTrigger::Schedule,
+        ended_at: None,
+        waiting: 0,
+    };
+    engine.keep_nightly_run(&run).await.unwrap();
+    let class = engine.visibility_class(project, user).await.unwrap();
+    let unit = engine.prepare_unit(class, run.run).await.unwrap();
+    let (id, record) = engine
+        .commit_unit(&unit, &[(segment, Some(NoSummary::WentOn))])
+        .await
+        .unwrap();
+    let (failed_id, failed) = engine.fail_unit(other, run.run, "storage").await.unwrap();
+    run.ended_at = Some(run.run + Duration::seconds(100));
+    run.waiting = 1;
+    engine.keep_nightly_run(&run).await.unwrap();
+    engine.close().await.unwrap();
+
+    let CycleDelta::Promote {
+        fact_id: promoted, ..
+    } = record.held[0].delta
+    else {
+        panic!(
+            "the three similar memories are a cluster: {:?}",
+            record.held
+        );
+    };
+    let kept = |id, record: UnitRecord| RunUnit {
+        id: Some(id),
+        record,
+    };
+    Night {
+        _dir: dir,
+        db,
+        report: RunReport {
+            run,
+            units: vec![kept(id, record), kept(failed_id, failed)],
+        },
+        project,
+        other,
+        copies: [first, again],
+        promoted,
+        segment,
+    }
+}
+
+fn stdout(cmd: &mut Command) -> String {
+    let out = cmd.assert().success().get_output().stdout.clone();
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test]
+async fn status_shows_the_last_run_in_every_format() {
+    let night = night().await;
+    let Night {
+        project,
+        other,
+        copies: [first, again],
+        promoted,
+        segment,
+        ..
+    } = night;
+    let [unit, failed] = [0, 1].map(|i| night.report.units[i].id.unwrap());
+
+    let table = format!(
+        "\
+nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 1 segments marked, 1 waiting; 2 units, 1 failed
+  home {project}: 5 read, 0 applied, 2 held, 0 refused, 3 observed
+    held {unit}/0: promote memory {promoted}: the most important of 3 similar memories
+    held {unit}/1: retire memory {again} for memory {first}: identical text
+    no summary: segment {segment}: ended with no final message
+  home {other}: failed: storage
+"
+    );
+    let shown = stdout(cli(&night.db).arg("status"));
+    assert!(shown.ends_with(&table), "{shown}");
+
+    let json = stdout_json(cli(&night.db).args(["--format", "json", "status"]));
+    assert_eq!(
+        json["nightly"],
+        serde_json::to_value(&night.report).unwrap()
+    );
+
+    let plain = format!(
+        "\
+nightly.run=2026-12-26T01:15:00+00:00
+nightly.trigger=schedule
+nightly.ended_at=2026-12-26T01:16:40+00:00
+nightly.segments=1
+nightly.waiting=1
+nightly.units=2
+nightly.failed=1
+nightly.unit.0.id={unit}
+nightly.unit.0.home={project}
+nightly.unit.0.read=5
+nightly.unit.0.applied=0
+nightly.unit.0.held=2
+nightly.unit.0.refused=0
+nightly.unit.0.observed=3
+nightly.unit.0.more=false
+nightly.unit.0.failed=
+nightly.unit.0.held.0=promote memory {promoted}: the most important of 3 similar memories
+nightly.unit.0.held.1=retire memory {again} for memory {first}: identical text
+nightly.unit.0.no_summary.{segment}=went_on
+nightly.unit.1.id={failed}
+nightly.unit.1.home={other}
+nightly.unit.1.read=0
+nightly.unit.1.applied=0
+nightly.unit.1.held=0
+nightly.unit.1.refused=0
+nightly.unit.1.observed=0
+nightly.unit.1.more=false
+nightly.unit.1.failed=storage
+"
+    );
+    let shown = stdout(cli(&night.db).args(["--format", "plain", "status"]));
+    assert!(shown.ends_with(&plain), "{shown}");
+}
+
+#[tokio::test]
+async fn status_says_never_before_the_first_run() {
+    let (_dir, db, mut engine) = store(&[]).await;
+    engine.close().await.unwrap();
+    let shown = stdout(cli(&db).arg("status"));
+    assert!(shown.ends_with("\nnightly job: never ran\n"), "{shown}");
+    let json = stdout_json(cli(&db).args(["--format", "json", "status"]));
+    assert_eq!(json.get("nightly"), Some(&serde_json::Value::Null));
+    let shown = stdout(cli(&db).args(["--format", "plain", "status"]));
+    assert!(shown.ends_with("\nnightly.run=\n"), "{shown}");
+}
+
+#[tokio::test]
+async fn status_says_a_run_did_not_finish() {
+    let (_dir, db, mut engine) = store(&[]).await;
+    let run = NightlyRun {
+        run: started(),
+        trigger: NightlyTrigger::Request,
+        ended_at: None,
+        waiting: 0,
+    };
+    engine.keep_nightly_run(&run).await.unwrap();
+    engine.close().await.unwrap();
+
+    let shown = stdout(cli(&db).arg("status"));
+    assert!(
+        shown.ends_with(
+            "\nnightly job: last run 2026-12-26T01:15:00Z (request), did not finish; \
+             0 segments marked, 0 waiting; 0 units, 0 failed\n"
+        ),
+        "{shown}"
+    );
+    let json = stdout_json(cli(&db).args(["--format", "json", "status"]));
+    assert!(json["nightly"]["run"]["ended_at"].is_null(), "{json}");
+    let shown = stdout(cli(&db).args(["--format", "plain", "status"]));
+    assert!(shown.contains("\nnightly.ended_at=\n"), "{shown}");
 }

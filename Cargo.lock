@@ -2138,6 +2138,7 @@ dependencies = [
  "memory-engine-embed",
  "predicates",
  "proptest",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

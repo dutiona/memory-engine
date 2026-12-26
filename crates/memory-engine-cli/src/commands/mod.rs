@@ -10,6 +10,7 @@ pub mod export;
 pub mod import;
 pub mod inspect;
 pub mod migrate;
+pub mod nightly;
 pub mod outcome_counts;
 pub mod prune;
 pub mod query;

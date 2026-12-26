@@ -27,6 +27,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # command boundary). Already present transitively via memory-engine, where tokio
 # is non-optional (#702); named here so the cutover can use it directly. (#631 Stage D)
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# `nightly` posts plain HTTP to the server's loopback operator port: no TLS (#1289).
+reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2"
