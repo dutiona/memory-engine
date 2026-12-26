@@ -143,14 +143,14 @@ For deeper context, read these files (only when working on the relevant area):
 - `docs/reference/crate-layout.md` — module map
 - `docs/design/architecture-overview.md` — threading model, data flow diagrams
 - `docs/design/design-choices.md` — rationale for key decisions
-- `docs/ROADMAP.md` — frozen historical reference (phase record + research→design narrative); live status, open issues, and dependency graph → [GitHub Projects #6](https://github.com/users/dutiona/projects/6)
+- `docs/ROADMAP.md` — frozen historical reference (phase record + research→design narrative); live status → the open issues
 - `docs/design/adr/` — Architecture Decision Records (index: `docs/design/adr/index.md`)
 
 <!-- pm-contract:start -->
 
 ## Issue Labeling Convention
 
-This repository is managed with a label-routed GitHub Projects-v2 system. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
+Issues and PRs are classified by labels. Every issue you open or triage MUST follow this contract. The canonical label lists live in `utils/scripts/github-pm/manifests/labels.core.json` (cross-repo) and `utils/scripts/github-pm/manifests/labels.area.memory-engine.json` (per-repo); the operator guide is `docs/reference/project-management.md`.
 
 ### Title format
 
@@ -200,7 +200,7 @@ Every issue MUST carry **exactly one** `type:*` label and **exactly one** `area:
 
 - `severity:*` — `critical`, `high`, `medium`, `low`, `info` (super-qa severity).
 - `status:*` — `blocked` (upstream/external dependency), `parked` (no immediate timeline), `needs-design` (design before implementation).
-- `priority:*` — `critical`, `high` (convenience labels; the full P0–P4 scale lives in the Projects `Priority` field).
+- `priority:*` — `critical`, `high` (convenience labels).
 - `super-qa*` — `super-qa` (finding from a `/super-qa` audit), `super-qa:auto-fix`, `super-qa:debated`, `super-qa:security-fallback`.
 
 ### Linking sub-issues to an epic
@@ -231,13 +231,5 @@ Resolve a node ID with: `gh api graphql -f query='query{repository(owner:"dution
 ### Collateral issues
 
 If you discover a problem unrelated to the issue you are working on (a side finding, an incidental bug, a follow-up), do NOT fold it into the current issue or PR. File a **separate** issue, give it its own `type:*` + `area:*` labels per this contract, and link it to the relevant epic (via `addSubIssue` if it belongs under one). Keep one logical concern per issue.
-
-### Project boards
-
-- **Memory Engine — Main** (`users/dutiona/projects/4`): every issue and PR.
-- **Bug & Security Triage** (`users/dutiona/projects/5`): issues labeled `type:bug` or `type:security`.
-- **Roadmap** (`users/dutiona/projects/6`): curated — items are added by maintainers, not automatically.
-
-The first two are filled by the boards' own auto-add workflows, in each project's settings; no job of this repository does it. Getting `type:*` right is what places an issue on the correct board.
 
 <!-- pm-contract:end -->

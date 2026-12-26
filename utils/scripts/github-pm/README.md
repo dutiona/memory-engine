@@ -1,5 +1,7 @@
 # github-pm — GitHub Projects-v2 desired-state reconciler
 
+> **2026-12-26:** the project boards are not used at present. The labels are.
+
 Reproducible, label-routed GitHub Projects-v2 management for `dutiona/memory-engine`.
 Target facts live in version-controlled **manifests** (`manifests/`, the single source of
 truth); thin, idempotent module scripts converge GitHub to them via `gh` + GraphQL

@@ -1,5 +1,7 @@
 # Project Management
 
+> **2026-12-26:** the three project boards described here are not used at present. The labels are; live status is in the open issues.
+
 This repository is managed with a reproducible, label-routed **GitHub Projects-v2** system. Issues and PRs are classified by a canonical label taxonomy, and tracked on three project boards. The tooling lives under `utils/scripts/github-pm/` as a desired-state reconciler: target facts are version-controlled manifests; idempotent module scripts converge GitHub to them (`query → diff → apply`), and `03-verify.sh` is the fail-loud acceptance gate.
 
 The agent-facing labelling contract (what every issue MUST carry) is duplicated byte-identically into `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` under the `<!-- pm-contract:* -->` markers. This page is the operator's reference: the full taxonomy, the project/field schema, and the one-time UI steps that the GraphQL API cannot perform.
@@ -52,7 +54,7 @@ Three custom single-select fields are defined on each project via GraphQL (`upda
 | **Bug & Security Triage** | `users/dutiona/projects/5` | Issues labeled `type:bug` **or** `type:security` (also).  |
 | **Roadmap**               | `users/dutiona/projects/6` | Curated — maintainers add items manually; not automatic.  |
 
-The boards fill themselves: each project's own auto-add workflow, in its **Workflows** settings, adds the items above. No job of this repository does. A GitHub Action used to (`add-to-project.yml`); it was removed with its renderer on 2026-12-26, because its token was refused on every run and the boards no longer needed it (#988). Triage is chosen by label, so a correct `type:*` is what places an issue there.
+A GitHub Action (`add-to-project.yml`) used to add the items. It was removed with its renderer on 2026-12-26 (#988): its token was refused on every run.
 
 The reconciler scripts run **locally** with the operator's **CLI token**, a classic PAT with `repo` + `project` scope. It is never stored in the repository.
 
@@ -64,7 +66,6 @@ The Projects-v2 GraphQL schema has **no** `createProjectV2View` / `updateProject
 
 In each project's **Workflows** settings, enable:
 
-- **Auto-add to project**, with the filter of the table above (Main and Triage)
 - **Item added → set `Status` = `Todo`**
 - **Issue/PR closed → set `Status` = `Done`**
 
