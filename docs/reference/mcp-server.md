@@ -806,7 +806,7 @@ answer but a 200 to a write:
 | 7 | 413, 408, 400 | The body grows past 256 MiB; no byte arrives for 60 s; the body is broken |
 | 8 | 503 | The server is stopping |
 | 9 | 422 | The reader cannot read the body at all: no line with a session, a transcript or a store export over 1,000,000 lines (refused whole, never imported as its first lines), a memory file that is not UTF-8, or a store export with no row of its store |
-| 10 | 409 | A write only: an item's key is held with another digest; the answer is the report |
+| 10 | 409 | A write only: an item's key is held with other content; the answer is the report |
 | 11 | 412 | A write only: its preview is not the one its effects now give (the file, the denylist or the store changed since the dry run) |
 | 12 | 503, 422 | The store cannot take the write now; any other failure |
 | 13 | 200 | The report: committed (a write) or rolled back (a dry run, its collisions listed) |
@@ -875,7 +875,11 @@ and 24 hex digits of the SHA-256 of its Home, its file name and its body, its di
 file, the entries that hold a receipt are duplicates and write nothing; the entries that overlapped live capture got no
 receipt, so they replay as `live_overlap` again, and rows still covered by another import stay `superseded`. A grown
 transcript adds only its new entries, a forked session file's repeated entries meet them as duplicates, and the same
-body under two names or two projects is two memories.
+body under two names or two projects is two memories. Claude Code can record a subagent's entry twice, in its own file
+and in the main transcript, each under its own `agentId`, which is in the digest: when an imported subagent record meets
+its key with another digest, it is a duplicate if the stored event says the same (kind, time, agent type, Claude
+Code version, text, tool, input, result and outcome, as redacted and cut), and a collision otherwise (#1187). The first file
+uploaded gives the stored `agent_id`.
 A record's order key is its entry's time to the second, with `seq` its millisecond × 1,000 plus its rank among the file's
 records of that millisecond; the 1,001st record of one millisecond is refused and counted. A session the plugin
 captured live is authoritative from its first live event of that machine: imported events at or after it are
