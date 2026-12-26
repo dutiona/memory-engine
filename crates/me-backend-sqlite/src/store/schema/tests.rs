@@ -3352,6 +3352,37 @@ fn only_a_text_or_id_update_touches_the_index() {
     assert_text_index_in_step(&conn);
 }
 
+/// Run on a store whose schema it does not know, the file changes nothing: not the index, not the
+/// trigger, not the version.
+#[test]
+fn the_way_back_refuses_a_schema_it_does_not_know() {
+    for version in [Some("22"), Some("nonsense"), None] {
+        let conn = open_memory().unwrap();
+        init_schema(&conn).unwrap();
+        match version {
+            Some(version) => set_config(&conn, "schema_version", version).unwrap(),
+            None => {
+                conn.execute("DELETE FROM config WHERE key = 'schema_version'", [])
+                    .unwrap();
+            }
+        }
+        let trigger = normalized_object_sql(&conn, "facts_fts_au");
+
+        conn.execute_batch(include_str!("downgrade_v21_to_v19.sql"))
+            .expect_err("an unknown schema is refused");
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+
+        assert!(index_exists(&conn, "idx_facts_home"), "{version:?}");
+        assert_eq!(normalized_object_sql(&conn, "facts_fts_au"), trigger);
+        assert_eq!(
+            get_config(&conn, "schema_version").unwrap().as_deref(),
+            version
+        );
+    }
+}
+
 /// The way back to the release that knows schema 19: whatever step the store is at, every row
 /// stays and the index matches again, even when it did not before; the next upgrade works.
 #[test]

@@ -2,9 +2,16 @@
 -- Run it with the server stopped: sqlite3 -bail memory.db < downgrade_v21_to_v19.sql
 -- Exit 0 means done, any other exit means that nothing changed. Keep -bail: without it sqlite3 goes
 -- on after a failed statement and can commit half of the way back.
+-- It refuses a schema it does not know: any schema_version but 19, 20 or 21, or none. A store
+-- already at 19 keeps that version.
 -- Schema 20 added the index and schema 21 narrowed the trigger. The rebuild reads every fact once: it
 -- makes the full-text index match, whatever happened to it at 21.
 BEGIN IMMEDIATE;
+-- The CHECK is the refusal: an unknown schema inserts a 0, which fails the script here.
+CREATE TEMP TABLE way_back_guard (ok INTEGER NOT NULL CHECK (ok));
+INSERT INTO way_back_guard
+    SELECT count(*) = 1 FROM config WHERE key = 'schema_version' AND value IN ('19', '20', '21');
+DROP TABLE way_back_guard;
 DROP INDEX IF EXISTS idx_facts_home;
 DROP TRIGGER IF EXISTS facts_fts_au;
 CREATE TRIGGER facts_fts_au AFTER UPDATE ON facts BEGIN
