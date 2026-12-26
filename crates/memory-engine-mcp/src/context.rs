@@ -1053,9 +1053,9 @@ struct Retrieval {
 }
 
 impl Retrieval {
-    /// The seed: the text of the own Home's newest memories the block may show, cut to
-    /// [`SEED_BYTES`], and the IDs of those whose text it holds. Its memories and its read's scan
-    /// are published as soon as it is ready.
+    /// The seed: the text of the own Home's newest memories the block may show, each text once per
+    /// kind ([`select::seed_filter`]), cut to [`SEED_BYTES`], and the IDs of those whose text it
+    /// holds. Its memories and its read's scan are published as soon as it is ready.
     async fn seed(
         &self,
         own_path: &str,
@@ -1064,9 +1064,12 @@ impl Retrieval {
         let newest = self
             .server
             .engine
-            .newest_facts_where(own_path, SEED_FACTS, &[select::candidate_filter()], |f| {
-                select::left_out(f).is_none()
-            })
+            .newest_facts_where(
+                own_path,
+                SEED_FACTS,
+                &[select::candidate_filter()],
+                select::seed_filter(),
+            )
             .await?;
         self.marks.end("seed");
         if newest.capped {

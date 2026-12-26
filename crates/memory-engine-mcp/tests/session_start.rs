@@ -1096,6 +1096,75 @@ async fn a_neighbour_above_the_floor_is_offered() {
     assert_eq!(candidate(row, close)["evidence"], "vector");
 }
 
+/// `n` memories of one `text`, filed through `remember` by a session without a project.
+async fn remember_copies(server: &TestServer, text: &str, n: usize) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        let reply = server
+            .tool("laptop", "remember", json!({ "content": text }))
+            .await;
+        assert!(!reply.is_error, "{reply:?}");
+        ids.push(reply.body.split(' ').nth(1).unwrap().parse().unwrap());
+    }
+    ids
+}
+
+#[tokio::test]
+async fn three_identical_remembers_are_one_item_and_three_logged_ids() {
+    let server = TestServer::start().await;
+    let ids = remember_copies(&server, "never tag a release on a Friday", 3).await;
+    let answer = server.read_context("laptop", &keyless(start()), None).await;
+    let block = answer.block().unwrap();
+    assert_eq!(block.matches("never tag a release").count(), 1, "{block}");
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(row.candidates.as_array().unwrap().len(), 3);
+    let shown = offered(row);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    for id in ids.iter().filter(|id| **id != shown[0]) {
+        let entry = candidate(row, *id);
+        assert_eq!(entry["left_out"], "same text", "{entry}");
+        assert_eq!(entry["same_as"], shown[0], "{entry}");
+    }
+}
+
+/// Ten copies that would fill the block rank above four other relevant memories: the room they
+/// leave shows those too.
+#[tokio::test]
+async fn the_room_of_copies_goes_to_other_memories() {
+    let server = TestServer::start().await;
+    let laptop = json!({ "machine": "laptop" });
+    let mut expected = Vec::new();
+    for i in 0..4_i64 {
+        let id = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &format!("the kestrel hunts at dawn {i}"),
+                laptop.clone(),
+                FactType::Semantic,
+                Some(ago(1_000 + i)),
+            )
+            .await;
+        expected.push(id);
+    }
+    let long = format!("kestrel nest {}", "on the cliff ".repeat(100));
+    let mut newest = 0;
+    for i in 0..10_i64 {
+        newest = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                &long,
+                laptop.clone(),
+                FactType::Semantic,
+                Some(ago(100 - i)),
+            )
+            .await;
+    }
+    expected.push(newest);
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(offered(row), expected);
+}
+
 /// An own-Home seed memory and a user-level memory sharing its words, stored without a vector
 /// while the document embeds answer `document`: (server, the user-level memory).
 async fn unembedded(document: ResponseTemplate) -> (TestServer, i64) {
@@ -1575,6 +1644,86 @@ async fn a_seed_cut_by_the_cap_is_logged() {
     assert_eq!(row.settings["seed"]["capped"], true, "{}", row.settings);
     assert_eq!(row.settings["seed"]["scanned"], 1_024, "{}", row.settings);
     assert_eq!(row.settings["seed"]["facts"], json!([]), "{}", row.settings);
+}
+
+/// The three newest memories share one text: the seed takes the newest of them and the two next
+/// texts, which its first read of three rows does not reach.
+#[tokio::test]
+async fn the_seed_holds_three_different_texts() {
+    let server = TestServer::start().await;
+    let mut ids = Vec::new();
+    for (text, age) in [
+        ("kestrel nest on the cliff", 10),
+        ("Kestrel nest on the cliff", 20),
+        ("kestrel  nest on the cliff", 30),
+        ("kestrel hunts at dawn", 40),
+        ("kestrel migrates south", 50),
+    ] {
+        let id = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                json!({ "machine": "laptop" }),
+                FactType::Semantic,
+                Some(ago(age)),
+            )
+            .await;
+        ids.push(id);
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(
+        row.settings["seed"]["facts"],
+        json!([ids[0], ids[3], ids[4]])
+    );
+    for id in &ids[..3] {
+        assert!(is_candidate(row, *id), "{id} is a candidate");
+    }
+    assert_eq!(row.items.as_array().unwrap().len(), 3);
+}
+
+/// Three newer final messages and an older remembered memory of one text, every one at cosine -1
+/// from the query: only the seed's exemption can show the remembered one.
+#[tokio::test]
+async fn a_captured_copy_does_not_hide_the_remembered_one_from_the_seed() {
+    let server = TestServer::start().await;
+    server
+        .mount_embedder(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "embedding": opposite() }] })),
+            an_embedding(),
+        )
+        .await;
+    let text = "kestrel moved the lock file under the state directory";
+    let remembered = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            text,
+            json!({ "machine": "laptop" }),
+            FactType::Semantic,
+            Some(ago(100)),
+        )
+        .await;
+    let mut newest = 0;
+    for age in [30, 20, 10] {
+        newest = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(age)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(
+        row.settings["seed"]["facts"],
+        json!([newest, remembered]),
+        "one of each kind"
+    );
+    assert_eq!(offered(row), [remembered]);
 }
 
 #[tokio::test]
