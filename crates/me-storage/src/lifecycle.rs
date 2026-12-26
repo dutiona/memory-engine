@@ -8,6 +8,7 @@ use me_types::error::Result;
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
 };
+use me_types::types::nightly::SegmentWork;
 
 /// Idempotent delivery of harness events.
 ///
@@ -84,6 +85,23 @@ pub trait Lifecycle: Send + Sync {
     /// End, as idle, every open segment whose latest event was received before `idle_before`,
     /// in one transaction; returns how many. A second call ends none of them again.
     async fn end_idle_segments(&self, idle_before: Timestamp, now: Timestamp) -> Result<usize>;
+
+    /// The IDs of the ended segments the nightly job has not marked (#1289), in ID order.
+    async fn pending_segments(&self) -> Result<Vec<i64>>;
+
+    /// What segment `id` asks of the nightly job (#1289): the Homes of its events and of the
+    /// active memories made from them, whether one of those memories still waits for its vector,
+    /// and whether it ended without a summary.
+    ///
+    /// Its events are those of its session and machine whose order key lies within its bounds,
+    /// a late one included. A memory is made from one of them when it names the event, or the
+    /// call record the event's receipt links.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when no segment has
+    /// this ID.
+    async fn segment_work(&self, id: i64) -> Result<SegmentWork>;
 
     /// Record what a session-start read served (ADR-0020 section 9), once per
     /// `(machine, event_id)`: `Ok(true)` when it is written, `Ok(false)` when the key is held and

@@ -1,6 +1,7 @@
-//! The lifecycle delivery contract (#1025, #1026): `Lifecycle::{record_delivery,
-//! record_deliveries, end_idle_segments}`, as far as the port shows it. Segment rows and call
-//! links are a backend's own tables, asserted in that backend's tests.
+//! The lifecycle delivery contract (#1025, #1026, #1289): `Lifecycle::{record_delivery,
+//! record_deliveries, end_idle_segments, pending_segments, segment_work}`, as far as the port
+//! shows it. Segment rows and call links are a backend's own tables, asserted in that backend's
+//! tests.
 
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, Injection, Keyed, Kind, MemoryWrite,
     OrderKey,
 };
+use me_types::types::nightly::{NoSummary, SegmentWork};
 use me_types::types::{Duration, Timestamp};
 use me_types::types::{EventFilter, FactType, NewFact, NextEmbedding};
 
@@ -298,6 +300,50 @@ pub async fn idle_segments_end_once<F: ConformanceBackend>(f: &F) {
         sweep(t0() + Duration::minutes(20)).await,
         0,
         "[{name}] once"
+    );
+}
+
+/// A segment is pending once it has ended, and its work names its Home, its queued memory and
+/// its missing summary; an unknown ID is `NotFound`.
+pub async fn an_ended_segment_is_pending_with_its_work<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let name = f.name();
+    let mut write = prompt("s", key(0, 1, "e1"));
+    write.event.payload = serde_json::json!({
+        "machine": "laptop", "event_id": "e1", "seq": 1, "kind": "prompt", "actor": "main",
+    });
+    write.fact = Some(vectorless("queued with its segment"));
+    let write = DeliveryWrite::Capture(Box::new(write));
+    let stored = deliver_at(&be, "laptop", "e1", 1, t0(), write)
+        .await
+        .unwrap();
+    let Applied::Stored { chain, .. } = stored else {
+        panic!("[{name}] {stored:?}");
+    };
+    assert!(
+        be.pending_segments().await.unwrap().is_empty(),
+        "[{name}] open"
+    );
+
+    let later = t0() + Duration::hours(1);
+    be.end_idle_segments(later, later).await.unwrap();
+
+    let pending = be.pending_segments().await.unwrap();
+    assert_eq!(pending.len(), 1, "[{name}] ended");
+    assert_eq!(
+        be.segment_work(pending[0]).await.unwrap(),
+        SegmentWork {
+            segment: pending[0],
+            homes: vec![chain[0].id],
+            waiting: true,
+            no_summary: Some(NoSummary::WentOn),
+        },
+        "[{name}]"
+    );
+    let absent = be.segment_work(pending[0] + 1).await;
+    assert!(
+        matches!(absent, Err(MemoryError::NotFound(_))),
+        "[{name}] {absent:?}"
     );
 }
 

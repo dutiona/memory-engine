@@ -165,6 +165,7 @@ macro_rules! all_behaviors_into {
             a_delivery_commits_whole_or_not_at_all => lifecycle::a_delivery_commits_whole_or_not_at_all,
             a_busy_store_is_unavailable => lifecycle::a_busy_store_is_unavailable,
             idle_segments_end_once => lifecycle::idle_segments_end_once,
+            an_ended_segment_is_pending_with_its_work => lifecycle::an_ended_segment_is_pending_with_its_work,
             an_injection_is_held_once => lifecycle::an_injection_is_held_once,
             an_injection_standing_sees_the_row => lifecycle::an_injection_standing_sees_the_row,
             a_tombstoned_text_makes_no_fact => lifecycle::a_tombstoned_text_makes_no_fact,
