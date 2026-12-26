@@ -708,7 +708,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(ma
 
 /// The Home index (#1228): each scope's active facts, newest work first (`t_valid` when it is
 /// earlier than the receipt), with the two columns a session start filters on, so that finding a
-/// Home's facts reads no fact row. One index, no data move; `downgrade_v21_to_v19.sql` undoes it.
+/// Home's facts reads no fact row. One index, no data move; `downgrade_v22_to_v19.sql` undoes it.
 pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v20 index, never the live DDL constant.
     tx.execute_batch(
@@ -723,7 +723,7 @@ pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
 
 /// The full-text index follows a fact's text and id only (#1250): an update of any other column
 /// (a vector, a score, an expiry) no longer deletes and re-adds the whole text. One trigger
-/// replaced, no data move; `downgrade_v21_to_v19.sql` undoes it.
+/// replaced, no data move; `downgrade_v22_to_v19.sql` undoes it.
 pub(super) fn migrate_v20_to_v21(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v21 trigger, never the live DDL constant.
     tx.execute_batch(
@@ -732,6 +732,38 @@ CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN
     INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content);
     INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content);
 END;",
+    )
+    .map_err(StorageError::backend)?;
+    Ok(())
+}
+
+/// What the nightly job keeps (#1289): the mark of a segment whose units ran
+/// (`lifecycle_segments.dreamt_at`), one report per unit (`nightly_units`) with its index by Home,
+/// and the partial index that keeps the outcome count off the rest of the event log. No data move:
+/// `ADD COLUMN` only if `pragma_table_info` lacks it and the rest is `IF NOT EXISTS`, because
+/// `downgrade_v22_to_v19.sql` leaves all of it in place.
+pub(super) fn migrate_v21_to_v22(tx: &Transaction) -> Result<()> {
+    let present: bool = tx
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('lifecycle_segments') WHERE name = 'dreamt_at'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StorageError::backend)?;
+    if !present {
+        tx.execute_batch("ALTER TABLE lifecycle_segments ADD COLUMN dreamt_at TEXT;")
+            .map_err(StorageError::backend)?;
+    }
+    // Frozen snapshot of the v22 objects, never the live DDL constants.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS nightly_units (
+    id     INTEGER PRIMARY KEY,
+    run    TEXT    NOT NULL,
+    home   INTEGER NOT NULL,
+    report TEXT    NOT NULL CHECK(json_valid(report))
+);
+CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
+CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';",
     )
     .map_err(StorageError::backend)?;
     Ok(())

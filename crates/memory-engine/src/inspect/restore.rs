@@ -32,7 +32,9 @@ use super::types::EngineSnapshot;
 /// starts above the mark, so none can sit at or below the watermark (#1144). A snapshot taken
 /// before #1131 has no id marks, so its restore resets each id sequence to the highest
 /// surviving id and an erased id can be reused: both keys reset, as for a mark below the
-/// watermark, and the next consolidation compares every fact.
+/// watermark, and the next consolidation compares every fact. The nightly job's last run (#1289)
+/// names units that a snapshot does not carry, so it is not imported either: the restored store
+/// has had no run.
 const MANAGED_CONFIG_KEYS: &[&str] = &[
     "schema_version",
     "storage_epoch",
@@ -40,6 +42,7 @@ const MANAGED_CONFIG_KEYS: &[&str] = &[
     crate::store::embedding_meta::STORE_DIM,
     crate::store::facts::DEDUP_WATERMARK,
     crate::store::facts::CONSOLIDATION_GENERATION,
+    crate::engine::nightly::LAST_RUN_KEY,
 ];
 
 // ---------------------------------------------------------------------------
@@ -2333,6 +2336,8 @@ mod tests {
             serde_json::to_string(&fp).unwrap(),
         );
         config.insert("custom_key".to_string(), "imported-value".to_string());
+        // The last nightly run names units the snapshot does not carry (#1289).
+        config.insert("nightly_last_run".to_string(), "{}".to_string());
 
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
@@ -2377,6 +2382,11 @@ mod tests {
             crate::store::embedding_meta::load(&conn).unwrap(),
             Some(fp),
             "legacy embedding_meta value reconstructed into the registry"
+        );
+
+        assert!(
+            get_config(&conn, "nightly_last_run").unwrap().is_none(),
+            "a restored store has had no nightly run"
         );
 
         // The non-managed custom key IS imported, verbatim.

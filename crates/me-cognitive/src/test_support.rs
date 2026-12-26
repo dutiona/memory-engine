@@ -270,7 +270,7 @@ impl me_traits::DreamCtx for TestEngine {
         window: me_types::types::cycle_report::TimeWindow,
     ) -> Result<Vec<Fact>> {
         self.storage
-            .list_undreamt_facts_in_period(window.start, window.end, &[], None)
+            .list_undreamt_facts_in_period(window.start, window.end, &[], None, None)
             .await
     }
 

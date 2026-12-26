@@ -25,6 +25,35 @@ pub fn setup_memory_db() -> Connection {
     conn
 }
 
+/// Every row of every table, as text, by table.
+pub fn tables(conn: &Connection) -> Vec<(String, Vec<String>)> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((0..columns)
+                        .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect();
+            (name, rows)
+        })
+        .collect()
+}
+
 /// Insert a fact as a deferred write leaves it (#1021): `embedding = X''` plus its
 /// `embed_queue` row. Returns the fact id.
 pub fn seed_without_vector(conn: &Connection, content: &str) -> i64 {

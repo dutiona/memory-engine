@@ -448,8 +448,9 @@ pub trait DreamCtx: Send + Sync {
     /// List active facts in `window` that have not yet been dream-cycled.
     ///
     /// This is a cycle's input-selection query: the metadata `dream_cycle` marker
-    /// excludes facts a previous cycle already processed (idempotency). Every scope the
-    /// context covers (the whole store, or one Home in a unit), all fact types.
+    /// excludes facts a previous cycle already processed (idempotency), and a fact that waits
+    /// in the embedding queue is left out. Every scope the context covers (the whole store, or
+    /// one Home in a unit, which hands out a bounded share at a time), all fact types.
     ///
     /// # Errors
     ///

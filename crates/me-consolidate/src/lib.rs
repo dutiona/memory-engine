@@ -37,6 +37,7 @@
 
 mod pipeline;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -47,7 +48,7 @@ use me_traits::{ConsolidationConfig, ConsolidationStats, EmbeddingProvider, Summ
 use me_types::error::Result;
 use me_types::limits::{MAX_FACTS_FOR_DEDUP, MAX_NEAR_PAIRS};
 use me_types::types::consolidation::NearPairs;
-use me_types::types::{Timestamp, VisibilityClass};
+use me_types::types::{FactId, Timestamp, VisibilityClass};
 
 /// List the near pairs of one visibility class: pass 1 as a candidate finder, which expires
 /// nothing (ADR-0022 §6).
@@ -65,7 +66,27 @@ pub async fn near_pairs(
     class: VisibilityClass,
     config: &ConsolidationConfig,
 ) -> Result<NearPairs> {
-    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP).await
+    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP, None).await
+}
+
+/// [`near_pairs`] restricted to the pairs with a member in `members` whose other memory is a
+/// member, or one a cycle already processed.
+///
+/// It loads the same memories and compares only each member with those, so its comparisons grow
+/// with the members times the Home, not with the Home squared. An id that `near_pairs` would not
+/// compare is in no pair.
+///
+/// # Errors
+///
+/// As [`near_pairs`].
+pub async fn near_pairs_of(
+    ctx: MemoryCtx<'_>,
+    class: VisibilityClass,
+    config: &ConsolidationConfig,
+    members: &[FactId],
+) -> Result<NearPairs> {
+    let members = members.iter().copied().collect();
+    near_pairs_capped(ctx, class, config, MAX_FACTS_FOR_DEDUP, Some(members)).await
 }
 
 async fn near_pairs_capped(
@@ -73,6 +94,7 @@ async fn near_pairs_capped(
     class: VisibilityClass,
     config: &ConsolidationConfig,
     max_facts: usize,
+    members: Option<HashSet<FactId>>,
 ) -> Result<NearPairs> {
     ctx.ensure_open()?;
     config.validate()?;
@@ -80,7 +102,7 @@ async fn near_pairs_capped(
         .scope_ids([class.home()])
         .pinned(false)
         .temporal(TemporalFilter::AsOf(Timestamp::now()));
-    let facts = ctx
+    let mut facts = ctx
         .storage
         .list_filtered_facts_by_importance(&filter, max_facts + 1)
         .await?;
@@ -96,9 +118,15 @@ async fn near_pairs_capped(
             complete: false,
         });
     }
+    // A pair is reported once both of its memories have been read: by the unit that reads the
+    // second of the two. Left out before the comparison until then, it takes no place under the
+    // pair cap.
+    if let Some(members) = &members {
+        facts.retain(|fact| members.contains(&fact.id) || fact.is_dream_cycled());
+    }
     let threshold = config.dedup_threshold;
     tokio::task::spawn_blocking(move || {
-        pipeline::compute_near_pairs(facts, threshold, MAX_NEAR_PAIRS)
+        pipeline::compute_near_pairs(facts, threshold, MAX_NEAR_PAIRS, members.as_ref())
     })
     .await
     .map_err(spawn_join_err)
@@ -213,10 +241,42 @@ mod tests {
     use me_backend_sqlite::sqlite::SqliteBackend;
     use me_storage::{StorageBackend, UpcasterRegistry};
     use me_types::types::{FactType, NewFact};
+    use serde_json::json;
 
     use super::*;
 
     const DIM: usize = 4;
+
+    /// An empty store, and the class of one project of one user.
+    async fn project() -> (Arc<dyn StorageBackend>, VisibilityClass) {
+        let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
+        let storage: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::from_pool(
+            pool,
+            Arc::new(UpcasterRegistry::new()),
+        ));
+        let p = storage
+            .ensure_scope_path("user:alice/project:p")
+            .await
+            .unwrap();
+        let home = storage.get_scope(p).await.unwrap();
+        let user = storage.get_scope(home.parent_id.unwrap()).await.unwrap();
+        let class = VisibilityClass::of(&home, &user).unwrap();
+        (storage, class)
+    }
+
+    /// A memory of `class`'s Home, near every other one of these tests.
+    async fn near_memory(
+        storage: &Arc<dyn StorageBackend>,
+        class: VisibilityClass,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> FactId {
+        let fact = NewFact::builder(content, vec![0.1; DIM], FactType::Episodic)
+            .scope_id(class.home())
+            .metadata(metadata)
+            .build();
+        storage.insert_fact(&fact).await.unwrap()
+    }
 
     /// The count is taken before the memories without a vector are left out: a list the limit cut
     /// is never called complete.
@@ -226,23 +286,9 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
-            let storage: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::from_pool(
-                pool,
-                Arc::new(UpcasterRegistry::new()),
-            ));
-            let p = storage
-                .ensure_scope_path("user:alice/project:p")
-                .await
-                .unwrap();
-            let home = storage.get_scope(p).await.unwrap();
-            let user = storage.get_scope(home.parent_id.unwrap()).await.unwrap();
-            let class = VisibilityClass::of(&home, &user).unwrap();
+            let (storage, class) = project().await;
             for content in ["a", "b", "c"] {
-                let fact = NewFact::builder(content, vec![0.1; DIM], FactType::Episodic)
-                    .scope_id(p)
-                    .build();
-                storage.insert_fact(&fact).await.unwrap();
+                near_memory(&storage, class, content, json!({})).await;
             }
             let reopen_required = AtomicUsize::new(0);
             let ctx = MemoryCtx {
@@ -252,10 +298,39 @@ mod tests {
                 reopen_required: &reopen_required,
             };
             let config = ConsolidationConfig::default();
-            let over = near_pairs_capped(ctx, class, &config, 2).await.unwrap();
+            let over = near_pairs_capped(ctx, class, &config, 2, None)
+                .await
+                .unwrap();
             assert_eq!((over.pairs, over.complete), (Vec::new(), false));
-            let at = near_pairs_capped(ctx, class, &config, 3).await.unwrap();
+            let at = near_pairs_capped(ctx, class, &config, 3, None)
+                .await
+                .unwrap();
             assert_eq!((at.pairs.len(), at.complete), (3, true));
         });
+    }
+
+    /// A pair whose other memory is neither a member nor marked by a cycle is left out before
+    /// the pairs are cut to their cap: it is the pair of the unit that reads that memory.
+    #[tokio::test]
+    async fn near_pairs_of_leave_out_an_unprocessed_other_memory() {
+        let (storage, class) = project().await;
+        let add = |content, metadata| near_memory(&storage, class, content, metadata);
+        let a = add("member a", json!({})).await;
+        let b = add("member b", json!({})).await;
+        let done = add("processed", json!({ "dream_cycle": { "cycle_id": 0 } })).await;
+        add("unprocessed", json!({})).await;
+        let reopen_required = AtomicUsize::new(0);
+        let ctx = MemoryCtx {
+            storage: &storage,
+            embed_dim: DIM,
+            read_only: false,
+            reopen_required: &reopen_required,
+        };
+        let found = near_pairs_of(ctx, class, &ConsolidationConfig::default(), &[a, b])
+            .await
+            .unwrap();
+        let mut pairs: Vec<_> = found.pairs.iter().map(|p| (p.older, p.newer)).collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, [(a, b), (a, done), (b, done)]);
     }
 }

@@ -46,6 +46,7 @@ mod inspect;
 pub(crate) mod lane_corrections;
 pub(crate) mod lifecycle;
 mod lineage;
+pub(crate) mod nightly;
 mod outcome;
 mod pruning;
 mod query;

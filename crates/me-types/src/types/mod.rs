@@ -25,6 +25,10 @@ pub mod lifecycle;
 /// rather than flat/duplicated here (this module itself is private, so it cannot carry a
 /// resolvable public intra-doc link back to its own contents).
 mod memory_query;
+/// The nightly derived job's vocabulary (#1289).
+///
+/// Namespaced, never flat-re-exported: the vocabulary of one job, not of the engine at large.
+pub mod nightly;
 mod predicate;
 mod provenance;
 /// Prune policy (`PrunePolicy`) and output (`PruneStats`).

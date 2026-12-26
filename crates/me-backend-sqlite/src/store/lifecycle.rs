@@ -27,6 +27,7 @@ use me_types::types::lifecycle::{
     Keyed, Kind, LINKED_CALL_EVENT, MemoryWrite, OrderKey, SegmentState, Step, preview_digest,
     step,
 };
+use me_types::types::nightly::{NoSummary, SegmentWork};
 
 /// The idempotency key of one delivery, with the digest of its body and the time it arrived.
 pub(crate) struct ReceiptKey<'a> {
@@ -725,6 +726,19 @@ fn write_uptake(
     Ok(())
 }
 
+/// The order key of a row whose first three columns are an event's timestamp and its payload's
+/// sequence and event ID.
+fn rebuilt_key(row: &rusqlite::Row<'_>) -> Result<OrderKey> {
+    let time: String = row.get(0).map_err(classify)?;
+    let seq: Option<i64> = row.get(1).map_err(classify)?;
+    let event_id: Option<String> = row.get(2).map_err(classify)?;
+    Ok(OrderKey {
+        time: parse_timestamp(&time).map_err(classify)?,
+        seq: seq.and_then(|s| u32::try_from(s).ok()).unwrap_or_default(),
+        event_id: event_id.unwrap_or_default(),
+    })
+}
+
 /// Write the uptake rows of the completed stops whose keys lie in `[start, last]`.
 fn write_segment_uptake(
     tx: &Transaction<'_>,
@@ -737,14 +751,7 @@ fn write_segment_uptake(
     let mut rows = stmt.query(params![session_id, machine]).map_err(classify)?;
     let mut stops = Vec::new();
     while let Some(row) = rows.next().map_err(classify)? {
-        let time: String = row.get(0).map_err(classify)?;
-        let seq: Option<i64> = row.get(1).map_err(classify)?;
-        let event_id: Option<String> = row.get(2).map_err(classify)?;
-        let stop = OrderKey {
-            time: parse_timestamp(&time).map_err(classify)?,
-            seq: seq.and_then(|s| u32::try_from(s).ok()).unwrap_or_default(),
-            event_id: event_id.unwrap_or_default(),
-        };
+        let stop = rebuilt_key(row)?;
         if *range.0 <= stop && stop <= *range.1 {
             stops.push(stop);
         }
@@ -754,6 +761,34 @@ fn write_segment_uptake(
         write_uptake(tx, machine, session_id, stop, now)?;
     }
     Ok(())
+}
+
+/// Whose a segment is, and the order keys it spans.
+struct Bounds {
+    machine: String,
+    session_id: String,
+    start: OrderKey,
+    last: OrderKey,
+}
+
+fn segment_bounds(conn: &rusqlite::Connection, id: i64) -> Result<Bounds> {
+    let (machine, session_id, start, last): (String, String, String, String) = conn
+        .query_row(
+            "SELECT machine, session_id, start_key, last_key
+               FROM lifecycle_segments WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(classify)?
+        .ok_or_else(|| MemoryError::NotFound(format!("lifecycle segment {id}")))?;
+    let corrupt = || MemoryError::Internal(format!("lifecycle segment {id} holds a malformed key"));
+    Ok(Bounds {
+        machine,
+        session_id,
+        start: OrderKey::from_text(&start).ok_or_else(corrupt)?,
+        last: OrderKey::from_text(&last).ok_or_else(corrupt)?,
+    })
 }
 
 /// End segment `id` when it is open, and write the uptake rows of its completed stops in the
@@ -769,19 +804,14 @@ fn end_segment(tx: &Transaction<'_>, id: i64, by: EndedBy, at: &str) -> Result<(
     if ended == 0 {
         return Ok(());
     }
-    let (machine, session_id, start, last): (String, String, String, String) = tx
-        .query_row(
-            "SELECT machine, session_id, start_key, last_key FROM lifecycle_segments WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .map_err(classify)?;
-    let corrupt = || MemoryError::Internal(format!("lifecycle segment {id} holds a malformed key"));
-    let (start, last) = (
-        OrderKey::from_text(&start).ok_or_else(corrupt)?,
-        OrderKey::from_text(&last).ok_or_else(corrupt)?,
-    );
-    write_segment_uptake(tx, &machine, &session_id, (&start, &last), at)
+    let segment = segment_bounds(tx, id)?;
+    write_segment_uptake(
+        tx,
+        &segment.machine,
+        &segment.session_id,
+        (&segment.start, &segment.last),
+        at,
+    )
 }
 
 /// ADR-0020 §5: apply `step`'s verdict on `order` to the session's segments, then end the
@@ -1055,6 +1085,111 @@ pub(crate) fn end_idle_segments(
     Ok(idle.len())
 }
 
+/// The IDs of the ended segments the nightly job has not marked (#1289), in ID order.
+///
+/// # Errors
+///
+/// `Storage(Unavailable)` when the store is busy, `Storage(Backend)` for any other SQL failure.
+pub(crate) fn pending_segments(conn: &rusqlite::Connection) -> Result<Vec<i64>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id FROM lifecycle_segments
+              WHERE ended_by IS NOT NULL AND dreamt_at IS NULL ORDER BY id",
+        )
+        .map_err(classify)?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(classify)?;
+    Ok(ids.collect::<rusqlite::Result<_>>().map_err(classify)?)
+}
+
+/// The events of one session and machine: the key's three columns (see [`rebuilt_key`]), the
+/// row, its scope, the kind of a main-agent event, its outcome, and whether its message is a
+/// non-empty text. `session_id` is the key of `idx_events_session`.
+const SEGMENT_EVENTS: &str = "SELECT timestamp,
+            CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
+            CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END,
+            id, scope_id,
+            CASE WHEN json_valid(payload) AND json_extract(payload, '$.actor') = 'main'
+                 THEN json_extract(payload, '$.kind') END,
+            CASE WHEN json_valid(payload) THEN json_extract(payload, '$.outcome') END,
+            CASE WHEN json_valid(payload) AND json_type(payload, '$.message') = 'text'
+                 THEN json_extract(payload, '$.message') <> '' END
+       FROM events
+      WHERE session_id = ?1
+        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.machine') END = ?2";
+
+/// The active memories made from the events `?1` (a JSON array of rows): those that name one of
+/// them, or the call record one of their receipts links. The `+` keeps the planner off
+/// `idx_facts_expired`, which would read every active memory of the store.
+const SEGMENT_MEMORIES: &str = "SELECT id, scope_id FROM facts
+      WHERE +t_expired IS NULL
+        AND source_event_id IN (
+            SELECT value FROM json_each(?1)
+             UNION ALL
+            SELECT call_event FROM lifecycle_receipts
+             WHERE event_row IN (SELECT value FROM json_each(?1)))";
+
+/// How the last main-agent prompt, tool call, turn end or compaction of a segment leaves it
+/// without a summary (#1289, decision 7).
+fn no_summary(kind: &str, outcome: Option<&str>, has_message: bool) -> Option<NoSummary> {
+    match (kind, outcome) {
+        ("compact", _) => None,
+        ("stop", Some("completed")) if has_message => None,
+        ("stop", Some("api_error")) => Some(NoSummary::Error),
+        _ => Some(NoSummary::WentOn),
+    }
+}
+
+/// What segment `id` asks of the nightly job (see
+/// [`me_storage::lifecycle::Lifecycle::segment_work`]).
+///
+/// # Errors
+///
+/// `NotFound` when no segment has this ID; `Storage(Unavailable)` when the store is busy,
+/// `Storage(Backend)` for any other SQL failure.
+pub(crate) fn segment_work(conn: &rusqlite::Connection, id: i64) -> Result<SegmentWork> {
+    let segment = segment_bounds(conn, id)?;
+    let mut events = Vec::new();
+    let mut homes = BTreeSet::new();
+    let mut last_turn: Option<(OrderKey, Option<NoSummary>)> = None;
+    let mut stmt = conn.prepare_cached(SEGMENT_EVENTS).map_err(classify)?;
+    let mut rows = stmt
+        .query(params![segment.session_id, segment.machine])
+        .map_err(classify)?;
+    while let Some(row) = rows.next().map_err(classify)? {
+        let key = rebuilt_key(row)?;
+        if key < segment.start || segment.last < key {
+            continue;
+        }
+        events.push(row.get::<_, i64>(3).map_err(classify)?);
+        homes.insert(row.get::<_, i64>(4).map_err(classify)?);
+        let kind: Option<String> = row.get(5).map_err(classify)?;
+        if let Some(kind @ ("prompt" | "tool_use" | "stop" | "compact")) = kind.as_deref()
+            && last_turn.as_ref().is_none_or(|(last, _)| *last < key)
+        {
+            let outcome: Option<String> = row.get(6).map_err(classify)?;
+            let message: Option<bool> = row.get(7).map_err(classify)?;
+            let verdict = no_summary(kind, outcome.as_deref(), message == Some(true));
+            last_turn = Some((key, verdict));
+        }
+    }
+
+    let mut memories = Vec::new();
+    let mut stmt = conn.prepare_cached(SEGMENT_MEMORIES).map_err(classify)?;
+    let mut rows = stmt
+        .query(params![serde_json::to_string(&events)?])
+        .map_err(classify)?;
+    while let Some(row) = rows.next().map_err(classify)? {
+        memories.push(row.get(0).map_err(classify)?);
+        homes.insert(row.get(1).map_err(classify)?);
+    }
+    Ok(SegmentWork {
+        segment: id,
+        homes: homes.into_iter().collect(),
+        waiting: !embed_queue::waiting_among(conn, &memories)?.is_empty(),
+        no_summary: last_turn.and_then(|(_, verdict)| verdict),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -1064,7 +1199,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use me_types::types::{FactType, NewEvent, NewFact};
+    use crate::test_util::tables;
+    use me_types::types::{EmbeddingFailure, EmbeddingFingerprint, FactType, NewEvent, NewFact};
 
     fn t0() -> Timestamp {
         Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap()
@@ -1549,35 +1685,6 @@ mod tests {
         );
     }
 
-    /// Every row of every table, as text, by table.
-    fn tables(conn: &Connection) -> Vec<(String, Vec<String>)> {
-        let names: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(std::result::Result::unwrap)
-            .collect();
-        names
-            .into_iter()
-            .map(|name| {
-                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
-                let columns = stmt.column_count();
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((0..columns)
-                            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
-                            .collect::<Vec<_>>()
-                            .join("|"))
-                    })
-                    .unwrap()
-                    .map(std::result::Result::unwrap)
-                    .collect();
-                (name, rows)
-            })
-            .collect()
-    }
-
     /// A dry run leaves every table as it was, the scope tree and the queue included, and a
     /// write of the same batch then commits exactly what the dry run showed.
     #[test]
@@ -1738,6 +1845,23 @@ mod tests {
             .collect();
         assert!(
             plan.iter().any(|step| step.contains("idx_events_mcp_call")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn the_segment_memory_lookup_reads_the_source_event_index() {
+        let conn = crate::test_util::setup_memory_db();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SEGMENT_MEMORIES}"))
+            .unwrap()
+            .query_map(["[1]"], |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_facts_source_event")),
             "{plan:?}"
         );
     }
@@ -1904,5 +2028,315 @@ mod tests {
             [pair("p", Some("i0")), pair("late", Some("i0"))],
             "the late stop is linked at once, and the first row is untouched"
         );
+    }
+
+    /// The payload the engine writes for `actor`'s event, beside its kind's `content`, stamped
+    /// with the client's time so the order key can be rebuilt.
+    fn as_engine(
+        machine: &'static str,
+        actor: &'static str,
+        content: Value,
+    ) -> impl FnOnce(&mut CaptureWrite) {
+        move |c| {
+            c.event.timestamp = c.key.time;
+            let mut payload = json!({
+                "machine": machine,
+                "event_id": c.key.event_id,
+                "seq": c.key.seq,
+                "kind": c.kind.as_str(),
+                "actor": actor,
+            });
+            if let (Some(payload), Value::Object(content)) = (payload.as_object_mut(), content) {
+                payload.extend(content);
+            }
+            c.event.payload = payload;
+            c.main_turn &= actor == "main";
+        }
+    }
+
+    /// A main-agent event of `laptop` in session `session`, filed under `home`.
+    fn event_in(
+        h: &Harness,
+        id: &str,
+        session: &str,
+        secs: i64,
+        kind: Kind,
+        home: &str,
+    ) -> Applied {
+        h.deliver(id, session, secs, kind, |c| {
+            as_engine("laptop", "main", json!({}))(c);
+            home.clone_into(&mut c.home);
+        })
+    }
+
+    fn segment_ids(h: &Harness, session: &str) -> Vec<i64> {
+        h.conn
+            .prepare("SELECT id FROM lifecycle_segments WHERE session_id = ?1 ORDER BY number")
+            .unwrap()
+            .query_map([session], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn scope(h: &Harness, path: &str) -> i64 {
+        ScopeStore::new(&h.conn).ensure_path(path).unwrap()
+    }
+
+    /// The Homes `paths` name, as a segment's work lists them.
+    fn homes_of(h: &Harness, paths: &[&str]) -> Vec<i64> {
+        let mut homes: Vec<i64> = paths.iter().map(|path| scope(h, path)).collect();
+        homes.sort_unstable();
+        homes
+    }
+
+    fn work(h: &Harness, segment: i64) -> SegmentWork {
+        segment_work(&h.conn, segment).unwrap()
+    }
+
+    #[test]
+    fn only_ended_unmarked_segments_are_pending() {
+        let h = Harness::new();
+        event_in(&h, "open", "open", 0, Kind::Prompt, "p");
+        for session in ["first", "marked", "second"] {
+            event_in(&h, session, session, 0, Kind::Prompt, "p");
+            let end = format!("{session}-end");
+            event_in(&h, &end, session, 10, Kind::SessionEnd, "p");
+        }
+        h.conn
+            .execute(
+                "UPDATE lifecycle_segments SET dreamt_at = ?1 WHERE session_id = 'marked'",
+                params![text(t0())],
+            )
+            .unwrap();
+
+        let pending = pending_segments(&h.conn).unwrap();
+
+        assert_eq!(
+            pending,
+            [segment_ids(&h, "first")[0], segment_ids(&h, "second")[0]]
+        );
+    }
+
+    /// A `remember` of `call` as the MCP tool writes it: the call record, then the memory that
+    /// names it, both filed under `home`, the memory queued for its vector. Returns the memory.
+    fn remember(h: &Harness, call: &str, home: &str) -> i64 {
+        let home = scope(h, home);
+        let mut record = event("");
+        record.event_type = EventType::MemoryOp;
+        record.source = "mcp".into();
+        record.session_id = None;
+        record.scope_id = home;
+        record.payload = json!({ "call": call, "tool": "remember", "machine": "laptop" });
+        let record = EventStore::new(&h.conn, &h.registry)
+            .insert(&record)
+            .unwrap();
+        let mut fact = vectorless("remembered");
+        fact.scope_id = home;
+        fact.source_event_id = Some(record);
+        embed_queue::insert_deferred(&h.conn, &fact, 4, t0()).unwrap()
+    }
+
+    /// An ended segment of session `s` under `p` whose one tool capture names `call`.
+    fn session_that_remembered(h: &Harness, call: &str) -> i64 {
+        h.deliver("tool", "s", 10, Kind::ToolUse, |c| {
+            as_engine("laptop", "main", json!({}))(c);
+            c.event.event_type = EventType::ToolCall;
+            c.call = Some(call.to_owned());
+        });
+        event_in(h, "end", "s", 20, Kind::SessionEnd, "p");
+        segment_ids(h, "s")[0]
+    }
+
+    #[test]
+    fn a_remember_at_user_level_gives_the_segment_two_homes() {
+        let h = Harness::new();
+        let memory = remember(&h, "aaaaaaaaaaaaaaaa", "u");
+        let segment = session_that_remembered(&h, "aaaaaaaaaaaaaaaa");
+
+        assert_eq!(work(&h, segment).homes, homes_of(&h, &["p", "u"]));
+
+        // The memory's scope now, not the one it was made in: `set_level` moves it.
+        h.conn
+            .execute(
+                "UPDATE facts SET scope_id = ?1 WHERE id = ?2",
+                params![scope(&h, "moved"), memory],
+            )
+            .unwrap();
+        assert_eq!(work(&h, segment).homes, homes_of(&h, &["p", "moved"]));
+    }
+
+    #[test]
+    fn a_remember_linked_by_its_receipt_alone_is_found() {
+        let h = Harness::new();
+        remember(&h, "aaaaaaaaaaaaaaaa", "u");
+        let segment = session_that_remembered(&h, "aaaaaaaaaaaaaaaa");
+        // A capture written before the payload kept its link.
+        let removed = h
+            .conn
+            .execute(
+                "UPDATE events SET payload = json_remove(payload, '$.linked_call_event')
+                  WHERE json_extract(payload, '$.linked_call_event') IS NOT NULL",
+                [],
+            )
+            .unwrap();
+        assert_eq!(removed, 1, "the payload held the link");
+
+        let work = work(&h, segment);
+
+        assert_eq!(work.homes, homes_of(&h, &["p", "u"]));
+        assert!(work.waiting, "the memory is one of the segment's");
+    }
+
+    #[test]
+    fn a_segment_without_a_memory_keeps_its_events_home() {
+        let h = Harness::new();
+        event_in(&h, "a", "s", 10, Kind::Prompt, "p");
+        event_in(&h, "end", "s", 30, Kind::SessionEnd, "p");
+        let segment = segment_ids(&h, "s")[0];
+        // Another machine's events of the session and the session's next segment are not its own.
+        h.deliver_as("desktop", "b", "s", 20, Kind::Prompt, |c| {
+            as_engine("desktop", "main", json!({}))(c);
+            "desktop".clone_into(&mut c.home);
+        });
+        event_in(&h, "c", "s", 40, Kind::Prompt, "next");
+        // A forgotten memory gives no Home and does not wait, wherever it was moved.
+        let forgotten = fact_of(&h.deliver("d", "s", 15, Kind::Stop, |c| {
+            as_engine("laptop", "main", json!({}))(c);
+            c.fact = Some(vectorless("forgotten"));
+        }));
+        h.conn
+            .execute(
+                "UPDATE facts SET scope_id = ?1, t_expired = ?2 WHERE id = ?3",
+                params![scope(&h, "gone"), text(t0()), forgotten],
+            )
+            .unwrap();
+
+        let before = work(&h, segment);
+        assert_eq!(before.segment, segment);
+        assert_eq!(before.homes, homes_of(&h, &["p"]));
+        assert!(!before.waiting);
+
+        // A late event inside the bounds is its own, and so is that event's Home.
+        event_in(&h, "late", "s", 25, Kind::Prompt, "late");
+        assert_eq!(work(&h, segment).homes, homes_of(&h, &["p", "late"]));
+        assert!(matches!(
+            segment_work(&h.conn, 9_999),
+            Err(MemoryError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_queued_memory_makes_its_segment_wait() {
+        let h = Harness::new();
+        let ended_with_memory = |session: &str| {
+            let memory = fact_of(&h.deliver(session, session, 10, Kind::Stop, |c| {
+                as_engine("laptop", "main", json!({}))(c);
+                c.fact = Some(vectorless(session));
+            }));
+            event_in(
+                &h,
+                &format!("{session}-end"),
+                session,
+                20,
+                Kind::SessionEnd,
+                "p",
+            );
+            (segment_ids(&h, session)[0], memory)
+        };
+        let (first, embedded) = ended_with_memory("first");
+        let (second, refused) = ended_with_memory("second");
+        assert!(work(&h, first).waiting && work(&h, second).waiting);
+
+        let identity = EmbeddingFingerprint::new("test-model", "test", 4);
+        embed_queue::complete(&h.conn, embedded, &[0.5; 4], &identity, 4, t0()).unwrap();
+        assert!(!work(&h, first).waiting, "released by its vector");
+        assert!(work(&h, second).waiting, "its own memory still waits");
+
+        let fail = |failure| {
+            embed_queue::record_failure(&h.conn, refused, "no", failure, t0()).unwrap();
+        };
+        fail(EmbeddingFailure::Retry {
+            at: t0(),
+            answered: true,
+        });
+        assert!(work(&h, second).waiting, "a retry still waits");
+        fail(EmbeddingFailure::Fail);
+        assert!(!work(&h, second).waiting, "a refused memory holds nothing");
+    }
+
+    /// One delivery of a table row: the client second, the kind, the actor and the content the
+    /// engine puts in the payload.
+    type Turn = (i64, Kind, &'static str, Value);
+
+    #[test]
+    fn a_segment_without_a_summary() {
+        let start = |secs| (secs, Kind::SessionStart, "main", json!({}));
+        let prompt = |secs| (secs, Kind::Prompt, "main", json!({}));
+        let tool = |secs, actor| (secs, Kind::ToolUse, actor, json!({ "outcome": "success" }));
+        let stop = |secs, outcome: &str, message: Value| {
+            let content = json!({ "outcome": outcome, "message": message });
+            (secs, Kind::Stop, "main", content)
+        };
+        let done = |secs| stop(secs, "completed", json!("done"));
+        let compact = |secs| (secs, Kind::Compact, "main", json!({ "summary": "so far" }));
+        let end = |secs| (secs, Kind::SessionEnd, "main", json!({}));
+        let (went_on, error) = (Some(NoSummary::WentOn), Some(NoSummary::Error));
+        let cases: Vec<(&str, Vec<Turn>, Option<NoSummary>)> = vec![
+            (
+                "final message last, delivered before an earlier prompt",
+                vec![prompt(5), done(20), prompt(10)],
+                None,
+            ),
+            ("prompt after it", vec![done(10), prompt(20)], went_on),
+            (
+                "tool call after it",
+                vec![done(10), tool(20, "main")],
+                went_on,
+            ),
+            (
+                "api_error last",
+                vec![
+                    done(10),
+                    prompt(15),
+                    stop(20, "api_error", json!("overloaded")),
+                ],
+                error,
+            ),
+            (
+                "an empty completed stop last",
+                vec![done(10), stop(20, "completed", json!(""))],
+                went_on,
+            ),
+            (
+                "an empty completed stop last, with no message at all",
+                vec![done(10), stop(20, "completed", Value::Null)],
+                went_on,
+            ),
+            ("a compact last", vec![prompt(10), compact(20)], None),
+            (
+                "a subagent's tool call after it",
+                vec![done(10), tool(20, "subagent")],
+                None,
+            ),
+            ("a session end after it", vec![done(10), end(20)], None),
+            (
+                "a late final message",
+                vec![prompt(10), end(30), done(20)],
+                None,
+            ),
+            ("only a session start", vec![start(10)], None),
+        ];
+
+        for (name, turns, expected) in cases {
+            let h = Harness::new();
+            for (at, (secs, kind, actor, content)) in turns.into_iter().enumerate() {
+                h.deliver(&format!("e{at}"), "s", secs, kind, |c| {
+                    as_engine("laptop", actor, content)(c);
+                });
+            }
+            let segment = segment_ids(&h, "s")[0];
+            assert_eq!(work(&h, segment).no_summary, expected, "{name}");
+        }
     }
 }

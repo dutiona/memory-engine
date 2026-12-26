@@ -410,6 +410,11 @@ pub enum CycleError {
     #[error("fact {0} was not captured, so no cycle may retire it")]
     UserWritten(crate::types::FactId),
 
+    /// The nightly job was handed, to apply by itself, a delta that needs the owner's approval
+    /// (ADR-0022 §4): anything but a rescoring or an outcome tag.
+    #[error("a night applies only a rescoring or an outcome tag: this delta needs approval")]
+    NeedsApproval,
+
     /// A cycle that runs inside one visibility class called a method that reads or writes the
     /// whole store.
     #[error("`{0}` is not available to a cycle that runs inside one visibility class")]

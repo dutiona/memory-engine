@@ -1,0 +1,256 @@
+//! The nightly derived job's vocabulary (#1289): what an ended segment asks of the night, and
+//! what the night keeps of each unit it ran.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::cycle_report::CycleDelta;
+use crate::types::{FactId, Timestamp};
+
+/// What one lifecycle segment asks of the nightly job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentWork {
+    /// The segment's row ID.
+    pub segment: i64,
+    /// The scopes of its events and the current scopes of the active memories made from them,
+    /// sorted, each once.
+    pub homes: Vec<i64>,
+    /// Whether one of those memories still waits in the embedding queue for its vector.
+    pub waiting: bool,
+    /// How the segment ended without a summary; `None` when it has one or calls for none.
+    pub no_summary: Option<NoSummary>,
+}
+
+/// How a segment ended without a summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoSummary {
+    /// The main agent's last prompt, tool call or turn end left no final message.
+    WentOn,
+    /// The main agent's last turn ended on an API error.
+    Error,
+}
+
+/// One unit of the nightly job, as its `nightly_units` row keeps it.
+///
+/// A row is never rewritten and a proposal is addressed as `<unit id>/<position in held>`, so the
+/// serialized form is a contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnitRecord {
+    /// The run the unit belongs to: the run's start, in RFC 3339.
+    pub run: String,
+    /// The scope ID of the Home the unit ran over.
+    pub home: i64,
+    /// The deterministic backend that ran.
+    pub backend: String,
+    pub started_at: Timestamp,
+    pub ended_at: Timestamp,
+    /// The class of the error that failed the unit, never its message, which may quote a memory.
+    pub failed: Option<String>,
+    /// The memories the unit read; its commit marks them.
+    pub read: Vec<FactId>,
+    /// Whether the unit was full, so that memories may remain.
+    pub more: bool,
+    /// The IDs of the lifecycle segments its commit marks.
+    pub segments: Vec<i64>,
+    /// Which of `segments` ended without a summary, and how.
+    pub no_summary: Vec<(i64, NoSummary)>,
+    /// The deltas its commit applies.
+    pub applied: Vec<ReportedDelta>,
+    /// The proposals that wait for the owner.
+    pub held: Vec<ReportedDelta>,
+    /// The retirements a unit may not propose.
+    pub refused: Vec<ReportedDelta>,
+    /// What the unit saw and proposes nothing for.
+    pub observed: Vec<Observation>,
+    /// How many observations there were, of which `observed` may keep only some.
+    pub observed_total: usize,
+    /// `false` when near pairs may be missing from `held` and `observed`.
+    pub pairs_complete: bool,
+}
+
+/// One delta of a unit, with why it is where it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportedDelta {
+    pub delta: CycleDelta,
+    /// A fixed phrase, never a memory's text.
+    pub ground: String,
+    /// The base importance an applied rescoring replaced, without which a clamped one could not
+    /// be reverted; `None` otherwise.
+    pub before: Option<f64>,
+}
+
+/// Something a unit saw about some memories and proposes nothing for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    pub facts: Vec<FactId>,
+    /// The similarity of a near pair.
+    pub similarity: Option<f32>,
+    /// A fixed phrase, never a memory's text.
+    pub ground: String,
+}
+
+/// The job's last run, as the store keeps it under one `config` value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightlyRun {
+    /// When the run started, which names it among the units' rows.
+    pub run: Timestamp,
+    pub trigger: NightlyTrigger,
+    /// `None` while the run is going, and after one that did not finish.
+    pub ended_at: Option<Timestamp>,
+    /// How many segments it left waiting on the embedding queue.
+    pub waiting: usize,
+}
+
+/// What one run of the job answers with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunReport {
+    /// The run as the store keeps it; a dry run's is not kept.
+    pub run: NightlyRun,
+    /// One unit per Home, in the order they ran.
+    pub units: Vec<RunUnit>,
+    /// The names of what the records point at by ID.
+    pub names: RunNames,
+}
+
+/// The names that go with a report and never into a kept row: a record holds no scope path,
+/// machine or session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunNames {
+    /// The scope path of each unit's Home, while the scope exists.
+    pub homes: BTreeMap<i64, String>,
+    /// The segments that some unit lists in `no_summary`, by row ID.
+    pub segments: BTreeMap<i64, SegmentName>,
+}
+
+/// Which session a segment is of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentName {
+    pub machine: String,
+    pub session_id: String,
+    /// The segment's number within its session.
+    pub number: i64,
+}
+
+/// One unit of a run. Once kept, its ID and a position in `held` address a proposal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunUnit {
+    /// The ID of its `nightly_units` row; `None` in a dry run, which keeps no row.
+    pub id: Option<i64>,
+    pub record: UnitRecord,
+}
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NightlyTrigger {
+    Schedule,
+    Request,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::Outcome;
+
+    #[test]
+    fn a_unit_record_keeps_its_serialized_shape() {
+        let at = |text: &str| Timestamp::parse_rfc3339(text).unwrap();
+        let reported = |delta, ground: &str, before| ReportedDelta {
+            delta,
+            ground: ground.into(),
+            before,
+        };
+        let record = UnitRecord {
+            run: "2026-01-02T03:00:00Z".into(),
+            home: 3,
+            backend: "dbscan-v1".into(),
+            started_at: at("2026-01-02T03:00:01Z"),
+            ended_at: at("2026-01-02T03:00:02Z"),
+            failed: None,
+            read: vec![7, 8],
+            more: true,
+            segments: vec![4],
+            no_summary: vec![(4, NoSummary::WentOn)],
+            applied: vec![
+                reported(
+                    CycleDelta::AdjustScore {
+                        fact_id: 7,
+                        adjustment: 1,
+                    },
+                    "recorded outcomes",
+                    Some(0.5),
+                ),
+                reported(
+                    CycleDelta::TagOutcome {
+                        fact_id: 8,
+                        outcome: Outcome::Positive,
+                    },
+                    "recorded outcomes",
+                    None,
+                ),
+            ],
+            held: vec![reported(
+                CycleDelta::Supersede {
+                    old_id: 8,
+                    new_id: 7,
+                },
+                "identical text",
+                None,
+            )],
+            refused: Vec::new(),
+            observed: vec![Observation {
+                facts: vec![7, 8],
+                similarity: Some(0.5),
+                ground: "similar, not identical".into(),
+            }],
+            observed_total: 1,
+            pairs_complete: true,
+        };
+        let stored = json!({
+            "run": "2026-01-02T03:00:00Z",
+            "home": 3,
+            "backend": "dbscan-v1",
+            "started_at": "2026-01-02T03:00:01Z",
+            "ended_at": "2026-01-02T03:00:02Z",
+            "failed": null,
+            "read": [7, 8],
+            "more": true,
+            "segments": [4],
+            "no_summary": [[4, "went_on"]],
+            "applied": [
+                {
+                    "delta": { "AdjustScore": { "fact_id": 7, "adjustment": 1 } },
+                    "ground": "recorded outcomes",
+                    "before": 0.5
+                },
+                {
+                    "delta": { "TagOutcome": { "fact_id": 8, "outcome": "Positive" } },
+                    "ground": "recorded outcomes",
+                    "before": null
+                }
+            ],
+            "held": [{
+                "delta": { "Supersede": { "old_id": 8, "new_id": 7 } },
+                "ground": "identical text",
+                "before": null
+            }],
+            "refused": [],
+            "observed": [{
+                "facts": [7, 8],
+                "similarity": 0.5,
+                "ground": "similar, not identical"
+            }],
+            "observed_total": 1,
+            "pairs_complete": true
+        });
+        assert_eq!(serde_json::to_value(&record).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_value::<UnitRecord>(stored).unwrap(),
+            record
+        );
+    }
+}

@@ -726,3 +726,96 @@ fn an_event_id_shaped_like_a_token_never_reaches_the_log() {
     );
     assert!(!log.contains(&token), "the log holds the token:\n{log}");
 }
+
+/// A loopback port the OS has just handed out, for the child to bind.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// How many `user:alice` scopes the store in `dir` holds.
+fn user_scopes(dir: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(dir.join("memory.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM scopes WHERE label = 'user:alice'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// #1289: the nightly job is off by default. With it on, its operator port is bound before the
+/// store opens, so a refused start migrates nothing.
+#[test]
+fn without_the_setting_nothing_listens_and_nothing_runs() {
+    // The default operator port is taken for the whole test: by this listener, or by whatever
+    // on the host refused it.
+    let _taken = std::net::TcpListener::bind("127.0.0.1:8098");
+
+    let off = tempfile::tempdir().unwrap();
+    let mut server = ServerProcess::spawn(off.path(), &[], &[]);
+    assert!(server.wait_ready().is_ok(), "stderr:\n{}", server.stderr());
+    assert!(server.terminate().success(), "stderr:\n{}", server.stderr());
+    assert_eq!(user_scopes(off.path()), 0, "the job wrote its scope");
+
+    let dir = tempfile::tempdir().unwrap();
+    let previous = stale_store(dir.path()).to_string();
+    let mut server = ServerProcess::spawn(dir.path(), &["--nightly-at", "02:30"], &[]);
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(1), "stderr:\n{}", server.stderr());
+    assert!(
+        server.stderr().contains("127.0.0.1:8098"),
+        "stderr:\n{}",
+        server.stderr()
+    );
+    assert_eq!(schema_version(dir.path()), previous);
+
+    // A time off the grammar, and the port without the job: flag or variable.
+    let port = free_port().to_string();
+    for (args, envs, says) in [
+        (
+            vec!["--nightly-at", "2:30", "--operator-port", &port],
+            vec![],
+            "HH:MM",
+        ),
+        (vec!["--operator-port", &port], vec![], "--nightly-at"),
+        (
+            vec![],
+            vec![("MEMORY_MCP_OPERATOR_PORT", port.as_str())],
+            "--nightly-at",
+        ),
+    ] {
+        let mut server = ServerProcess::spawn(dir.path(), &args, &envs);
+        let status = server.wait_exit(Duration::from_secs(10));
+        let stderr = server.stderr();
+        assert_eq!(status.code(), Some(2), "stderr:\n{stderr}");
+        assert!(stderr.contains(says), "stderr:\n{stderr}");
+        assert_eq!(schema_version(dir.path()), previous);
+    }
+
+    // On, from the environment: the operator listener answers and the owner's scope is there.
+    let on = tempfile::tempdir().unwrap();
+    let port = free_port().to_string();
+    let at = common::half_a_day_from_now();
+    let mut server = ServerProcess::spawn(
+        on.path(),
+        &[],
+        &[
+            ("MEMORY_MCP_NIGHTLY_AT", &at),
+            ("MEMORY_MCP_OPERATOR_PORT", &port),
+        ],
+    );
+    assert!(server.wait_ready().is_ok(), "stderr:\n{}", server.stderr());
+    let answer = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{port}/nightly/dry-run"))
+        .send()
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.json::<Value>().unwrap()["units"], json!([]));
+    assert!(server.terminate().success(), "stderr:\n{}", server.stderr());
+    assert_eq!(user_scopes(on.path()), 1);
+}

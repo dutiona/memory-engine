@@ -743,8 +743,8 @@ fn all_nine_indexes_created() {
             |r| r.get(0),
         )
         .unwrap();
-    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20)
-    assert_eq!(count, 43);
+    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20) + 2 nightly (v22: reports by Home, outcome events)
+    assert_eq!(count, 45);
 }
 
 // --- Migration framework tests ---
@@ -1608,6 +1608,9 @@ CREATE INDEX idx_events_mcp_call ON events((CASE WHEN json_valid(payload) THEN j
 -- index: idx_events_origin_seq
 CREATE INDEX idx_events_origin_seq ON events(origin_node_id, sequence_id);
 
+-- index: idx_events_outcome
+CREATE INDEX idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
+
 -- index: idx_events_scope
 CREATE INDEX idx_events_scope ON events(scope_id);
 
@@ -1677,6 +1680,9 @@ CREATE INDEX idx_lifecycle_segments_open ON lifecycle_segments(received_at) WHER
 -- index: idx_lineage_wisdom_fact_id
 CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 
+-- index: idx_nightly_units_home
+CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
+
 -- index: idx_recall_injections_session
 CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 
@@ -1738,10 +1744,13 @@ CREATE TABLE 'facts_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOU
 CREATE TABLE lifecycle_receipts ( machine TEXT NOT NULL, event_id TEXT NOT NULL, body_sha256 BLOB NOT NULL CHECK(length(body_sha256) = 32), received_at TEXT NOT NULL, event_row INTEGER REFERENCES events(id), call_event INTEGER REFERENCES events(id) ON DELETE SET NULL, quarantine TEXT CHECK(quarantine IS NULL OR json_valid(quarantine)), CHECK((quarantine IS NULL) = (event_row IS NOT NULL)), PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
 
 -- table: lifecycle_segments
-CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL, session_id TEXT NOT NULL, number INTEGER NOT NULL, start_key TEXT NOT NULL, last_key TEXT NOT NULL, received_at TEXT NOT NULL, counts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(counts)), main_turns INTEGER NOT NULL DEFAULT 0, final_key TEXT, final_fact INTEGER REFERENCES facts(id) ON DELETE SET NULL, ended_by TEXT CHECK(ended_by IN ('session_end', 'session_start', 'gap', 'idle')), ended_at TEXT, UNIQUE (machine, session_id, number) );
+CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL, session_id TEXT NOT NULL, number INTEGER NOT NULL, start_key TEXT NOT NULL, last_key TEXT NOT NULL, received_at TEXT NOT NULL, counts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(counts)), main_turns INTEGER NOT NULL DEFAULT 0, final_key TEXT, final_fact INTEGER REFERENCES facts(id) ON DELETE SET NULL, ended_by TEXT CHECK(ended_by IN ('session_end', 'session_start', 'gap', 'idle')), ended_at TEXT, dreamt_at TEXT, UNIQUE (machine, session_id, number) );
 
 -- table: lineage
 CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, source_fact_ids TEXT NOT NULL CHECK(json_valid(source_fact_ids)), provenance TEXT NOT NULL CHECK(json_valid(provenance)) );
+
+-- table: nightly_units
+CREATE TABLE nightly_units ( id INTEGER PRIMARY KEY, run TEXT NOT NULL, home INTEGER NOT NULL, report TEXT NOT NULL CHECK(json_valid(report)) );
 
 -- table: recall_injections
 CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
@@ -3258,7 +3267,7 @@ fn fresh_vs_migrated_recall_log_converge() {
 /// release: the tests execute the documented file.
 fn simulate_v19(conn: &Connection) {
     init_schema(conn).unwrap();
-    conn.execute_batch(include_str!("downgrade_v21_to_v19.sql"))
+    conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
         .unwrap();
 }
 
@@ -3352,15 +3361,54 @@ fn only_a_text_or_id_update_touches_the_index() {
     assert_text_index_in_step(&conn);
 }
 
+/// Run on a store whose schema it does not know, the file changes nothing: not the index, not the
+/// trigger, not the version.
+#[test]
+fn the_way_back_refuses_a_schema_it_does_not_know() {
+    let newer = (CURRENT_SCHEMA_VERSION + 1).to_string();
+    for version in [Some(newer.as_str()), Some("nonsense"), None] {
+        let conn = open_memory().unwrap();
+        init_schema(&conn).unwrap();
+        match version {
+            Some(version) => set_config(&conn, "schema_version", version).unwrap(),
+            None => {
+                conn.execute("DELETE FROM config WHERE key = 'schema_version'", [])
+                    .unwrap();
+            }
+        }
+        let trigger = normalized_object_sql(&conn, "facts_fts_au");
+
+        conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
+            .expect_err("an unknown schema is refused");
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+
+        assert!(index_exists(&conn, "idx_facts_home"), "{version:?}");
+        assert_eq!(normalized_object_sql(&conn, "facts_fts_au"), trigger);
+        assert_eq!(
+            get_config(&conn, "schema_version").unwrap().as_deref(),
+            version
+        );
+    }
+}
+
 /// The way back to the release that knows schema 19: whatever step the store is at, every row
-/// stays and the index matches again, even when it did not before; the next upgrade works.
+/// stays and the index matches again, even when it did not before. What schema 22 added stays, so
+/// the next upgrade works and finds the night's mark and report.
 #[test]
 fn the_downgrade_gives_back_v19_and_migrates_again() {
     let conn = open_memory().unwrap();
     init_schema(&conn).unwrap();
     insert_fact(&conn, "kestrel");
+    insert_ended_segment(&conn, "marked");
+    conn.execute_batch(
+        "UPDATE lifecycle_segments SET dreamt_at = '2026-01-02T00:00:00Z';
+         INSERT INTO nightly_units (run, home, report) VALUES ('2026-01-02T00:00:00Z', 1, '{}');",
+    )
+    .unwrap();
 
-    for version in ["21", "20", "19"] {
+    for version in ["22", "21", "20", "19"] {
         set_config(&conn, "schema_version", version).unwrap();
         // A text changed behind the trigger's back.
         conn.execute_batch(
@@ -3369,7 +3417,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         .unwrap();
         check_text_index(&conn).expect_err("the index is out of step");
 
-        conn.execute_batch(include_str!("downgrade_v21_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
             .unwrap();
         assert_eq!(
             get_config(&conn, "schema_version").unwrap().as_deref(),
@@ -3384,6 +3432,8 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
              INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END"
         );
     }
+    // The release at 19 writes a segment with its own column list.
+    insert_ended_segment(&conn, "written-at-19");
 
     let before = text_index_rows(&conn);
     migrate(&conn, None).unwrap();
@@ -3396,5 +3446,126 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     let content: String = conn
         .query_row("SELECT content FROM facts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(content, "kestrel nest nest nest");
+    assert_eq!(content, "kestrel nest nest nest nest");
+    assert_eq!(
+        dreamt_at(&conn, "marked").as_deref(),
+        Some("2026-01-02T00:00:00Z")
+    );
+    assert_eq!(dreamt_at(&conn, "written-at-19"), None);
+    let reports: Vec<(String, i64, String)> = conn
+        .prepare("SELECT run, home, report FROM nightly_units")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        reports,
+        [("2026-01-02T00:00:00Z".to_string(), 1, "{}".to_string())]
+    );
+}
+
+// --- v21 → v22 (the nightly job's segment mark and kept reports, #1289) ---
+
+/// What schema 22 adds beside the `lifecycle_segments.dreamt_at` column.
+const NIGHTLY_OBJECTS: [&str; 3] = [
+    "nightly_units",
+    "idx_nightly_units_home",
+    "idx_events_outcome",
+];
+
+/// Roll a fresh DB back to a simulated v21 state: drop the v22 column, table and indexes (the
+/// table's index goes with it) and reset `schema_version` to 21.
+fn simulate_v21(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE lifecycle_segments DROP COLUMN dreamt_at;
+         DROP TABLE nightly_units;
+         DROP INDEX idx_events_outcome;",
+    )
+    .unwrap();
+    set_config(conn, "schema_version", "21").unwrap();
+}
+
+/// An ended segment, written with the column list of a release that does not know `dreamt_at`.
+fn insert_ended_segment(conn: &Connection, session_id: &str) {
+    conn.execute(
+        "INSERT INTO lifecycle_segments
+             (machine, session_id, number, start_key, last_key, received_at, counts,
+              main_turns, final_key, final_fact, ended_by, ended_at)
+         VALUES ('laptop', ?1, 1, 'k', 'k', '2026-01-01T00:00:00Z', '{}', 1, NULL, NULL,
+                 'session_end', '2026-01-01T00:00:00Z')",
+        [session_id],
+    )
+    .unwrap();
+}
+
+fn dreamt_at(conn: &Connection, session_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT dreamt_at FROM lifecycle_segments WHERE session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn migrate_v21_to_v22_adds_the_mark_the_reports_and_the_index() {
+    let conn = open_memory().unwrap();
+    simulate_v21(&conn);
+    insert_ended_segment(&conn, "before");
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    assert!(table_exists(&conn, "nightly_units"));
+    for index in &NIGHTLY_OBJECTS[1..] {
+        assert!(index_exists(&conn, index), "{index}");
+    }
+    assert_eq!(dreamt_at(&conn, "before"), None);
+}
+
+#[test]
+fn fresh_vs_migrated_nightly_converge() {
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+    let migrated = open_memory().unwrap();
+    simulate_v21(&migrated);
+    migrate(&migrated, None).unwrap();
+
+    // The altered table's SQL text differs from the fresh one; its columns must not.
+    assert_eq!(
+        table_columns(&fresh, "lifecycle_segments"),
+        table_columns(&migrated, "lifecycle_segments")
+    );
+    for obj in NIGHTLY_OBJECTS {
+        assert_eq!(
+            normalized_object_sql(&fresh, obj),
+            normalized_object_sql(&migrated, obj),
+            "fresh-init and migrated {obj} DDL must converge"
+        );
+    }
+}
+
+#[test]
+fn the_outcome_count_reads_its_index() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::store::events::COUNT_OUTCOME_SIGNALS_BATCH
+        ))
+        .unwrap()
+        .query_map(["[1]"], |r| r.get(3))
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter().any(|step| step.contains("idx_events_outcome")),
+        "{plan:?}"
+    );
 }

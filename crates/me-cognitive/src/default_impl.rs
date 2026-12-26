@@ -69,6 +69,9 @@ pub struct DefaultDreamCycle {
 }
 
 impl DefaultDreamCycle {
+    /// The `method_version` of its reports, for a record that has no report to read it from.
+    pub const METHOD_VERSION: &'static str = METHOD_VERSION;
+
     /// Construct with an explicit [`DreamCycleConfig`].
     #[must_use]
     pub const fn new(config: DreamCycleConfig) -> Self {

@@ -2,8 +2,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use memory_engine::types::Timestamp;
+use memory_engine::types::nightly::RunReport;
 use serde::Serialize;
 
+use super::nightly;
 use crate::db::ensure_store_exists;
 use crate::output::{self, OutputFormat};
 
@@ -27,10 +29,12 @@ struct StatusReport {
     /// Deliveries the capture contract did not keep, by reason (#1171): store-wide, and it
     /// survives `erase --machine`.
     skipped: std::collections::BTreeMap<String, u64>,
+    /// The nightly job's last run with the units it kept; `null` before the first (#1289).
+    nightly: Option<RunReport>,
 }
 
-/// Report the deferred-embedding queue (#1021), the redaction counters (#1024) and the
-/// quarantined lifecycle events (#1025).
+/// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
+/// quarantined lifecycle events (#1025) and the nightly job's last run (#1289).
 ///
 /// Reads through one read-only connection: it builds no engine, takes no store lock and
 /// never migrates, so it runs beside a live server. Exits 0 in every queue state; the
@@ -42,6 +46,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
+    let nightly = memory_engine::read_last_nightly(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,
@@ -58,11 +63,15 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         stubbed: counts.stubbed,
         quarantined,
         skipped,
+        nightly,
     };
 
     match format {
         OutputFormat::Json => output::print_json(&report)?,
-        OutputFormat::Table => print_table(&report),
+        OutputFormat::Table => {
+            print_table(&report);
+            nightly::print(report.nightly.as_ref(), false, format)?;
+        }
         OutputFormat::Plain => {
             let value = |v: Option<&str>| v.map(escape_controls).unwrap_or_default();
             println!("waiting={}", report.waiting);
@@ -88,6 +97,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             for (reason, total) in &report.skipped {
                 println!("skipped.{reason}={total}");
             }
+            nightly::print(report.nightly.as_ref(), false, format)?;
         }
     }
     Ok(())
@@ -141,8 +151,8 @@ fn age(secs: i64) -> String {
     }
 }
 
-/// An embedder's error body reaches the terminal: escape its control characters.
-fn escape_controls(text: &str) -> String {
+/// Stored and received text reaches the terminal: escape its control characters.
+pub fn escape_controls(text: &str) -> String {
     text.chars()
         .fold(String::with_capacity(text.len()), |mut out, c| {
             if c.is_control() {

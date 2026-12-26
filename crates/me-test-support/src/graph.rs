@@ -240,7 +240,7 @@ pub async fn scope_ids_empty_slice_means_all<F: ConformanceBackend>(f: &F) {
         "list_active_facts_in_period"
     );
     has!(
-        be.list_undreamt_facts_in_period(period_start, period_end, &[], None)
+        be.list_undreamt_facts_in_period(period_start, period_end, &[], None, None)
             .await
             .expect("undreamt"),
         id,

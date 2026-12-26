@@ -85,6 +85,12 @@ pub const MAX_FACTS_FOR_CLUSTERING: usize = 50_000;
 /// every two of them.
 pub const MAX_NEAR_PAIRS: usize = 50_000;
 
+/// How many unprocessed memories one unit of a dream cycle reads (#1289).
+///
+/// It bounds the unit's clustering (every one of them against every other) and the write that
+/// marks them processed. The rest of a Home waits for the next run.
+pub const MAX_UNIT_FACTS: usize = 256;
+
 /// Measure the serialized byte length of `value`, aborting once it provably
 /// exceeds `limit`.
 ///

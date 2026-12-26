@@ -120,7 +120,7 @@ impl DreamCtx for EngineDreamCtx<'_> {
         // there is no inherent `MemoryEngine` method of this name to delegate to.
         self.0
             .storage
-            .list_undreamt_facts_in_period(window.start, window.end, &[], None)
+            .list_undreamt_facts_in_period(window.start, window.end, &[], None, None)
             .await
     }
 
@@ -297,11 +297,14 @@ impl MemoryEngine {
     /// Run a `DreamCycle` over the memories of one visibility class (ADR-0022 §3), returning its
     /// **unapplied** report; [`Self::apply_unit_report`] applies it.
     ///
-    /// The cycle is shown the valid memories of the class's Home that no cycle has processed yet,
-    /// and the pinned memories of the Home and of the user. It cannot reach the rest of the store:
-    /// the other methods of its context are refused with
+    /// The cycle is shown the valid memories of the class's Home that no cycle has processed yet
+    /// and that the embedding queue does not hold, at most 256 of them, most important first
+    /// ([`UnitReport::more`](crate::cognitive::UnitReport::more) says that the bound was
+    /// reached), and the pinned memories of the Home and of the user. It cannot reach the rest of
+    /// the store: the other methods of its context are refused with
     /// [`CycleError::UnitCapability`](crate::error::CycleError::UnitCapability). A delta that would
-    /// retire a memory the user wrote is taken out of the report (ADR-0022 §5).
+    /// retire a memory the user wrote is taken out of the report (ADR-0022 §5) and kept on
+    /// [`UnitReport::refused`](crate::cognitive::UnitReport::refused).
     ///
     /// # Errors
     ///

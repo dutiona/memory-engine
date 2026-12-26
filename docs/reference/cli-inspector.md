@@ -24,7 +24,8 @@ cargo build -p memory-engine-cli --release
 
 ### Usage
 
-Every command requires `--db <path>` (or set `MEMORY_ENGINE_DB` env var):
+Every command but `nightly` (below) requires `--db <path>` (or set `MEMORY_ENGINE_DB` env
+var):
 
 ```bash
 export MEMORY_ENGINE_DB=/path/to/agent.db
@@ -43,7 +44,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
 - **Take the lock** (writable): `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `erase`, `import` (its new
   target), `migrate` (when it applies migrations), `prune`, `record-outcome`, `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
-  `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`.
+  `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, and `nightly`, which opens no store:
+  the running server does its writing.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
 processes and containers on one host that share the store's volume, never across hosts or on a network filesystem.
@@ -119,6 +121,7 @@ last embed success: 2026-11-17T09:12:03+00:00
 last embed error: 2026-11-17T09:10:41+00:00: embedder: embedding endpoint returned 503 Service Unavailable: …
 redaction: 12 redacted, 3 stubbed
 lifecycle: 0 quarantined
+nightly job: never ran
 ```
 
 - `waiting`: items not failed, due now or backing off; `oldest`: the age of the oldest of them, in its largest whole
@@ -132,17 +135,22 @@ lifecycle: 0 quarantined
 - `skipped`: appended to the `lifecycle:` line, one `; skipped: <reason> <n>` per reason of a delivery the capture
   contract did not keep (ADR-0020 §6, #1171), and nothing when nothing was skipped; store-wide, it survives `erase --machine` as the redaction totals do, and it counts skipped
   deliveries (a delivery whose 204 was lost counts again).
+- `nightly job`: the last run of [the nightly job](mcp-server.md#the-nightly-job), with the units it kept, printed as
+  `nightly` (below) prints a report, or `never ran`. A run with no end reads
+  `did not finish`: it was stopped or failed, or is still going. `status` shows the last run only.
 
-`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","redacted","stubbed","quarantined","skipped"}`,
-`skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each),
-each absent value `null`; `--format plain` prints the same keys as `key=value` lines, an absent value empty. Error
+`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","redacted","stubbed","quarantined","skipped","nightly"}`,
+`skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each), `nightly` the last run's report or
+`null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
+run), each absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
 texts come from the embedder, so their control characters are escaped in the table and plain formats. `status` exits 0
 in every queue state; the alarm is in the output.
 
 It builds no engine: it opens one SQLite connection with `SQLITE_OPEN_READ_ONLY` and a 5 s busy timeout, checks that
 the connection is read-only, and checks the schema version without migrating. It takes no lock, so it runs beside a
-live server and a writer and changes nothing. A store below schema v18 has no lifecycle tables and one below v17 has no queue: `status` exits 1 with an error
-naming the migration it needs (a store newer than the binary is refused too), and the store stays as it was.
+live server and a writer and changes nothing. A store at an older schema than the binary's is refused: `status` exits 1
+with an error naming the migration it needs (a store newer than the binary is refused too), and the store stays as it
+was.
 
 A store whose facts all wait has no embedding identity yet; its first fact, or the `import` that restored it,
 recorded the store's dimension, so the commands that open the engine open it at that dimension.
@@ -157,6 +165,82 @@ supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) m
 it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
 snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.
 
+#### `nightly` — Ask the Server for a Run
+
+```bash
+memory-engine-cli nightly --dry-run
+memory-engine-cli nightly
+podman exec <container> memory-engine-cli nightly   # in the server's container
+```
+
+Asks the running server for one run of [the nightly job](mcp-server.md#the-nightly-job), on demand, and prints its
+report. It needs no `--db`: it opens no store and takes no lock. It calls `127.0.0.1` only, through no proxy and
+following no redirect, so it runs on the server's host or in its container, and the job must be on
+(`--nightly-at` on the server).
+
+- `--dry-run`: report what a run would do and write nothing. The answer is the only copy of that report. No unit is kept,
+  so a held proposal reads `dry/<position>` instead of `<unit>/<position>`.
+- `--operator-port <port>`: the server's [operator port](mcp-server.md#the-nightly-job), 8098 by default, or
+  `MEMORY_MCP_OPERATOR_PORT`.
+
+The command waits as long as the run takes; a first run is long. It exits 0 with a report, and 1 with one line when a run
+is already in progress, when no server answers, or when the server answers anything else (`the server answered <status>`,
+followed by the class of the error when the run failed).
+
+```text
+nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segments marked, 1 waiting; 2 units, 1 failed
+  user:alice/project:p: 41 read, 0 applied, 2 held, 0 refused, 5 observed; more to read
+    held 17/0: promote memory 812: the most important of 4 similar memories
+    held 17/1: retire memory 77 for memory 45: identical text
+    no summary: session 0b6c1f on laptop, segment 3: ended on an error
+  unscoped:laptop: failed: storage
+```
+
+- The first line: when the run started, what started it (`schedule` or `request`), when it ended, the segments its units
+  marked (in a dry run, those a run would mark), the segments left waiting on the embedding queue, and its units.
+- One line per unit, by the Home's scope path (`home <id>` if the scope is gone): the memories it read, what it applies,
+  holds, refuses and observes; `more to read` when it took its 256 and others may remain. A failed unit shows the class
+  of its error.
+- `held <unit>/<position>`: a proposal, its address and its ground. Nothing acts on it yet. Look a memory up with
+  `inspect <id>`.
+- `no summary`: a session segment that ended with no final message, or on an error.
+
+`--format json` prints the report itself (`status` puts it under `nightly`):
+
+| Member | Holds |
+|---|---|
+| `run` | `{run, trigger, ended_at, waiting}`; `ended_at` is `null` for a run that has not ended |
+| `units` | `[{id, record}]`; `id` is `null` in a dry run. `record` holds `run`, `home`, `backend`, `started_at`, `ended_at`, `failed`, `read` (memory IDs), `more`, `segments`, `no_summary`, `applied`, `held`, `refused`, `observed`, `observed_total` and `pairs_complete` |
+| `names` | `{homes, segments}`: each Home's scope path by scope ID, and `{machine, session_id, number}` of each segment without a summary by row ID |
+
+`--format plain` prints the run's values as `nightly.<key>=` lines, then each unit's as `nightly.unit.<n>.<key>=`:
+the unit's ID, its Home and the Home's path, the counts of the table format, `more`, `pairs_complete` and `failed`, one
+`.held.<position>` per proposal and one `.no_summary.<segment row id>` per segment without a summary.
+
+`status` shows the last run only. The held proposals of every run stay in the `nightly_units` table, and until a command
+reads them this query lists them, read-only, beside a running server:
+
+```sql
+SELECT u.id || '/' || h.key AS proposal,
+       u.run,
+       s.label AS home,
+       CASE WHEN json_type(h.value, '$.delta.Promote') IS NULL THEN 'retire' ELSE 'promote' END AS change,
+       COALESCE(json_extract(h.value, '$.delta.Promote.fact_id'),
+                json_extract(h.value, '$.delta.Supersede.old_id')) AS memory,
+       json_extract(h.value, '$.delta.Supersede.new_id') AS kept,
+       json_extract(h.value, '$.ground') AS ground
+  FROM nightly_units AS u
+  LEFT JOIN scopes AS s ON s.id = u.home,
+       json_each(u.report, '$.held') AS h
+ ORDER BY u.id, h.key;
+```
+
+```bash
+podman exec -i <container> sqlite3 -readonly -header -cmd '.timeout 5000' <db> < held.sql
+```
+
+A proposal stays listed whatever became of its memories since: one may have been forgotten or erased.
+
 #### `export -o <path>` — Export State
 
 ```bash
@@ -169,6 +253,11 @@ memory-engine-cli export -o backup.json.zst --export-format json-zst
 Exports the full engine state. JSON is human-readable; SQLite is a WAL-safe binary copy; compressed formats save space. Every format opens the store read-only, so an export runs against a live store, beside a running server. A JSON export reads every
 collection inside one read transaction, which in WAL mode is one snapshot of the store: an event the running server
 commits while the export runs is in none of them, so a receipt never names an event the export lacks.
+
+A JSON export does not carry the recall log, the [nightly job](mcp-server.md#the-nightly-job)'s reports (`nightly_units`)
+or its marks on the segments, and an `import` leaves the job's last-run value out. It does carry the `dream_cycle` mark of
+each memory a unit read. So after an `import` the ended segments are due again while their memories stay marked: the
+undecided proposals are gone, and `status` says the job never ran. The SQLite export and the file backups keep them all.
 
 #### `import <snapshot>` — Restore from Snapshot
 
@@ -494,7 +583,8 @@ The CLI is a workspace member crate (`memory-engine-cli/`). Its inspection comma
 2. Calls the library's API
 3. Formats output according to `--format`
 
-`schema`, `migrate --check` and `status` build no engine: they read the store through one read-only connection.
+`schema`, `migrate --check` and `status` build no engine: they read the store through one read-only connection. `nightly`
+opens no store at all: it is an HTTP call to the server.
 
 ### Known Limitations
 

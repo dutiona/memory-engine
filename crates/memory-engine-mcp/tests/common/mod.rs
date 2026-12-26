@@ -14,6 +14,7 @@ use memory_engine_mcp::auth::TokenTable;
 use memory_engine_mcp::embedding::HttpEmbeddingProvider;
 use memory_engine_mcp::home::User;
 use memory_engine_mcp::http;
+use memory_engine_mcp::nightly::{DailyTime, OperatorListener, Scheduled};
 use memory_engine_mcp::server::MemoryMcpServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -107,6 +108,8 @@ struct Setup {
     restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
+    /// Whether the nightly job is on, its operator listener on an ephemeral loopback port.
+    nightly: bool,
 }
 
 /// Every port handed out by [`closed_port`], held for the life of the test binary.
@@ -272,6 +275,13 @@ pub fn holds_no_fragment(text: &str, secret: &str) -> bool {
         .as_bytes()
         .windows(8)
         .all(|w| !holds(text.as_bytes(), w))
+}
+
+/// A nightly time, `HH:MM`, half a day from now: no scheduled run meets the test that asks for it.
+#[must_use]
+pub fn half_a_day_from_now() -> String {
+    let at = memory_engine::types::Timestamp::now() + memory_engine::types::Duration::hours(12);
+    at.format_minute().split_once(' ').unwrap().1.to_owned()
 }
 
 /// The authenticated machine `name`, as the Bearer layer would produce it.
@@ -462,6 +472,11 @@ pub struct TestServer {
     closed: Option<(u16, Option<tokio::net::TcpSocket>)>,
     /// What a [`FirstUrl`] list leads with; held so its port stays closed or its mock stays up.
     _first: Option<FirstHold>,
+    /// A clone of the server that is serving: it shares that one's claims and shutdown fence.
+    served: Option<MemoryMcpServer>,
+    nightly: bool,
+    /// The operator listener's URL, empty without the nightly job.
+    pub operator_url: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -474,6 +489,15 @@ impl TestServer {
     pub async fn start_with_hosts(allowed_hosts: &[&str]) -> Self {
         Self::start_with(Setup {
             allowed_hosts: allowed_hosts.iter().map(|h| (*h).to_owned()).collect(),
+            ..Setup::default()
+        })
+        .await
+    }
+
+    /// A server with the nightly job on.
+    pub async fn start_nightly() -> Self {
+        Self::start_with(Setup {
+            nightly: true,
             ..Setup::default()
         })
         .await
@@ -629,6 +653,7 @@ impl TestServer {
             denylist,
             restore_snapshot,
             read_pool_size,
+            nightly,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -696,6 +721,9 @@ impl TestServer {
             denylist,
             closed,
             _first: first,
+            served: None,
+            nightly,
+            operator_url: String::new(),
             shutdown: None,
             task: None,
         };
@@ -717,13 +745,23 @@ impl TestServer {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}", listener.local_addr().unwrap());
+        self.served = Some(server.clone());
         let (tx, rx) = oneshot::channel();
         let hosts = self.allowed_hosts.clone();
+        let nightly = if self.nightly {
+            let operator = OperatorListener::bind(0).await.unwrap();
+            self.operator_url = format!("http://{}", operator.local_addr().unwrap());
+            let at = DailyTime::parse(&half_a_day_from_now()).unwrap();
+            Some(Scheduled::new(&server, at, operator).await.unwrap())
+        } else {
+            None
+        };
         self.task = Some(tokio::spawn(http::serve(
             listener,
             server,
             tokens,
             hosts,
+            nightly,
             async move {
                 let _ = rx.await;
             },
@@ -775,6 +813,11 @@ impl TestServer {
     #[must_use]
     pub fn db(&self) -> PathBuf {
         self.dir.path().join("memory.db")
+    }
+
+    #[must_use]
+    pub const fn served(&self) -> &MemoryMcpServer {
+        self.served.as_ref().expect("the server serves")
     }
 
     /// Fact `id`'s embedding-queue row, `(attempts, next_attempt_at, failed_at, last_error)`;
@@ -1156,20 +1199,8 @@ impl TestServer {
         let query = words.join(" OR ");
         let mut rows = 25_000_u64;
         loop {
-            conn.execute(
-                &format!(
-                    "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, \
-                     t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
-                     last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
-                     WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
-                     SELECT content || ' copied to make full-text search slow', content_hash, \
-                     embedding, fact_type, '2001-01-01T00:00:00Z', t_expired, t_valid, t_invalid, \
-                     source_event_id, importance, access_count, last_accessed, metadata, scope_id, \
-                     is_pinned, importance_score, surfaced_at FROM facts, c WHERE id = ?1"
-                ),
-                [template],
-            )
-            .unwrap();
+            let longer = " copied to make full-text search slow";
+            copy_fact(&conn, template, rows, longer, None, false);
             let began = Instant::now();
             let found = conn
                 .prepare(
@@ -1185,6 +1216,30 @@ impl TestServer {
                 .count();
             let took = began.elapsed();
             assert_eq!(found, 60);
+            if took >= floor {
+                return took;
+            }
+            rows *= 2;
+        }
+    }
+
+    /// Make a nightly unit's first read of the Home of fact `template` take at least `floor` on
+    /// this machine, and return what one took. Pinned copies of the fact, which every unit of the
+    /// Home reads as context and none takes as its own, double until reading the store's memories
+    /// lasts `floor`: measured, never a fixed count.
+    pub async fn slow_unit_read(&self, template: i64, floor: Duration) -> Duration {
+        // Metadata is decoded with each memory read, and a repeated key is parsed each time and
+        // kept once: a few thousand copies read slowly and stay small in memory. The mark keeps
+        // them out of the unit's own memories.
+        let metadata = format!("{{\"dream_cycle\":0{}}}", ",\"pad\":0".repeat(2_000));
+        let mut rows = 1_000_u64;
+        loop {
+            let conn = rusqlite::Connection::open(self.db()).unwrap();
+            copy_fact(&conn, template, rows, "", Some(&metadata), true);
+            drop(conn);
+            let began = Instant::now();
+            self.engine.list_active_facts(None).await.unwrap();
+            let took = began.elapsed();
             if took >= floor {
                 return took;
             }
@@ -1221,6 +1276,45 @@ impl TestServer {
     #[must_use]
     pub fn snapshot_path(&self) -> PathBuf {
         self.dir.path().join("memory.db.snapshot")
+    }
+
+    /// A POST to `path` on the operator listener of [`start_nightly`](Self::start_nightly).
+    pub fn operator(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client.post(format!("{}{path}", self.operator_url))
+    }
+
+    /// A memory at the scope path `home` beside a failed unit of it, which puts the Home on the
+    /// nightly job's backlog: the next run has a unit for it. Returns its scope ID.
+    pub async fn backlog(&self, home: &str) -> i64 {
+        self.seed(Some(home), "an old note", json!({})).await;
+        let home = self.engine.resolve_scope_path(home).unwrap();
+        self.engine
+            .fail_unit(home, memory_engine::types::Timestamp::now(), "storage")
+            .await
+            .unwrap();
+        home
+    }
+
+    /// Take the store's write lock, then ask for two runs. One is refused: the other is then held
+    /// at its first write until the returned connection is dropped.
+    pub async fn hold_a_run(
+        &self,
+    ) -> (
+        rusqlite::Connection,
+        reqwest::Response,
+        JoinHandle<reqwest::Response>,
+    ) {
+        let lock = rusqlite::Connection::open(self.db()).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ask = || {
+            let request = self.operator("/nightly/run");
+            tokio::spawn(async move { request.send().await.unwrap() })
+        };
+        let (mut first, mut second) = (ask(), ask());
+        tokio::select! {
+            refused = &mut first => (lock, refused.unwrap(), second),
+            refused = &mut second => (lock, refused.unwrap(), first),
+        }
     }
 
     /// Fire the shutdown signal and wait for `serve` to return.
@@ -1555,6 +1649,33 @@ impl Drop for ServerProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Insert `rows` copies of fact `template`, all created long ago. A copy's text ends with
+/// `suffix`, it keeps the template's metadata unless `metadata` replaces it, and it is pinned
+/// when `pinned` or when the template is.
+fn copy_fact(
+    conn: &rusqlite::Connection,
+    template: i64,
+    rows: u64,
+    suffix: &str,
+    metadata: Option<&str>,
+    pinned: bool,
+) {
+    conn.execute(
+        &format!(
+            "INSERT INTO facts (content, content_hash, embedding, fact_type, t_created, \
+             t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+             last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
+             WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
+             SELECT content || ?2, content_hash, embedding, fact_type, '2001-01-01T00:00:00Z', \
+             t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
+             last_accessed, coalesce(?3, metadata), scope_id, max(is_pinned, ?4), \
+             importance_score, surfaced_at FROM facts, c WHERE id = ?1"
+        ),
+        rusqlite::params![template, suffix, metadata, pinned],
+    )
+    .unwrap();
 }
 
 /// The full scope path of scope `id`, root excluded, as `user:alice/project:x`.

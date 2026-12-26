@@ -232,4 +232,68 @@ pub trait ConsolidationStore: Send + Sync {
         provenance: &me_types::types::PromotionProvenance,
         declared: &me_types::types::EmbeddingFingerprint,
     ) -> Result<(me_types::types::PromotionResult, Vec<i64>)>;
+
+    // -------------------------------------------------------------------------
+    // The nightly job (#1289): what a unit writes and what the next run takes again.
+    // -------------------------------------------------------------------------
+
+    /// Commit one unit of the nightly job in one transaction: the deltas of `record.applied`,
+    /// the dream-cycle mark of every memory of `record.read`, the mark of every segment of
+    /// `record.segments`, and the record itself. Returns the unit as kept, with its ID.
+    ///
+    /// The kept copy also says the base importance each rescoring replaced
+    /// (`ReportedDelta::before`). What the record holds, refused or observed is kept and not
+    /// acted on. The store-wide `last_dream_cycle_at` and `dream_cycle_history` stay as they
+    /// are, and no vector changes.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written on any error.
+    ///
+    /// - [`CycleError::OutsideClass`](me_types::error::CycleError::OutsideClass) when
+    ///   `record.home` is not the class's Home, an applied delta names a memory the unit did not
+    ///   read, or a memory it read is filed elsewhere;
+    /// - `CycleError::NeedsApproval` when an applied delta is neither a rescoring nor an outcome
+    ///   tag;
+    /// - [`MemoryError::Internal`](me_types::error::MemoryError::Internal) when the record names a
+    ///   failure: such a row is [`keep_failed_unit`](Self::keep_failed_unit)'s;
+    /// - `CycleError::UnknownFact`, `CycleError::AlreadyExpired` (a memory an applied delta
+    ///   names) and `CycleError::AdjustmentOutOfRange`;
+    /// - [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when a segment is not
+    ///   one that ended and has no mark;
+    /// - `MemoryError::Storage` on a backend failure.
+    async fn commit_nightly_unit(
+        &self,
+        class: me_types::types::VisibilityClass,
+        record: &me_types::types::nightly::UnitRecord,
+        embed_dim: usize,
+        upcaster_registry: &crate::upcaster::UpcasterRegistry,
+    ) -> Result<me_types::types::nightly::RunUnit>;
+
+    /// Keep the record of a failed unit, alone: a unit can fail before it has a class. Returns
+    /// the record's ID.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Internal` when the record names no failure or carries an applied delta,
+    /// `MemoryError::Storage` on a backend failure.
+    async fn keep_failed_unit(&self, record: &me_types::types::nightly::UnitRecord) -> Result<i64>;
+
+    /// The Homes whose latest kept unit was full or failed, in scope ID order.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    async fn nightly_backlog(&self) -> Result<Vec<i64>>;
+
+    /// The names of what `units` point at: each Home's scope path, and the session of each
+    /// segment one of them lists without a summary. An ID whose row is gone has no entry.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    async fn nightly_names(
+        &self,
+        units: &[me_types::types::nightly::RunUnit],
+    ) -> Result<me_types::types::nightly::RunNames>;
 }

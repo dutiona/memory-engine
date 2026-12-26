@@ -15,6 +15,7 @@ use me_types::error::MemoryError;
 use me_types::types::cycle_report::{
     ApplyResult, CycleDelta, CycleMetadata, CycleReport, IdentityOutput, TimeWindow,
 };
+use me_types::types::nightly::{ReportedDelta, UnitRecord};
 use me_types::types::{EmbeddingFingerprint, FactType, NewFact};
 
 use super::factory::ConformanceBackend;
@@ -511,6 +512,63 @@ pub async fn apply_cycle_deltas_atomic_files_at_its_home<F: ConformanceBackend>(
         let value = store.be.get_config(key).await.expect("get_config");
         assert_eq!(value, None, "[{}] {key}", f.name());
     }
+}
+
+/// `commit_nightly_unit` that fails once its deltas have run (a segment that does not exist) ⇒
+/// `Err`: no score, outcome or mark, and no unit kept.
+pub async fn commit_nightly_unit_rolls_back<F: ConformanceBackend>(f: &F) {
+    let store = Classed::new(f).await;
+    let own = store.own[0];
+    let at: Timestamp = "2026-06-16T00:00:00Z".parse().expect("parse instant");
+    let reported = |delta| ReportedDelta {
+        delta,
+        ground: "conformance".into(),
+        before: None,
+    };
+    let record = UnitRecord {
+        run: at.to_rfc3339(),
+        home: store.class.home(),
+        backend: "conformance".into(),
+        started_at: at,
+        ended_at: at,
+        failed: None,
+        read: vec![own],
+        more: true,
+        segments: vec![999_999],
+        no_summary: Vec::new(),
+        applied: vec![
+            reported(rescore(own)),
+            reported(CycleDelta::TagOutcome {
+                fact_id: own,
+                outcome: me_types::types::Outcome::Positive,
+            }),
+        ],
+        held: Vec::new(),
+        refused: Vec::new(),
+        observed: Vec::new(),
+        observed_total: 0,
+        pairs_complete: true,
+    };
+    let before = snapshot(&store.be).await;
+    let registry = me_storage::UpcasterRegistry::new();
+    let err = store
+        .be
+        .commit_nightly_unit(store.class, &record, DIM, &registry)
+        .await
+        .expect_err("an absent segment must fail the unit");
+    assert!(
+        matches!(err, MemoryError::NotFound(_)),
+        "[{}] expected NotFound, got {err:?}",
+        f.name()
+    );
+    assert_eq!(
+        before,
+        snapshot(&store.be).await,
+        "[{}] a failed unit writes nothing",
+        f.name()
+    );
+    let backlog = store.be.nightly_backlog().await.expect("nightly_backlog");
+    assert_eq!(backlog, [0_i64; 0], "[{}] and keeps no unit", f.name());
 }
 
 /// `insert_event_at` whose event insert fails ⇒ `Err`, store identical: no new path.

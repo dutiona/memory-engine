@@ -267,12 +267,17 @@ pub trait FactGraph: Send + Sync {
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
     ) -> Result<Vec<Fact>>;
+    /// The facts of [`list_active_facts_in_period`](Self::list_active_facts_in_period) that a
+    /// cycle may take: not processed by a cycle yet, with a vector, and not waiting in the
+    /// embedding queue (a queued row the embedder refused for good does not count). At most
+    /// `limit` of them, by descending importance, then by id.
     async fn list_undreamt_facts_in_period(
         &self,
         start: Timestamp,
         end: Timestamp,
         scope_ids: &[i64],
         fact_type: Option<&FactType>,
+        limit: Option<usize>,
     ) -> Result<Vec<Fact>>;
     async fn list_active_facts_by_session(
         &self,

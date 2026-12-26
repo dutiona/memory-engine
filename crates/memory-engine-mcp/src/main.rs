@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use memory_engine::MemoryEngine;
-use memory_engine_mcp::{auth, config, embedding, home, http, server, tools};
+use memory_engine_mcp::{auth, config, embedding, home, http, nightly, server, tools};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -54,6 +54,20 @@ struct Cli {
     /// Embedder settings, each overriding its `[embedding]` key.
     #[command(flatten)]
     embedding: config::EmbeddingOverrides,
+
+    /// Turn the nightly job on: run it every day at this time, `HH:MM` in UTC.
+    #[arg(long, env = "MEMORY_MCP_NIGHTLY_AT", value_parser = nightly::DailyTime::parse)]
+    nightly_at: Option<nightly::DailyTime>,
+
+    /// The port on 127.0.0.1 that asks the running server for a nightly run. Never publish or
+    /// proxy it: it has no token.
+    #[arg(
+        long,
+        env = "MEMORY_MCP_OPERATOR_PORT",
+        default_value_t = 8098,
+        requires = "nightly_at"
+    )]
+    operator_port: u16,
 }
 
 fn main() -> Result<(), BoxError> {
@@ -140,6 +154,11 @@ async fn run() -> Result<(), BoxError> {
         builder =
             builder.declared_identity(memory_engine::EmbeddingProvider::fingerprint(provider));
     }
+    // The operator port before the store too: a taken one migrates nothing.
+    let operator = match cli.nightly_at {
+        Some(at) => Some((at, bind_operator(cli.operator_port).await?)),
+        None => None,
+    };
     // The store lock (ADR-0020 §8), held until `run` returns: no maintenance command and no
     // second server writes beside this one. Taken after every configuration check and before
     // the open, so the identity is read under it and a refusal still writes nothing.
@@ -168,6 +187,20 @@ async fn run() -> Result<(), BoxError> {
         mcp_server = mcp_server.with_denylist(literals);
     }
 
+    let nightly = match operator {
+        Some((at, listener)) => {
+            tracing::info!(
+                "the nightly job is on; its operator listener is bound to {}",
+                listener.local_addr()?
+            );
+            let scheduled = nightly::Scheduled::new(&mcp_server, at, listener)
+                .await
+                .map_err(|e| format!("cannot create the owner's scope for the nightly job: {e}"))?;
+            Some(scheduled)
+        }
+        None => None,
+    };
+
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     tracing::info!("memory-engine-mcp listening on {}", listener.local_addr()?);
     http::serve(
@@ -175,11 +208,22 @@ async fn run() -> Result<(), BoxError> {
         mcp_server,
         tokens,
         cli.allowed_hosts.clone(),
+        nightly,
         shutdown,
     )
     .await?;
 
     Ok(())
+}
+
+/// The nightly job's operator listener on `port`, its refusal naming the setting.
+async fn bind_operator(port: u16) -> Result<nightly::OperatorListener, BoxError> {
+    nightly::OperatorListener::bind(port).await.map_err(|e| {
+        format!(
+            "cannot bind the operator port 127.0.0.1:{port} (--operator-port or MEMORY_MCP_OPERATOR_PORT): {e}"
+        )
+        .into()
+    })
 }
 
 /// The log filter for `RUST_LOG` (#1149): a bare level applies to every crate, a crate-only

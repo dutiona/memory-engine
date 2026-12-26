@@ -168,3 +168,33 @@ async fn a_stop_waits_for_the_row_of_an_answered_start() {
         .unwrap();
     assert_eq!(rows, 1, "the stop waited for the row");
 }
+
+/// #1289: a stop waits for the night's write under way, and the run writes nothing after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_night_write_never_lands_after_the_stop() {
+    let mut server = TestServer::start_nightly().await;
+    server.backlog("user:alice/project:night").await;
+    let (lock, refused, held) = server.hold_a_run().await;
+    assert_eq!(refused.status(), 409);
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(lock);
+    });
+    server.stop().await;
+    release.await.unwrap();
+
+    // The write under way, the run's own value, landed before the stop returned.
+    let kept = "SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run'";
+    assert_eq!(server.number(kept), 1, "the stop did not wait");
+    // The run goes on, and its next step finds the fence closed.
+    assert_eq!(held.await.unwrap().status(), 503);
+    assert_eq!(
+        server.number("SELECT COUNT(*) FROM nightly_units"),
+        1,
+        "the backlog's own alone"
+    );
+    let unfinished = "SELECT json_extract(value, '$.ended_at') IS NULL FROM config \
+                       WHERE key = 'nightly_last_run'";
+    assert_eq!(server.number(unfinished), 1);
+}

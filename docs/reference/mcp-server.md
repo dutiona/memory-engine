@@ -14,7 +14,8 @@ Intelligence via the Model Context Protocol.
 
 The memory service is reachable from every machine of its owner, so its model-facing surface is deliberately small
 (ADR-0020 §8): the model reads, writes and retracts memories, and nothing it can call prunes, deletes, dumps or writes a
-path. Maintenance (pruning, erasure, reversing a forget, export, consolidation, inspection) is `memory-engine-cli`'s, run by an operator; captured
+path. The one derived job the server runs is [the nightly job](#the-nightly-job), off by default and never a tool.
+Maintenance (pruning, erasure, reversing a forget, export, consolidation, inspection) is `memory-engine-cli`'s, run by an operator; captured
 session events arrive through the lifecycle routes, not through tools. The server validates every input at the
 transport boundary: the engine trusts its callers, the server does not.
 
@@ -55,6 +56,8 @@ MEMORY_MCP_LISTEN=127.0.0.1:<port> MEMORY_MCP_TOKEN_FILE=/path/to/tokens MEMORY_
 | `--embed-urls` | `MEMORY_MCP_EMBED_URLS` | An ordered list of embedder URLs, comma-separated, spaces around a comma ignored; a comma inside a URL is written `%2C`. Overrides the `[embedding]` URL (`endpoint` or `endpoints`) whole. Never beside `--embed-url` / `MEMORY_MCP_EMBED_URL`: the server refuses to start, naming both (the embedder list, under Configuration) |
 | `--embed-query-instruction` | `MEMORY_MCP_EMBED_QUERY_INSTRUCTION` | Overrides `query_instruction`; `''` for a symmetric model |
 | `--embed-artifact-sha256`, `--embed-pooling`, `--embed-normalization`, `--embed-max-input-tokens` | `MEMORY_MCP_EMBED_ARTIFACT_SHA256`, `_POOLING`, `_NORMALIZATION`, `_MAX_INPUT_TOKENS` | Override the served-artifact keys (below) |
+| `--nightly-at HH:MM` | `MEMORY_MCP_NIGHTLY_AT` | Turn [the nightly job](#the-nightly-job) on and run it every day at this time, **UTC**, from `00:00` to `23:59`, in exactly that form |
+| `--operator-port` | `MEMORY_MCP_OPERATOR_PORT` | The job's port on `127.0.0.1`, 8098 by default. Given without `--nightly-at`, by flag or variable, the server refuses to start |
 | — | `RUST_LOG` | The log filter, on stderr. Unset: WARN for every crate. A bare level (`RUST_LOG=debug`) applies to every crate, dependencies included (hyper, rusqlite, tokio). A crate directive (`RUST_LOG=memory_engine_mcp=debug`) raises that crate only; every other crate stays at WARN |
 
 ### Configuration
@@ -170,8 +173,9 @@ An absent served artifact matches only another absent one, so a store recorded b
 The server answers MCP only as rmcp's streamable-HTTP service on `POST /mcp`, in stateless mode with JSON responses:
 every call is an independent request, so an idle client or a server restart needs no session recovery.
 
-Every request must carry exactly one `Authorization: Bearer <token>` header whose token belongs to a machine in the
-token-hash file. The file's format, the token's shape and the fail-closed rules are those of
+Every request to `--listen` must carry exactly one `Authorization: Bearer <token>` header whose token belongs to a
+machine in the token-hash file. The nightly job's [operator listener](#the-nightly-job) is apart and takes no token.
+The file's format, the token's shape and the fail-closed rules are those of
 [ADR-0020 §4](../design/adr/0020-harness-neutral-lifecycle-api.md#4-machine-tokens): one `<machine> <sha256-hex>`
 line per machine, read at startup only, and any malformed or repeated line refuses to start. Mint a line without
 putting the token on a command line or hashing a stray line feed:
@@ -182,7 +186,7 @@ printf '%s %s\n' laptop "$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)" >>
 
 | Status | When |
 |---|---|
-| 401 | Any request, on any method or path, without exactly one valid token |
+| 401 | Any request to `--listen`, on any method or path, without exactly one valid token |
 | 403 | A valid token, but a `Host` that is not admitted |
 | 405 | `GET` or `DELETE` on `/mcp` (stateless mode serves `POST` only) |
 | 406, 415 | A `POST` without `Accept: application/json, text/event-stream` or `Content-Type: application/json` |
@@ -203,13 +207,13 @@ printf 'Authorization: Bearer %s\n' "$(cat /path/to/token)" | curl -sS -H @- \
 ### Shutdown and health
 
 SIGTERM or SIGINT stops accepting connections, gives open connections 5 s to finish, waits for every tool call,
-lifecycle event and backfill upload already started and for the row of every session start already answered, stops the embedding drain and the idle-segment sweep, flushes the `<db>.snapshot` sidecar and exits 0. The drain and the sweep stop at the
-same fence as the tool calls: a settle or a sweep in progress commits first and none starts after it. The keep-warm read is dropped where it stands. A lifecycle event that
+lifecycle event and backfill upload already started and for the row of every session start already answered, stops the embedding drain, the idle-segment sweep and the nightly job, flushes the `<db>.snapshot` sidecar and exits 0. The drain, the sweep and the job stop at the
+same fence as the tool calls: a settle, a sweep or a unit's write in progress commits first and none starts after it. The keep-warm read is dropped where it stands. A lifecycle event that
 arrives once the stop has begun is answered 503 before it touches the store, and its client retries; one already
 being applied runs to its commit, even if its client hung up. An embed call still in
 flight is abandoned, its item untouched and retried at the next start; the process never waits for that call. A stop timeout shorter than the slowest call
-becomes a kill, and the next start rebuilds the projections from the database. There is no unauthenticated route, so
-a liveness probe expects 401:
+becomes a kill, and the next start rebuilds the projections from the database. `--listen` has no unauthenticated route,
+so a liveness probe expects 401:
 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/mcp` prints `401`.
 
 **Store lock.** For its whole life the server holds an exclusive advisory lock on `<db>.store-lock` beside the
@@ -746,6 +750,22 @@ imported rather than with behaviour. The query has no window: it covers every li
 podman exec -i <container> sqlite3 -readonly -cmd '.timeout 5000' <db> < docs/reference/recall-log.sql
 ```
 
+A second query reads how [the nightly job](#the-nightly-job) treated session starts. Over the window of the last run, it
+counts the starts that overlapped it, how many were late (`context timed out` or `context lexical fallback`) and the
+worst `duration_ms`. It prints no row before a first run and after a run that did not finish. A dry run keeps no window,
+and only the last run's is stored: for those, and for a baseline without a run, give the two times yourself, as the
+comment in the file says. The count is approximate. A start's span is taken as `duration_ms` before `read_at`, the time
+its block was built, and a start that left no row (a repeated read, a refused request, a crash before the write) is not
+counted.
+
+```{literalinclude} nightly-starts.sql
+:language: sql
+```
+
+```bash
+podman exec -i <container> sqlite3 -readonly -header -cmd '.timeout 5000' <db> < docs/reference/nightly-starts.sql
+```
+
 ### Backfill uploads
 
 `POST /backfill/uploads` imports one source file per request from a machine that holds copies of its own history (#1026):
@@ -953,13 +973,131 @@ The queue is a table, so it survives a restart. Check it beside the running serv
 podman exec <container> memory-engine-cli --db <db> status
 ```
 
-### Derived jobs: off in the server
+### The nightly job
 
-Consolidation, the dream cycle, applying a cycle report and the insight flush are off (ADR-0020 §8): no tool, route or
-timer runs them, and the crate's `clippy.toml` refuses any server code path that calls them, the class-scoped forms
-included (`near_pairs`, `run_unit_cycle`, `apply_unit_report`, #1277). `memory-engine-cli consolidate` is no substitute: it
-works across the whole store and refuses one this server has written. The nightly job is dutiona/memory-engine#1123. The server has no summary generator: a `--summary-*` flag or a
+Once a night the server can go over the lifecycle segments that ended since its last run (ADR-0022,
+[as built](../design/adr/0022-nightly-derived-job.md#as-built-1289)). It runs one **unit** per Home, with the
+deterministic backend: it calls no model and no embedder. It is off by default. Without the setting there is no task, no
+listener and no write. No model tool and no machine route runs it.
+
+The other derived jobs stay off (ADR-0020 §8): no tool, route or timer runs consolidation, the store-wide dream cycle,
+applying a cycle report or the insight flush, and the crate's `clippy.toml` refuses a server code path that calls them.
+`src/nightly.rs` is the one caller of a unit. `memory-engine-cli consolidate` is no substitute: it works across the whole
+store and refuses one this server has written. The server has no summary generator: a `--summary-*` flag or a
 `[summary]` section refuses to start.
+
+#### Turning it on and off
+
+`--nightly-at` turns the job on and `--operator-port` names the port of its [operator listener](#the-operator-listener);
+both are in the table of flags above. The port is bound before the store opens: a taken one refuses to start and
+migrates nothing. With the job on, the server creates the owner's `user:` scope at its start.
+
+The server reads the clock every 30 seconds. A time that passed while the server was stopped is **not caught up**; a host
+that was suspended over it runs the job when it wakes. Only one run goes at a time, dry runs included: a scheduled time
+that finds a run in progress is skipped.
+
+First use:
+
+1. Set `MEMORY_MCP_NIGHTLY_AT` and restart.
+2. `memory-engine-cli nightly --dry-run`, on the server's host or in its container, and read it. The answer is the only
+   copy of a dry run's report.
+3. `memory-engine-cli nightly`.
+4. Leave the schedule on, and read `memory-engine-cli status` after the first night.
+
+The first run reads the events of every ended segment once. On a host with a slow disk, compare session starts during a
+run with a baseline before leaving the schedule on ([Recall log](#recall-log)).
+
+To turn the job off, remove the variable (and `MEMORY_MCP_OPERATOR_PORT`, if set) and restart. The marks, the reports,
+the held proposals and the rescorings stay. Going back to an older image is a schema step
+([schema evolution](../design/schema-evolution-policy.md)).
+
+#### What a run does
+
+A run takes the Homes of the ended segments it has not marked, and the Homes whose latest unit was full or failed. A
+segment's Homes are the scopes of its events and the current scopes of the active memories made from them.
+
+A unit reads at most **256 memories** of its Home that no cycle has processed, most important first. The rest is the
+backlog: the next run takes it, and `nightly` on demand takes the next share at once. The report says `more to read`.
+The unit then lists the near pairs of the memories it read, with each other and with those an earlier unit processed.
+That step is not bounded by 256: it loads every unpinned
+memory of the Home with its vector. Above 50,000 memories it lists no pair and the report says so (`pairs_complete`
+in the JSON). A unit's report keeps the 200 most similar observed pairs and counts all of them.
+
+What a unit does with what it found:
+
+| Found | At night |
+|---|---|
+| Rescoring, outcome tag | applied |
+| Promotion (a memory standing for a dense cluster) | held as a proposal |
+| A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
+| Any other near pair, an identical copy the user wrote included | observed |
+| 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
+| The same on a memory the user wrote | refused, and listed |
+
+No memory is expired, superseded, merged or pinned. No command applies a held proposal: `status` shows the last run's,
+and a query of the [CLI reference](cli-inspector.md) (under `nightly`) lists those of every run.
+
+A unit writes once, in one transaction: what it applies, a `dream_cycle` mark on every memory it read, the mark of each
+segment it finishes, and its report. A segment is marked once all its Homes have run. A late event does not clear the
+mark, so no later run redoes it. A unit that errors or panics fails alone: its report names the class of the error, and
+the next run takes its Home again.
+
+The report also names each segment that ended **without a summary**: its last main-agent prompt, tool call or turn end
+left no final message, or its last turn ended on an API error. A report holds no memory text
+([redaction](redaction.md#write-paths)).
+
+#### Session starts come first
+
+The run works in steps: the read of one segment, the read and comparison of one unit, the write of one unit. Before each
+step it waits until no session start (`POST /lifecycle/context`) is being read. A start that arrives during a reading
+step drops it: a dropped read stops its SQL within 1,000 SQLite instructions, and the step begins again once the start is
+served. A writing step is never interrupted, since no start waits for the store's write lock; the bound of 256 keeps it
+short. A comparison already on the blocking pool runs to its end, on the processor only. Starts that never stop hold the
+job off. `recall` calls do not.
+
+#### The operator listener
+
+The job has its own listener, bound to `127.0.0.1` and to no other address, with two routes and no request body:
+`POST /nightly/run` and `POST /nightly/dry-run`. `memory-engine-cli nightly` calls them
+([CLI reference](cli-inspector.md), under `nightly`). The run is the server's: a caller that hangs up cancels nothing.
+
+| Status | When |
+|---|---|
+| 200 | The report, as JSON |
+| 403 | The request carries an `Origin` header, so no web page can start a run |
+| 409 | A run is in progress |
+| 413 | The request has a body |
+| 500 | The run failed; the body is the class of the error, never a message |
+| 503 | The server is stopping |
+
+**It has no token. Never publish its port or put it behind a proxy.** The server holds only token hashes, and whoever
+reaches the loopback of the server's host can already open the database file. Whoever reaches this port can make the
+server write (rescorings, marks, reports) and read a report's scope paths, machine names and session IDs. In a container
+with its own network, only a process inside it reaches the port. With host networking, every local user and process of
+the host does.
+
+The server logs each unit's failure at WARN. The line that ends a run is INFO, shown with
+`RUST_LOG=memory_engine_mcp=info`; a run's start has no line.
+
+#### Limits
+
+- **Rescoring has no input.** The server records no outcome signal; only `memory-engine-cli record-outcome` does, with the
+  server stopped. A unit reads a memory once, so a signal recorded after that rescores nothing.
+- **Expect many promotions.** Where the memories a unit read have equal importance, as captured ones mostly do, every
+  dense cluster passes the 75th-percentile gate.
+- A segment with a memory still in the [embedding queue](#embedding-queue) waits, and the run counts it (`waiting`). A
+  server with no embedder never drains the queue, so such a segment waits for good.
+- A memory the embedder refused for good is never read by a unit.
+- A unit over a scope that is no Home of the owner (the root, a nested legacy scope) fails every night with class
+  `conflict`. Its segment stays unmarked, and each run adds rows to `nightly_units`.
+- A segment whose events were all erased has no Home, so it is never marked.
+- An error that is no unit's own ends the run, such as any error reading a segment's work. `status` then says
+  `did not finish`. It says the same while a run is still going.
+- No retention rule prunes `nightly_units`.
+- A copy can be proposed twice. When the user writes a text that captured copies already hold, the unit that reads it
+  proposes each captured copy for retirement in its favour, also one that an earlier run proposed for another copy.
+- A near pair is listed once both of its memories have been read, by the unit that reads the second of the two. Until
+  then no report shows it.
 
 ### Architecture
 
@@ -967,6 +1105,7 @@ works across the whole store and refuses one this server has written. The nightl
 Agent (Claude, etc.) → HTTP POST /mcp → auth layer → rmcp (stateless) → MemoryEngine (SQLite)
 Claude Code plugin → HTTP POST /lifecycle/events → auth layer → adapters/claude_code → MemoryEngine
 Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/claude_code/{transcript,memory,claude_mem,claude_memory} → MemoryEngine
+memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
                                          ├── auth.rs (token-hash file, Bearer check)
                                          ├── http.rs (router, auth layer, drain + sweep + flush)
                                          ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, admission, statuses, the seam, the idle sweep)
@@ -982,6 +1121,7 @@ Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/clau
                                          ├── home.rs (the user, Homes)
                                          ├── tools/ (recall, passage, remember, forget, set_level, placement, call IDs, call records)
                                          ├── drain.rs (the embedding drain, one input in flight)
+                                         ├── nightly.rs (the nightly job: the schedule, the run, the operator listener)
                                          └── embedding.rs (HTTP embedding provider, the bounded query embed)
 ```
 

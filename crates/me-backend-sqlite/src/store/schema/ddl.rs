@@ -211,6 +211,7 @@ CREATE TABLE IF NOT EXISTS lifecycle_segments (
     final_fact  INTEGER REFERENCES facts(id) ON DELETE SET NULL,
     ended_by    TEXT    CHECK(ended_by IN ('session_end', 'session_start', 'gap', 'idle')),
     ended_at    TEXT,
+    dreamt_at   TEXT,
     UNIQUE (machine, session_id, number)
 );
 
@@ -240,6 +241,13 @@ CREATE TABLE IF NOT EXISTS recall_uptake (
     written_at      TEXT NOT NULL,
     PRIMARY KEY (machine, stop_event_id)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS nightly_units (
+    id     INTEGER PRIMARY KEY,
+    run    TEXT    NOT NULL,
+    home   INTEGER NOT NULL,
+    report TEXT    NOT NULL CHECK(json_valid(report))
+);
 ";
 
 pub(super) const SCOPES_DDL: &str = "
@@ -313,4 +321,6 @@ CREATE INDEX IF NOT EXISTS idx_lifecycle_segments_final_fact ON lifecycle_segmen
 CREATE INDEX IF NOT EXISTS idx_events_mcp_call ON events((CASE WHEN json_valid(payload) THEN json_extract(payload, '$.call') END)) WHERE source = 'mcp';
 CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 CREATE INDEX IF NOT EXISTS idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"')) WHERE t_expired IS NULL;
+CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
+CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
 ";

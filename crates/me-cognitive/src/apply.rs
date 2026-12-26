@@ -550,7 +550,7 @@ mod tests {
         let w = meta(vec![]).time_window;
         let undreamt = engine
             .storage
-            .list_undreamt_facts_in_period(w.start, w.end, &[], None)
+            .list_undreamt_facts_in_period(w.start, w.end, &[], None, None)
             .await
             .unwrap();
         assert!(

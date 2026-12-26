@@ -6113,6 +6113,14 @@ mod snapshot_integration {
             .await
             .unwrap();
 
+        let p = engine
+            .ensure_scope_path("user:alice/project:p")
+            .await
+            .unwrap();
+        let alice = engine.ensure_scope_path("user:alice").await.unwrap();
+        let class = engine.visibility_class(p, alice).await.unwrap();
+        let unit = engine.prepare_unit(class, Timestamp::now()).await.unwrap();
+
         // Not fenced yet.
         assert_eq!(engine.reopen_required(), None);
 
@@ -6162,6 +6170,11 @@ mod snapshot_integration {
             "a fenced handle must refuse to consolidate — the #742 fence is enforced solely \
              by me_consolidate::consolidate's ctx.ensure_open()"
         );
+        // A unit prepared before the fence writes nothing after it.
+        assert!(matches!(
+            engine.commit_unit(&unit, &[]).await,
+            Err(MemoryError::EmbeddingReopenRequired { new_dim: 8 })
+        ));
 
         // Dimension-independent accessors are NOT fenced.
         assert_eq!(engine.embed_dim(), DIM);

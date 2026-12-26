@@ -162,6 +162,10 @@ name = "visibility_class_test"
 path = "../../tests/visibility_class_test.rs"
 
 [[test]]
+name = "nightly_unit_test"
+path = "../../tests/nightly_unit_test.rs"
+
+[[test]]
 name = "inspect_test"
 path = "../../tests/inspect_test.rs"
 

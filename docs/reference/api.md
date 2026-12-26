@@ -136,6 +136,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `consolidate` | `async (&self, generator: Arc<dyn SummaryGenerator>, embedder: Arc<dyn EmbeddingProvider>, config: &ConsolidationConfig) -> Result<ConsolidationStats>` | Run three-pass consolidation: local dedup, cluster fusion, global integration. The generator produces summary text; the embedder projects it into the fact vector space. Rebuilds graph if duplicates were removed. |
 | `near_pairs` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig) -> Result<NearPairs>` | List the near pairs of one visibility class, newest memories first, and expire nothing (#1277). |
+| `near_pairs_of` | `async (&self, class: VisibilityClass, config: &ConsolidationConfig, members: &[FactId]) -> Result<NearPairs>` | `near_pairs` restricted to the pairs of a member of `members` with another member or a memory a cycle already processed: the comparisons grow with the members times the Home, not the Home squared. |
 | `visibility_class` | `async (&self, home: i64, user: i64) -> Result<VisibilityClass>` | The class of a Home (the user's scope, a project under it, a machine's bucket), checked against the stored scopes. |
 | `run_unit_cycle` | `async (&self, class: VisibilityClass, cycle: &dyn DreamCycle) -> Result<UnitReport>` | Run a dream cycle over one class and return its unapplied report ([dream cycle](../advanced/dream-cycle.md)). |
 | `apply_unit_report` | `async (&self, unit: &UnitReport) -> Result<ApplyResult>` | Apply a unit's report inside its class, or refuse it whole. |
@@ -145,6 +146,27 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 - `dedup_threshold: f32` -- cosine similarity threshold for dedup, in `[0.0, 1.0]` (default 0.90). Facts with similarity **>=** this value are merged; `1.0` merges only exact duplicates.
 - `cluster_threshold: f32` -- cosine similarity threshold for grouping related facts into a cluster (single-linkage), lower than `dedup_threshold` (default 0.85).
 - `min_cluster_size: usize` -- minimum facts to form a cluster (must be `>= 2`; default 2).
+
+### Nightly job
+
+One unit of [the nightly job](mcp-server.md#the-nightly-job) (#1289, ADR-0022): `prepare_unit` reads and decides, and
+`commit_unit` writes once. The order of the units, their yielding to session starts and the schedule are the server's.
+The record types are in `types::nightly` (namespaced, never flat).
+
+| Method | Signature | Description |
+| ------ | --------- | ----------- |
+| `prepare_unit` | `async (&self, class: VisibilityClass, run: Timestamp) -> Result<PreparedUnit>` | Run one unit over `class` with the deterministic cycle and list the near pairs of the memories it read; write nothing. `run` is when the run began, which names it. |
+| `PreparedUnit::record` | `(&self) -> &UnitRecord` | What the unit read and decided. |
+| `PreparedUnit::finishing` | `(&self, finished: &[(i64, Option<NoSummary>)]) -> UnitRecord` | The record as a commit that finishes the segments `finished` would keep it, less the importance each rescoring replaces: what a dry run reports. |
+| `commit_unit` | `async (&self, unit: &PreparedUnit, finished: &[(i64, Option<NoSummary>)]) -> Result<RunUnit>` | Write the rescorings and outcome tags, the `dream_cycle` marks, the marks of the finished segments and the record in one transaction. Held proposals are kept, not acted on. |
+| `failed_unit` | `(home: i64, run: Timestamp, class_of_error: &'static str) -> UnitRecord` | The record of a unit that failed, unwritten; it holds the class of the error, never a message. |
+| `fail_unit` | `async (&self, home: i64, run: Timestamp, class_of_error: &'static str) -> Result<RunUnit>` | Keep that record, so that the next run takes the Home again. |
+| `pending_segments` | `async (&self) -> Result<Vec<i64>>` | The IDs of the ended lifecycle segments the job has not marked. |
+| `segment_work` | `async (&self, id: i64) -> Result<SegmentWork>` | What an ended segment asks of the job: its Homes, whether a memory of it waits for its vector, and whether it ended without a summary. `NotFound` when no segment has this ID. |
+| `nightly_backlog` | `async (&self) -> Result<Vec<i64>>` | The Homes whose latest kept unit was full or failed. |
+| `keep_nightly_run` | `async (&self, run: &NightlyRun) -> Result<()>` | Keep `run` as the job's last run, in place of the one before. |
+| `nightly_names` | `async (&self, units: &[RunUnit]) -> Result<RunNames>` | The names a report gives what `units` point at: each Home's scope path and the session of each segment without a summary. |
+| `read_last_nightly` | `(db: &Path) -> Result<Option<RunReport>>` (free function) | The last run with its units and the names of their Homes and segments, `None` before a first run, through one read-only SQLite connection: builds no engine, takes no lock, never migrates. |
 
 ### Pruning
 
@@ -337,6 +359,7 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Types**: all public types from the `types` module (`Event`, `Fact`, `Edge`, `Summary`, `NewEvent`, `NewFact`, `NewEdge`, `NewSummary`, `EventType`, `FactType`, `ConsolidationLevel`, `ScopeQuery`, `ScopeNode`, `AddFactOptions`)
 - **Embedding queue** (#1021): `Backoff`, `Settled`, `read_embed_queue_status`, and the queue types `PendingEmbedding`, `NextEmbedding`, `EmbedQueueStatus`; `EmbedderError` beside `MemoryError`
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
+- **Nightly job** (#1289): `PreparedUnit` and `read_last_nightly`; the record types are `memory_engine::types::nightly`
 - **Backfill** (#1026): `BACKFILL_BODY_BYTES`; the import types are `memory_engine::types::lifecycle`, and
   `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt` are in `memory_engine::bootstrap`
 

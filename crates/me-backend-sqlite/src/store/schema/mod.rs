@@ -36,7 +36,7 @@ pub(crate) use migrations::decode_v12_identity;
 /// The JSON snapshot is the same kind of artifact and likewise has its own version,
 /// `me_types::types::inspect::SNAPSHOT_SCHEMA_VERSION` (#977), pinned by
 /// `engine_snapshot_serde_shape_is_pinned`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 22;
 
 /// Storage epoch — coarse-grained compatibility gate.
 ///
@@ -205,6 +205,7 @@ const MIGRATIONS: &[(MigrationFn, bool)] = &[
     (migrations::migrate_v18_to_v19, false),
     (migrations::migrate_v19_to_v20, false),
     (migrations::migrate_v20_to_v21, false),
+    (migrations::migrate_v21_to_v22, false),
 ];
 
 /// Run forward-only migrations from the current schema version to

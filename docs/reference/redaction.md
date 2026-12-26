@@ -216,6 +216,12 @@ whose summary exceeds the write limit or does not settle); `memory-engine-cli co
 library caller that builds its own `LlmDreamCycle` without the wrapper embeds raw summaries, though the core still
 refuses to store them.
 
+**Nightly reports** (#1289, [the nightly job](mcp-server.md#the-nightly-job)). A kept unit holds no memory text: memory and
+segment IDs, similarities and other numbers, times, fixed phrases, and for a failed unit the class of its error, never
+its message, which may quote a memory. So `commit_unit`, `fail_unit` and `keep_nightly_run` have nothing to scrub. The
+names a report is shown with (scope paths, machine names, session IDs) are read from their own rows for the answer and
+for `status`, and are never stored in a `nightly_units` row.
+
 ## Tool calls
 
 `record_activity` applies ADR-0020 §6's capture contract:

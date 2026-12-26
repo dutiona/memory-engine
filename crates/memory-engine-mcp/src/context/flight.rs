@@ -20,6 +20,8 @@ pub struct Shared {
     /// The `(machine, event ID)` of every read still running: a second read of one is a
     /// repeated read (ADR-0020 section 3).
     pub(super) reads: Mutex<HashSet<(String, String)>>,
+    /// How many of those reads there are, for the nightly job to give way to (#1289).
+    pub(super) starts: watch::Sender<usize>,
     /// One slot per own Home: the vector of its last seed. Replacement is the eviction, so the
     /// Home count bounds it; it lives in memory only.
     vectors: Mutex<HashMap<String, Vector>>,
@@ -47,6 +49,23 @@ struct Vector {
 }
 
 impl Shared {
+    /// Wait until no session start is being read.
+    pub async fn quiet(&self) {
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = self.starts.subscribe().wait_for(|n| *n == 0).await;
+    }
+
+    /// Wait until a session start is being read.
+    pub async fn arrival(&self) {
+        let _ = self.starts.subscribe().wait_for(|n| *n > 0).await;
+    }
+
+    /// How many waits on the count of starts are pending.
+    #[cfg(test)]
+    pub fn watchers(&self) -> usize {
+        self.starts.receiver_count()
+    }
+
     /// Join the flight of `homes`, or lead a new one.
     #[expect(
         clippy::significant_drop_tightening,

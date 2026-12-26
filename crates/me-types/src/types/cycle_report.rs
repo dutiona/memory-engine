@@ -119,6 +119,28 @@ pub enum CycleDelta {
     },
 }
 
+impl CycleDelta {
+    /// Whether the nightly job may apply this delta without the owner's approval (ADR-0022 §4).
+    ///
+    /// Only a rescoring and an outcome tag qualify. A variant added later answers `false` until
+    /// it is listed here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use me_types::types::cycle_report::CycleDelta;
+    ///
+    /// let rescoring = CycleDelta::AdjustScore { fact_id: 1, adjustment: 1 };
+    /// let retirement = CycleDelta::Supersede { old_id: 1, new_id: 2 };
+    /// assert!(rescoring.applies_unreviewed());
+    /// assert!(!retirement.applies_unreviewed());
+    /// ```
+    #[must_use]
+    pub const fn applies_unreviewed(&self) -> bool {
+        matches!(self, Self::AdjustScore { .. } | Self::TagOutcome { .. })
+    }
+}
+
 /// Bookkeeping for one cycle. The `CycleMetadata` (not the full delta log) is what
 /// the engine persists into config so the next cycle's `prior_reports` can see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,8 +289,8 @@ mod tests {
         assert!((apply(0.05, -2) - 0.0).abs() < 1e-9);
     }
 
-    #[test]
-    fn cycle_report_serde_round_trip_all_delta_variants() {
+    /// One delta of each variant.
+    fn every_variant() -> Vec<CycleDelta> {
         let prov = PromotionProvenance {
             source_count: 2,
             session_count: 1,
@@ -278,12 +300,50 @@ mod tests {
             method_version: "dbscan-v1".into(),
             representative_ids: vec![1, 2],
         };
-        let report = CycleReport {
-            deltas: vec![
-                CycleDelta::AddFact(NewFact {
-                    content: "p".into(),
+        vec![
+            CycleDelta::AddFact(NewFact {
+                content: "p".into(),
+                content_hash: String::new(),
+                embedding: vec![0.1, 0.2],
+                fact_type: crate::types::FactType::Semantic,
+                t_created: tw().start,
+                t_expired: None,
+                t_valid: None,
+                t_invalid: None,
+                source_event_id: None,
+                base_importance: 0.5,
+                access_count: 0,
+                last_accessed: tw().start,
+                metadata: serde_json::json!({}),
+                scope_id: 1,
+                is_pinned: false,
+            }),
+            CycleDelta::AdjustScore {
+                fact_id: 1,
+                adjustment: -2,
+            },
+            CycleDelta::Quarantine {
+                fact_id: 2,
+                reason: "explicit correction".into(),
+            },
+            CycleDelta::Promote {
+                fact_id: 3,
+                provenance: prov,
+            },
+            CycleDelta::TagOutcome {
+                fact_id: 4,
+                outcome: Outcome::Negative,
+            },
+            CycleDelta::Supersede {
+                old_id: 5,
+                new_id: 6,
+            },
+            CycleDelta::Synthesize {
+                sources: vec![7, 8],
+                new_fact: NewFact {
+                    content: "merged".into(),
                     content_hash: String::new(),
-                    embedding: vec![0.1, 0.2],
+                    embedding: vec![0.3, 0.4],
                     fact_type: crate::types::FactType::Semantic,
                     t_created: tw().start,
                     t_expired: None,
@@ -296,48 +356,25 @@ mod tests {
                     metadata: serde_json::json!({}),
                     scope_id: 1,
                     is_pinned: false,
-                }),
-                CycleDelta::AdjustScore {
-                    fact_id: 1,
-                    adjustment: -2,
                 },
-                CycleDelta::Quarantine {
-                    fact_id: 2,
-                    reason: "explicit correction".into(),
-                },
-                CycleDelta::Promote {
-                    fact_id: 3,
-                    provenance: prov,
-                },
-                CycleDelta::TagOutcome {
-                    fact_id: 4,
-                    outcome: Outcome::Negative,
-                },
-                CycleDelta::Supersede {
-                    old_id: 5,
-                    new_id: 6,
-                },
-                CycleDelta::Synthesize {
-                    sources: vec![7, 8],
-                    new_fact: NewFact {
-                        content: "merged".into(),
-                        content_hash: String::new(),
-                        embedding: vec![0.3, 0.4],
-                        fact_type: crate::types::FactType::Semantic,
-                        t_created: tw().start,
-                        t_expired: None,
-                        t_valid: None,
-                        t_invalid: None,
-                        source_event_id: None,
-                        base_importance: 0.5,
-                        access_count: 0,
-                        last_accessed: tw().start,
-                        metadata: serde_json::json!({}),
-                        scope_id: 1,
-                        is_pinned: false,
-                    },
-                },
-            ],
+            },
+        ]
+    }
+
+    #[test]
+    fn only_a_score_and_an_outcome_tag_apply_unreviewed() {
+        let unreviewed: Vec<bool> = every_variant()
+            .iter()
+            .map(CycleDelta::applies_unreviewed)
+            .collect();
+        // AddFact, AdjustScore, Quarantine, Promote, TagOutcome, Supersede, Synthesize.
+        assert_eq!(unreviewed, [false, true, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn cycle_report_serde_round_trip_all_delta_variants() {
+        let report = CycleReport {
+            deltas: every_variant(),
             identity: IdentityOutput::empty(),
             metadata: CycleMetadata {
                 cycle_id: 1,
