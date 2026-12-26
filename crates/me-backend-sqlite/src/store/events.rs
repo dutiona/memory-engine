@@ -12,6 +12,17 @@ use me_types::types::{Event, EventType, NewEvent};
 // original `crate::store::events::EventFilter` path.
 pub use me_types::types::EventFilter;
 
+/// Outcome signals per fact and outcome, for the facts in the JSON array `?1`. The event type is a
+/// literal so that the partial index `idx_events_outcome` can serve it.
+pub(crate) const COUNT_OUTCOME_SIGNALS_BATCH: &str =
+    "SELECT json_extract(payload, '$.fact_id') AS fid,
+        json_extract(payload, '$.outcome') AS outcome,
+        COUNT(*) AS cnt
+ FROM events
+ WHERE event_type = 'OutcomeSignal'
+   AND json_extract(payload, '$.fact_id') IN (SELECT value FROM json_each(?1))
+ GROUP BY fid, outcome";
+
 /// Store for the append-only event log.
 pub struct EventStore<'a> {
     conn: &'a Connection,

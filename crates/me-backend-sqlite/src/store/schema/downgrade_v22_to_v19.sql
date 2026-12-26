@@ -1,16 +1,19 @@
--- Give a schema 21 or 20 store back to a release that knows schema 19, with every row kept.
--- Run it with the server stopped: sqlite3 -bail memory.db < downgrade_v21_to_v19.sql
+-- Give a schema 22, 21 or 20 store back to a release that knows schema 19, with every row kept.
+-- Run it with the server stopped: sqlite3 -bail memory.db < downgrade_v22_to_v19.sql
 -- Exit 0 means done, any other exit means that nothing changed. Keep -bail: without it sqlite3 goes
 -- on after a failed statement and can commit half of the way back.
--- It refuses a schema it does not know: any schema_version but 19, 20 or 21, or none. A store
+-- It refuses a schema it does not know: any schema_version but 19, 20, 21 or 22, or none. A store
 -- already at 19 keeps that version.
 -- Schema 20 added the index and schema 21 narrowed the trigger. The rebuild reads every fact once: it
 -- makes the full-text index match, whatever happened to it at 21.
+-- What schema 22 added stays: lifecycle_segments.dreamt_at, the nightly_units table, its index and
+-- idx_events_outcome. Releases at 19 and 21 name their columns and ignore the rest, and dropping the
+-- reports would lose the held promotions for good, since their memories stay marked.
 BEGIN IMMEDIATE;
 -- The CHECK is the refusal: an unknown schema inserts a 0, which fails the script here.
 CREATE TEMP TABLE way_back_guard (ok INTEGER NOT NULL CHECK (ok));
 INSERT INTO way_back_guard
-    SELECT count(*) = 1 FROM config WHERE key = 'schema_version' AND value IN ('19', '20', '21');
+    SELECT count(*) = 1 FROM config WHERE key = 'schema_version' AND value IN ('19', '20', '21', '22');
 DROP TABLE way_back_guard;
 DROP INDEX IF EXISTS idx_facts_home;
 DROP TRIGGER IF EXISTS facts_fts_au;
@@ -19,5 +22,5 @@ CREATE TRIGGER facts_fts_au AFTER UPDATE ON facts BEGIN
     INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content);
 END;
 INSERT INTO facts_fts(facts_fts) VALUES ('rebuild');
-UPDATE config SET value = '19' WHERE key = 'schema_version' AND value IN ('20', '21');
+UPDATE config SET value = '19' WHERE key = 'schema_version' AND value IN ('20', '21', '22');
 COMMIT;

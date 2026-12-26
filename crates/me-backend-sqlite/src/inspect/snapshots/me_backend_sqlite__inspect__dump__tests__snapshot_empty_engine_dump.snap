@@ -21,7 +21,7 @@ tombstones: []
 lifecycle_receipts: []
 lifecycle_segments: []
 config:
-  schema_version: "21"
+  schema_version: "22"
   storage_epoch: "1"
 sequences:
   scopes: 1

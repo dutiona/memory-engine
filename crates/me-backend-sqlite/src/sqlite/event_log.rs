@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{SqliteBackend, stream_consumer_dropped};
-use crate::store::events::EventStore;
+use crate::store::events::{COUNT_OUTCOME_SIGNALS_BATCH, EventStore};
 use crate::store::scopes::ScopeStore;
 use me_storage::{EventLog, ScopedWrite};
 use me_types::error::Result;
@@ -131,15 +131,7 @@ impl EventLog for SqliteBackend {
         let ids_json = serde_json::to_string(fact_ids)?;
         self.block_read(move |conn| {
             let mut stmt = conn
-                .prepare(
-                    "SELECT json_extract(payload, '$.fact_id') AS fid,
-                        json_extract(payload, '$.outcome') AS outcome,
-                        COUNT(*) AS cnt
-                 FROM events
-                 WHERE event_type = 'OutcomeSignal'
-                   AND json_extract(payload, '$.fact_id') IN (SELECT value FROM json_each(?1))
-                 GROUP BY fid, outcome",
-                )
+                .prepare(COUNT_OUTCOME_SIGNALS_BATCH)
                 .map_err(StorageError::backend)?;
             let mut by_fact: std::collections::HashMap<i64, me_types::types::OutcomeCounts> =
                 std::collections::HashMap::new();

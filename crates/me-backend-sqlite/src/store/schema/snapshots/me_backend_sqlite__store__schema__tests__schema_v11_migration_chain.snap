@@ -50,6 +50,9 @@ CREATE INDEX idx_events_mcp_call ON events((CASE WHEN json_valid(payload) THEN j
 -- index: idx_events_origin_seq
 CREATE INDEX idx_events_origin_seq ON events(origin_node_id, sequence_id);
 
+-- index: idx_events_outcome
+CREATE INDEX idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
+
 -- index: idx_events_scope
 CREATE INDEX idx_events_scope ON events(scope_id);
 
@@ -119,6 +122,9 @@ CREATE INDEX idx_lifecycle_segments_open ON lifecycle_segments(received_at) WHER
 -- index: idx_lineage_wisdom_fact_id
 CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 
+-- index: idx_nightly_units_home
+CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
+
 -- index: idx_recall_injections_session
 CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 
@@ -180,10 +186,13 @@ CREATE TABLE 'facts_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOU
 CREATE TABLE lifecycle_receipts ( machine TEXT NOT NULL, event_id TEXT NOT NULL, body_sha256 BLOB NOT NULL CHECK(length(body_sha256) = 32), received_at TEXT NOT NULL, event_row INTEGER REFERENCES events(id), call_event INTEGER REFERENCES events(id) ON DELETE SET NULL, quarantine TEXT CHECK(quarantine IS NULL OR json_valid(quarantine)), CHECK((quarantine IS NULL) = (event_row IS NOT NULL)), PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
 
 -- table: lifecycle_segments
-CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL, session_id TEXT NOT NULL, number INTEGER NOT NULL, start_key TEXT NOT NULL, last_key TEXT NOT NULL, received_at TEXT NOT NULL, counts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(counts)), main_turns INTEGER NOT NULL DEFAULT 0, final_key TEXT, final_fact INTEGER REFERENCES facts(id) ON DELETE SET NULL, ended_by TEXT CHECK(ended_by IN ('session_end', 'session_start', 'gap', 'idle')), ended_at TEXT, UNIQUE (machine, session_id, number) );
+CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL, session_id TEXT NOT NULL, number INTEGER NOT NULL, start_key TEXT NOT NULL, last_key TEXT NOT NULL, received_at TEXT NOT NULL, counts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(counts)), main_turns INTEGER NOT NULL DEFAULT 0, final_key TEXT, final_fact INTEGER REFERENCES facts(id) ON DELETE SET NULL, ended_by TEXT CHECK(ended_by IN ('session_end', 'session_start', 'gap', 'idle')), ended_at TEXT, dreamt_at TEXT, UNIQUE (machine, session_id, number) );
 
 -- table: lineage
 CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, source_fact_ids TEXT NOT NULL CHECK(json_valid(source_fact_ids)), provenance TEXT NOT NULL CHECK(json_valid(provenance)) );
+
+-- table: nightly_units
+CREATE TABLE nightly_units ( id INTEGER PRIMARY KEY, run TEXT NOT NULL, home INTEGER NOT NULL, report TEXT NOT NULL CHECK(json_valid(report)) );
 
 -- table: recall_injections
 CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
