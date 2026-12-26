@@ -331,8 +331,10 @@ fn private(which: &str) -> String {
 }
 
 /// 1 MiB, the largest text a write accepts (`MAX_PAYLOAD_BYTES`). A quadratic scan needs about
-/// 10^12 steps at this size, hours; the ceiling holds four orders of magnitude of margin, so a
-/// loaded host does not make it flaky.
+/// 10^12 steps at this size, hours. A linear one takes seconds in a debug build, and 10.5 on a
+/// loaded machine (#1327), so the ceiling stands far from both.
+const CEILING: Duration = Duration::from_secs(60);
+
 #[test]
 fn redaction_stays_bounded_on_hostile_input() {
     const SIZE: usize = 1 << 20;
@@ -362,25 +364,21 @@ fn redaction_stays_bounded_on_hostile_input() {
         let started = Instant::now();
         let _ = scrub(&text);
         let spent = started.elapsed();
-        assert!(spent < Duration::from_secs(10), "{name}: {spent:?}");
+        assert!(spent < CEILING, "{name}: {spent:?}");
     }
     // One marker, then as many of a cut key's lines, or of shorter runs, as a text holds.
     for unit in ["\n".to_owned() + &"aB3".repeat(20), " a".to_owned()] {
         let text = private("BEGIN") + &unit.repeat(SIZE / unit.len());
         let started = Instant::now();
         let _ = scrub(&text);
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < CEILING, "{:?}", started.elapsed());
     }
     // One long word with one underscore: a copied context-word tail made this quadratic in KB.
     let text = format!("_{}", format!("g{zeros}").repeat(SIZE / 33));
     let started = Instant::now();
     let _ = scrub(&text);
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < CEILING,
         "one-long-word: {:?}",
         started.elapsed()
     );
