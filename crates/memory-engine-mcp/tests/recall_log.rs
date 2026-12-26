@@ -302,6 +302,135 @@ fn documented_rows(server: &common::TestServer) -> Vec<(String, String, i64, i64
         .collect()
 }
 
+/// `docs/reference/session-starts.sql` counts a start by what the server did with it (#1248), and
+/// leaves out what is no start of the last seven days, or one whose event may still be on its way.
+#[tokio::test]
+async fn the_documented_query_counts_the_starts_that_got_an_answer() {
+    use common::an_embedding;
+    use memory_engine::types::{Duration, Timestamp};
+
+    let server = TestServer::start().await;
+    assert_eq!(starts(&server), [("(total)".to_owned(), [0; 5])]);
+
+    let aged = |name: &str, id: &str, age: Duration| {
+        common::event(name, id, 0, 1)
+            .header("ME-Event-Time", &(Timestamp::now() - age).to_utc_seconds())
+    };
+    let start = |id: &str, age| aged("session-start-startup", id, age);
+    let post = async |machine: &str, event| {
+        let posted = server.post_event(machine, &event).await;
+        assert!(posted.is(204, Some("stored")), "{}: {posted:?}", event.id());
+    };
+    let hours = Duration::hours;
+
+    let home = "user:alice/project:example.com%2Fexample%2Fproj";
+
+    // Answered: with nothing relevant, then with a memory, then the same start read again.
+    let nothing = start("nothing", hours(6));
+    let answer = server.read_context("laptop", &nothing, None).await;
+    assert_eq!(answer.status_line(), "memory: OK, nothing relevant");
+    server.seed(Some(home), "kestrel", json!({})).await;
+    let memory = start("memory", hours(5));
+    let answer = server.read_context("laptop", &memory, None).await;
+    assert!(answer.block().unwrap().contains("kestrel"), "{answer:?}");
+    server.read_context("laptop", &memory, None).await;
+    // Two starts in one second: the later one failed, and its event arrives first.
+    let other = start("other", hours(4));
+    server.read_context("desktop", &other, None).await;
+    let later = other
+        .clone()
+        .header("ME-Event-Id", "later")
+        .header("ME-Event-Seq", "2");
+    post("desktop", later).await;
+    post("desktop", other).await;
+
+    // Timed out: the client leaves while the embedder still works, on the seed of a new memory.
+    server.seed(Some(home), "harrier", json!({})).await;
+    let slow = || an_embedding().set_delay(std::time::Duration::from_secs(3));
+    server.mount_embedder(slow(), slow()).await;
+    let left = start("left", hours(3));
+    let asked = async {
+        while server
+            .embedder
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = asked => {}
+        answer = server.read_context("laptop", &left, None) => panic!("{answer:?}"),
+    }
+    // An embedder that never comes is still an answer, from the full text.
+    let fallback = start("fallback", hours(4));
+    let answer = server.read_context("laptop", &fallback, None).await;
+    assert!(answer.block().unwrap().contains("harrier"), "{answer:?}");
+
+    // A row is written after its answer.
+    let written = async {
+        while server.number("SELECT count(*) FROM recall_injections") < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), written)
+        .await
+        .expect("a row for each read");
+
+    for counted in [nothing, memory, left, fallback] {
+        post("laptop", counted).await;
+    }
+    // No row: a start whose event alone arrived, here under an ID another machine's read has too.
+    post("desktop", start("memory", hours(5))).await;
+    post("laptop", start("silent", hours(2))).await;
+    // Not counted: an imported copy, another kind, a subagent, too young, too old.
+    server.sql(
+        "INSERT INTO events (timestamp, event_type, payload, source) \
+         SELECT timestamp, event_type, payload, 'backfill' FROM events \
+         WHERE json_extract(payload, '$.event_id') = 'silent'",
+    );
+    post("laptop", start("young", Duration::minutes(30))).await;
+    post("laptop", start("old", hours(8 * 24))).await;
+    post("laptop", aged("subagent-start", "subagent", hours(2))).await;
+    post("laptop", aged("session-end", "end", hours(2))).await;
+
+    // starts, answered, timed out, no row, failures in a row up to the newest
+    assert_eq!(
+        starts(&server),
+        [
+            ("desktop".to_owned(), [3, 1, 0, 2, 1]),
+            ("laptop".to_owned(), [5, 3, 1, 1, 2]),
+            ("(total)".to_owned(), [8, 4, 1, 3, 3]),
+        ]
+    );
+}
+
+/// The rows of `docs/reference/session-starts.sql`: the machine, then its five counts.
+fn starts(server: &TestServer) -> Vec<(String, [i64; 5])> {
+    let sql = include_str!("../../../docs/reference/session-starts.sql");
+    let conn = rusqlite::Connection::open(server.db()).unwrap();
+    let mut query = conn.prepare(sql).unwrap();
+    let columns: Vec<&str> = query.column_names().collect();
+    assert_eq!(
+        columns.join(" "),
+        "machine starts answered timed_out no_row last_failed"
+    );
+    query
+        .query_map([], |r| {
+            let mut counts = [0; 5];
+            for (i, count) in counts.iter_mut().enumerate() {
+                *count = r.get(i + 1)?;
+            }
+            Ok((r.get(0)?, counts))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
 /// The switch-on ratio is over the live cohort (#1247): importing history, whose prompts can never
 /// have a model-initiated recall, must not move the documented query's result.
 #[tokio::test]
