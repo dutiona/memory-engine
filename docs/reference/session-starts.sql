@@ -6,11 +6,12 @@
 --   last_failed  the newest starts that failed in a row, 0 when the newest was answered
 -- A start is a live session_start event (source 'lifecycle'), by the client's clock. The last hour
 -- is left out: a start's event can still wait in its client's outbox.
--- event_type comes first because it stands before the payload in a row.
-WITH starts(machine, at, id, class) AS (
+-- Starts are in the order of the client: time, sequence, event ID (ADR-0020 section 5).
+WITH starts(machine, at, seq, event_id, class) AS (
     SELECT json_extract(e.payload, '$.machine'),
            e.timestamp,
-           e.id,
+           json_extract(e.payload, '$.seq'),
+           json_extract(e.payload, '$.event_id'),
            CASE WHEN r.event_id IS NULL THEN 'no row'
                 WHEN r.status LIKE '%context timed out%' THEN 'timed out'
                 ELSE 'answered' END
@@ -20,7 +21,6 @@ WITH starts(machine, at, id, class) AS (
        AND r.event_id = json_extract(e.payload, '$.event_id')
      WHERE e.timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days')
        AND e.timestamp < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hour')
-       AND e.event_type = 'SystemEvent'
        AND json_valid(e.payload)
        AND json_extract(e.payload, '$.kind') = 'session_start'
        AND e.source = 'lifecycle'
@@ -29,7 +29,8 @@ WITH starts(machine, at, id, class) AS (
 ranked AS (
     SELECT machine,
            class,
-           SUM(class = 'answered') OVER (PARTITION BY machine ORDER BY at DESC, id DESC) AS answered_since
+           SUM(class = 'answered')
+               OVER (PARTITION BY machine ORDER BY at DESC, seq DESC, event_id DESC) AS answered_since
       FROM starts
 ),
 machines AS (

@@ -334,13 +334,19 @@ async fn the_documented_query_counts_the_starts_that_got_an_answer() {
     let answer = server.read_context("laptop", &memory, None).await;
     assert!(answer.block().unwrap().contains("kestrel"), "{answer:?}");
     server.read_context("laptop", &memory, None).await;
+    // Two starts in one second: the later one failed, and its event arrives first.
     let other = start("other", hours(4));
     server.read_context("desktop", &other, None).await;
+    let later = other
+        .clone()
+        .header("ME-Event-Id", "later")
+        .header("ME-Event-Seq", "2");
+    post("desktop", later).await;
     post("desktop", other).await;
 
     // Timed out: the client leaves while the embedder still works, on the seed of a new memory.
     server.seed(Some(home), "harrier", json!({})).await;
-    let slow = || an_embedding().set_delay(std::time::Duration::from_secs(1));
+    let slow = || an_embedding().set_delay(std::time::Duration::from_secs(3));
     server.mount_embedder(slow(), slow()).await;
     let left = start("left", hours(3));
     let asked = async {
@@ -355,15 +361,26 @@ async fn the_documented_query_counts_the_starts_that_got_an_answer() {
         }
     };
     tokio::select! {
-        answer = server.read_context("laptop", &left, None) => panic!("{answer:?}"),
+        biased;
         () = asked => {}
+        answer = server.read_context("laptop", &left, None) => panic!("{answer:?}"),
     }
-    // A row is written after its answer.
-    while server.number("SELECT count(*) FROM recall_injections") < 4 {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    // An embedder that never comes is still an answer, from the full text.
+    let fallback = start("fallback", hours(4));
+    let answer = server.read_context("laptop", &fallback, None).await;
+    assert!(answer.block().unwrap().contains("harrier"), "{answer:?}");
 
-    for counted in [nothing, memory, left] {
+    // A row is written after its answer.
+    let written = async {
+        while server.number("SELECT count(*) FROM recall_injections") < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), written)
+        .await
+        .expect("a row for each read");
+
+    for counted in [nothing, memory, left, fallback] {
         post("laptop", counted).await;
     }
     // No row: a start whose event alone arrived, here under an ID another machine's read has too.
@@ -384,9 +401,9 @@ async fn the_documented_query_counts_the_starts_that_got_an_answer() {
     assert_eq!(
         starts(&server),
         [
-            ("desktop".to_owned(), [2, 1, 0, 1, 0]),
-            ("laptop".to_owned(), [4, 2, 1, 1, 2]),
-            ("(total)".to_owned(), [6, 3, 1, 2, 2]),
+            ("desktop".to_owned(), [3, 1, 0, 2, 1]),
+            ("laptop".to_owned(), [5, 3, 1, 1, 2]),
+            ("(total)".to_owned(), [8, 4, 1, 3, 3]),
         ]
     );
 }
