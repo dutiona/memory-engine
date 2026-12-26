@@ -666,6 +666,8 @@ async fn a_query_without_words_lists_nothing() {
         reply.json(),
         json!({ "search": "full-text only", "results": [] })
     );
+    let caps = |server: &TestServer| server.records()[0].1["settings"]["caps"].clone();
+    assert!(caps(&server).get("retrieved").is_none(), "nothing was read");
 
     let server = TestServer::start().await;
     server
@@ -675,6 +677,7 @@ async fn a_query_without_words_lists_nothing() {
         .tool("laptop", "recall", json!({ "query": "?!" }))
         .await;
     assert_eq!(reply.json()["search"], "vector only");
+    assert_eq!(caps(&server)["retrieved"], 10);
 }
 
 #[tokio::test]

@@ -1243,9 +1243,9 @@ impl FactGraph for SqliteBackend {
     }
 
     // READ
-    async fn embeddings_waiting(&self, ids: &[i64]) -> Result<HashSet<i64>> {
+    async fn embeddings_refused(&self, ids: &[i64]) -> Result<HashSet<i64>> {
         let ids = ids.to_vec();
-        self.block_read(move |c| crate::store::embed_queue::waiting_among(c, &ids))
+        self.block_read(move |c| crate::store::embed_queue::refused_among(c, &ids))
             .await
     }
 

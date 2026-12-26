@@ -1199,8 +1199,8 @@ impl TestServer {
         let query = words.join(" OR ");
         let mut rows = 25_000_u64;
         loop {
-            let longer = " copied to make full-text search slow";
-            copy_fact(&conn, template, rows, longer, None, false);
+            let longer = format!("' copied to make full-text search slow {rows} ' || x");
+            copy_fact(&conn, template, rows, &longer, None, false);
             let began = Instant::now();
             let found = conn
                 .prepare(
@@ -1235,7 +1235,7 @@ impl TestServer {
         let mut rows = 1_000_u64;
         loop {
             let conn = rusqlite::Connection::open(self.db()).unwrap();
-            copy_fact(&conn, template, rows, "", Some(&metadata), true);
+            copy_fact(&conn, template, rows, "''", Some(&metadata), true);
             drop(conn);
             let began = Instant::now();
             self.engine.list_active_facts(None).await.unwrap();
@@ -1652,7 +1652,7 @@ impl Drop for ServerProcess {
 }
 
 /// Insert `rows` copies of fact `template`, all created long ago. A copy's text ends with
-/// `suffix`, it keeps the template's metadata unless `metadata` replaces it, and it is pinned
+/// `suffix`, an SQL expression that may read the copy's number `x`; it keeps the template's metadata unless `metadata` replaces it, and it is pinned
 /// when `pinned` or when the template is.
 fn copy_fact(
     conn: &rusqlite::Connection,
@@ -1668,12 +1668,12 @@ fn copy_fact(
              t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
              last_accessed, metadata, scope_id, is_pinned, importance_score, surfaced_at) \
              WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < {rows}) \
-             SELECT content || ?2, content_hash, embedding, fact_type, '2001-01-01T00:00:00Z', \
+             SELECT content || {suffix}, content_hash, embedding, fact_type, '2001-01-01T00:00:00Z', \
              t_expired, t_valid, t_invalid, source_event_id, importance, access_count, \
-             last_accessed, coalesce(?3, metadata), scope_id, max(is_pinned, ?4), \
+             last_accessed, coalesce(?2, metadata), scope_id, max(is_pinned, ?3), \
              importance_score, surfaced_at FROM facts, c WHERE id = ?1"
         ),
-        rusqlite::params![template, suffix, metadata, pinned],
+        rusqlite::params![template, metadata, pinned],
     )
     .unwrap();
 }

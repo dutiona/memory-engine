@@ -132,8 +132,8 @@ impl MemoryEngine {
         self.storage.embed_queue_status().await
     }
 
-    /// The subset of `ids` still waiting in the embedding queue (not failed): the
-    /// session-start read uses it to tell a pending embedding from one refused for good.
+    /// The subset of `ids` whose embedding was refused for good: the session-start read uses it
+    /// to tell a memory that never gets a vector from one whose vector was still to come.
     ///
     /// # Errors
     ///
@@ -142,7 +142,9 @@ impl MemoryEngine {
     /// # Examples
     ///
     /// ```
-    /// use memory_engine::{AddFactRequest, FactType, MemoryEngine};
+    /// use memory_engine::error::EmbedderError;
+    /// use memory_engine::types::NextEmbedding;
+    /// use memory_engine::{AddFactRequest, Backoff, EmbeddingFingerprint, FactType, MemoryEngine};
     ///
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = MemoryEngine::builder(4).build()?;
@@ -153,19 +155,23 @@ impl MemoryEngine {
     ///     scope: None,
     ///     opts: None,
     /// };
+    /// let refused = engine.add_fact_deferred(&request("too long for the model")).await?;
+    /// let NextEmbedding::Due(item) = engine.next_embedding().await? else {
+    ///     panic!("the fact waits for its vector");
+    /// };
+    /// let answer = Err(EmbedderError::InputRejected("too long".into()).into());
+    /// let fingerprint = EmbeddingFingerprint::new("model", "provider", 4);
+    /// engine.settle_embedding(&item, answer, &fingerprint, Backoff::DEFAULT).await?;
     /// let waiting = engine.add_fact_deferred(&request("embed me later")).await?;
-    /// let fingerprint = memory_engine::EmbeddingFingerprint::new("doc", "test", 4);
-    /// let embedded = engine
-    ///     .add_fact_precomputed(&request("embedded"), vec![0.1; 4], &fingerprint, None)
-    ///     .await?;
-    /// let found = engine.embeddings_waiting(&[waiting, embedded]).await?;
-    /// assert_eq!(found, [waiting].into());
+    ///
+    /// let found = engine.embeddings_refused(&[refused, waiting]).await?;
+    /// assert_eq!(found, [refused].into());
     /// # Ok::<(), memory_engine::MemoryError>(())
     /// # }).unwrap();
     /// ```
-    pub async fn embeddings_waiting(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+    pub async fn embeddings_refused(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
         self.ensure_open()?;
-        self.storage.embeddings_waiting(ids).await
+        self.storage.embeddings_refused(ids).await
     }
 
     /// Settle the embedder's `result` for `item`, a step of the embedding drain (#1021).
