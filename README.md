@@ -149,6 +149,8 @@ For HNSW approximate nearest neighbor search:
 memory-engine = { git = "https://github.com/dutiona/memory-engine", features = ["ann"] }
 ```
 
+HNSW is faster on a large store and can miss some of the nearest facts, more so when many facts are near duplicates. See [Lost recall](docs/advanced/hybrid-search.md#lost-recall) before you enable it.
+
 **Requirements:** Rust 1.89+ (edition 2024). No external services needed.
 
 To run the MCP server as a container, see [Server image](docs/getting-started/installation.md#server-image).
