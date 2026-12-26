@@ -938,7 +938,7 @@ other unusable answer.
 
 A memory longer than the served `max_input_tokens` is chunked, never cut: split into consecutive pieces that rejoin
 exactly, each within the limit as the server counts it, embedded in order, one at a time, and stored as one vector,
-the pieces' mean weighted by their token counts, L2-normalised. The stored content stays whole. With provider
+the L2-normalised mean of the pieces weighted by their token counts. The stored content stays whole. With provider
 `llama.cpp` the pieces are counted by the server's `/tokenize`; any other provider, or a server without `/tokenize`,
 counts the conservative bound of UTF-8 bytes + 2 (finer pieces, never a failure). A memory whose bytes + 2 fit is
 never counted. With no `max_input_tokens` declared, llama-server's own over-length 400 (`exceed_context_size_error`)
