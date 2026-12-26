@@ -61,3 +61,11 @@ unwrap_used = "deny"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# The vector index and the store: most of the test suite's time is their unoptimised code (#1251).
+# Overflow checks and debug assertions stay on.
+[profile.dev.package.me-types]
+opt-level = 1
+
+[profile.dev.package.me-backend-sqlite]
+opt-level = 1
