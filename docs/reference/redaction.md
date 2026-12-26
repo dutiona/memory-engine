@@ -6,8 +6,8 @@ the two counters. The code is `crates/memory-engine/src/redact/`.
 
 ## Rules
 
-A detected secret is replaced by `[REDACTED:<rule>]`. Detectors run in priority order; an earlier one wins an
-overlap.
+A detected secret is replaced by `[REDACTED:<rule>]`. Private keys go first, each as one block
+([below](#private-keys), #1319). Then the detectors run in priority order; an earlier one wins an overlap.
 
 | Priority | Rule | Matches |
 |---|---|---|
@@ -16,7 +16,7 @@ overlap.
 | 2 | provider prefixes | A prefix below at a token boundary, 20 bytes or more in all. |
 | 3 | `connection-string-password` | The password of a `user:pass@` URL authority. |
 | 4 | `hex-secret` | A run of 32 or more hex digits whose preceding word holds a secret key word (`key`, `token`, `secret`, `password`, …); in a JSON value, the member's key counts as that word. |
-| 5 | `high-entropy` | A token of 20 or more characters of the secret charset at 4.3 bits per character or more. |
+| 5 | `high-entropy` | A token of 20 or more characters of the secret charset at 4.3 bits per character or more, but not inside a certificate, a public key or a signature that has both its markers. |
 | 6 | `password-assignment` | The value given to a password or token name: `password: v`, `PASSWORD=v`, `--password v`, `{"password": "v"}` ([below](#password-assignments), #1186). |
 
 | Rule | Prefixes | Body |
@@ -28,7 +28,6 @@ overlap.
 | `openai-key` | `sk-` | token |
 | `google-api-key` | `AIza` | token |
 | `slack-token` | `xoxb-`, `xoxp-`, `xapp-` | token |
-| `private-key-header` | `-----BEGIN` | token |
 | `jwt` | `eyJ` (needs a dot past the prefix) | token |
 | `sendgrid` | `SG.` (needs a dot past the prefix) | token |
 | `huggingface-token` | `hf_` | base62 |
@@ -78,6 +77,47 @@ rewritten, only its value: an event payload's own member names (they take every 
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
 `memory_type`, `route`); any other metadata key, nested ones included, is the caller's and is redacted. A tool input's
 own keys are scrubbed when the call is captured.
+
+## Private keys
+
+A private key becomes one `[REDACTED:private-key]`, from its BEGIN marker to its END marker, whatever stands around its
+lines: indentation, quote marks, line numbers, a diff's `+`, armor headers, or line breaks written as escapes. A
+certificate, a public key and a signature are no secret and stay as written. The rule runs before every other, the
+denylist included, because a match inside a key's body would otherwise save the rest of it. knowledge-base ports this
+section; the shared fixture's `key-` and `certificate` cases pin it.
+
+**Definitions.** Lengths count characters.
+
+- A *run* is as many `[A-Za-z0-9+/=]` as follow one another, or one `[REDACTED:high-entropy]`. It is *full* from 40
+  characters on, and always as that placeholder. It is *mixed* with an upper-case letter, a lower-case letter and a digit,
+  `+` or `/`. A *word* is a run of 3 or more with a letter, or that placeholder.
+- A *marker* is `-----BEGIN L-----` or `-----END L-----`, anywhere on its line, where `L` is 1 to 64 letters, digits and
+  spaces. It is *private* when `L` holds `PRIVATE KEY` (RSA, EC, PKCS#8, OpenSSH and PGP keys), else *public* when `L` holds
+  `CERTIFICATE`, `PUBLIC KEY` or `SIGNATURE`. `[REDACTED:private-key-header]`, which stood for a BEGIN line before this rule,
+  is a private BEGIN marker, unless the next marker is a public END.
+
+**A whole key** is a private BEGIN whose next marker is a private END. It is taken, markers included, when its runs of 16 or
+more make up at least half of what stands between the two, and hold 8 distinct characters or one placeholder. Code that names
+both markers and a drawn body (`AAAA…`) stay.
+
+**A key cut short** has no END: its BEGIN is taken with the lines that follow. The first is a full run within 16 characters
+of the marker. Each next one is within 16 characters of the last taken, and is full, or mixed and 16 or longer. The last
+line of all may be shorter: when at most 64 characters are left before the text's end or the next `-----`, and they hold one
+word, which is mixed, the block ends after that word.
+
+**The end of a key** has no BEGIN. Its END is taken with the lines before it, found the same way from the last full run,
+which stands at most 64 characters and one word before the marker.
+
+A marker alone is no secret and stays. **Left by choice:**
+
+- the last piece of a cut key when it reads like a word (`ABCDEFGH`), since nothing tells the two apart;
+- a middle piece with no marker, which nothing tells from an image or a checksum: `high-entropy` takes its long lines, unless
+  their breaks are escapes;
+- a cut key with armor headers, or with under 40 characters of body;
+- PuTTY's `.ppk` and OpenVPN's static keys, whose long lines `high-entropy` judges.
+
+**Taken by choice:** a sample key with a real-looking body, in documentation too, and what is left of a certificate cut short
+whose BEGIN line an older version replaced.
 
 ## Password assignments
 
