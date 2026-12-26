@@ -166,6 +166,7 @@ The last row is the staleness hazard: if W or the sim-graph k is retuned without
 The planned associative-recall API extends the existing `query_memory` surface with a structured `associate` call:
 
 ```rust
+// Planned: not in the crate yet.
 /// Mode-dispatched associative recall.
 pub async fn associate(
     &self,

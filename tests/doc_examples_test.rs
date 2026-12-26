@@ -1115,7 +1115,7 @@ fn every_example_of_the_pages_is_this_files_code() {
         let mut examples = 0;
         for block in text.split("```rust\n").skip(1) {
             let code = block.split("\n```").next().unwrap();
-            // A type or a signature quoted from the crate: `api_doc_parity` reads those.
+            // A type or a signature quoted from the crate: `api_doc_parity` compares it with the code.
             if code.starts_with("pub ") || code.starts_with("#[non_exhaustive]\npub ") {
                 continue;
             }
