@@ -118,8 +118,9 @@ async fn near_pairs_capped(
             complete: false,
         });
     }
-    // A pair is reported by the unit that reads its later memory: until then that one has no
-    // mark. Left out before the comparison, such a pair takes no place under the pair cap.
+    // A pair is reported once both of its memories have been read: by the unit that reads the
+    // second of the two. Left out before the comparison until then, it takes no place under the
+    // pair cap.
     if let Some(members) = &members {
         facts.retain(|fact| members.contains(&fact.id) || fact.is_dream_cycled());
     }

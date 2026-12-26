@@ -106,7 +106,7 @@ pub async fn serve(
     // the process exits once `serve` returns.
     std::mem::forget(in_flight.write_owned().await);
     // A settle and a nightly write hold the fence too, so one in progress has committed and none
-    // can start: a night's run that goes on finds the fence closed at its next write. An
+    // can start: a night's run that goes on finds the fence closed at its next step. An
     // embed call still in flight is abandoned, its item retried at the next start. Awaiting
     // the abort drops the drain's engine before the flush.
     drain.shutdown().await;

@@ -1014,7 +1014,8 @@ segment's Homes are the scopes of its events and the current scopes of the activ
 
 A unit reads at most **256 memories** of its Home that no cycle has processed, most important first. The rest is the
 backlog: the next run takes it, and `nightly` on demand takes the next share at once. The report says `more to read`.
-The unit then lists the near pairs that have a member it read. That step is not bounded by 256: it loads every unpinned
+The unit then lists the near pairs of the memories it read, with each other and with those an earlier unit processed.
+That step is not bounded by 256: it loads every unpinned
 memory of the Home with its vector. Above 50,000 memories it lists no pair and the report says so (`pairs_complete`
 in the JSON). A unit's report keeps the 200 most similar observed pairs and counts all of them.
 
@@ -1091,8 +1092,8 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 - No retention rule prunes `nightly_units`.
 - A copy can be proposed twice. When the user writes a text that captured copies already hold, the unit that reads it
   proposes each captured copy for retirement in its favour, also one that an earlier run proposed for another copy.
-- Near pairs are listed between a memory the unit read and one it read or an earlier unit processed. A memory is
-  compared with a later one by the unit that reads the later one.
+- A near pair is listed once both of its memories have been read, by the unit that reads the second of the two. Until
+  then no report shows it.
 
 ### Architecture
 

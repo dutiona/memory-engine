@@ -25,7 +25,7 @@ use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, SegmentWork,
+    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -164,14 +164,22 @@ impl Nightly {
             "the nightly run ended"
         );
         // The names are for display. The run is kept by now: it answers without them rather than
-        // fail on their read, or on a stop that arrives here.
+        // fail on their read. A stop still says so.
         let names = self
             .read(|engine| {
                 let units = units.clone();
                 async move { engine.nightly_names(&units).await }
             })
-            .await
-            .unwrap_or_default();
+            .await;
+        let names = match names {
+            Ok(names) => names,
+            Err(RunError::Stopping) => return Err(RunError::Stopping),
+            Err(error) => {
+                // The error names a class, never a message.
+                tracing::warn!(%error, "the nightly run's names could not be read");
+                RunNames::default()
+            }
+        };
         Ok(Some(RunReport { run, units, names }))
     }
 

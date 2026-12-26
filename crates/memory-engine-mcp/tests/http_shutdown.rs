@@ -187,7 +187,7 @@ async fn a_night_write_never_lands_after_the_stop() {
     // The write under way, the run's own value, landed before the stop returned.
     let kept = "SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run'";
     assert_eq!(server.number(kept), 1, "the stop did not wait");
-    // The run goes on, and its unit's write finds the fence closed.
+    // The run goes on, and its next step finds the fence closed.
     assert_eq!(held.await.unwrap().status(), 503);
     assert_eq!(
         server.number("SELECT COUNT(*) FROM nightly_units"),
