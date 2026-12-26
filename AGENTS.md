@@ -35,6 +35,7 @@ cargo doc --no-deps -p memory-engine                                   # Docs, d
 cargo doc --no-deps -p memory-engine --all-features                    # Docs, all features
 cargo deny check                                                       # Supply-chain (advisories/licenses/bans/sources)
 uv run --locked sphinx-build -b html -W --keep-going -E docs docs/_build  # Sphinx site: a warning fails it (#1046); local only, no CI job runs Sphinx
+sh utils/scripts/check-shared-adrs.sh                                  # ADR-0015 and ADR-0017 match knowledge-base's copies (#948); for a pair of changes, pass the other branch's commit
 cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml          # Fuzz lock (#1093), before the fuzz build: cargo-fuzz has no --locked; re-seed per fuzz/Cargo.toml
 cargo +nightly fuzz build                                              # Fuzz gate (#993) — detached fuzz/ consumes the facade API; needs nightly + cargo-fuzz
 cargo +nightly fuzz run backfill_upload fuzz/target/corpus/backfill_upload fuzz/seeds/backfill_upload -- -create_missing_dirs=1 -max_total_time=60 -timeout=10 && find fuzz/artifacts -type d -empty -delete   # Bounded fuzz run (#1120): one minute of the backfill upload route from its seeds; corpus under fuzz/target, a build output, and the empty fuzz/artifacts cargo-fuzz creates is removed (#1161)

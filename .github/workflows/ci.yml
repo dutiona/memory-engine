@@ -59,6 +59,8 @@ jobs:
         run: cargo doc --no-deps --workspace --locked
       - name: cargo doc (workspace, all features)
         run: cargo doc --no-deps --workspace --all-features --locked
+      - name: ADR-0015 and ADR-0017 match knowledge-base's copies (#948)
+        run: sh utils/scripts/check-shared-adrs.sh
 
   build:
     name: Build
