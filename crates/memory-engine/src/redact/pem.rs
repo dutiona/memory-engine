@@ -94,8 +94,9 @@ fn is_body(between: &str) -> bool {
 fn cut(rest: &str) -> Option<usize> {
     let mut len = None;
     for (start, end) in runs(rest) {
-        let gap = &rest[len.unwrap_or(0)..start];
-        if gap.chars().count() > GAP || gap.contains("://") {
+        let from = len.unwrap_or(0);
+        // Up to the run's end: a link's slashes are characters of the run.
+        if rest[from..start].chars().count() > GAP || rest[from..end].contains("://") {
             break;
         }
         if end - start >= FULL {
