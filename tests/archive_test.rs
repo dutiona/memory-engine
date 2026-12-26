@@ -671,3 +671,58 @@ async fn an_explicit_full_text_query_ignores_a_pending_embedding() {
         "no archived fact holds the word zebra"
     );
 }
+
+/// #589: an engine with no file has no directory to archive into, and says so by type.
+#[tokio::test]
+async fn an_in_memory_engine_refuses_to_archive() {
+    use memory_engine::error::{ArchiveError, MemoryError};
+
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let policy = ArchivePolicy {
+        expired_before: Timestamp::now() + Duration::hours(1),
+        min_facts: 0,
+    };
+    for err in [
+        engine.archive(&policy).await.unwrap_err(),
+        engine.verify_archives().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, MemoryError::Archive(ArchiveError::NotFileBacked(_))),
+            "{err:?}"
+        );
+    }
+}
+
+/// #589: a `.pak` that cannot be written fails as I/O, and the facts it would have held stay in
+/// the store for a later archive.
+#[tokio::test]
+async fn an_archive_directory_that_cannot_be_made_is_an_io_error_and_loses_nothing() {
+    use memory_engine::error::{ArchiveError, MemoryError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_file_engine(dir.path());
+    add_facts(&engine, 3).await;
+    let expire_all = PrunePolicy {
+        half_life_days: 0.0001,
+        min_importance: 1.0,
+        ..PrunePolicy::default()
+    };
+    engine.prune(&expire_all).await.unwrap();
+    let policy = ArchivePolicy {
+        expired_before: Timestamp::now() + Duration::hours(1),
+        min_facts: 1,
+    };
+    let blocker = dir.path().join("archives");
+    std::fs::write(&blocker, b"a file where the directory goes").unwrap();
+
+    let err = engine.archive(&policy).await.unwrap_err();
+    assert!(
+        matches!(err, MemoryError::Archive(ArchiveError::Io(_))),
+        "{err:?}"
+    );
+    assert!(engine.list_archives().await.unwrap().is_empty());
+
+    std::fs::remove_file(&blocker).unwrap();
+    let stats = engine.archive(&policy).await.unwrap().unwrap();
+    assert_eq!(stats.facts_archived, 3);
+}
