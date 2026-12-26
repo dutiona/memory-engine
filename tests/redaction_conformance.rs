@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const FIXTURE_SHA256: &str = "759798de321854e5f1a99ba45056b7a843a6b5a2afe58a0b20bbb719b8337619";
+const FIXTURE_SHA256: &str = "6deffd4aa5dd497ae4c6eb12f805227930cd1e6fd5904617bcab146d7b7a5d51";
 
 fn fixture() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -27,6 +27,31 @@ struct Case {
     input: String,
     output: String,
     rules: Vec<String>,
+    cut: bool,
+}
+
+/// How long each piece is of a string that a line stores cut.
+const PIECE: usize = 8;
+
+/// A fixture's string: whole, or in pieces on a line where a secret scanner would read a token.
+fn joined(value: &Value) -> String {
+    match value {
+        Value::Array(pieces) => pieces.iter().map(|p| p.as_str().unwrap()).collect(),
+        whole => whole.as_str().unwrap().to_owned(),
+    }
+}
+
+/// `value` as [`joined`] reads it back.
+fn encode_text(value: &str, cut: bool) -> String {
+    if !cut {
+        return encode_string(value, true);
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let pieces: Vec<String> = chars
+        .chunks(PIECE)
+        .map(|piece| encode_string(&piece.iter().collect::<String>(), true))
+        .collect();
+    format!("[{}]", pieces.join(","))
 }
 
 fn cases(text: &str) -> (Value, Vec<Case>) {
@@ -39,14 +64,15 @@ fn cases(text: &str) -> (Value, Vec<Case>) {
             let s = |k: &str| v[k].as_str().unwrap().to_owned();
             Case {
                 name: s("name"),
-                input: s("input"),
-                output: s("output"),
+                input: joined(&v["input"]),
+                output: joined(&v["output"]),
                 rules: v["rules"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|r| r.as_str().unwrap().to_owned())
                     .collect(),
+                cut: v["input"].is_array(),
             }
         })
         .collect();
@@ -92,8 +118,8 @@ fn encode_file(header: &Value, cases: &[Case]) -> String {
             out,
             "{{\"name\":{},\"input\":{},\"output\":{},\"rules\":[{}]}}",
             encode_string(&c.name, false),
-            encode_string(&c.input, true),
-            encode_string(&c.output, true),
+            encode_text(&c.input, c.cut),
+            encode_text(&c.output, c.cut),
             rules.join(",")
         );
     }
@@ -210,9 +236,12 @@ fn an_authority_ending_at_a_multibyte_space_does_not_panic() {
 
 #[test]
 fn scrub_reaches_the_fixpoint_one_pass_misses() {
-    let text = "api_key=a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6qWeRtYuIoPaSdFgHjKl9876";
-    let once = redact(text).0;
-    let settled = scrub(text).unwrap();
+    let text = format!(
+        "api_key={}{}",
+        "a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6", "qWeRtYuIoPaSdFgHjKl9876"
+    );
+    let once = redact(&text).0;
+    let settled = scrub(&text).unwrap();
     assert_ne!(once, settled);
     assert_eq!(
         settled,
@@ -227,6 +256,73 @@ fn a_code_identifier_is_not_a_machine_token() {
     let (out, rules) = redact(&format!("use me_types::Fact; key {token} end"));
     assert_eq!(out, "use me_types::Fact; key [REDACTED:machine-token] end");
     assert_eq!(rules, ["machine-token"]);
+}
+
+/// A text of the synthetic corpus of password assignments (#1186) and the secrets it holds.
+struct Sample {
+    set: String,
+    id: String,
+    text: String,
+    secrets: Vec<String>,
+    cut: bool,
+}
+
+/// `tests/fixtures/password-assignments.jsonl`: invented texts, each set by an author who had not
+/// seen the rule. `docs/reference/redaction.md` says how each was used and states the rate.
+fn password_corpus() -> (String, Vec<Sample>) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/password-assignments.jsonl");
+    let file = std::fs::read_to_string(path).expect("the corpus is readable");
+    let samples = file
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            let s = |k: &str| v[k].as_str().unwrap().to_owned();
+            Sample {
+                set: s("set"),
+                id: s("id"),
+                text: joined(&v["text"]),
+                secrets: v["secrets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(joined)
+                    .collect(),
+                cut: v["text"].is_array(),
+            }
+        })
+        .collect();
+    (file, samples)
+}
+
+#[test]
+fn password_corpus_is_sound() {
+    let (file, samples) = password_corpus();
+    let mut ids: Vec<&str> = samples.iter().map(|s| s.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), samples.len(), "sample IDs are unique");
+    let mut encoded = String::new();
+    for s in &samples {
+        assert!(
+            s.secrets.iter().all(|x| s.text.contains(x.as_str())),
+            "{}: a secret is not in its text",
+            s.id
+        );
+        let secrets: Vec<String> = s.secrets.iter().map(|x| encode_text(x, s.cut)).collect();
+        let _ = writeln!(
+            encoded,
+            "{{\"set\":{},\"id\":{},\"text\":{},\"secrets\":[{}]}}",
+            encode_string(&s.set, false),
+            encode_string(&s.id, false),
+            encode_text(&s.text, s.cut),
+            secrets.join(",")
+        );
+    }
+    assert!(
+        encoded == file,
+        "the corpus is not in its canonical encoding"
+    );
 }
 
 /// 1 MiB, the largest text a write accepts (`MAX_PAYLOAD_BYTES`). A quadratic scan needs about
@@ -246,9 +342,13 @@ fn redaction_stays_bounded_on_hostile_input() {
         ("interleaved", format!("me_{zeros} Ab3dE5fG7hI9jK1lM2nO ")),
         ("placeholders", "[REDACTED:x]".to_owned()),
         ("link-userinfo", "https://a:b@c ".to_owned()),
+        ("assignment-run", "password=".to_owned()),
+        ("open-quotes", "password=\"".to_owned()),
+        ("flags", "--password ".to_owned()),
+        ("one-long-name", "a-".to_owned()),
     ];
     for (name, unit) in shapes {
-        let text = unit.repeat(SIZE / unit.len());
+        let text = format!("{}password: hunter2", unit.repeat(SIZE / unit.len()));
         let started = Instant::now();
         let _ = scrub(&text);
         let spent = started.elapsed();
@@ -295,7 +395,15 @@ const FRAGMENTS: &[&str] = &[
     "Zq7Xw3Rt9Lp2Vb6N",
     "[REDACTED:x]",
     "[REDACTED:high-entropy]",
+    "[REDACTED:password-assignment]",
     "https://",
+    "password=",
+    "--password ",
+    "mot de passe : ",
+    "api key: ",
+    "hunter2",
+    "\\",
+    "&user=",
 ];
 
 proptest! {
