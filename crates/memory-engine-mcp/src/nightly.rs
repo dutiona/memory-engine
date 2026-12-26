@@ -5,22 +5,41 @@
 //! run goes in steps. Before each one it waits until no start is being read. A reading step runs
 //! in a task of its own, which a start that arrives drops, and which is begun again after it. A
 //! writing step is never interrupted: no start waits for the store's write lock (#1228).
+//!
+//! The server turns the job on with [`Scheduled`]: a run a day, and a listener of its own, on
+//! loopback only, that asks for a run or a dry run.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, ORIGIN};
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::{MemoryError, Result};
-use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
     NightlyRun, NightlyTrigger, NoSummary, RunReport, RunUnit, SegmentWork,
 };
-use tokio::task::JoinError;
+use memory_engine::types::{Duration, Timestamp};
+use tokio::net::TcpListener;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::MissedTickBehavior;
 
 use crate::context::Shared;
+use crate::home::Home;
 use crate::lifecycle::error_class;
 use crate::server::MemoryMcpServer;
+
+/// How often the schedule reads the wall clock, so that a suspended host does not shift it.
+const CLOCK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const DAY_SECONDS: i64 = 86_400;
 
 /// Why a run ended before its end. It names at most a class of error, never a message, which may
 /// quote a memory.
@@ -255,6 +274,179 @@ impl Nightly {
             step.await
         });
         settled(task.await)
+    }
+}
+
+/// When the job runs each day: a minute of the day in UTC, kept as seconds after midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyTime(i64);
+
+impl DailyTime {
+    /// Accept `HH:MM`, from `00:00` to `23:59`, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// The reason `value` is no such time.
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        let two = |tens: u8, ones: u8| {
+            (tens.is_ascii_digit() && ones.is_ascii_digit())
+                .then(|| i64::from(tens - b'0') * 10 + i64::from(ones - b'0'))
+        };
+        if let [h1, h2, b':', m1, m2] = *value.as_bytes()
+            && let Some(hour @ 0..24) = two(h1, h2)
+            && let Some(minute @ 0..60) = two(m1, m2)
+        {
+            return Ok(Self(hour * 3_600 + minute * 60));
+        }
+        Err(format!(
+            "a nightly time is HH:MM in UTC, from 00:00 to 23:59: {value:?}"
+        ))
+    }
+}
+
+/// The first `at` strictly after `now`.
+fn next_run(now: Timestamp, at: DailyTime) -> Timestamp {
+    let since = (now.timestamp() - at.0).rem_euclid(DAY_SECONDS);
+    now.truncate_to_second() + Duration::seconds(DAY_SECONDS - since)
+}
+
+/// Run the job at every `at`, until the task is dropped. A time missed by a stop is not caught up.
+async fn schedule(job: Nightly, at: DailyTime) {
+    let mut ticks = tokio::time::interval(CLOCK_EVERY);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next = next_run(Timestamp::now(), at);
+    loop {
+        ticks.tick().await;
+        if Timestamp::now() < next {
+            continue;
+        }
+        match job.run_once(NightlyTrigger::Schedule, false).await {
+            // A run logs its own end.
+            Ok(Some(_)) | Err(RunError::Stopping) => {}
+            Ok(None) => {
+                tracing::info!("a nightly run is in progress: the scheduled one is skipped");
+            }
+            Err(RunError::Failed(class)) => {
+                tracing::warn!(class, "the scheduled nightly run failed");
+            }
+        }
+        next = next_run(Timestamp::now(), at);
+    }
+}
+
+/// The operator listener, bound to loopback: no other address can be asked for.
+pub struct OperatorListener(TcpListener);
+
+impl OperatorListener {
+    /// Bind `port` on `127.0.0.1`.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the bind.
+    pub async fn bind(port: u16) -> std::io::Result<Self> {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map(Self)
+    }
+
+    /// The address bound.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the socket.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// The job turned on: what [`http::serve`](crate::http::serve) runs beside the machines' routes.
+pub struct Scheduled {
+    job: Nightly,
+    at: DailyTime,
+    operator: OperatorListener,
+}
+
+impl Scheduled {
+    /// The job of `server`, run every day at `at` and on request through `operator`. It creates
+    /// the owner's `user:` scope, which a unit's visibility class needs.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Failed`] when the scope cannot be created.
+    pub async fn new(
+        server: &MemoryMcpServer,
+        at: DailyTime,
+        operator: OperatorListener,
+    ) -> std::result::Result<Self, RunError> {
+        let user = server
+            .engine
+            .ensure_scope_path(&Home::User.path(&server.user))
+            .await
+            .map_err(|error| RunError::Failed(error_class(&error)))?;
+        Ok(Self {
+            job: Nightly::new(server, user),
+            at,
+            operator,
+        })
+    }
+
+    /// Spawn the schedule and the operator listener's server into `tasks`: they stop with it.
+    pub(crate) fn spawn(self, tasks: &mut JoinSet<()>) {
+        tasks.spawn(schedule(self.job.clone(), self.at));
+        let serving = axum::serve(self.operator.0, operator_router(self.job));
+        tasks.spawn(async move {
+            // It retries a socket error itself and never returns.
+            let _ = serving.await;
+        });
+    }
+}
+
+/// The operator listener's two routes (#1289), with no body and no state but the job. No token:
+/// the server keeps only token hashes, and whoever reaches its host's loopback can already open
+/// the database file.
+fn operator_router(job: Nightly) -> Router {
+    Router::new()
+        .route(
+            "/nightly/run",
+            post(|State(job), _: Bytes| requested(job, false)),
+        )
+        .route(
+            "/nightly/dry-run",
+            post(|State(job), _: Bytes| requested(job, true)),
+        )
+        .with_state(job)
+        .layer(DefaultBodyLimit::max(0))
+        // Last on purpose: it runs before anything else does.
+        .layer(from_fn(refuse_origin))
+}
+
+/// A browser names the page that makes it post, so no web page can start a run.
+async fn refuse_origin(request: Request, next: Next) -> Response {
+    if request.headers().contains_key(ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// Run the job as asked and answer with its report. The run is a task of its own: a caller that
+/// hangs up cancels nothing.
+async fn requested(job: Nightly, dry_run: bool) -> Response {
+    let run = tokio::spawn(async move {
+        let done = job.run_once(NightlyTrigger::Request, dry_run).await;
+        // Logged here: the caller may be gone.
+        if let Err(RunError::Failed(class)) = done {
+            tracing::warn!(class, "a requested nightly run failed");
+        }
+        done
+    });
+    match run.await.unwrap_or(Err(RunError::Failed("panic"))) {
+        Ok(Some(report)) => serde_json::to_string(&report).map_or_else(
+            |_| StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            |body| ([(CONTENT_TYPE, "application/json")], body).into_response(),
+        ),
+        Ok(None) => StatusCode::CONFLICT.into_response(),
+        Err(RunError::Stopping) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(RunError::Failed(class)) => (StatusCode::INTERNAL_SERVER_ERROR, class).into_response(),
     }
 }
 
@@ -681,6 +873,48 @@ mod tests {
         assert_eq!(report.units.len(), 1);
         assert_eq!(report.units[0].record.segments, [done]);
         assert_eq!(store.pending().await, [held]);
+    }
+
+    #[test]
+    fn next_run_is_the_next_utc_occurrence() {
+        let time = |day, hour, minute, second| {
+            Timestamp::from_ymd_hms(2026, 12, day, hour, minute, second).unwrap()
+        };
+        let at = DailyTime::parse("02:30").unwrap();
+        let just_before = time(26, 2, 29, 59) + memory_engine::types::Duration::milliseconds(999);
+        for (now, next) in [
+            (time(26, 0, 0, 0), time(26, 2, 30, 0)),
+            (just_before, time(26, 2, 30, 0)),
+            (time(26, 2, 30, 0), time(27, 2, 30, 0)),
+            (time(26, 2, 30, 1), time(27, 2, 30, 0)),
+            (time(26, 23, 59, 59), time(27, 2, 30, 0)),
+        ] {
+            assert_eq!(next_run(now, at), next, "{now:?}");
+        }
+        let midnight = DailyTime::parse("00:00").unwrap();
+        assert_eq!(
+            next_run(time(31, 23, 59, 59), midnight),
+            Timestamp::from_ymd_hms(2027, 1, 1, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_time_off_the_grammar_is_refused() {
+        for bad in [
+            "", "24:00", "02:60", "2:30", "02:3", "02:30Z", "02:30:00", " 02:30", "02:30 ",
+            "02-30", "0230", "+2:30", "aa:bb",
+        ] {
+            assert!(DailyTime::parse(bad).is_err(), "{bad:?}");
+        }
+        for good in ["00:00", "02:30", "23:59"] {
+            assert!(DailyTime::parse(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_listener_is_on_loopback_only() {
+        let listener = OperatorListener::bind(0).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
     }
 
     #[tokio::test]

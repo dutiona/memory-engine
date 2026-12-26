@@ -1,7 +1,7 @@
 # ADR-0020 §8, ADR-0022: the server runs one derived job, the nightly one, and one function of
-# `src/nightly.rs` is its caller, under an `#[expect]`. No tool, route or other timer may run a
-# derived job, and no entry is removed: a new caller is its own `#[expect]`, on purpose. Pruning,
-# erasure, archival and reversing a forget are maintenance CLI operations, never the
+# `src/nightly.rs` is its caller, under an `#[expect]`. No tool, machine route or other timer may
+# run a derived job, and no entry is removed: a new caller is its own `#[expect]`, on purpose.
+# Pruning, erasure, archival and reversing a forget are maintenance CLI operations, never the
 # agent's (#1023). `archive` exists only under the facade's `archive` feature, which this
 # crate alone does not enable, hence `allow-invalid`.
 disallowed-methods = [

@@ -14,6 +14,7 @@ use memory_engine_mcp::auth::TokenTable;
 use memory_engine_mcp::embedding::HttpEmbeddingProvider;
 use memory_engine_mcp::home::User;
 use memory_engine_mcp::http;
+use memory_engine_mcp::nightly::{DailyTime, OperatorListener, Scheduled};
 use memory_engine_mcp::server::MemoryMcpServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -107,6 +108,8 @@ struct Setup {
     restore_snapshot: Option<PathBuf>,
     /// The author denylist the backfill route redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
+    /// Whether the nightly job is on, its operator listener on an ephemeral loopback port.
+    nightly: bool,
 }
 
 /// Every port handed out by [`closed_port`], held for the life of the test binary.
@@ -272,6 +275,13 @@ pub fn holds_no_fragment(text: &str, secret: &str) -> bool {
         .as_bytes()
         .windows(8)
         .all(|w| !holds(text.as_bytes(), w))
+}
+
+/// A nightly time, `HH:MM`, half a day from now: no scheduled run meets the test that asks for it.
+#[must_use]
+pub fn half_a_day_from_now() -> String {
+    let at = memory_engine::types::Timestamp::now() + memory_engine::types::Duration::hours(12);
+    at.format_minute().split_once(' ').unwrap().1.to_owned()
 }
 
 /// The authenticated machine `name`, as the Bearer layer would produce it.
@@ -464,6 +474,9 @@ pub struct TestServer {
     _first: Option<FirstHold>,
     /// A clone of the server that is serving: it shares that one's claims and shutdown fence.
     served: Option<MemoryMcpServer>,
+    nightly: bool,
+    /// The operator listener's URL, empty without the nightly job.
+    pub operator_url: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -476,6 +489,15 @@ impl TestServer {
     pub async fn start_with_hosts(allowed_hosts: &[&str]) -> Self {
         Self::start_with(Setup {
             allowed_hosts: allowed_hosts.iter().map(|h| (*h).to_owned()).collect(),
+            ..Setup::default()
+        })
+        .await
+    }
+
+    /// A server with the nightly job on.
+    pub async fn start_nightly() -> Self {
+        Self::start_with(Setup {
+            nightly: true,
             ..Setup::default()
         })
         .await
@@ -631,6 +653,7 @@ impl TestServer {
             denylist,
             restore_snapshot,
             read_pool_size,
+            nightly,
             ..
         } = setup;
         // The blocking reqwest client inside the provider must not be built on the runtime.
@@ -699,6 +722,8 @@ impl TestServer {
             closed,
             _first: first,
             served: None,
+            nightly,
+            operator_url: String::new(),
             shutdown: None,
             task: None,
         };
@@ -723,11 +748,20 @@ impl TestServer {
         self.served = Some(server.clone());
         let (tx, rx) = oneshot::channel();
         let hosts = self.allowed_hosts.clone();
+        let nightly = if self.nightly {
+            let operator = OperatorListener::bind(0).await.unwrap();
+            self.operator_url = format!("http://{}", operator.local_addr().unwrap());
+            let at = DailyTime::parse(&half_a_day_from_now()).unwrap();
+            Some(Scheduled::new(&server, at, operator).await.unwrap())
+        } else {
+            None
+        };
         self.task = Some(tokio::spawn(http::serve(
             listener,
             server,
             tokens,
             hosts,
+            nightly,
             async move {
                 let _ = rx.await;
             },
@@ -1267,6 +1301,45 @@ impl TestServer {
     #[must_use]
     pub fn snapshot_path(&self) -> PathBuf {
         self.dir.path().join("memory.db.snapshot")
+    }
+
+    /// A POST to `path` on the operator listener of [`start_nightly`](Self::start_nightly).
+    pub fn operator(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client.post(format!("{}{path}", self.operator_url))
+    }
+
+    /// A memory at the scope path `home` beside a failed unit of it, which puts the Home on the
+    /// nightly job's backlog: the next run has a unit for it. Returns its scope ID.
+    pub async fn backlog(&self, home: &str) -> i64 {
+        self.seed(Some(home), "an old note", json!({})).await;
+        let home = self.engine.resolve_scope_path(home).unwrap();
+        self.engine
+            .fail_unit(home, memory_engine::types::Timestamp::now(), "storage")
+            .await
+            .unwrap();
+        home
+    }
+
+    /// Take the store's write lock, then ask for two runs. One is refused: the other is then held
+    /// at its first write until the returned connection is dropped.
+    pub async fn hold_a_run(
+        &self,
+    ) -> (
+        rusqlite::Connection,
+        reqwest::Response,
+        JoinHandle<reqwest::Response>,
+    ) {
+        let lock = rusqlite::Connection::open(self.db()).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ask = || {
+            let request = self.operator("/nightly/run");
+            tokio::spawn(async move { request.send().await.unwrap() })
+        };
+        let (mut first, mut second) = (ask(), ask());
+        tokio::select! {
+            refused = &mut first => (lock, refused.unwrap(), second),
+            refused = &mut second => (lock, refused.unwrap(), first),
+        }
     }
 
     /// Fire the shutdown signal and wait for `serve` to return.

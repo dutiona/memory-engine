@@ -3,6 +3,7 @@
 //!
 //! The layer answers 401 before rmcp runs, so an unauthenticated caller learns nothing
 //! about the Host check (403) or the method check (405), and an unknown path is a 401 too.
+//! The nightly job's operator routes are another listener's, on loopback ([`crate::nightly`]).
 
 use std::future::{Future, IntoFuture};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::net::TcpListener;
 
 use crate::auth::TokenTable;
+use crate::nightly::Scheduled;
 use crate::server::MemoryMcpServer;
 
 /// How long a stop waits for open connections before it stops waiting for them.
@@ -35,7 +37,8 @@ const MCP_REQUEST_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// With an embedder, the embedding drain ([`crate::drain`]) runs beside the server and stops
 /// with it, before the flush. The idle-segment sweep ([`crate::lifecycle::sweep`]) runs beside it
-/// with or without an embedder.
+/// with or without an embedder. With `nightly`, the job's schedule and operator listener run
+/// beside it and stop with it.
 ///
 /// `allowed_hosts` are added to rmcp's loopback default, never in place of it, so the
 /// Host list can never be empty (rmcp reads an empty list as "admit every host").
@@ -48,6 +51,7 @@ pub async fn serve(
     server: MemoryMcpServer,
     tokens: TokenTable,
     allowed_hosts: Vec<String>,
+    nightly: Option<Scheduled>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let engine = Arc::clone(&server.engine);
@@ -68,6 +72,9 @@ pub async fn serve(
     ));
     // No fence: it writes nothing, and a stop aborts it with the rest of the set.
     drain.spawn(crate::context::warm::run(server.clone()));
+    if let Some(nightly) = nightly {
+        nightly.spawn(&mut drain);
+    }
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let serving = axum::serve(listener, router(server, tokens, allowed_hosts))
         .with_graceful_shutdown(async move {
@@ -98,7 +105,8 @@ pub async fn serve(
     // fence is never released, so a call queued behind it cannot commit after the flush;
     // the process exits once `serve` returns.
     std::mem::forget(in_flight.write_owned().await);
-    // A settle holds the fence too, so one in progress has committed and none can start. An
+    // A settle and a nightly write hold the fence too, so one in progress has committed and none
+    // can start: a night's run that goes on finds the fence closed at its next write. An
     // embed call still in flight is abandoned, its item retried at the next start. Awaiting
     // the abort drops the drain's engine before the flush.
     drain.shutdown().await;

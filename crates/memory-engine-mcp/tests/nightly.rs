@@ -1,14 +1,16 @@
-//! The nightly job gives way to session starts (#1289, decision 1): a start that arrives during
-//! its long read is answered in time, and the run still ends with its unit.
+//! The nightly job over the served store (#1289). It gives way to session starts (decision 1):
+//! one that arrives during its long read is answered in time, and the run still ends with its
+//! unit. And only the operator listener, on loopback, asks for a run (decision 8).
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{TestServer, fixture};
+use common::{TestServer, fixture, token};
 use memory_engine::types::Timestamp;
-use memory_engine::types::nightly::NightlyTrigger;
+use memory_engine::types::nightly::{NightlyTrigger, RunReport};
 use memory_engine_mcp::nightly::Nightly;
+use reqwest::Method;
 use serde_json::json;
 
 /// The Home the fixture's session start reads, and another one for the night.
@@ -63,4 +65,114 @@ async fn a_start_stops_the_nights_read() {
         (night, None)
     );
     assert_eq!(unit.record.read, [template]);
+}
+
+/// The operator listener's two paths.
+const NIGHT_PATHS: [&str; 2] = ["/nightly/run", "/nightly/dry-run"];
+/// Whether a run has kept its value.
+const LAST_RUNS: &str = "SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run'";
+const UNITS: &str = "SELECT COUNT(*) FROM nightly_units";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_machine_listener_never_serves_the_night() {
+    let server = TestServer::start_nightly().await;
+    for path in NIGHT_PATHS {
+        let unknown = server.request(Method::POST, path).send().await.unwrap();
+        assert_eq!(unknown.status(), 401, "{path}");
+        let request = server.request(Method::POST, path);
+        let known = request.bearer_auth(token("laptop")).send().await.unwrap();
+        assert_eq!(known.status(), 404, "{path}");
+    }
+    assert_eq!(server.number(LAST_RUNS), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operator_listener_serves_nothing_else() {
+    let server = TestServer::start_nightly().await;
+    let night = server.backlog(NIGHT_HOME).await;
+    let others = [
+        "/mcp",
+        "/lifecycle/events",
+        "/lifecycle/context",
+        "/backfill/uploads",
+    ];
+    for path in others {
+        let request = server.operator(path).bearer_auth(token("laptop"));
+        let answer = request.send().await.unwrap();
+        assert_eq!(answer.status(), 404, "{path}");
+    }
+    for path in NIGHT_PATHS {
+        let url = format!("{}{path}", server.operator_url);
+        let read = server.client.get(url).send().await.unwrap();
+        assert_eq!(read.status(), 405, "{path}");
+        let with_body = server.operator(path).body("{}").send().await.unwrap();
+        assert_eq!(with_body.status(), 413, "{path}");
+    }
+    assert_eq!(server.number(LAST_RUNS), 0);
+
+    // What it does serve: the answer of a dry run is the only place its reports exist.
+    let answer = server.operator("/nightly/dry-run").send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let report: RunReport = answer.json().await.unwrap();
+    assert_eq!(report.units.len(), 1);
+    assert_eq!(
+        (report.units[0].id, report.units[0].record.home),
+        (None, night)
+    );
+    assert_eq!(server.number(LAST_RUNS), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_during_a_run_is_409() {
+    let server = TestServer::start_nightly().await;
+    let night = server.backlog(NIGHT_HOME).await;
+    let (lock, refused, held) = server.hold_a_run().await;
+    assert_eq!(refused.status(), 409);
+
+    drop(lock);
+    let answer = held.await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let report: RunReport = answer.json().await.unwrap();
+    assert_eq!(report.run.trigger, NightlyTrigger::Request);
+    assert_eq!(report.units.len(), 1);
+    assert_eq!(report.units[0].record.home, night);
+    assert!(report.units[0].id.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_hangs_up_cancels_nothing() {
+    let server = TestServer::start_nightly().await;
+    server.backlog(NIGHT_HOME).await;
+    let (lock, refused, held) = server.hold_a_run().await;
+    assert_eq!(refused.status(), 409);
+
+    held.abort();
+    assert!(held.await.unwrap_err().is_cancelled());
+    // Time for the server to see the connection close while the run is still held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(lock);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.number(UNITS) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the run was cancelled with its request"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_an_origin_is_403() {
+    let server = TestServer::start_nightly().await;
+    server.backlog(NIGHT_HOME).await;
+    for path in NIGHT_PATHS {
+        for origin in ["https://evil.example", "null"] {
+            let request = server.operator(path).header("Origin", origin);
+            let answer = request.send().await.unwrap();
+            assert_eq!(answer.status(), 403, "{path} {origin}");
+        }
+    }
+    assert_eq!(server.number(LAST_RUNS), 0);
+    assert_eq!(server.number(UNITS), 1, "the backlog's own");
 }
