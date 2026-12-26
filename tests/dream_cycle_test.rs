@@ -2,9 +2,8 @@
 //!
 //! Exercises the public API only: seed facts → `run_dream_cycle` (produce) →
 //! `apply_cycle_report` (apply) → assert end state → re-run is a near no-op, plus the
-//! read-only rejection. The cognitive calls no other public-API test reaches are here too
-//! (#231): `sample_dormant` over scopes, and a consumer cycle's promotion read back by
-//! `get_provenance`.
+//! read-only rejection, `sample_dormant` over scopes, and a consumer cycle's promotion read
+//! back by `get_provenance` (#231).
 
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 

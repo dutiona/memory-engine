@@ -156,6 +156,32 @@ async fn resolve_conflict_rejects_oversized_fact() {
     ));
 }
 
+/// #584: a candidate's importance meets the range `add_fact` holds, before the arbiter runs.
+#[tokio::test]
+async fn resolve_conflict_refuses_an_importance_out_of_range() {
+    use crate::error::{ConflictError, MemoryError};
+
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let arbiter = FixedArbiter {
+        decision: CrudDecision::Add,
+    };
+    for importance in [1.5, f64::NAN] {
+        let mut candidate = make_new_fact("seed", vec![0.5; DIM]);
+        candidate.base_importance = importance;
+        let err = engine
+            .resolve_conflict(&arbiter, 9999, &candidate)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MemoryError::Conflict(ConflictError::PolicyParameter(_))
+            ),
+            "{importance}: {err:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn open_memory_succeeds() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();

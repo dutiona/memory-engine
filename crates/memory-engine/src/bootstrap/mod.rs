@@ -254,7 +254,6 @@ fn prepare_extracted_fact(
     fact: &ExtractedFact,
     effective_created: Timestamp,
 ) -> Result<Option<(NewFact, usize)>> {
-    // The extractor is the consumer's: an importance off `[0, 1]` skips its fact, not the session.
     if let Err(e) = me_ingest::validate_importance(Some(fact.importance)) {
         tracing::warn!(error = %e, "skipping a bootstrap fact");
         return Ok(None);

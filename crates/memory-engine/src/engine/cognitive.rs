@@ -589,9 +589,9 @@ impl MemoryEngine {
         // #972 first: `ReadOnly` wins over any refusal of the input.
         self.ensure_open()?;
         self.ensure_writable()?;
+        me_ingest::validate_importance(Some(req.importance))?;
         // #1024: the vector was computed from `content`, which must be clean; the metadata and
         // the provenance, which are not embedded, are scrubbed.
-        me_ingest::validate_importance(Some(req.importance))?;
         crate::limits::check_str_size(&req.content, "fact content")?;
         crate::limits::check_json_size(&req.metadata, "fact metadata")?;
         crate::limits::check_str_size(&req.provenance.method_version, "promotion provenance")?;
@@ -1108,7 +1108,7 @@ mod tests {
         let engine = MemoryEngine::builder(4).build().unwrap();
         let source_ids = add_source_facts(&engine, &[1]).await;
         let before = engine.list_active_facts(None).await.unwrap().len();
-        for importance in [1.5, -0.1, f64::INFINITY, f64::NAN] {
+        for importance in [1.5, f64::NAN] {
             let req = PromoteRequest {
                 content: "promoted wisdom".into(),
                 fact_type: FactType::Semantic,

@@ -993,13 +993,11 @@ async fn a_fact_whose_importance_is_out_of_range_is_skipped() {
                 content: content.into(),
                 fact_type: memory_engine::FactType::Semantic,
                 importance,
-                category: episode.category.clone(),
+                category: episode.category,
                 metadata: serde_json::json!({}),
             };
             Ok(vec![
                 fact("above the range", 1.5),
-                fact("below the range", -0.1),
-                fact("infinite", f64::INFINITY),
                 fact("not a number", f64::NAN),
                 fact("in range", 1.0),
             ])

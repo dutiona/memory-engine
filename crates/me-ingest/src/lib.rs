@@ -85,10 +85,8 @@ pub async fn move_fact(
 
 /// Validate the importance of a fact about to be stored: it lives in `[0, 1]`.
 ///
-/// We reject out-of-range values (and non-finite ones such as `NaN`/`±inf`)
-/// loudly rather than clamping silently, mirroring the typed
-/// `Conflict(PolicyParameter)` errors raised elsewhere for out-of-range
-/// policy parameters. `None` is always valid (the engine default is used).
+/// Out-of-range and non-finite values are refused, never clamped. `None` is valid: the engine
+/// default is used.
 ///
 /// # Errors
 ///
