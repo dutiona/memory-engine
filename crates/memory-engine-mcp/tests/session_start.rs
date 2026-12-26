@@ -1645,6 +1645,86 @@ async fn a_seed_cut_by_the_cap_is_logged() {
     assert_eq!(row.settings["seed"]["facts"], json!([]), "{}", row.settings);
 }
 
+/// The three newest memories share one text: the seed takes the newest of them and the two next
+/// texts, which its first read of three rows does not reach.
+#[tokio::test]
+async fn the_seed_holds_three_different_texts() {
+    let server = TestServer::start().await;
+    let mut ids = Vec::new();
+    for (text, age) in [
+        ("kestrel nest on the cliff", 10),
+        ("Kestrel nest on the cliff", 20),
+        ("kestrel  nest on the cliff", 30),
+        ("kestrel hunts at dawn", 40),
+        ("kestrel migrates south", 50),
+    ] {
+        let id = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                json!({ "machine": "laptop" }),
+                FactType::Semantic,
+                Some(ago(age)),
+            )
+            .await;
+        ids.push(id);
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(
+        row.settings["seed"]["facts"],
+        json!([ids[0], ids[3], ids[4]])
+    );
+    for id in &ids[..3] {
+        assert!(is_candidate(row, *id), "{id} is a candidate");
+    }
+    assert_eq!(row.items.as_array().unwrap().len(), 3);
+}
+
+/// Three newer final messages and an older remembered memory of one text, every one at cosine -1
+/// from the query: only the seed's exemption can show the remembered one.
+#[tokio::test]
+async fn a_captured_copy_does_not_hide_the_remembered_one_from_the_seed() {
+    let server = TestServer::start().await;
+    server
+        .mount_embedder(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "embedding": opposite() }] })),
+            an_embedding(),
+        )
+        .await;
+    let text = "kestrel moved the lock file under the state directory";
+    let remembered = server
+        .seed_as(
+            Some(PROJECT_HOME),
+            text,
+            json!({ "machine": "laptop" }),
+            FactType::Semantic,
+            Some(ago(100)),
+        )
+        .await;
+    let mut newest = 0;
+    for age in [30, 20, 10] {
+        newest = server
+            .seed_as(
+                Some(PROJECT_HOME),
+                text,
+                captured("final_message"),
+                FactType::Episodic,
+                Some(ago(age)),
+            )
+            .await;
+    }
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(
+        row.settings["seed"]["facts"],
+        json!([newest, remembered]),
+        "one of each kind"
+    );
+    assert_eq!(offered(row), [remembered]);
+}
+
 #[tokio::test]
 async fn a_read_embeds_its_seed_once() {
     let server = TestServer::start().await;

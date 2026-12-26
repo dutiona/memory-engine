@@ -15,6 +15,7 @@
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one shown for each of the others.
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -72,6 +73,22 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
 /// summary. It never refuses a memory `left_out` keeps.
 pub(super) fn candidate_filter() -> MetadataPredicate {
     MetadataPredicate::KeyNotEquals("capture".into(), json!("compaction_summary"))
+}
+
+/// What the seed read keeps: a memory the block may show whose text no newer one of its kind holds.
+/// Per kind, so that a captured copy never hides the remembered one, which the seed exempts from
+/// evidence. The read starts again from the newest when it widens, so the filter remembers which
+/// memory took each text and keeps it again.
+pub(super) fn seed_filter() -> impl Fn(&Fact) -> bool {
+    let taken = RefCell::new(HashMap::new());
+    move |fact| {
+        left_out(fact).is_none()
+            && *taken
+                .borrow_mut()
+                .entry((MemoryKind::of(fact).label(), folded(&fact.content)))
+                .or_insert(fact.id)
+                == fact.id
+    }
 }
 
 /// What the block is offered, and the retrieved candidates as the recall log keeps them.
