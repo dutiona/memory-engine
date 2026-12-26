@@ -129,12 +129,13 @@ const fn gates(mode: Mode) -> &'static Means {
     }
 }
 
-/// An in-memory engine holding `corpus` embedded with the frozen vectors, and the engine id of each corpus fact.
-async fn populated(corpus: &CorpusDefinition) -> (MemoryEngine, Vec<i64>) {
+/// An in-memory engine holding `corpus` embedded with the frozen vectors, but for the fact at index `waiting`, which has
+/// no vector yet, and the engine id of each corpus fact.
+async fn populated(corpus: &CorpusDefinition, waiting: Option<usize>) -> (MemoryEngine, Vec<i64>) {
     let engine = MemoryEngine::builder(FIXTURE.dim())
         .build()
         .expect("failed to create in-memory engine");
-    let fact_ids = CorpusBuilder::populate(&engine, corpus, FIXTURE.clone())
+    let fact_ids = CorpusBuilder::populate(&engine, corpus, FIXTURE.clone(), waiting)
         .await
         .expect("populate failed");
     (engine, fact_ids)
@@ -299,7 +300,7 @@ fn explain(corpus: &CorpusDefinition, failures: &[Failure]) -> String {
 #[tokio::test]
 async fn golden_corpus_retrieval_gate() {
     let corpus = golden_corpus();
-    let (engine, fact_ids) = populated(&corpus).await;
+    let (engine, fact_ids) = populated(&corpus, None).await;
     for mode in Mode::ALL {
         let runs = retrieve(&engine, &corpus, mode, frozen).await;
         let failures = verdict(&corpus, &fact_ids, mode, &runs);
@@ -311,14 +312,43 @@ async fn golden_corpus_retrieval_gate() {
     }
 }
 
+/// The hybrid gate holds while each query's best fact, its first highest-graded current one, waits for its vector (#1240).
+///
+/// Measured on main 4bf17f2, N = 26; the other fusions compared are in #1298:
+/// - plain RRF (k = 60): { p5: 0.2231, r10: 1.0000, mrr: 0.5898, ndcg10: 0.6211 }, below three gates;
+/// - with the rule of `fuse_and_fetch` (`me-query`): { p5: 0.2615, r10: 1.0000, mrr: 1.0000, ndcg10: 0.9721 }.
+#[tokio::test]
+async fn the_gate_holds_while_each_querys_best_fact_waits() {
+    let corpus = golden_corpus();
+    let (_, fact_ids) = populated(&corpus, None).await;
+    let mut runs = Vec::new();
+    for (qi, query) in corpus.queries.iter().enumerate() {
+        let best = query
+            .relevance
+            .iter()
+            .filter(|&&(idx, _)| corpus.is_current(query, idx))
+            .min_by_key(|&&(_, grade)| std::cmp::Reverse(grade))
+            .map(|&(idx, _)| idx);
+        let (engine, ids) = populated(&corpus, best).await;
+        assert_eq!(ids, fact_ids, "one id per corpus fact in every engine");
+        runs.push(
+            retrieve(&engine, &corpus, Mode::Hybrid, frozen)
+                .await
+                .swap_remove(qi),
+        );
+    }
+    let failures = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
+    assert!(failures.is_empty(), "{}", explain(&corpus, &failures));
+}
+
 /// A retriever that ignores validity returns what the engine returns for the corpus stripped of its validity
-/// bounds: valid time is judged after fusion, when candidates are read back, so stripping it changes nothing else.
+/// bounds: valid time only decides which facts each channel ranks (#1243), so stripping it changes nothing else.
 #[tokio::test]
 async fn gate_fails_when_the_temporal_filter_is_disabled() {
     let corpus = golden_corpus();
     let blind = strip_validity(&corpus);
-    let (engine, fact_ids) = populated(&corpus).await;
-    let (blind_engine, blind_ids) = populated(&blind).await;
+    let (engine, fact_ids) = populated(&corpus, None).await;
+    let (blind_engine, blind_ids) = populated(&blind, None).await;
     for mode in Mode::ALL {
         let runs = retrieve(&engine, &corpus, mode, frozen).await;
         let honest = verdict(&corpus, &fact_ids, mode, &runs);
@@ -388,7 +418,7 @@ fn golden_judgments_are_well_formed() {
 #[tokio::test]
 async fn gate_fails_when_results_are_truncated_to_rank_one() {
     let corpus = golden_corpus();
-    let (engine, fact_ids) = populated(&corpus).await;
+    let (engine, fact_ids) = populated(&corpus, None).await;
     let mut runs = retrieve(&engine, &corpus, Mode::Hybrid, frozen).await;
     let honest = verdict(&corpus, &fact_ids, Mode::Hybrid, &runs);
     assert!(
@@ -424,7 +454,7 @@ async fn gate_fails_when_results_are_truncated_to_rank_one() {
 #[tokio::test]
 async fn gate_fails_when_vector_order_is_reversed() {
     let corpus = golden_corpus();
-    let (engine, fact_ids) = populated(&corpus).await;
+    let (engine, fact_ids) = populated(&corpus, None).await;
     let runs = retrieve(&engine, &corpus, Mode::VectorOnly, frozen).await;
     let honest = verdict(&corpus, &fact_ids, Mode::VectorOnly, &runs);
     assert!(

@@ -248,6 +248,10 @@ where
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
 /// the channels' filter, and assemble the results. `ValidTime::Now` is read again on the line
 /// before that read, after any embedding wait.
+///
+/// The best full-text match ranks first while it has no vector (#1240): it cannot be in the vector
+/// list, and that is missing evidence, not a poor match. One that has its vector stays where fusion
+/// ranks it.
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
@@ -266,7 +270,9 @@ pub(crate) async fn fuse_and_fetch(
     let fts_scores = channel_scores(&fts);
     let vec_scores = channel_scores(&vector);
 
-    let ranked: Vec<(i64, f64)> = match query.mode {
+    let best_text_match = fts.first().map(|&(id, _)| id);
+
+    let mut ranked: Vec<(i64, f64)> = match query.mode {
         SearchMode::Fts => fts,
         SearchMode::Vector => vector,
         SearchMode::Hybrid => {
@@ -284,6 +290,17 @@ pub(crate) async fn fuse_and_fetch(
         ..filter
     };
     let facts_by_id = storage.get_facts(&ranked_ids, &hydration).await?;
+    // A search with one channel already has its best match first, with that channel's own score.
+    if let Some(best) = best_text_match
+        && facts_by_id
+            .get(&best)
+            .is_some_and(|fact| fact.embedding.is_empty())
+        && let Some(place @ 1..) = ranked_ids.iter().position(|&id| id == best)
+    {
+        // First in both lists: above the most any other fact can score, 1/(k+1) + 1/(k+2).
+        ranked[place].1 = 2.0 / f64::from(RRF_K + 1);
+        ranked[..=place].rotate_right(1);
+    }
     let (results, mut diagnostics) = assemble_results(
         query,
         ranked,
@@ -617,6 +634,79 @@ mod tests {
             .find(|r| r.vector.is_some_and(|c| c.rank == 1))
             .unwrap();
         assert_eq!(best.fact.content, "Rust systems programming");
+    }
+
+    // --- A best full-text match without a vector (#1240) ---
+
+    /// Ten facts both channels find, and an exact match for `quokka`, the best full-text match,
+    /// stored with `vector` or still waiting for one. Returns the store and the exact match's id.
+    async fn exact_among_ten(vector: Option<Vec<f32>>) -> (Arc<dyn StorageBackend>, i64) {
+        let storage = seeded_storage().await;
+        for i in 0..10_u8 {
+            let embedding = vec![1.0, 0.1 * f32::from(i + 1), 0.0, 0.0];
+            storage
+                .insert_fact(&new_fact(&format!("deploy note {i}"), embedding))
+                .await
+                .unwrap();
+        }
+        let waiting = vector.is_none();
+        let fact = new_fact("quokka rollback", vector.unwrap_or_default());
+        let id = if waiting {
+            storage.insert_fact_deferred(&fact, Timestamp::now()).await
+        } else {
+            storage.insert_fact(&fact).await
+        };
+        (storage, id.unwrap())
+    }
+
+    fn exact_query(mode: SearchMode, limit: usize) -> SearchQuery {
+        SearchQuery::new(mode, limit).text("quokka OR deploy")
+    }
+
+    #[tokio::test]
+    async fn the_best_full_text_match_without_a_vector_ranks_first() {
+        let (storage, exact) = exact_among_ten(None).await;
+        let query = exact_query(SearchMode::Hybrid, 10).embedding(vec![1.0, 0.0, 0.0, 0.0]);
+
+        let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+
+        let ids: Vec<i64> = results.iter().map(|r| r.fact.id).collect();
+        assert_eq!(ids.len(), 10);
+        assert_eq!(ids[0], exact, "{ids:?}");
+        assert!(results[0].vector.is_none());
+        assert!((results[0].score - 2.0 / 61.0).abs() < 1e-12);
+        assert!(results.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    #[tokio::test]
+    async fn a_text_only_answer_keeps_its_scores() {
+        let (storage, exact) = exact_among_ten(None).await;
+        for mode in [SearchMode::Fts, SearchMode::Hybrid] {
+            let query = exact_query(mode, 10);
+            let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+            assert_eq!(results[0].fact.id, exact, "{mode:?}");
+            let expected = match mode {
+                SearchMode::Fts => results[0].fts.unwrap().score,
+                _ => 1.0 / 61.0,
+            };
+            assert!((results[0].score - expected).abs() < 1e-12, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedded_exact_match_is_ranked_by_rrf_alone() {
+        let query_vector = vec![1.0, 0.0, 0.0, 0.0];
+        let (storage, exact) = exact_among_ten(Some(query_vector.clone())).await;
+        let query = exact_query(SearchMode::Hybrid, 10).embedding(query_vector.clone());
+        let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+        assert_eq!(results[0].fact.id, exact, "first in both lists");
+
+        // Far from the query: the vector list ranks nine others, and that is evidence against it.
+        let (storage, exact) = exact_among_ten(Some(vec![-1.0, 0.0, 0.0, 0.0])).await;
+        let query = exact_query(SearchMode::Hybrid, 3).embedding(query_vector);
+        let (results, _diag) = port_hybrid_search(&*storage, &query, None).await.unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.fact.id != exact));
     }
 
     #[tokio::test]

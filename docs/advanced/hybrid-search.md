@@ -60,6 +60,12 @@ pub fn rrf_merge(fts: &[(i64, f64)], vec: &[(i64, f32)], k: u32) -> Vec<(i64, f6
 
 The constant `k=60` dampens the impact of rank position. Items appearing in both lists get a boost from both rank contributions.
 
+### The best full-text match without a vector ranks first
+
+A fact stored with a deferred embedding has no vector until the queue embeds it, so the vector search cannot find it. Fusion alone would rank it below every fact that both searches found, however exact its text. Having no vector is missing evidence, not a poor match, so the best full-text match ranks first while it has none. One that fusion put lower moves up with the score of a fact that is first in both lists, `2/(k + 1)`. This also holds for a fact whose embedding failed for good.
+
+The rule moves one fact at most, and only in a search that also ranked by vector. A best match that has its vector stays where fusion ranks it, even when that vector is too far from the query's to be in the vector list. A configured `Reranker` orders the results after it.
+
 ## Overfetch Strategy
 
 Each channel ranks 3x the effective target, which is `rerank_depth` (if set) or `limit`, clamped to at least `limit`. Every one of those candidates already passed the query's whole filter, so facts the query refuses take no place, however many of them would outrank the others. The extra candidates give RRF more to fuse, and one of them takes the place of a fact that a concurrent write or the clock removes before hydration. On the HNSW path the window grows on each retry (3x → 6x → 12x) before the search falls back to brute-force. See [ANN Search](#ann-approximate-nearest-neighbor) for details.
@@ -95,36 +101,9 @@ A scoped full-text search on SQLite finds its matches in an index of the scopes,
 
 The fused candidates are then read back ("hydration") in one backend query under the same filter, with the default instant read again. A fact that was forgotten, moved or unpinned since its channel read, or whose valid time ended during the wait for the query's embedding, is not served. One that starts to be valid during that wait is missed by that search.
 
-## SearchQuery
+## SearchQuery and SearchResult
 
-```rust
-pub struct SearchQuery {
-    pub text: Option<String>,                 // for FTS
-    pub embedding: Option<Vec<f32>>,          // for vector
-    pub mode: SearchMode,
-    pub limit: usize,
-    pub rerank_depth: Option<usize>,          // over-fetch for reranker (clamped to >= limit)
-    pub valid_at: Option<Timestamp>,      // valid time, SQL-level filter
-    pub fact_type: Option<FactType>,          // SQL-level filter
-    pub scope: Option<ScopeQuery>,            // SQL-level filter
-}
-```
-
-## SearchResult
-
-```rust
-pub struct SearchResult {
-    pub fact: Fact,          // full fact with all fields
-    pub score: f64,          // RRF score (hybrid), BM25 score (FTS), or cosine (vector)
-    pub match_type: MatchType,
-}
-
-pub enum MatchType {
-    Fts,     // matched FTS only
-    Vector,  // matched vector only
-    Both,    // matched both sources
-}
-```
+[`SearchQuery`](../../crates/me-types/src/types/search.rs) holds the query's text and embedding, its mode, its limit, `rerank_depth` and its filters. It is `#[non_exhaustive]`: start from `SearchQuery::new(mode, limit)` and chain the setters, as under [Usage](#usage). Each `SearchResult` holds the fact, its score (RRF for hybrid, BM25 for FTS, cosine for vector), its `match_type`, and the rank and raw score each search gave it (`fts`, `vector`).
 
 `MatchType::Both` indicates the result appeared in both FTS and vector result sets, which typically correlates with higher relevance.
 
