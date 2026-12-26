@@ -2643,9 +2643,6 @@ mod tests {
     }
 
     // --- NotImplemented compression arms when feature disabled (#466) ---
-    //
-    // Compiled only without the compress feature: the gate's default-feature run
-    // (`cargo test -p memory-engine`, #898) executes them, `--all-features` cannot.
 
     /// gzip magic on a snapshot file, with `compress-gzip` disabled, must surface a
     /// clear [`MemoryError::NotImplemented`] (not a serde/Io error). Mutation-proof:

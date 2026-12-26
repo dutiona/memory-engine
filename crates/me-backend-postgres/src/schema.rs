@@ -92,22 +92,26 @@ impl SchemaManager for PgBackend {
             // Mirrors `store::embedding_meta::record_if_absent`: write-once, the #614
             // mismatch check on the present-branch, and the dimension guard on the
             // absent-branch.
-            if let Some(stored) = load_fingerprint(&client).await? {
-                stored.ensure_matches(&candidate)?;
-                return Ok(stored);
-            }
-            if candidate.dim != expected_dim {
-                return Err(MemoryError::EmbeddingDimension {
-                    expected: expected_dim,
-                    actual: candidate.dim,
-                });
-            }
-            // A concurrent first write may win between the read above and this insert (#807):
-            // the insert waits for it, writes nothing, and the row that stands is checked.
-            insert_active(&client, &candidate, "ON CONFLICT DO NOTHING").await?;
-            let stored = load_fingerprint(&client).await?.ok_or_else(|| {
-                MemoryError::Internal("no active embedding space after its first write".into())
-            })?;
+            let stored = if let Some(stored) = load_fingerprint(&client).await? {
+                stored
+            } else {
+                if candidate.dim != expected_dim {
+                    return Err(MemoryError::EmbeddingDimension {
+                        expected: expected_dim,
+                        actual: candidate.dim,
+                    });
+                }
+                // A concurrent first write may win between the read above and this insert
+                // (#807): the insert waits for it, writes nothing, and the row that stands
+                // is the one checked.
+                insert_active(&client, &candidate, "ON CONFLICT DO NOTHING").await?;
+                load_fingerprint(&client).await?.ok_or_else(|| {
+                    MemoryError::Internal(format!(
+                        "embedding space \"{}\" exists and is not active",
+                        EmbeddingSpace::DEFAULT_NAME
+                    ))
+                })?
+            };
             stored.ensure_matches(&candidate)?;
             Ok(stored)
         })
