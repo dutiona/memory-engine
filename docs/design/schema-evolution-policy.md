@@ -169,7 +169,8 @@ its sidecar and its re-rank fetch, the dedup/cluster/global snapshot, the dream 
 selection and dormant resonance; archival never selects a fact without a vector (it hard-deletes
 what it archives); an unforget re-indexes only a restored fact that has a vector;
 reconstruction retains only real vectors and empties the queue; the sidecar fingerprint counts
-the vectorless facts (`vectorless_fact_count`); restore re-queues a fact dumped with an empty
+the vectorless facts (`vectorless_fact_count`) in a build with `ann`, the only one whose sidecar
+holds vectors (#1323); restore re-queues a fact dumped with an empty
 embedding. Only the generic hydration maps `X''` to an empty `Fact::embedding`. Postgres does
 not mirror the queue yet (#634). A v16 binary refuses a v17 store; rolling an image back means
 restoring the `memory.db.v16.bak` the first open writes.

@@ -337,7 +337,8 @@ impl SchemaManager for SqliteBackend {
     // WRITE (one transaction — the atomic copy-swap)
     async fn promote_space(&self, populating: &str) -> Result<PromoteOutcome> {
         let populating = populating.to_owned();
-        self.block_write(move |c| fact_vectors::promote_space(c, &populating))
+        let sidecar = self.pool.path().map(crate::snapshot::snapshot_path);
+        self.block_write(move |c| fact_vectors::promote_space(c, &populating, sidecar.as_deref()))
             .await
     }
 
@@ -418,6 +419,47 @@ mod tests {
         assert!(
             matches!(err, MemoryError::Internal(_)),
             "expected Internal error on fresh store, got {err:?}"
+        );
+    }
+
+    /// The snapshot goes before the commit: were it removed after, a crash in between would leave
+    /// the replaced vectors in it.
+    #[tokio::test]
+    async fn a_promotion_that_cannot_remove_the_snapshot_changes_nothing() {
+        use crate::store::{embedding_spaces::find_active, facts::FactStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let pool = Arc::new(ConnectionPool::open(&path, DIM, 1, None).unwrap());
+        let be = SqliteBackend::from_pool(Arc::clone(&pool), Arc::new(UpcasterRegistry::new()));
+        let old = vec![0.0, 1.0, 0.0, 0.0];
+        let id = FactStore::new(&pool.write(), DIM)
+            .insert(&me_types::test_util::new_fact("a fact", old.clone()))
+            .unwrap();
+        let identity = |model| EmbeddingFingerprint::new(model, "tei", DIM);
+        be.store_embedding_fingerprint(&identity("model-a"))
+            .await
+            .unwrap();
+        be.begin_populating_space("shadow", &identity("model-b"))
+            .await
+            .unwrap();
+        be.write_backfill_batch("shadow", vec![(id, vec![1.0; DIM])])
+            .await
+            .unwrap();
+        let sidecar = crate::snapshot::snapshot_path(&path);
+        std::fs::create_dir(&sidecar).unwrap(); // `remove_file` fails on a directory
+
+        be.promote_space("shadow").await.unwrap_err();
+
+        let conn = pool.read().unwrap();
+        assert_eq!(
+            find_active(&conn).unwrap().unwrap().fingerprint.model,
+            "model-a"
+        );
+        assert_eq!(
+            FactStore::new(&conn, DIM).get(id).unwrap().embedding,
+            old,
+            "the active vector is still the old one"
         );
     }
 

@@ -139,17 +139,10 @@ impl Retraction for SqliteBackend {
             .block_write(move |c| {
                 let tx = c.unchecked_transaction().map_err(StorageError::backend)?;
                 let report = erase::erase(&tx, &registry, &target, dim, now)?;
-                // The sidecar holds the erased facts' graph nodes (and vectors, under `ann`),
-                // and its fingerprint need not notice an erasure. Remove it before the commit,
-                // so a crash before the next clean close cannot leave them behind; the next
-                // open rebuilds it from the store. An erasure that took no fact keeps it.
+                // The sidecar holds the erased facts' graph nodes (and vectors, under `ann`).
+                // An erasure that took no fact keeps it.
                 if let (Some(sidecar), false) = (sidecar, report.erased_facts.is_empty()) {
-                    match std::fs::remove_file(sidecar) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(StorageError::backend(e).into());
-                        }
-                        _ => {}
-                    }
+                    crate::snapshot::remove(&sidecar)?;
                 }
                 tx.commit().map_err(StorageError::backend)?;
                 Ok(report)

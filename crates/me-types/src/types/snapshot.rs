@@ -41,6 +41,10 @@ pub struct DbFingerprint {
     /// raises `max_fact_id`, raises it, so no mix of fills, expiries and inserts
     /// leaves an older sidecar matching. A sidecar written before the field decodes
     /// it as 0 and still matches a store with no waiting fact.
+    ///
+    /// Counted only by a build with `ann`; the others write and expect 0 (#1323). Only
+    /// [`SnapshotPayload::hnsw`] depends on it, and a reader without that payload makes
+    /// the index from the store, so 0 for "not counted" never hides a fact.
     #[serde(default)]
     pub vectorless_fact_count: i64,
 }
