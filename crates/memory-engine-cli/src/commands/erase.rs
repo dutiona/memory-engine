@@ -15,6 +15,10 @@ use crate::output::OutputFormat;
 pub struct EraseArgs {
     #[command(flatten)]
     target: Target,
+    /// Also drop the receipt the memory's import left, so sending its file again creates it again.
+    /// Refused for a fact that no memory file or claude-mem upload created, and for a forgotten text
+    #[arg(long, conflicts_with = "machine")]
+    with_receipt: bool,
     /// List what would be deleted and write nothing: no row kept, no purge
     #[arg(long)]
     dry_run: bool,
@@ -36,6 +40,7 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
     wanted.sort_unstable();
     wanted.dedup();
     let target = match (wanted.as_slice(), &args.target.machine) {
+        ([_, ..], _) if args.with_receipt => EraseTarget::FactsWithReceipts(wanted.clone()),
         ([id], _) => EraseTarget::Fact(*id),
         ([], Some(machine)) => EraseTarget::Machine(machine.clone()),
         ([], None) => unreachable!("clap requires exactly one target"),

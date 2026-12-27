@@ -517,6 +517,81 @@ async fn erase_fact_of_a_missing_fact_exits_1_and_purges() {
         .stderr(predicate::str::contains("fact 99 not found; purged"));
 }
 
+/// [`store`], whose fact 2 came from a backfill upload: its event and that event's receipt.
+async fn store_with_an_import() -> (TempDir, PathBuf) {
+    let (dir, db) = store().await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO events (id, timestamp, event_type, payload, source)
+                 VALUES (100, '2026-01-01T00:00:00+00:00', 'system_event', '{}', 'backfill');
+             INSERT INTO lifecycle_receipts (machine, event_id, body_sha256, received_at, event_row)
+                 VALUES ('desktop', 'bf.m.1', zeroblob(32), '2026-01-01T00:00:00+00:00', 100);
+             UPDATE facts SET source_event_id = 100 WHERE id = 2;",
+        )
+        .unwrap();
+    (dir, db)
+}
+
+const RECEIPTS: &str = "SELECT COUNT(*) FROM lifecycle_receipts";
+
+/// `--with-receipt` also takes an imported memory's event and receipt (#1188); without it both
+/// stay.
+#[tokio::test]
+async fn erase_with_receipt_takes_the_event_and_the_receipt() {
+    let (_dir, db) = store_with_an_import().await;
+    let dry = json_report(&db, &["--dry-run", "--fact", "2", "--with-receipt"]);
+    assert_eq!(dry["deleted"]["receipts"], 1, "{dry}");
+    assert_eq!(sql_i64(&db, RECEIPTS), 1);
+    cli(&db)
+        .args(["erase", "--fact", "2", "--with-receipt"])
+        .assert()
+        .success()
+        .stdout(
+            "erased: activities=0 checkpoints=0 edges=0 events=1 facts=1 injections=0 \
+             quarantined=0 receipts=1 segments=0 summaries=0 uptake=0\n\
+             erased facts: [2]\n",
+        );
+    assert_eq!(sql_i64(&db, RECEIPTS), 0);
+    // The retry of a failed purge: the target is gone, the purge runs.
+    cli(&db)
+        .args(["erase", "--fact", "2", "--with-receipt"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("fact 2 not found; purged"));
+
+    let (_dir, db) = store_with_an_import().await;
+    let report = json_report(&db, &["--fact", "2"]);
+    assert_eq!(report["deleted"]["events"], 0, "{report}");
+    assert_eq!(sql_i64(&db, RECEIPTS), 1);
+}
+
+#[tokio::test]
+async fn with_receipt_refuses_a_remembered_fact() {
+    let (_dir, db) = store_with_an_import().await;
+    cli(&db)
+        .args(["erase", "--fact", "2", "--fact", "1", "--with-receipt"])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("nothing erased: facts [1]"));
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 3);
+    assert_eq!(sql_i64(&db, RECEIPTS), 1);
+}
+
+#[tokio::test]
+async fn with_receipt_needs_a_fact() {
+    let (_dir, db) = store().await;
+    cli(&db)
+        .args(["erase", "--machine", "laptop", "--with-receipt"])
+        .assert()
+        .failure()
+        .code(2);
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM facts"), 3);
+}
+
 #[tokio::test]
 async fn erase_prints_its_copies_and_orphans() {
     let (_dir, db) = store().await;
