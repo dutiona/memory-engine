@@ -646,25 +646,28 @@ pub async fn erase_with_receipts_keeps_an_event_another_fact_names<F: Conformanc
 }
 
 /// A fact no upload would restore refuses the whole erasure, dry or not, alone or beside an
-/// imported memory: one that was never imported, one a session's capture made, one whose text a
-/// forget blocks.
+/// imported memory: one that was never imported, one added by hand that names an import's event, one
+/// a session's capture made, one whose text a forget blocks.
 pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: ConformanceBackend>(
     f: &F,
 ) {
     let be = f.make().await;
     let keys = ["good", "stop", "gone"];
-    let (_, good) = import(&be, "good", lifecycle::memory("h", "alpha")).await;
+    let (event, good) = import(&be, "good", lifecycle::memory("h", "alpha")).await;
     let mut stop = prompt("s", key(0, 1, "stop"));
     stop.fact = Some(vectorless("a final message"));
     let (_, captured) = import(&be, "stop", DeliveryWrite::Capture(Box::new(stop))).await;
-    let added = seed_facts(&be, &[new_fact("added by hand")]).await[0];
+    let mut naming = new_fact("added by hand, about the import");
+    naming.source_event_id = Some(event);
+    let added = seed_facts(&be, &[new_fact("added by hand"), naming]).await;
     let (_, gone) = import(&be, "gone", lifecycle::memory("h", "beta")).await;
     forget(&be, gone, &[be.ensure_scope_path("h").await.unwrap()]).await;
 
     let before = lifecycle::state(&be, &keys).await;
     for (refused, why) in [
         (captured, "no import receipt"),
-        (added, "no import receipt"),
+        (added[0], "no import receipt"),
+        (added[1], "no import receipt"),
         (gone, "unforget"),
     ] {
         for ids in [vec![refused], vec![good, refused]] {

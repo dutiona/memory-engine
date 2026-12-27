@@ -68,13 +68,16 @@ pub(crate) fn validate(target: &EraseTarget) -> Result<()> {
 ///
 /// `Conflict(PolicyParameter)` when dropping a receipt would not bring one of them back: it has
 /// none, or a forget blocks its text. A session's capture counts as having none: its segment
-/// counted the event, and would count it again. Only a capture's event has a session.
+/// counted the event, and would count it again. Only a capture's event has a session, and an import
+/// stamps its memory with its machine, which a fact added by hand beside its event does not have.
 fn import_events(conn: &Connection, facts: &[i64]) -> Result<Vec<i64>> {
     let mut stmt = conn
         .prepare(
             "SELECT f.id, f.content, e.id FROM facts f
              LEFT JOIN events e ON e.id = f.source_event_id AND e.session_id IS NULL
-                   AND EXISTS (SELECT 1 FROM lifecycle_receipts r WHERE r.event_row = e.id)
+                   AND EXISTS (SELECT 1 FROM lifecycle_receipts r
+                               WHERE r.event_row = e.id
+                                 AND r.machine = json_extract(f.metadata, '$.machine'))
              WHERE f.id IN (SELECT value FROM json_each(?1)) ORDER BY f.id",
         )
         .map_err(StorageError::backend)?;

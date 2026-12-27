@@ -464,15 +464,17 @@ pub fn live(machine: &str, session: &str, key: &OrderKey) -> DeliveryWrite {
     DeliveryWrite::Capture(Box::new(write))
 }
 
-/// An imported memory `text` filed under `home`, with its event.
+/// `laptop`'s imported memory `text` filed under `home`, with its event.
 pub fn memory(home: &str, text: &str) -> DeliveryWrite {
     let mut event = new_event("");
     event.session_id = None;
     "backfill".clone_into(&mut event.source);
+    let mut fact = vectorless(text);
+    fact.metadata = serde_json::json!({ "machine": "laptop" });
     DeliveryWrite::Memory(Box::new(MemoryWrite {
         home: home.to_owned(),
         event,
-        fact: vectorless(text),
+        fact,
     }))
 }
 

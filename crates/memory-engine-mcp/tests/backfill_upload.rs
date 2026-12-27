@@ -1608,6 +1608,7 @@ fn an_erased_memory_comes_back_only_when_its_receipt_went_too() {
         let again = send();
         assert_eq!(again["events"]["stored"], stored, "{again}");
         assert_eq!(again["events"]["duplicate"], duplicate, "{again}");
+        assert_eq!(again["facts"]["created"], stored, "{again}");
         assert_eq!(facts().len(), usize::from(with_receipt), "{again}");
     }
 }
