@@ -19,7 +19,7 @@ const REPEATED: &str = "SELECT id, occurrence_count FROM activities
         AND machine IS ?8
         AND status IN ('recorded', 'deduplicated', 'promoted')
         AND julianday(?6) - julianday(last_seen) < ?7 / 86400.0
-      ORDER BY +last_seen DESC
+      ORDER BY +last_seen DESC, id
       LIMIT 1";
 
 /// Store facade for the `activities` table.
@@ -152,7 +152,7 @@ impl<'a> ActivityStore<'a> {
                         scope_id, promoted_fact_id
                  FROM activities
                  WHERE session_id = ?1
-                 ORDER BY +last_seen DESC";
+                 ORDER BY last_seen DESC";
         let limit_i64: i64 = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let sql = format!("{base} LIMIT ?2");
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
@@ -184,7 +184,7 @@ impl<'a> ActivityStore<'a> {
                         scope_id, promoted_fact_id
                  FROM activities
                  WHERE scope_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY +last_seen DESC
+                 ORDER BY last_seen DESC
                  LIMIT ?2",
             )
             .map_err(StorageError::backend)?;
