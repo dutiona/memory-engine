@@ -108,7 +108,7 @@ Strips the domain-identity subspace from embeddings to expose the relational ske
 
 **Dim:** d (random/learned). **When built:** ingest (incremental, relation-types only). **Compute:** real-time (O(d log d) bind/unbind via FFT). **Status: new** (global matrix blob; not a per-fact `embedding_spaces` row — this is a global binding dictionary, not a per-fact coordinate system).
 
-Stores one hypervector per relation type (`cites`, `extends`, `supersedes`). HRR bind/unbind (Plate 1995; Frady et al. 2017; Kleyko et al. 2022) enables typed-edge traversal within a shared space at O(d log d). Capacity is lossy: SNR ∝ √(d/M) (Frady et al. 2017, eq. 30, p. 13), reliable superposition at M ≪ ~100 edges per node (the operator survey's working threshold, §10, not in that paper), unbinding is approximate and requires a clean-up codebook. This does not bridge two anisotropic domains — it replaces refuted offset arithmetic for within-space typed relation traversal only.
+Stores one hypervector per relation type (`cites`, `extends`, `supersedes`). HRR bind/unbind (Plate 1995; Frady et al. 2017; Kleyko et al. 2022) enables typed-edge traversal within a shared space at O(d log d). Capacity is lossy: SNR ∝ √(d/M) (Frady et al. 2017, eq. 30, p. 13, for large M and independent random code vectors), reliable superposition at M ≪ ~100 edges per node (the operator survey's working threshold, §10, not in that paper), unbinding is approximate and requires a clean-up codebook. This does not bridge two anisotropic domains — it replaces refuted offset arithmetic for within-space typed relation traversal only.
 
 ### Hyperbolic Poincaré space
 
