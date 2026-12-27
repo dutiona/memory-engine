@@ -846,7 +846,8 @@ answer but a 200 to a write:
 
 Every answer but a 401 is JSON: the report, or `{"error": "<fixed phrase>"}` naming a header or a reason, never a value
 or a byte of the body. A 5xx always means the same request can work later, after the configuration is fixed for step 4.
-A file over its kind's limit is refused whole, and a file within it is read to its end: none is ever truncated (#1190).
+A file over its kind's limit is refused whole, and a file within it is read to its end (#1190). A single line over 8 MiB
+is skipped and counted in `census.malformed`.
 
 **The author denylist.** The route redacts with the literals of `ME_REDACT_DENYLIST_FILE`, read once at start: harvested
 history is the input most likely to hold the author's names, hosts and paths. Set and readable, the file's literals
