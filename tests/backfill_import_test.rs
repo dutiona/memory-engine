@@ -1144,6 +1144,61 @@ async fn the_preview_changes_with_every_effect_bearing_input() {
     );
 }
 
+/// The digest's bytes do not depend on how it is computed: the preview of a batch out of order,
+/// with memories between its events, a refused and a skipped item, is what it was before the
+/// effects were hashed one at a time (#1189).
+#[tokio::test]
+async fn the_preview_of_a_mixed_batch_is_pinned() {
+    let s = Store::new();
+    let items = vec![
+        main_item("bf.4.c", 20, compact("The flag was added.")),
+        memory("bf.m.2", "The second memory \u{e9}\n\"quoted\"", at(3)),
+        main_item("bf.5.c", 1, compact("")),
+        main_item("bf.1.p", 0, prompt("Add a flag on fixture-host.")),
+        main_item(
+            "bf.6.p",
+            2,
+            prompt("<task-notification>done</task-notification>"),
+        ),
+        item(
+            "bf.2.t0",
+            5,
+            "s2",
+            subagent(),
+            tool(
+                json!({ "command": "ls src", "limit": 1.5, "none": null }),
+                "cli.rs\nlib.rs",
+                &["ls", "src"],
+            ),
+        ),
+        memory("bf.m.1", "The first memory", at(2)),
+        main_item("bf.3.s", 9, stop(StopOutcome::Completed, "Added the flag.")),
+    ];
+
+    let dry = s
+        .import(
+            &upload(HOME),
+            items,
+            &["fixture-host".to_owned()],
+            BatchMode::DryRun,
+        )
+        .await;
+
+    let kinds =
+        |want: fn(&ImportOutcome) -> bool| outcomes(&dry).iter().filter(|o| want(o)).count();
+    assert_eq!(kinds(|o| matches!(o, ImportOutcome::Refused(_))), 1);
+    assert_eq!(kinds(|o| matches!(o, ImportOutcome::Skipped(_))), 1);
+    assert_eq!(kinds(|o| matches!(o, ImportOutcome::Stored)), 6);
+    let preview = dry
+        .preview
+        .iter()
+        .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+    assert_eq!(
+        preview,
+        "2daaa42b2adc670e75f11840149758863b3ae73682099dda8dedc9cf94834b66"
+    );
+}
+
 /// A dry run can sample the event texts it would store (#1170): a prompt and a tool call come
 /// back as the write would hold them, after redaction, and the write's stored payload agrees.
 #[tokio::test]
