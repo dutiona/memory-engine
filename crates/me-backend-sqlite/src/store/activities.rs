@@ -8,6 +8,20 @@ use me_types::types::{Activity, ActivityStatus, NewActivity, OutcomeClass};
 
 use super::{classify, parse_timestamp};
 
+/// The most recent activity a new one repeats, within its window. The `+` keeps the sort from
+/// choosing `idx_activities_scope_recent`, which walks every activity of the scope.
+const REPEATED: &str = "SELECT id, occurrence_count FROM activities
+      WHERE session_id = ?1
+        AND tool_name = ?2
+        AND args_hash = ?3
+        AND outcome_class = ?4
+        AND scope_id = ?5
+        AND machine IS ?8
+        AND status IN ('recorded', 'deduplicated', 'promoted')
+        AND julianday(?6) - julianday(last_seen) < ?7 / 86400.0
+      ORDER BY +last_seen DESC
+      LIMIT 1";
+
 /// Store facade for the `activities` table.
 pub struct ActivityStore<'a> {
     conn: &'a Connection,
@@ -41,17 +55,7 @@ impl<'a> ActivityStore<'a> {
         let existing: Option<(i64, i64)> = self
             .conn
             .query_row(
-                "SELECT id, occurrence_count FROM activities
-                 WHERE session_id = ?1
-                   AND tool_name = ?2
-                   AND args_hash = ?3
-                   AND outcome_class = ?4
-                   AND scope_id = ?5
-                   AND machine IS ?8
-                   AND status IN ('recorded', 'deduplicated', 'promoted')
-                   AND julianday(?6) - julianday(last_seen) < ?7 / 86400.0
-                 ORDER BY last_seen DESC
-                 LIMIT 1",
+                REPEATED,
                 params![
                     activity.session_id,
                     activity.tool_name,
@@ -148,7 +152,7 @@ impl<'a> ActivityStore<'a> {
                         scope_id, promoted_fact_id
                  FROM activities
                  WHERE session_id = ?1
-                 ORDER BY last_seen DESC";
+                 ORDER BY +last_seen DESC";
         let limit_i64: i64 = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let sql = format!("{base} LIMIT ?2");
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
@@ -180,7 +184,7 @@ impl<'a> ActivityStore<'a> {
                         scope_id, promoted_fact_id
                  FROM activities
                  WHERE scope_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY last_seen DESC
+                 ORDER BY +last_seen DESC
                  LIMIT ?2",
             )
             .map_err(StorageError::backend)?;
@@ -305,6 +309,27 @@ mod tests {
 
     fn setup() -> Connection {
         crate::test_util::setup_memory_db()
+    }
+
+    /// Every captured tool call runs this lookup, so its cost must not grow with its scope.
+    #[test]
+    fn the_dedup_lookup_uses_its_index() {
+        let conn = setup();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REPEATED}"))
+            .unwrap()
+            .query_map(
+                params!["s", "Bash", "h", "success", 1, "t", 300, "m"],
+                |r| r.get(3),
+            )
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_activities_dedup")),
+            "{plan:?}"
+        );
     }
 
     #[test]
