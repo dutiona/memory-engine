@@ -277,8 +277,8 @@ impl MemoryEngine {
     /// write.
     ///
     /// The inner error is `source`'s own: the upload cannot be read, and nothing was applied. It
-    /// wins over an error met on an item handed over before it; after such an error, further
-    /// items are dropped.
+    /// comes before the engine's errors, those below included; after one of those, the items
+    /// `source` hands over are dropped.
     ///
     /// # Errors
     ///
@@ -352,12 +352,12 @@ impl MemoryEngine {
         S: FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, E> + Send + 'static,
         E: Send + 'static,
     {
-        self.ensure_open()?;
-        self.ensure_writable()?;
+        // Answered after the source: an upload that cannot be read says so first.
+        let refused = self.ensure_open().and_then(|()| self.ensure_writable());
         let (machine, received_at) = (upload.machine.clone(), upload.received_at);
         let (upload, denylist) = (upload.clone(), denylist.to_vec());
         let prepared =
-            tokio::task::spawn_blocking(move || prepare_upload(upload, source, &denylist))
+            tokio::task::spawn_blocking(move || prepare_upload(upload, source, &denylist, refused))
                 .await
                 .map_err(spawn_join_err)??;
         let PreparedUpload {
@@ -615,18 +615,19 @@ struct PreparedUpload {
 }
 
 /// Redact and bound every item as `items` hands it over, sort them by order key, and digest their
-/// effects. Redaction is blocking work. The inner error is `items`' own.
+/// effects. Redaction is blocking work. The inner error is `items`' own, and comes before any
+/// other: the engine's (`refused`), the source's redaction, or an item's.
 fn prepare_upload<E>(
     mut upload: Upload,
     items: impl FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, E>,
     denylist: &[String],
+    refused: Result<()>,
 ) -> Result<std::result::Result<PreparedUpload, E>> {
-    let (scrubbed, mut failed) = match redact::scrub_with(&upload.source, denylist) {
+    let scrubbed = refused.and_then(|()| redact::scrub_with(&upload.source, denylist));
+    let ((source, source_found), mut failed) = match scrubbed {
         Ok(scrubbed) => (scrubbed, None),
-        // Kept until the items are read: an upload that cannot be read says so first.
         Err(e) => (Default::default(), Some(e)),
     };
-    let (source, source_found) = scrubbed;
     let origin = if upload.copy {
         Origin::Copy(&upload.kind)
     } else {

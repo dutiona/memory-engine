@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use memory_engine::MemoryEngine;
+use memory_engine::error::MemoryError;
 use memory_engine::inspect::ReplayFilter;
 use memory_engine::read_redaction_counts;
 use memory_engine::types::lifecycle::{
@@ -1214,6 +1215,32 @@ async fn a_source_that_fails_late_applies_nothing() {
 
     assert_eq!(answer.unwrap_err(), "cut short");
     assert_eq!(s.tables(), before);
+}
+
+/// A source's error comes before the engine's own: an upload that cannot be read says so, as when
+/// the reader ran before the import, whatever keeps the engine from importing it (#1189).
+#[tokio::test]
+async fn a_sources_error_comes_before_the_engines() {
+    let s = Store::new();
+    let read_only = MemoryEngine::builder(DIM)
+        .path(&s.db)
+        .read_only(true)
+        .build()
+        .unwrap();
+    let failing = |_: &mut dyn FnMut(ImportItem)| Err("cut short");
+
+    let answer = read_only
+        .import_backfill_from(&upload(HOME), failing, &[], BatchMode::DryRun)
+        .await
+        .unwrap();
+    assert_eq!(answer.unwrap_err(), "cut short");
+
+    let source = source_of(an_upload(), Value::Null);
+    let error = read_only
+        .import_backfill_from(&upload(HOME), source, &[], BatchMode::DryRun)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MemoryError::ReadOnly), "{error:?}");
 }
 
 /// The digest's bytes do not depend on how it is computed: the preview of a batch out of order,
