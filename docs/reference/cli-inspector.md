@@ -392,11 +392,12 @@ for duplicates again at the next `consolidate`. It writes the store, so it takes
 To find what to unforget: `dump events` lists the forget call records (`"tool":"forget"`), `explain <id>` shows a
 fact's forget and its reason, then `unforget <id>`.
 
-#### `erase --fact <id>… | --machine <name> [--dry-run]` — Delete for Good
+#### `erase --fact <id>… [--with-receipt] | --machine <name> [--dry-run]` — Delete for Good
 
 ```bash
 memory-engine-cli erase --fact 412
 memory-engine-cli erase --dry-run --fact 412 --fact 413 --fact 420
+memory-engine-cli erase --fact 412 --with-receipt
 memory-engine-cli --format json erase --machine smoke
 ```
 
@@ -409,6 +410,10 @@ The one operation that deletes (ADR-0020 §8, #1023). Exactly one kind of target
   An id that names no fact is not an error before the write: the others are erased, the store is purged, and the run
   exits 1 with `facts 98, 99 not found; purged` (it does not refuse the whole run first, so the retry that a failed purge
   prints, the same arguments, still purges).
+  With `--with-receipt` (#1188) each fact's import receipt goes too, and the event it names unless a fact that is kept
+  names it, so sending the file again creates the memory again (`docs/backfill.md`, *Undo*). The run is refused whole,
+  with nothing erased or purged and the ids named, when one of the facts has no such receipt (a `remember`, an
+  `add-fact`, a session's memory, live or imported) or when a forget blocks its text.
 - `--machine <name>` (a lowercase DNS label): the facts whose `metadata.machine` is the name or that sit in the
   `unscoped:<name>` bucket or below it, user-level facts it stamped included; the events whose top-level
   `payload.machine` is the name or that sit there; the facts built on those events; the bucket's activities, and the

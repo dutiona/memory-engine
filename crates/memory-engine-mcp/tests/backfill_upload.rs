@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use memory_engine::types::{EraseReport, EraseTarget};
 use memory_engine_mcp::adapters::claude_code::{claude_mem, claude_memory};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1522,6 +1523,96 @@ async fn a_native_auto_memory_file_imports_correctly() {
     );
 }
 
+/// The dry run and the write of `upload` against a server process; the write's report.
+fn write_to(server: &ServerProcess, machine: &str, upload: &Upload) -> Value {
+    let client = reqwest::blocking::Client::new();
+    let mut answers = Vec::new();
+    let mut upload = upload.clone();
+    for _ in 0..2 {
+        let mut request = client
+            .post(format!("{}/backfill/uploads", server.url()))
+            .bearer_auth(token(machine))
+            .body(upload.body.clone());
+        for (name, value) in &upload.headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().unwrap();
+        assert_eq!(response.status(), 200);
+        let report: Value = response.json().unwrap();
+        upload = upload.write(report["preview"].as_str().unwrap());
+        answers.push(report);
+    }
+    answers.pop().unwrap()
+}
+
+/// The operator's `erase` command, run while no server holds `db`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test stands in for the operator's `erase` command, run with the server stopped"
+)]
+fn erase(db: &Path, target: &EraseTarget) -> EraseReport {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut engine = memory_engine::MemoryEngine::builder(common::DIM)
+            .path(db)
+            .build()
+            .unwrap();
+        let report = engine.erase(target).await.unwrap();
+        engine.close().await.unwrap();
+        report
+    })
+}
+
+/// An erased memory stays away when its file is sent again, unless the operator erased its
+/// receipt too (#1188).
+#[test]
+fn an_erased_memory_comes_back_only_when_its_receipt_went_too() {
+    for (with_receipt, stored, duplicate) in [(false, 0, 1), (true, 1, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let upload = Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z");
+        let facts = || -> Vec<i64> {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM facts").unwrap();
+            let ids = stmt.query_map([], |r| r.get(0)).unwrap();
+            ids.map(Result::unwrap).collect()
+        };
+        let denylist = dir.path().join("denylist");
+        std::fs::write(&denylist, "").unwrap();
+        let send = || {
+            let mut server = ServerProcess::spawn(
+                dir.path(),
+                &[],
+                &[(DENYLIST_VARIABLE, denylist.to_str().unwrap())],
+            );
+            server.wait_ready().unwrap();
+            let report = write_to(&server, "laptop", &upload);
+            assert!(server.terminate().success(), "{}", server.stderr());
+            report
+        };
+
+        let first = send();
+        assert_eq!(first["facts"]["items"][0]["outcome"], "created", "{first}");
+        let ids = facts();
+        assert_eq!(ids.len(), 1);
+        let target = if with_receipt {
+            EraseTarget::FactsWithReceipts(ids)
+        } else {
+            EraseTarget::Facts(ids)
+        };
+        assert_eq!(erase(&db, &target).deleted["facts"], 1);
+        assert_eq!(facts(), [0; 0]);
+
+        let again = send();
+        assert_eq!(again["events"]["stored"], stored, "{again}");
+        assert_eq!(again["events"]["duplicate"], duplicate, "{again}");
+        assert_eq!(again["facts"]["created"], stored, "{again}");
+        assert_eq!(facts().len(), usize::from(with_receipt), "{again}");
+    }
+}
+
 /// The operator's `erase --machine`, with the server stopped, takes every row a machine's
 /// uploads wrote, even when the machine's name is in the denylist; another machine's stay.
 #[test]
@@ -1535,26 +1626,7 @@ fn erasing_a_machine_takes_its_imported_rows() {
         &[(DENYLIST_VARIABLE, denylist.to_str().unwrap())],
     );
     server.wait_ready().unwrap();
-    let client = reqwest::blocking::Client::new();
-    let post = |machine: &str, upload: &Upload| -> Value {
-        let mut answers = Vec::new();
-        let mut upload = upload.clone();
-        for _ in 0..2 {
-            let mut request = client
-                .post(format!("{}/backfill/uploads", server.url()))
-                .bearer_auth(token(machine))
-                .body(upload.body.clone());
-            for (name, value) in &upload.headers {
-                request = request.header(name, value);
-            }
-            let response = request.send().unwrap();
-            assert_eq!(response.status(), 200);
-            let report: Value = response.json().unwrap();
-            upload = upload.write(report["preview"].as_str().unwrap());
-            answers.push(report);
-        }
-        answers.pop().unwrap()
-    };
+    let post = |machine: &str, upload: &Upload| write_to(&server, machine, upload);
     // Markers that hold no denylist literal: redaction leaves them whole.
     let (laptop, desktop) = ("zqxjvkpwqqalpha", "zqxjvkpwqqbravo");
     for (machine, marker) in [("laptop", laptop), ("desktop", desktop)] {
@@ -1568,25 +1640,7 @@ fn erasing_a_machine_takes_its_imported_rows() {
     }
     assert!(server.terminate().success(), "{}", server.stderr());
     let db = dir.path().join("memory.db");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the test stands in for the operator's `erase` command, run with the server stopped"
-    )]
-    let report = runtime.block_on(async {
-        let mut engine = memory_engine::MemoryEngine::builder(common::DIM)
-            .path(&db)
-            .build()
-            .unwrap();
-        let report = engine
-            .erase(&memory_engine::types::EraseTarget::Machine("laptop".into()))
-            .await
-            .unwrap();
-        engine.close().await.unwrap();
-        report
-    });
+    let report = erase(&db, &EraseTarget::Machine("laptop".into()));
 
     assert!(report.purged, "{report:?}");
     let count = |sql: &str| -> i64 {

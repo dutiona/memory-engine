@@ -140,15 +140,18 @@ impl MemoryEngine {
     /// drops the erased facts' nodes and edges after the commit. This is a maintenance
     /// operation, never a model tool (ADR-0020 §8), and backups keep their copies.
     ///
-    /// Several facts ([`EraseTarget::Facts`]) go in one transaction and pay the purge once.
+    /// Several facts ([`EraseTarget::Facts`]) go in one transaction and pay the purge once;
+    /// [`EraseTarget::FactsWithReceipts`] also lets the upload that created them do it again.
     /// A missing fact or a machine that wrote nothing deletes nothing, and the purge still
     /// runs, so the same call retries a purge that failed ([`EraseReport::purged`]).
     ///
     /// # Errors
     ///
     /// `MemoryError::ReadOnly` on a read-only engine; a `PolicyParameter` conflict for a
-    /// machine name that is not a lowercase DNS label; a `PayloadTooLarge` conflict when
-    /// the erasure record would exceed the event limit (erase by fact then);
+    /// machine name that is not a lowercase DNS label, or a fact whose import
+    /// receipt no upload could use again ([`EraseTarget::FactsWithReceipts`]); a
+    /// `PayloadTooLarge` conflict when the erasure record would exceed the event limit (erase
+    /// by fact then);
     /// `MemoryError::Storage` on a write failure. Nothing is deleted on any error.
     ///
     /// # Examples

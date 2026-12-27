@@ -60,6 +60,11 @@ pub enum EraseTarget {
     Fact(i64),
     /// Several facts, by id, taken in one erasure: one transaction, one purge. An id may repeat.
     Facts(Vec<i64>),
+    /// Several imported memories, by id, as [`Facts`](Self::Facts), and with each the receipt its
+    /// import left, so the same upload can create it again. The event that recorded the import
+    /// goes too, unless a fact that is kept names it. A fact with no such receipt, or whose text
+    /// a forget blocks, refuses the whole erasure.
+    FactsWithReceipts(Vec<i64>),
     /// A machine, by name: the facts and events it wrote and what sits in its bucket.
     Machine(String),
 }
@@ -74,7 +79,8 @@ pub struct EraseReport {
     /// Rows deleted per kind (`activities`, `checkpoints`, `edges`, `events`, `facts`,
     /// `quarantined`, `receipts`, `segments`, `summaries`), every kind present, zero
     /// included. `quarantined`, `receipts` and `segments` are the lifecycle route's rows of a
-    /// machine, and zero for a fact.
+    /// machine, and zero for a fact but the `receipts` of
+    /// [`EraseTarget::FactsWithReceipts`].
     pub deleted: std::collections::BTreeMap<String, usize>,
     /// The facts deleted, in id order.
     pub erased_facts: Vec<i64>,
