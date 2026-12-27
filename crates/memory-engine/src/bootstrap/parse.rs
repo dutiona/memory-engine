@@ -334,17 +334,17 @@ fn parse_session_file_capped(
     cap: usize,
     max_entries: usize,
 ) -> (Vec<SessionEntry>, usize) {
-    let (entries, malformed, _) = read_lines(reader, cap, max_entries, |line_no, line| {
-        serde_json::from_str::<SessionEntry>(line)
+    let mut entries = Vec::new();
+    let (_, malformed, _) = read_lines(reader, cap, max_entries, |line_no, line| {
+        let entry = serde_json::from_str(line)
             .map_err(
                 |e| tracing::warn!(line = line_no, error = %e, "skipping malformed JSONL line"),
             )
-            .ok()
+            .ok()?;
+        entries.push(entry);
+        Some(())
     });
-    (
-        entries.into_iter().map(|(_, entry)| entry).collect(),
-        malformed,
-    )
+    (entries, malformed)
 }
 
 /// The JSON objects of a JSON Lines stream, under the bounds of ADR-0009's session importer.
@@ -424,12 +424,12 @@ fn each_json_line_capped(
     mut each: impl FnMut(usize, serde_json::Map<String, serde_json::Value>),
 ) -> (usize, usize, bool) {
     let (objects, malformed, at_cap) = read_lines(&mut reader, cap, max_lines, |line_no, line| {
-        serde_json::from_str(line)
-            .ok()
-            .map(|object| each(line_no, object))
+        let object = serde_json::from_str(line).ok()?;
+        each(line_no, object);
+        Some(())
     });
     let truncated = at_cap && holds_a_line(&mut reader, cap);
-    (objects.len(), malformed, truncated)
+    (objects, malformed, truncated)
 }
 
 /// Whether `reader` still holds a non-empty line; a read that fails cannot tell, so it counts as
@@ -454,20 +454,20 @@ fn stream(reader: impl std::io::BufRead, max_bytes: u64) -> impl std::io::BufRea
 }
 
 /// The bounded line loop both importers share: each non-empty line within `cap` bytes, as
-/// UTF-8 and trimmed, goes to `parse` with its line number; `None` counts it malformed, as
-/// does an oversized or non-UTF-8 line. It stops after `max` kept values (`0` = no limit), and
-/// says whether it stopped there.
-fn read_lines<T>(
+/// UTF-8 and trimmed, goes to `take` with its line number; `None` counts it malformed, as
+/// does an oversized or non-UTF-8 line. It stops after `max` taken lines (`0` = no limit), and
+/// answers how many were taken, how many were malformed, and whether it stopped there.
+fn read_lines(
     mut reader: impl std::io::BufRead,
     cap: usize,
     max: usize,
-    mut parse: impl FnMut(usize, &str) -> Option<T>,
-) -> (Vec<(usize, T)>, usize, bool) {
-    let mut kept = Vec::new();
+    mut take: impl FnMut(usize, &str) -> Option<()>,
+) -> (usize, usize, bool) {
+    let mut kept = 0;
     let mut malformed = 0;
     let mut line_no = 0usize;
     loop {
-        if max > 0 && kept.len() >= max {
+        if max > 0 && kept >= max {
             tracing::warn!(
                 max_entries = max,
                 "truncating session: reached entry-count cap (remaining lines discarded)"
@@ -499,8 +499,8 @@ fn read_lines<T>(
                 if trimmed.is_empty() {
                     continue;
                 }
-                match parse(line_no, trimmed) {
-                    Some(value) => kept.push((line_no, value)),
+                match take(line_no, trimmed) {
+                    Some(()) => kept += 1,
                     None => malformed += 1,
                 }
             }
