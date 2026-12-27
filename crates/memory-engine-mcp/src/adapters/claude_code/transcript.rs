@@ -12,12 +12,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use memory_engine::bootstrap::{parse_timestamp, records_an_interrupt};
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
-    Actor, Content, NeutralRecord, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
+    Actor, Content, ImportItem, NeutralRecord, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
+    json_digest,
 };
 use serde_json::{Map, Value, json};
 
 use super::{INTERRUPTED, result_text, tool_content};
-use crate::adapters::{Mapped, Raw, is_event_id, json_objects, keyed};
+use crate::adapters::{Keyer, Mapped, Raw, each_json_object, is_event_id};
 
 /// The model of the messages Claude Code writes itself.
 const SYNTHETIC: &str = "<synthetic>";
@@ -147,7 +148,7 @@ fn joined(blocks: &[Value]) -> Option<String> {
 /// What the message an assistant entry belongs to comes to, over all its entries.
 #[derive(Default)]
 struct Message {
-    /// The index of its last entry, in file order.
+    /// The line of its last entry.
     last: usize,
     /// Whether one of its entries has `stop_reason` `end_turn` or `stop_sequence`.
     completed: bool,
@@ -182,58 +183,79 @@ fn synthetic(object: &Map<String, Value>) -> bool {
         == Some(SYNTHETIC)
 }
 
-/// A message's entries, by message key: where it ends and whether it completed.
-fn messages(objects: &[(usize, Value)]) -> HashMap<MessageKey, Message> {
-    let mut messages: HashMap<MessageKey, Message> = HashMap::new();
-    for (index, (_, value)) in objects.iter().enumerate() {
-        let Some(entry) = value.as_object().and_then(|o| entry(o).ok()) else {
-            continue;
-        };
+/// What a first walk over the file must know before its records can be made: where each message
+/// ends and whether it completed, and which entries a resumed session replays.
+///
+/// A replay (#1173): a resume writes earlier entries again under their own session and uuid, with
+/// the same message (its usage aside), so an entry whose `(sessionId, uuid)` an earlier entry
+/// holds with an equal message is one. The first occurrence is the record: a copy taken before
+/// the resume holds only that one. An entry whose message differs is no replay and is read, so
+/// the store's collision still guards an edit.
+#[derive(Default)]
+struct Plan {
+    messages: HashMap<MessageKey, Message>,
+    /// The lines of the replayed entries.
+    replayed: HashSet<usize>,
+    objects: usize,
+    malformed: usize,
+    has_session: bool,
+}
+
+impl Plan {
+    /// Read `body` once, holding one entry at a time.
+    fn of(body: &[u8], max_entries: usize) -> Result<Self, &'static str> {
+        let mut plan = Self::default();
+        let mut first: HashMap<(String, String), [u8; 32]> = HashMap::new();
+        let (objects, malformed) =
+            each_json_object(body, max_entries, OVER_THE_LIMIT, |line, object| {
+                plan.has_session |= object.get("sessionId").is_some_and(Value::is_string);
+                let Ok(entry) = entry(&object) else { return };
+                let digest = message_digest(&object);
+                match first.entry((entry.session.to_owned(), entry.uuid.to_owned())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(digest);
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        if *slot.get() == digest {
+                            plan.replayed.insert(line);
+                            return;
+                        }
+                    }
+                }
+                plan.message(line, &entry);
+            })?;
+        (plan.objects, plan.malformed) = (objects, malformed);
+        Ok(plan)
+    }
+
+    /// Count an entry that is no replay into its message.
+    fn message(&mut self, line: usize, entry: &Entry<'_>) {
         if text(entry.object, "type") != Some("assistant")
             || flag(entry.object, "isApiErrorMessage")
             || synthetic(entry.object)
         {
-            continue;
+            return;
         }
-        let message_entry = messages.entry(message_key(&entry)).or_default();
-        message_entry.last = index;
+        let read = self.messages.entry(message_key(entry)).or_default();
+        read.last = line;
         let stop = message(entry.object)
             .and_then(|m| m.get("stop_reason"))
             .and_then(Value::as_str);
-        message_entry.completed |= matches!(stop, Some("end_turn" | "stop_sequence"));
+        read.completed |= matches!(stop, Some("end_turn" | "stop_sequence"));
     }
-    messages
 }
 
-/// The indices of the entries a resumed session replays (#1173): a resume writes earlier entries
-/// again under their own session and uuid, with the same message (its usage aside), so an entry
-/// whose `(sessionId, uuid)` an earlier entry holds with an equal message is a replay. The first
-/// occurrence is the record: a copy taken before the resume holds only that one. An entry whose
-/// message differs is no replay and is read, so the store's collision still guards an edit.
-fn replays(objects: &[(usize, Value)]) -> HashSet<usize> {
-    fn read_members(object: &Map<String, Value>) -> [Option<&Value>; 4] {
-        let read = message(object);
-        ["id", "model", "stop_reason", "content"].map(|name| read.and_then(|m| m.get(name)))
-    }
-    let mut first: HashMap<(&str, &str), usize> = HashMap::new();
-    let mut replayed = HashSet::new();
-    for (index, (_, value)) in objects.iter().enumerate() {
-        let Some(entry) = value.as_object().and_then(|o| entry(o).ok()) else {
-            continue;
-        };
-        match first.entry((entry.session, entry.uuid)) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(index);
-            }
-            std::collections::hash_map::Entry::Occupied(slot) => {
-                let original = objects[*slot.get()].1.as_object();
-                if original.is_some_and(|o| read_members(o) == read_members(entry.object)) {
-                    replayed.insert(index);
-                }
-            }
-        }
-    }
-    replayed
+/// The digest of what a replay repeats of an entry's message: those of the four members it has,
+/// by name, so a member that is absent is not one that is `null`.
+fn message_digest(object: &Map<String, Value>) -> [u8; 32] {
+    let read = message(object);
+    let members: BTreeMap<&str, &Value> = ["id", "model", "stop_reason", "content"]
+        .into_iter()
+        .filter_map(|name| Some((name, read?.get(name)?)))
+        .collect();
+    json_digest(&members)
+        .expect("a JSON value can be written")
+        .0
 }
 
 /// Read a Claude Code transcript into neutral records keyed for the backfill route (#1026).
@@ -281,57 +303,67 @@ pub fn read(body: &[u8]) -> Result<Mapped, &'static str> {
 
 /// [`read`] with an explicit entry limit (test seam).
 fn read_capped(body: &[u8], max_entries: usize) -> Result<Mapped, &'static str> {
-    let (objects, malformed) = json_objects(body, max_entries, OVER_THE_LIMIT)?;
-    if !objects
-        .iter()
-        .any(|(_, v)| v.get("sessionId").is_some_and(Value::is_string))
-    {
+    let mut items = Vec::new();
+    let mapped = read_each_capped(body, max_entries, &mut |item| items.push(item))?;
+    Ok(Mapped { items, ..mapped })
+}
+
+/// [`read`], handing each item to `sink` as soon as it is made (#1189).
+///
+/// The file is walked twice, one entry held at a time beside the open tool calls and the texts of
+/// the messages not ended yet.
+///
+/// # Errors
+///
+/// As [`read`], before any item is made.
+pub(crate) fn read_each(
+    body: &[u8],
+    sink: &mut dyn FnMut(ImportItem),
+) -> Result<Mapped, &'static str> {
+    let max_entries = memory_engine::bootstrap::BootstrapConfig::default().max_entries;
+    read_each_capped(body, max_entries, sink)
+}
+
+/// [`read_each`] with an explicit entry limit (test seam).
+fn read_each_capped(
+    body: &[u8],
+    max_entries: usize,
+    sink: &mut dyn FnMut(ImportItem),
+) -> Result<Mapped, &'static str> {
+    let plan = Plan::of(body, max_entries)?;
+    if !plan.has_session {
         return Err("no session");
     }
-    let lines = objects.len() + malformed;
-    let replayed = replays(&objects);
-    let objects: Vec<(usize, Value)> = objects
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| !replayed.contains(index))
-        .map(|(_, object)| object)
-        .collect();
     let mut reader = Reader {
-        messages: messages(&objects),
-        ..Reader::default()
-    };
-    if !replayed.is_empty() {
-        reader.skipped.insert("replayed entry", replayed.len());
-    }
-    for (index, (line, value)) in objects.iter().enumerate() {
-        if let Some(object) = value.as_object() {
-            reader.entry(index, *line, object);
-        }
-    }
-    let mut mapped = Mapped {
-        items: Vec::new(),
-        lines,
-        malformed,
-        pending: reader.calls.len(),
-        incomplete_turns: reader.incomplete + reader.turns.len(),
+        messages: plan.messages,
+        calls: HashMap::new(),
+        turns: HashSet::new(),
+        incomplete: 0,
+        trigger: None,
+        keyer: Keyer::default(),
+        sink,
         skipped: BTreeMap::new(),
     };
-    let records = reader
-        .records
-        .into_iter()
-        .map(|raw| {
-            let c = canonical(&raw);
-            (raw, c)
-        })
-        .collect();
-    mapped.items = keyed(records, &mut reader.skipped);
-    mapped.skipped = reader.skipped;
-    Ok(mapped)
+    if !plan.replayed.is_empty() {
+        reader.skipped.insert("replayed entry", plan.replayed.len());
+    }
+    each_json_object(body, max_entries, OVER_THE_LIMIT, |line, object| {
+        if !plan.replayed.contains(&line) {
+            reader.entry(line, &object);
+        }
+    })?;
+    Ok(Mapped {
+        items: Vec::new(),
+        lines: plan.objects + plan.malformed,
+        malformed: plan.malformed,
+        pending: reader.calls.len(),
+        incomplete_turns: reader.incomplete + reader.turns.len(),
+        skipped: reader.skipped,
+    })
 }
 
 /// The walk over a file's entries, in file order.
-#[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     messages: HashMap<MessageKey, Message>,
     calls: HashMap<String, Call>,
     /// The open turns, by session and actor.
@@ -339,17 +371,18 @@ struct Reader {
     incomplete: usize,
     /// The trigger of the latest `compact_boundary`, for the summary that follows it.
     trigger: Option<String>,
-    records: Vec<Raw>,
+    keyer: Keyer,
+    sink: &'a mut dyn FnMut(ImportItem),
     skipped: BTreeMap<&'static str, usize>,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn skip(&mut self, reason: &'static str) {
         *self.skipped.entry(reason).or_default() += 1;
     }
 
     fn push(&mut self, line: usize, entry: &Entry<'_>, tag: &str, content: Content) {
-        self.records.push(Raw {
+        self.record(Raw {
             line,
             time: entry.time,
             event_id: format!("bf.{}.{tag}", entry.uuid),
@@ -357,7 +390,14 @@ impl Reader {
         });
     }
 
-    fn entry(&mut self, index: usize, line: usize, object: &Map<String, Value>) {
+    fn record(&mut self, raw: Raw) {
+        let value = canonical(&raw);
+        if let Some(item) = self.keyer.key(raw, &value, &mut self.skipped) {
+            (self.sink)(item);
+        }
+    }
+
+    fn entry(&mut self, line: usize, object: &Map<String, Value>) {
         if text(object, "type") == Some("system")
             && text(object, "subtype") == Some("compact_boundary")
         {
@@ -374,7 +414,7 @@ impl Reader {
         if text(object, "type") == Some("user") {
             self.user(line, &entry);
         } else {
-            self.assistant(index, line, &entry);
+            self.assistant(line, &entry);
         }
     }
 
@@ -445,7 +485,7 @@ impl Reader {
         } else {
             ToolOutcome::Success
         };
-        self.records.push(Raw {
+        self.record(Raw {
             line,
             time: entry.time,
             event_id: format!("bf.{}.t{}", call.uuid, call.k),
@@ -453,7 +493,7 @@ impl Reader {
         });
     }
 
-    fn assistant(&mut self, index: usize, line: usize, entry: &Entry<'_>) {
+    fn assistant(&mut self, line: usize, entry: &Entry<'_>) {
         let blocks = blocks(entry.object);
         if flag(entry.object, "isApiErrorMessage") {
             self.turns.remove(&entry.turn());
@@ -503,10 +543,13 @@ impl Reader {
                 _ => {}
             }
         }
-        let Some(message) = self.messages.get(&key) else {
+        if self.messages.get(&key).is_none_or(|m| m.last != line) {
+            return;
+        }
+        let Some(message) = self.messages.remove(&key) else {
             return;
         };
-        if message.last == index && message.completed {
+        if message.completed {
             let text = message.texts.join("\n");
             self.turns.remove(&entry.turn());
             self.push(
@@ -1509,6 +1552,14 @@ mod tests {
             let mapped = read(&body(&[original.clone(), other.to_string()])).unwrap();
             assert_eq!(mapped.skipped.get("replayed entry"), None, "{member}");
         }
+        // A member that is `null` is not one that is absent.
+        let mut absent: Value = serde_json::from_str(&original).unwrap();
+        absent["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stop_reason");
+        let mapped = read(&body(&[original, absent.to_string()])).unwrap();
+        assert_eq!(mapped.skipped.get("replayed entry"), None, "null");
     }
 
     #[test]
@@ -1582,6 +1633,9 @@ mod tests {
             .collect();
         assert_eq!(read_capped(&body(&lines), 3).unwrap_err(), OVER_THE_LIMIT);
         assert_eq!(read_capped(&body(&lines[..3]), 3).unwrap().items.len(), 3);
+        let mut handed = 0;
+        read_each_capped(&body(&lines), 3, &mut |_| handed += 1).unwrap_err();
+        assert_eq!(handed, 0, "refused before its first item");
         assert_eq!(
             memory_engine::bootstrap::BootstrapConfig::default().max_entries,
             1_000_000,
@@ -1595,6 +1649,9 @@ mod tests {
         assert_eq!(read(b"not json\n[1]\n").unwrap_err(), "no session");
         let none = line(&json!({ "type": "user", "uuid": "u", "message": { "content": "x" } }));
         assert_eq!(read(none.as_bytes()).unwrap_err(), "no session");
+        // A session on an entry that is skipped is one.
+        let skipped = line(&json!({ "type": "progress", "sessionId": "s" }));
+        assert_eq!(read(skipped.as_bytes()).unwrap().items, []);
     }
 
     /// A zero-vector embedder: the bootstrap needs one, and the test reads only its outcome counts.

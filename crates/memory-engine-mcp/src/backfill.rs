@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -221,7 +221,7 @@ fn error(reason: &str) -> Value {
 }
 
 /// The route: the headers, the slot, the body and the fence, then
-/// [`MemoryMcpServer::import_upload`] in a spawned task that holds the fence and the slot, so a
+/// [`MemoryMcpServer::import_body`] in a spawned task that holds the fence and the slot, so a
 /// client that hangs up never cancels the steps after the commit.
 pub(crate) async fn uploads(
     State(server): State<MemoryMcpServer>,
@@ -276,11 +276,11 @@ pub(crate) async fn uploads(
     let Ok(fence) = server.in_flight.clone().try_read_owned() else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping");
     };
-    let headers = parts.headers;
+    let (headers, body) = (parts.headers, Bytes::from(body));
     let imported = tokio::spawn(async move {
         let (_fence, _slot) = (fence, slot);
         server
-            .import_upload(&machine, &envelope, &headers, &body)
+            .import_body(&machine, &envelope, &headers, body)
             .await
     })
     .await;
@@ -317,14 +317,27 @@ impl MemoryMcpServer {
     /// and their Home, the reader the harness and kind select, the engine's import, and the
     /// answer with its report.
     ///
-    /// This is the seam the route calls and the `backfill_upload` fuzz target drives: total,
-    /// every input answers 200, 409, 412, 422 or 503 with a JSON body, and none panics.
+    /// This is the seam the `backfill_upload` fuzz target drives, and the route calls it without
+    /// the copy of the body: total, every input answers 200, 409, 412, 422 or 503 with a JSON
+    /// body, and none panics.
     pub async fn import_upload(
         &self,
         machine: &Machine,
         envelope: &UploadEnvelope,
         headers: &HeaderMap,
         body: &[u8],
+    ) -> (StatusCode, Value) {
+        self.import_body(machine, envelope, headers, Bytes::copy_from_slice(body))
+            .await
+    }
+
+    /// [`import_upload`](Self::import_upload) of a body it owns, and frees once it is read.
+    async fn import_body(
+        &self,
+        machine: &Machine,
+        envelope: &UploadEnvelope,
+        headers: &HeaderMap,
+        body: Bytes,
     ) -> (StatusCode, Value) {
         let (status, report, class) = self.apply_upload(machine, envelope, headers, body).await;
         let (machine, kind, mode, status_code) = (
@@ -353,7 +366,7 @@ impl MemoryMcpServer {
         machine: &Machine,
         envelope: &UploadEnvelope,
         headers: &HeaderMap,
-        body: &[u8],
+        body: Bytes,
     ) -> (StatusCode, Value, &'static str) {
         let received_at = Timestamp::now();
         let Some(denylist) = self.denylist.clone() else {
@@ -372,24 +385,6 @@ impl MemoryMcpServer {
         let home = Home::own(key.clone(), machine).path(&self.user);
         let provenance = facts.provenance(key.as_ref());
         let mtime = envelope.mtime.unwrap_or(received_at);
-        let (reader_envelope, reader_home, owned) = (envelope.clone(), home.clone(), body.to_vec());
-        let read = tokio::task::spawn_blocking(move || {
-            read_upload(&reader_envelope, &reader_home, &owned, mtime)
-        })
-        .await;
-        let mut census = match read {
-            Ok(Ok(mapped)) => mapped,
-            Ok(Err(reason)) => return (StatusCode::UNPROCESSABLE_ENTITY, error(reason), "read"),
-            Err(_) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    error("the upload could not be read"),
-                    "read",
-                );
-            }
-        };
-        let items = std::mem::take(&mut census.items);
-        let sample = event_sample_enabled(headers, envelope.mode);
         let upload = Upload {
             machine: machine.as_str().to_owned(),
             harness: envelope.harness.clone(),
@@ -399,21 +394,25 @@ impl MemoryMcpServer {
             received_at,
             home,
             provenance,
-            body_sha256: Sha256::digest(body).into(),
-            census: json!({
-                "lines": census.lines,
-                "malformed": census.malformed,
-                "skipped": census.skipped,
-                "pending": census.pending,
-                "incomplete_turns": census.incomplete_turns,
-            }),
+            body_sha256: Sha256::digest(&body).into(),
+            // The reader's answer, which the import takes from it.
+            census: Value::Null,
             copy: is_copy(&envelope.kind),
         };
-        let (imported, sample) = match self
-            .sample_or_import(&upload, items, &denylist, envelope.mode, sample)
-            .await
-        {
-            Ok(imported) => imported,
+        let bytes = body.len();
+        let source = {
+            let (envelope, home) = (envelope.clone(), upload.home.clone());
+            move |sink: &mut dyn FnMut(ImportItem)| {
+                read_upload(&envelope, &home, &body, mtime, sink).map(|read| read.census())
+            }
+        };
+        let imported = self
+            .engine
+            .import_backfill_from(&upload, source, &denylist, envelope.mode)
+            .await;
+        let (imported, sample) = match imported {
+            Ok(Ok(imported)) => imported,
+            Ok(Err(reason)) => return (StatusCode::UNPROCESSABLE_ENTITY, error(reason), "read"),
             Err(e) => {
                 let (status, body) = failure(&e);
                 return (status, body, error_class(&e));
@@ -434,44 +433,18 @@ impl MemoryMcpServer {
         let report = Report {
             envelope,
             upload: &upload,
-            body,
+            bytes,
             denylist: denylist.len(),
             facts: &facts,
             key: key.as_ref().map(crate::project::ProjectKey::as_str),
-            census: &census,
             imported: &imported,
-            sample: sample.as_deref(),
+            sample: event_sample_enabled(headers, envelope.mode).then_some(&sample[..]),
         }
         .render();
         if write && collided {
             (StatusCode::CONFLICT, report, "collision")
         } else {
             (StatusCode::OK, report, "")
-        }
-    }
-
-    /// The engine call: the sampled dry run when the request asked for it (#1170), the ordinary
-    /// import otherwise. The sample stays outside the upload, the key and the preview.
-    async fn sample_or_import(
-        &self,
-        upload: &Upload,
-        items: Vec<ImportItem>,
-        denylist: &[String],
-        mode: BatchMode,
-        sample: bool,
-    ) -> std::result::Result<(Imported, Option<Vec<BackfillEventSample>>), MemoryError> {
-        if sample {
-            let (imported, sample) = self
-                .engine
-                .preview_backfill_with_event_sample(upload, items, denylist)
-                .await?;
-            Ok((imported, Some(sample)))
-        } else {
-            let imported = self
-                .engine
-                .import_backfill(upload, items, denylist, mode)
-                .await?;
-            Ok((imported, None))
         }
     }
 }
@@ -483,15 +456,17 @@ fn is_copy(kind: &str) -> bool {
 }
 
 /// The reader the harness and kind select (ADR-0020 §1), run on the upload's body: a memory file
-/// is named by its source's last segment, filed under `home` and dated by `mtime`.
+/// is named by its source's last segment, filed under `home` and dated by `mtime`. Each item goes
+/// to `sink`; the census comes back.
 fn read_upload(
     envelope: &UploadEnvelope,
     home: &str,
     body: &[u8],
     mtime: Timestamp,
+    sink: &mut dyn FnMut(ImportItem),
 ) -> Result<Mapped, &'static str> {
-    match (envelope.harness.as_str(), envelope.kind.as_str()) {
-        ("claude-code", "transcript") => claude_code::transcript::read(body),
+    let mut read = match (envelope.harness.as_str(), envelope.kind.as_str()) {
+        ("claude-code", "transcript") => return claude_code::transcript::read_each(body, sink),
         ("claude-code", "memory-file") => {
             let name = envelope.source.rsplit('/').next().unwrap_or_default();
             claude_code::memory::read(name, home, body, mtime)
@@ -499,7 +474,9 @@ fn read_upload(
         ("claude-code", "claude-mem") => claude_code::claude_mem::read(body),
         ("claude-code", "claude-memory") => claude_code::claude_memory::read(body),
         _ => Err("an unknown harness or kind"),
-    }
+    }?;
+    std::mem::take(&mut read.items).into_iter().for_each(sink);
+    Ok(read)
 }
 
 fn time(at: Timestamp) -> String {
@@ -512,11 +489,11 @@ fn time(at: Timestamp) -> String {
 struct Report<'a> {
     envelope: &'a UploadEnvelope,
     upload: &'a Upload,
-    body: &'a [u8],
+    /// The body's size.
+    bytes: usize,
     denylist: usize,
     facts: &'a ProjectFacts,
     key: Option<&'a str>,
-    census: &'a Mapped,
     imported: &'a Imported,
     /// The dry run's event sample when the request asked for it (#1170); never on a write.
     sample: Option<&'a [BackfillEventSample]>,
@@ -643,7 +620,7 @@ impl Report<'_> {
                 .filter(|f| f.outcome == outcome)
                 .count()
         };
-        let census = self.census;
+        let census = &imported.census;
         let mut report = json!({
             "mode": self.envelope.mode_name(),
             "committed": imported.committed,
@@ -653,7 +630,7 @@ impl Report<'_> {
             "kind": self.upload.kind,
             "source": imported.source,
             "client_version": self.upload.client_version,
-            "body": { "bytes": self.body.len(), "sha256": hex(&self.upload.body_sha256) },
+            "body": { "bytes": self.bytes, "sha256": hex(&self.upload.body_sha256) },
             "denylist_literals": self.denylist,
             "project": {
                 "home": self.upload.home,
@@ -662,10 +639,10 @@ impl Report<'_> {
                 "dropped": self.facts.dropped,
             },
             "census": {
-                "lines": census.lines,
-                "malformed": census.malformed,
-                "skipped": census.skipped,
-                "incomplete_turn": census.incomplete_turns,
+                "lines": census["lines"],
+                "malformed": census["malformed"],
+                "skipped": census["skipped"],
+                "incomplete_turn": census["incomplete_turns"],
             },
             "sessions": sessions,
             "events": {
@@ -674,7 +651,7 @@ impl Report<'_> {
                 "collision": count("collision"),
                 "live_overlap": count("live_overlap"),
                 "superseded": count("superseded"),
-                "pending": census.pending,
+                "pending": census["pending"],
                 "refused": refused,
                 "skipped": skipped,
                 "by_kind": by_kind,

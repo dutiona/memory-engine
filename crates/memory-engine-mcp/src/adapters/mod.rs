@@ -7,12 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use memory_engine::bootstrap::read_json_lines;
+use memory_engine::bootstrap::{each_json_line, read_json_lines};
 use memory_engine::types::Timestamp;
-use memory_engine::types::lifecycle::{ImportEvent, ImportItem, NeutralRecord};
+use memory_engine::types::lifecycle::{ImportEvent, ImportItem, NeutralRecord, json_digest};
 use rusqlite::types::ValueRef;
-use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use serde_json::{Map, Value, json};
 
 pub mod claude_code;
 
@@ -20,7 +19,7 @@ pub mod claude_code;
 /// not import.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mapped {
-    /// The items, in file order.
+    /// The items, in file order; none from a reader that handed them to a sink.
     pub items: Vec<ImportItem>,
     /// The file's non-empty lines.
     pub lines: usize,
@@ -32,6 +31,19 @@ pub struct Mapped {
     pub pending: usize,
     /// The turns with no completed message: interrupted, killed, or copied mid-turn.
     pub incomplete_turns: usize,
+}
+
+impl Mapped {
+    /// The counts a preview binds and a report shows.
+    pub(crate) fn census(&self) -> Value {
+        json!({
+            "lines": self.lines,
+            "malformed": self.malformed,
+            "skipped": self.skipped,
+            "pending": self.pending,
+            "incomplete_turns": self.incomplete_turns,
+        })
+    }
 }
 
 /// The records one millisecond may hold: `seq` is the millisecond times this plus the rank,
@@ -74,40 +86,75 @@ pub(crate) fn json_objects(
     Ok((objects, malformed))
 }
 
-/// A reader's records, in file order, as events: the per-millisecond rank map, the
-/// "over 1,000 records in one millisecond" skip counted into `skipped`, and each record
-/// keyed by its time, its rank and the digest of its paired value.
-pub(crate) fn keyed(
-    records: Vec<(Raw, Value)>,
-    skipped: &mut BTreeMap<&'static str, usize>,
-) -> Vec<ImportItem> {
-    let mut items = Vec::with_capacity(records.len());
-    let mut ranks: HashMap<(i64, u32), u32> = HashMap::new();
-    for (raw, value) in records {
+/// [`json_objects`], handing each object and its line to `each` instead of keeping it: how many
+/// objects there are, and how many lines are not one. Past the limit, the objects before it have
+/// been handed over.
+pub(crate) fn each_json_object(
+    body: &[u8],
+    max_entries: usize,
+    over_the_limit: &'static str,
+    each: impl FnMut(usize, Map<String, Value>),
+) -> Result<(usize, usize), &'static str> {
+    let bound = memory_engine::BACKFILL_BODY_BYTES as u64;
+    let (objects, malformed, truncated) = each_json_line(body, bound, max_entries, each);
+    if truncated {
+        return Err(over_the_limit);
+    }
+    Ok((objects, malformed))
+}
+
+/// A reader's records, in file order, as events: each keyed by its time, its rank among the
+/// records of its millisecond, and the digest of its paired value.
+#[derive(Default)]
+pub(crate) struct Keyer {
+    ranks: HashMap<(i64, u32), u32>,
+}
+
+impl Keyer {
+    /// The record as an event, or `None` over 1,000 records in one millisecond, counted into
+    /// `skipped`.
+    pub(crate) fn key(
+        &mut self,
+        raw: Raw,
+        value: &Value,
+        skipped: &mut BTreeMap<&'static str, usize>,
+    ) -> Option<ImportItem> {
         let millisecond = raw.time.timestamp_subsec_millis().min(PER_MILLISECOND - 1);
-        let rank = ranks
+        let rank = self
+            .ranks
             .entry((raw.time.timestamp(), millisecond))
             .or_default();
         if *rank >= PER_MILLISECOND {
             *skipped
                 .entry("over 1,000 records in one millisecond")
                 .or_default() += 1;
-            continue;
+            return None;
         }
         let seq = millisecond * PER_MILLISECOND + *rank;
         *rank += 1;
-        let canonical = value.to_string();
-        items.push(ImportItem::Event(ImportEvent {
+        let (body_sha256, body_size) = json_digest(value).expect("a JSON value can be written");
+        Some(ImportItem::Event(ImportEvent {
             event_id: raw.event_id,
             time: raw.time.truncate_to_second(),
             seq,
-            body_sha256: Sha256::digest(canonical.as_bytes()).into(),
-            body_size: canonical.len() as u64,
+            body_sha256,
+            body_size,
             line: raw.line,
             record: raw.record,
-        }));
+        }))
     }
-    items
+}
+
+/// [`Keyer`] over records already collected.
+pub(crate) fn keyed(
+    records: Vec<(Raw, Value)>,
+    skipped: &mut BTreeMap<&'static str, usize>,
+) -> Vec<ImportItem> {
+    let mut keyer = Keyer::default();
+    records
+        .into_iter()
+        .filter_map(|(raw, value)| keyer.key(raw, &value, skipped))
+        .collect()
 }
 
 /// One project's rows of a plugin store (#1117): one upload's body, one JSON object per line.

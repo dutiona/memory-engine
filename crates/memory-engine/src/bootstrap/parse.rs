@@ -379,16 +379,57 @@ pub fn read_json_lines(
 
 /// [`read_json_lines`] with an explicit per-line cap (test seam).
 fn read_json_lines_capped(
-    mut reader: impl std::io::BufRead,
+    reader: impl std::io::BufRead,
     cap: usize,
     max_lines: usize,
 ) -> (Vec<(usize, serde_json::Value)>, usize, bool) {
-    let (objects, malformed, at_cap) = read_lines(&mut reader, cap, max_lines, |_, line| {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line)
+    let mut objects = Vec::new();
+    let (_, malformed, truncated) =
+        each_json_line_capped(reader, cap, max_lines, |line, object| {
+            objects.push((line, serde_json::Value::Object(object)));
+        });
+    (objects, malformed, truncated)
+}
+
+/// [`read_json_lines`], handing each object and its line number to `each` instead of keeping it,
+/// so a stream is read in the memory of its longest line (#1189).
+///
+/// Returns how many objects there were, how many non-empty lines were skipped, and whether it
+/// stopped at `max_lines` with a non-empty line left unread. The objects before that line have
+/// been handed over by then.
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine::bootstrap::each_json_line;
+///
+/// let mut lines = Vec::new();
+/// let counts = each_json_line(&b"{\"a\":1}\n\n[2]\n{\"b\":3}\n"[..], 0, 0, |line, _| lines.push(line));
+/// assert_eq!((lines, counts), (vec![1, 4], (2, 1, false)));
+/// ```
+pub fn each_json_line(
+    reader: impl std::io::BufRead,
+    max_bytes: u64,
+    max_lines: usize,
+    each: impl FnMut(usize, serde_json::Map<String, serde_json::Value>),
+) -> (usize, usize, bool) {
+    let reader = stream(reader, max_bytes);
+    each_json_line_capped(reader, MAX_JSONL_LINE_BYTES, max_lines, each)
+}
+
+fn each_json_line_capped(
+    mut reader: impl std::io::BufRead,
+    cap: usize,
+    max_lines: usize,
+    mut each: impl FnMut(usize, serde_json::Map<String, serde_json::Value>),
+) -> (usize, usize, bool) {
+    let (objects, malformed, at_cap) = read_lines(&mut reader, cap, max_lines, |line_no, line| {
+        serde_json::from_str(line)
             .ok()
-            .map(serde_json::Value::Object)
+            .map(|object| each(line_no, object))
     });
-    (objects, malformed, at_cap && holds_a_line(&mut reader, cap))
+    let truncated = at_cap && holds_a_line(&mut reader, cap);
+    (objects.len(), malformed, truncated)
 }
 
 /// Whether `reader` still holds a non-empty line; a read that fails cannot tell, so it counts as
