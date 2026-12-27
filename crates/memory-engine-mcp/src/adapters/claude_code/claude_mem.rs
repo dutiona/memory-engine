@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::{
-    ExportError, Mapped, Raw, Slice, is_event_id, json_objects, keyed, nullable, query, slices,
+    ExportError, Keyer, Mapped, Raw, Slice, each_json_object, is_event_id, nullable, query, slices,
 };
 
 /// The kind, and the prefix of every event ID.
@@ -145,40 +145,52 @@ enum Row {
 /// # Ok::<(), &'static str>(())
 /// ```
 pub fn read(body: &[u8]) -> Result<Mapped, &'static str> {
+    let mut items = Vec::new();
+    let mapped = read_each(body, &mut |item| items.push(item))?;
+    Ok(Mapped { items, ..mapped })
+}
+
+/// [`read`], handing each item to `sink` as soon as it is made (#1189), one row held at a time.
+///
+/// # Errors
+///
+/// As [`read`]. Over the row limit, the rows before it have been handed over.
+pub(crate) fn read_each(
+    body: &[u8],
+    sink: &mut dyn FnMut(ImportItem),
+) -> Result<Mapped, &'static str> {
     let max_entries = memory_engine::bootstrap::BootstrapConfig::default().max_entries;
-    let (objects, malformed) = json_objects(body, max_entries, OVER_THE_LIMIT)?;
-    let table = |v: &Value| v.get("table").and_then(Value::as_str).map(str::to_owned);
-    if !objects.iter().any(|(_, v)| {
-        matches!(
-            table(v).as_deref(),
-            Some("user_prompts" | "observations" | "session_summaries")
-        )
-    }) {
+    let mut keyer = Keyer::default();
+    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut known = false;
+    let (objects, malformed) =
+        each_json_object(body, max_entries, OVER_THE_LIMIT, |line, object| {
+            let row = match text(&object, "table") {
+                Some("user_prompts") => prompt(line, &object),
+                Some("observations") => observation(&object),
+                Some("session_summaries") => summary(&object),
+                _ => {
+                    *skipped.entry("unknown table").or_default() += 1;
+                    return;
+                }
+            };
+            known = true;
+            match row.unwrap_or(Row::Skipped("incomplete row")) {
+                Row::Event(raw, digest) => {
+                    if let Some(event) = keyer.key(raw, &digest, &mut skipped) {
+                        sink(event);
+                    }
+                }
+                Row::Memory(memory) => sink(ImportItem::Memory(memory)),
+                Row::Skipped(reason) => *skipped.entry(reason).or_default() += 1,
+            }
+        })?;
+    if !known {
         return Err("no claude-mem row");
     }
-    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let (mut events, mut memories) = (Vec::new(), Vec::new());
-    for (line, value) in &objects {
-        let Some(object) = value.as_object() else {
-            continue;
-        };
-        let row = match object.get("table").and_then(Value::as_str) {
-            Some("user_prompts") => prompt(*line, object),
-            Some("observations") => observation(object),
-            Some("session_summaries") => summary(object),
-            _ => Some(Row::Skipped("unknown table")),
-        };
-        match row.unwrap_or(Row::Skipped("incomplete row")) {
-            Row::Event(raw, digest) => events.push((raw, digest)),
-            Row::Memory(memory) => memories.push(ImportItem::Memory(memory)),
-            Row::Skipped(reason) => *skipped.entry(reason).or_default() += 1,
-        }
-    }
-    let mut items = keyed(events, &mut skipped);
-    items.extend(memories);
     Ok(Mapped {
-        items,
-        lines: objects.len() + malformed,
+        items: Vec::new(),
+        lines: objects + malformed,
         malformed,
         skipped,
         pending: 0,

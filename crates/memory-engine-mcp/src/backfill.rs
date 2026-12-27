@@ -471,7 +471,7 @@ fn read_upload(
             let name = envelope.source.rsplit('/').next().unwrap_or_default();
             claude_code::memory::read(name, home, body, mtime)
         }
-        ("claude-code", "claude-mem") => claude_code::claude_mem::read(body),
+        ("claude-code", "claude-mem") => return claude_code::claude_mem::read_each(body, sink),
         ("claude-code", "claude-memory") => claude_code::claude_memory::read(body),
         _ => Err("an unknown harness or kind"),
     }?;
