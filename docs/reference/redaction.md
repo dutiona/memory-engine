@@ -327,7 +327,7 @@ client's own session.
 ## Backfill uploads
 
 `POST /backfill/uploads` ([MCP server](mcp-server.md#backfill-uploads)) imports a machine's copied history through
-`MemoryEngine::import_backfill`, gated like `record_lifecycle_event`. Its events take exactly the
+`MemoryEngine::import_backfill_from`, gated like `record_lifecycle_event`. Its events take exactly the
 [captured events](#captured-events) rules, through the same code, the **author denylist** included, with one
 difference: the server reads `ME_REDACT_DENYLIST_FILE` once at start and refuses every upload, dry runs included, when
 it is unset or unreadable, so no dry run is reviewed under weaker redaction than its write would get. The `claude-mem` and

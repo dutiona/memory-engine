@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use memory_engine_mcp::adapters::claude_code::{claude_mem, claude_memory};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 mod common;
 
@@ -1955,6 +1956,71 @@ async fn a_malformed_sample_header_is_refused_before_the_body() {
     );
     let long = ok.header("ME-Backfill-Event-Sample", &"1".repeat(4097));
     assert_eq!(send(&server, "laptop", &long).await.0, 400);
+}
+
+/// The whole report of each kind of upload, preview included, as `main` gave it before the readers
+/// handed their items over one at a time (#1189).
+#[tokio::test]
+async fn the_reports_of_the_checked_in_uploads_are_pinned() {
+    let seed = |name: &str| {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read(repo.join("fuzz/seeds/backfill_upload").join(name)).unwrap()
+    };
+    let subagent_source =
+        format!("projects/-work-fixture-p/{SESSION}/subagents/agent-a3c91f2.jsonl");
+    let uploads = [
+        (
+            "main",
+            Upload::transcript(),
+            "7550fac3fb140d5138c660d625f0ada59d047ca9234c9586315344d281859f10",
+        ),
+        (
+            "resumed",
+            Upload::resumed(),
+            "6342f52bc8232ffcc1721674b262b68494471ded4fd45c65686bd0d6607a6b77",
+        ),
+        (
+            "subagent",
+            Upload::of("transcript", &subagent_source, subagent()),
+            "089ac37ca167a2459d5bcd94d9e4d75268ab738bb5cf3ec50ab1a00fe904f3dc",
+        ),
+        (
+            "memory-file",
+            Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z"),
+            "2696f114bd11426e43f95b9631a33f30909bb605a4c84370a3973af21356945b",
+        ),
+        (
+            "claude-mem",
+            Upload::of(
+                "claude-mem",
+                "stores/claude-mem.jsonl",
+                seed("claude-mem-claude-mem-8ed3f6ad685b.jsonl"),
+            ),
+            "5ee637af9f32dd9c0fddb409a88e837cdc8e9231a0af7be88aa67d05955d9635",
+        ),
+        (
+            "claude-memory",
+            Upload::of(
+                "claude-memory",
+                "stores/claude-memory.jsonl",
+                seed("claude-memory-claude-memory-e912c1261d47.jsonl"),
+            ),
+            "dd4cec3a6004c42120aba1ec0352283d89f1ee7db84bc5ba411c640fcef9a0fe",
+        ),
+    ];
+    let server = TestServer::start_with_denylist(&["fixture-host"]).await;
+    let mut changed = Vec::new();
+    for (name, upload, want) in uploads {
+        let (status, report) = send(&server, "laptop", &upload).await;
+        assert_eq!(status, 200, "{name}: {report}");
+        let got = Sha256::digest(report.to_string().as_bytes())
+            .iter()
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+        if got != want {
+            changed.push(format!("{name}: {got}\n{report}"));
+        }
+    }
+    assert!(changed.is_empty(), "{}", changed.join("\n\n"));
 }
 
 /// The event IDs a reader mints, in order: the sample's ranking key must not move between two

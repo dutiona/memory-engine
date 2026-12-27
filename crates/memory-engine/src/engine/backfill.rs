@@ -6,9 +6,13 @@
 //! a memory becomes one fact recorded by one event.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use crate::types::Timestamp;
+use serde::Serialize;
+use serde::ser::{Error as _, SerializeSeq as _, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -19,7 +23,7 @@ use crate::redact;
 use crate::types::lifecycle::{
     Actor, Applied, BackfillEventSample, BatchMode, Delivery, DeliveryWrite, FactPreview,
     ImportEvent, ImportItem, ImportMemory, ImportOutcome, Imported, ItemSummary, Keyed, Kind,
-    MemoryWrite, OrderKey, Upload,
+    MemoryWrite, OrderKey, Upload, json_digest,
 };
 use crate::types::{EventType, NewEvent, NewFact};
 
@@ -65,6 +69,16 @@ impl Prepared {
             found: 0,
             stubbed: 0,
         }
+    }
+
+    /// Hand over what the store writes. What stays says only that there was a write.
+    fn take(&mut self) -> Option<Keyed> {
+        let keyed = self.write.as_mut().ok()?;
+        Some(Keyed {
+            event_id: std::mem::take(&mut keyed.event_id),
+            body_sha256: keyed.body_sha256,
+            write: std::mem::replace(&mut keyed.write, DeliveryWrite::Check),
+        })
     }
 }
 
@@ -165,8 +179,8 @@ impl MemoryEngine {
         denylist: &[String],
         mode: BatchMode,
     ) -> Result<Imported> {
-        let (imported, _) = self
-            .import_backfill_with(upload, items, denylist, mode, false)
+        let Ok((imported, _)) = self
+            .import_backfill_from(upload, listed(upload, items), denylist, mode)
             .await?;
         Ok(imported)
     }
@@ -248,41 +262,122 @@ impl MemoryEngine {
         items: Vec<ImportItem>,
         denylist: &[String],
     ) -> Result<(Imported, Vec<BackfillEventSample>)> {
-        self.import_backfill_with(upload, items, denylist, BatchMode::DryRun, true)
-            .await
+        let Ok(sampled) = self
+            .import_backfill_from(upload, listed(upload, items), denylist, BatchMode::DryRun)
+            .await?;
+        Ok(sampled)
     }
-
-    /// One implementation behind both entry points. `collect` asks for the event sample, which
-    /// only a dry run offers; it never reaches the report, a key or the preview.
-    async fn import_backfill_with(
+    /// [`import_backfill`](Self::import_backfill) of items made one at a time (#1189), with the
+    /// event sample of [`preview_backfill_with_event_sample`](Self::preview_backfill_with_event_sample).
+    ///
+    /// `source` runs on a blocking thread and hands each item to the sink it is given. The item
+    /// is redacted, cut and bounded before the sink returns, so what is held is what the store
+    /// would write, never the upload. `source` answers the upload's census:
+    /// [`Upload::census`] is not read here. The sample is made on a dry run and is empty on a
+    /// write.
+    ///
+    /// The inner error is `source`'s own: the upload cannot be read, and nothing was applied. It
+    /// comes before the engine's errors, those below included; after one of those, the items
+    /// `source` hands over are dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`import_backfill`](Self::import_backfill).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::types::{FactType, Timestamp};
+    /// use memory_engine::types::lifecycle::{
+    ///     BatchMode, ImportItem, ImportMemory, ImportOutcome, MemoryItem, Upload,
+    /// };
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build()?;
+    /// let upload = Upload {
+    ///     machine: "laptop".into(),
+    ///     harness: "claude-code".into(),
+    ///     client_version: "0.1.0".into(),
+    ///     kind: "memory-file".into(),
+    ///     source: "memory/notes.txt".into(),
+    ///     received_at: Timestamp::now(),
+    ///     home: "user:alice/project:demo".into(),
+    ///     provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    ///     body_sha256: [9; 32],
+    ///     census: serde_json::Value::Null,
+    ///     copy: false,
+    /// };
+    /// let notes = |sink: &mut dyn FnMut(ImportItem)| {
+    ///     let mut lines = 0;
+    ///     for text in "Use tabs.\nShip on Friday.".lines() {
+    ///         lines += 1;
+    ///         sink(ImportItem::Memory(ImportMemory {
+    ///             event_id: format!("bf.m.{lines}"),
+    ///             body_sha256: [lines; 32],
+    ///             body_size: text.len() as u64,
+    ///             item: MemoryItem {
+    ///                 text: text.into(),
+    ///                 fact_type: FactType::Semantic,
+    ///                 importance: 0.5,
+    ///                 time: Timestamp::now(),
+    ///                 metadata: serde_json::json!({}),
+    ///             },
+    ///         }));
+    ///     }
+    ///     Ok::<_, &str>(serde_json::json!({ "lines": lines }))
+    /// };
+    /// let (dry, _) = engine
+    ///     .import_backfill_from(&upload, notes, &[], BatchMode::DryRun)
+    ///     .await?
+    ///     .expect("the notes can be read");
+    /// assert_eq!(dry.census["lines"], 2);
+    /// assert!(dry.items.iter().all(|(outcome, _)| *outcome == ImportOutcome::Stored));
+    ///
+    /// let unreadable = |_: &mut dyn FnMut(ImportItem)| Err("not a note");
+    /// let answer = engine
+    ///     .import_backfill_from(&upload, unreadable, &[], BatchMode::DryRun)
+    ///     .await?;
+    /// assert_eq!(answer.unwrap_err(), "not a note");
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn import_backfill_from<S, E>(
         &self,
         upload: &Upload,
-        items: Vec<ImportItem>,
+        source: S,
         denylist: &[String],
         mode: BatchMode,
-        collect: bool,
-    ) -> Result<(Imported, Vec<BackfillEventSample>)> {
-        self.ensure_open()?;
-        self.ensure_writable()?;
+    ) -> Result<std::result::Result<(Imported, Vec<BackfillEventSample>), E>>
+    where
+        S: FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, E> + Send + 'static,
+        E: Send + 'static,
+    {
+        // Answered after the source: an upload that cannot be read says so first.
+        let refused = self.ensure_open().and_then(|()| self.ensure_writable());
         let (machine, received_at) = (upload.machine.clone(), upload.received_at);
         let (upload, denylist) = (upload.clone(), denylist.to_vec());
-        let (source, context, prepared) =
-            tokio::task::spawn_blocking(move || prepare_upload(&upload, items, &denylist))
+        let prepared =
+            tokio::task::spawn_blocking(move || prepare_upload(upload, source, &denylist, refused))
                 .await
                 .map_err(spawn_join_err)??;
-        let keyed: Vec<Keyed> = prepared
-            .iter()
-            .filter_map(|p| p.write.as_ref().ok().cloned())
-            .collect();
+        let PreparedUpload {
+            source,
+            census,
+            context,
+            items: mut prepared,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(unread) => return Ok(Err(unread)),
+        };
+        let keyed: Arc<[Keyed]> = prepared.iter_mut().filter_map(Prepared::take).collect();
         let batch = self
             .storage
-            .record_deliveries(&machine, received_at, keyed, context, mode)
+            .record_deliveries(&machine, received_at, Arc::clone(&keyed), context, mode)
             .await?;
 
-        let sample = if collect {
-            sample_of(&prepared, &batch.applied)
-        } else {
-            Vec::new()
+        let sample = match mode {
+            BatchMode::DryRun => sample_of(&prepared, &keyed, &batch.applied),
+            BatchMode::Write { .. } => Vec::new(),
         };
         let mut applied = batch.applied.into_iter();
         let (mut items, mut facts) = (Vec::new(), Vec::new());
@@ -335,11 +430,12 @@ impl MemoryEngine {
             }
             self.tally(found, stubbed).await;
         }
-        Ok((
+        Ok(Ok((
             Imported {
                 committed: batch.committed,
                 preview: batch.preview,
                 source,
+                census,
                 items,
                 facts,
                 live_since: batch.live_since,
@@ -348,7 +444,20 @@ impl MemoryEngine {
                 stubbed,
             },
             sample,
-        ))
+        )))
+    }
+}
+
+/// Items already collected, as the source of an upload that carries its own census.
+fn listed(
+    upload: &Upload,
+    items: Vec<ImportItem>,
+) -> impl FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, Infallible> + Send + 'static
+{
+    let census = upload.census.clone();
+    move |sink| {
+        items.into_iter().for_each(sink);
+        Ok(census)
     }
 }
 
@@ -358,6 +467,7 @@ const SAMPLE_PER_KIND: usize = 4;
 /// One eligible event of a sample: its prepared item, its kind, and the two ranking keys.
 struct Candidate<'a> {
     prepared: &'a Prepared,
+    payload: &'a Value,
     kind: Kind,
     digest: [u8; 32],
     key: OrderKey,
@@ -396,18 +506,24 @@ fn keep_best<'a>(kept: &mut Vec<Candidate<'a>>, candidate: Candidate<'a>) {
 /// tool call that hold a text, none of them a stub, ranked by the SHA-256 of their stable event ID
 /// with the order key breaking a tie. It keeps the four lowest-ranked of each kind and returns
 /// them in order-key order. A batch with any collision writes nothing, so it samples nothing.
-fn sample_of(prepared: &[Prepared], applied: &[Applied]) -> Vec<BackfillEventSample> {
+fn sample_of(
+    prepared: &[Prepared],
+    keyed: &[Keyed],
+    applied: &[Applied],
+) -> Vec<BackfillEventSample> {
     if applied
         .iter()
         .any(|outcome| matches!(outcome, Applied::Collision))
     {
         return Vec::new();
     }
-    let mut outcomes = applied.iter();
+    let mut outcomes = keyed.iter().zip(applied);
     let (mut prompts, mut tools): (Vec<Candidate>, Vec<Candidate>) = (Vec::new(), Vec::new());
     for p in prepared {
-        let Ok(keyed) = &p.write else { continue };
-        let Some(outcome) = outcomes.next() else {
+        if p.write.is_err() {
+            continue;
+        }
+        let Some((keyed, outcome)) = outcomes.next() else {
             break;
         };
         if !matches!(outcome, Applied::Stored { .. }) {
@@ -432,6 +548,7 @@ fn sample_of(prepared: &[Prepared], applied: &[Applied]) -> Vec<BackfillEventSam
             kept,
             Candidate {
                 prepared: p,
+                payload: &capture.event.payload,
                 kind: capture.kind,
                 digest,
                 key,
@@ -441,19 +558,14 @@ fn sample_of(prepared: &[Prepared], applied: &[Applied]) -> Vec<BackfillEventSam
     let mut kept: Vec<Candidate> = prompts.into_iter().chain(tools).collect();
     kept.sort_by(|a, b| a.key.cmp(&b.key));
     kept.iter()
-        .filter_map(|candidate| sample_entry(candidate.prepared, candidate.kind))
+        .filter_map(|c| sample_entry(c.prepared, c.payload, c.kind))
         .collect()
 }
 
 /// One retained candidate as its sample entry: the stored text, settled after the cut, or `None`
 /// when it does not settle — the whole entry, never an unsettled prefix or a partial pair.
-fn sample_entry(p: &Prepared, kind: Kind) -> Option<BackfillEventSample> {
+fn sample_entry(p: &Prepared, payload: &Value, kind: Kind) -> Option<BackfillEventSample> {
     let line = p.summary.line?;
-    let Ok(keyed) = &p.write else { return None };
-    let DeliveryWrite::Capture(capture) = &keyed.write else {
-        return None;
-    };
-    let payload = &capture.event.payload;
     let settled = |text: &str| redact::settled_cut(text).ok();
     match kind {
         Kind::Prompt => {
@@ -493,31 +605,66 @@ fn sample_entry(p: &Prepared, kind: Kind) -> Option<BackfillEventSample> {
     }
 }
 
-/// Redact and bound every item, sort them by order key, and digest their effects: the stored
-/// source, the context the preview starts from, and the items. Redaction is blocking work.
-fn prepare_upload(
-    upload: &Upload,
-    items: Vec<ImportItem>,
+/// An upload ready for the store: its stored source, its census, the context its preview starts
+/// from, and its items in order-key order.
+struct PreparedUpload {
+    source: String,
+    census: Value,
+    context: [u8; 32],
+    items: Vec<Prepared>,
+}
+
+/// Redact and bound every item as `items` hands it over, sort them by order key, and digest their
+/// effects. Redaction is blocking work. The inner error is `items`' own, and comes before any
+/// other: the engine's (`refused`), the source's redaction, or an item's.
+fn prepare_upload<E>(
+    mut upload: Upload,
+    items: impl FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, E>,
     denylist: &[String],
-) -> Result<(String, [u8; 32], Vec<Prepared>)> {
-    let (source, source_found) = redact::scrub_with(&upload.source, denylist)?;
+    refused: Result<()>,
+) -> Result<std::result::Result<PreparedUpload, E>> {
+    let scrubbed = refused.and_then(|()| redact::scrub_with(&upload.source, denylist));
+    let ((source, source_found), mut failed) = match scrubbed {
+        Ok(scrubbed) => (scrubbed, None),
+        Err(e) => (Default::default(), Some(e)),
+    };
     let origin = if upload.copy {
         Origin::Copy(&upload.kind)
     } else {
         Origin::Backfill
     };
-    let mut prepared = items
-        .into_iter()
-        .map(|item| match item {
-            ImportItem::Event(event) => prepare_event(upload, event, denylist, origin),
+    let mut prepared = Vec::new();
+    let census = items(&mut |item| {
+        if failed.is_some() {
+            return;
+        }
+        let item = match item {
+            ImportItem::Event(event) => prepare_event(&upload, event, denylist, origin),
             ImportItem::Memory(memory) => {
-                prepare_memory(upload, &source, source_found, memory, denylist, origin)
+                prepare_memory(&upload, &source, source_found, memory, denylist, origin)
             }
-        })
-        .collect::<Result<Vec<_>>>()?;
+        };
+        match item {
+            Ok(item) => prepared.push(item),
+            Err(e) => failed = Some(e),
+        }
+    });
+    let census = match census {
+        Ok(census) => census,
+        Err(unread) => return Ok(Err(unread)),
+    };
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    upload.census = census;
     prepared.sort_by(|a, b| a.key.cmp(&b.key));
-    let context = context_digest(upload, &source, denylist, &prepared)?;
-    Ok((source, context, prepared))
+    let context = context_digest(&upload, &source, denylist, &prepared)?;
+    Ok(Ok(PreparedUpload {
+        source,
+        census: upload.census,
+        context,
+        items: prepared,
+    }))
 }
 
 fn prepare_event(
@@ -829,11 +976,6 @@ fn context_digest(
 ) -> Result<[u8; 32]> {
     let mut literals: Vec<&str> = denylist.iter().map(String::as_str).collect();
     literals.sort_unstable();
-    let items = prepared
-        .iter()
-        .filter_map(|p| p.write.as_ref().ok())
-        .map(effects)
-        .collect::<Result<Vec<_>>>()?;
     let refused: Vec<Value> = prepared
         .iter()
         .filter_map(|p| match p.write.as_ref().err() {
@@ -850,18 +992,46 @@ fn context_digest(
             _ => None,
         })
         .collect();
-    let context = json!({
-        "kind": upload.kind,
-        "source": source,
-        "provenance": upload.provenance,
-        "denylist": hex(&Sha256::digest(json!(literals).to_string().as_bytes())),
-        "body": hex(&upload.body_sha256),
-        "census": upload.census,
-        "items": items,
-        "refused": refused,
-        "skipped": skipped,
-    });
-    Ok(Sha256::digest(context.to_string().as_bytes()).into())
+    let context = Context {
+        body: hex(&upload.body_sha256),
+        census: &upload.census,
+        denylist: hex(&Sha256::digest(json!(literals).to_string().as_bytes())),
+        items: prepared,
+        kind: &upload.kind,
+        provenance: &upload.provenance,
+        refused,
+        skipped,
+        source,
+    };
+    Ok(json_digest(&context)?.0)
+}
+
+/// What [`context_digest`] is taken over. The members are in the order of their names, as a
+/// `serde_json` object writes them: another order is another digest.
+#[derive(Serialize)]
+struct Context<'a> {
+    body: String,
+    census: &'a Value,
+    denylist: String,
+    #[serde(serialize_with = "each_effect")]
+    items: &'a [Prepared],
+    kind: &'a str,
+    provenance: &'a Value,
+    refused: Vec<Value>,
+    skipped: Vec<Value>,
+    source: &'a str,
+}
+
+/// The effects of the items to write, each made as it is written: never all held (#1189).
+fn each_effect<S: Serializer>(
+    items: &&[Prepared],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(None)?;
+    for item in items.iter().filter_map(|p| p.write.as_ref().ok()) {
+        seq.serialize_element(&effects(item).map_err(S::Error::custom)?)?;
+    }
+    seq.end()
 }
 
 fn effects(item: &Keyed) -> Result<Value> {

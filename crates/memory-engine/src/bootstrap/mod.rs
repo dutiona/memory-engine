@@ -30,7 +30,9 @@ pub use filter::{CandidateEpisode, ConversationTurn, EpisodeCategory, ToolCallRe
 pub use memory_dir::{MEMORY_INDEX, ParsedMemory, memory_item, parse_memory_file};
 pub use metrics::{BootstrapConfig, BootstrapReport, PrewarmMetrics};
 pub use outcome::{OutcomeSignals, SessionOutcome};
-pub use parse::{INTERRUPTED, parse_timestamp, read_json_lines, records_an_interrupt};
+pub use parse::{
+    INTERRUPTED, each_json_line, parse_timestamp, read_json_lines, records_an_interrupt,
+};
 
 /// Parsed-but-not-yet-embedded session data — the cheap output of the parse phase.
 ///

@@ -82,7 +82,7 @@ pub async fn write_rejected_reads_succeed<F: ConformanceBackend>(f: &F) {
         be.record_deliveries(
             "laptop",
             Timestamp::now(),
-            Vec::new(),
+            Vec::new().into(),
             [0; 32],
             BatchMode::DryRun
         ),

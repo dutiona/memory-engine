@@ -940,6 +940,12 @@ stores with the embedder down, full-text `recall` finds its memories at once, an
 cache, the drain's wake and the redaction counters move only after a commit. Live captures wait on the server's one
 write connection while an upload's insert phase runs.
 
+**Memory.** The server holds the body until it is read, and of what the body says only what the store would write: a
+transcript or a `claude-mem` export is read one line at a time, and an item's text is cut before the next line is read
+(#1189). Two things wait whole for a later line: a tool call's input for its result, and a message's texts for its end. A synthetic transcript of 150 MB took 292 MiB at its peak, and one of 14 MB took 41 MiB, 12 MiB of it the
+idle server. A `claude-memory` export is still held whole while it is read, because a session's messages are sorted
+first, and takes several times its size.
+
 **The report.** One JSON schema for both modes and for a 409, for an operator to read with `jq`:
 
 | Member | Holds |

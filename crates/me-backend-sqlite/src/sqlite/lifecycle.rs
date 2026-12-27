@@ -48,7 +48,7 @@ impl Lifecycle for SqliteBackend {
         &self,
         machine: &str,
         received_at: Timestamp,
-        items: Vec<Keyed>,
+        items: Arc<[Keyed]>,
         context: [u8; 32],
         mode: BatchMode,
     ) -> Result<Batch> {

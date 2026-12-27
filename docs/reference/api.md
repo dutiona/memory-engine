@@ -228,11 +228,12 @@ captured record meets. The port is the bounded trait `me_storage::Lifecycle`; Po
 ### Backfill import
 
 The server's `POST /backfill/uploads` route (#1026, [MCP server](mcp-server.md#backfill-uploads)) reads one uploaded
-file into neutral items and hands them to the engine in one call (`engine::backfill`).
+file into neutral items and hands them to the engine one at a time, as one import (`engine::backfill`).
 
 | Method | Signature | Description |
 | ------ | --------- | ----------- |
 | `import_backfill` | `async (&self, upload: &Upload, items: Vec<ImportItem>, denylist: &[String], mode: BatchMode) -> Result<Imported>` | Redact every item with every rule and the author `denylist` (never an identifier), refuse and skip what is off the lifecycle core's invariants, sort the rest by order key, and apply them in one store transaction through `Lifecycle::record_deliveries`: an event under the capture contract (labelled `backfill`, its memory dated by its event), a memory as one vectorless fact recorded by one event. `BatchMode::DryRun` rolls back; `BatchMode::Write { preview }` commits only when no item collided and the preview, a digest of every effect, of the whole body (`Upload::body_sha256`, `Upload::census`) and of the store's outcomes, is `preview`. Nothing is embedded; the scope cache, the drain's wake and the redaction totals move only after a commit. `ReadOnly` on a read-only engine; `Storage(Unavailable)` when the store cannot take the write now. An `Upload` with `copy` set is a plugin store's (#1117): its events are labelled with its kind, yield to live capture from 60 s before a session's first live event, and are `ImportOutcome::Superseded` where another import holds their actor and kind in the session. |
+| `import_backfill_from` | `async <S, E>(&self, upload: &Upload, source: S, denylist: &[String], mode: BatchMode) -> Result<std::result::Result<(Imported, Vec<BackfillEventSample>), E>> where S: FnOnce(&mut dyn FnMut(ImportItem)) -> std::result::Result<Value, E> + Send + 'static, E: Send + 'static,` | `import_backfill` of items made one at a time (#1189): `source` runs on a blocking thread, and each item it hands over is redacted, cut and bounded before the next is made, so what is held is what the store would write. It answers the upload's census; `Upload::census` is not read. The event sample is made on a dry run and is empty on a write. The inner error is the source's own: nothing was applied, and it comes before any error of the engine. |
 | `preview_backfill_with_event_sample` | `async (&self, upload: &Upload, items: Vec<ImportItem>, denylist: &[String]) -> Result<(Imported, Vec<BackfillEventSample>)>` | The same dry run as `import_backfill` with `BatchMode::DryRun`, plus the event sample a reviewer asks for (#1170): up to four prompts and four tool calls, each with its 1-based line and the stored text after redaction, cut to 512 bytes and settled again after the cut (an entry that does not settle is omitted; a further-redacted excerpt of the stored value, never a reconstruction). Eligible are the store's `Stored` captures of a prompt or a tool call, a sensitive-path stub excluded; the ranking is the SHA-256 of the stable event ID with the order key breaking a tie, the four lowest-ranked of each kind returned in order-key order. A collision anywhere samples nothing, and the field is absent from an ordinary dry run. The sample enters no key, digest, store call or row: the returned `Imported` and its `preview` are the ordinary dry run's. |
 
 | Item | Signature | Description |
@@ -241,16 +242,17 @@ file into neutral items and hands them to the engine in one call (`engine::backf
 
 `types::lifecycle` holds the import's types: `Upload` with `Upload::copy` (a plugin store's copy, labelled with its
 kind, #1117), `ImportItem` (`Event(ImportEvent)` or `Memory(ImportMemory)`), `MemoryItem`, `BatchMode`, `Imported`
-with each item's `ImportOutcome` (including `ImportOutcome::Superseded`) and its `Imported::held_by` (per session,
-the other origins holding it), each memory's `FactPreview` with `FactPreview::importance`, and the dry run's
-`BackfillEventSample` (`Prompt { line, text }`, `ToolUse { line, input, result }`, no content-bearing `Debug`, #1170);
-and the store's batch,
-`Keyed`, `MemoryWrite`, `Batch` with `Batch::held_by` and `preview_digest`, which the store computes
-and the engine relies on. `BACKFILL_BODY_BYTES` (256 MiB) is the route's body limit and the importer's stream bound.
-The readers use two parts of ADR-0009's importer, `bootstrap::read_json_lines` (its bounded JSONL loop, one JSON object
-per line with its line number) and `bootstrap::memory_item` (a memory file read without redaction or embedding), its
-timestamp grammar, `bootstrap::parse_timestamp`, and `bootstrap::records_an_interrupt`, the one rule both transcript
-readers judge an interrupted tool call by (#1154).
+with the reader's counts (`Imported::census`), each item's `ImportOutcome` (including `ImportOutcome::Superseded`) and
+its `Imported::held_by` (per session, the other origins holding it), each memory's `FactPreview` with
+`FactPreview::importance`, and the dry run's `BackfillEventSample` (`Prompt { line, text }`,
+`ToolUse { line, input, result }`, no content-bearing `Debug`, #1170); and the store's batch, `Keyed`, `MemoryWrite`,
+`Batch` with `Batch::held_by` and `preview_digest`, which the store computes and the engine relies on. `json_digest` is
+the SHA-256 and the length of a value's JSON, hashed as it is written (#1189). `BACKFILL_BODY_BYTES` (256 MiB) is the
+route's body limit and the importer's stream bound. The readers use two parts of ADR-0009's importer,
+`bootstrap::each_json_line` (its bounded JSONL loop, which hands over one JSON object per line with its line number;
+`bootstrap::read_json_lines` returns them as a list) and `bootstrap::memory_item` (a memory file read without redaction
+or embedding), its timestamp grammar, `bootstrap::parse_timestamp`, and `bootstrap::records_an_interrupt`, the one rule
+both transcript readers judge an interrupted tool call by (#1154).
 
 ### Conflict Resolution
 
@@ -361,7 +363,8 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
 - **Nightly job** (#1289): `PreparedUnit` and `read_last_nightly`; the record types are `memory_engine::types::nightly`
 - **Backfill** (#1026): `BACKFILL_BODY_BYTES`; the import types are `memory_engine::types::lifecycle`, and
-  `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt` are in `memory_engine::bootstrap`
+  `each_json_line`, `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt` are in
+  `memory_engine::bootstrap`
 
 ## Feature Flags
 
