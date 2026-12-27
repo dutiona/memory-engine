@@ -477,7 +477,7 @@ pub fn memory(home: &str, text: &str) -> DeliveryWrite {
 }
 
 pub async fn batch(be: &Arc<dyn StorageBackend>, items: Vec<Keyed>, mode: BatchMode) -> Batch {
-    be.record_deliveries("laptop", t0(), items, CONTEXT, mode)
+    be.record_deliveries("laptop", t0(), items.into(), CONTEXT, mode)
         .await
         .unwrap()
 }
@@ -554,7 +554,7 @@ pub async fn a_batch_commits_whole_or_not_at_all<F: ConformanceBackend>(f: &F) {
         .record_deliveries(
             "laptop",
             t0(),
-            an_upload(),
+            an_upload().into(),
             CONTEXT,
             BatchMode::Write { preview },
         )

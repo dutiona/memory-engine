@@ -1144,6 +1144,78 @@ async fn the_preview_changes_with_every_effect_bearing_input() {
     );
 }
 
+/// A source that hands over `items` and answers `census`.
+fn source_of(
+    items: Vec<ImportItem>,
+    census: Value,
+) -> impl FnOnce(&mut dyn FnMut(ImportItem)) -> Result<Value, &'static str> + Send + 'static {
+    move |sink| {
+        items.into_iter().for_each(sink);
+        Ok(census)
+    }
+}
+
+/// Items handed over one at a time import as the list of them does, sample included (#1189): the
+/// census is the source's, the upload's own is not read, and a write has no sample.
+#[tokio::test]
+async fn a_source_imports_as_its_list_does() {
+    let s = Store::new();
+    let listed = upload(HOME);
+    let streamed = Upload {
+        census: json!("never read"),
+        ..upload(HOME)
+    };
+    let source = || source_of(an_upload(), upload(HOME).census);
+    let (want, want_sample) = s
+        .engine
+        .preview_backfill_with_event_sample(&listed, an_upload(), &[])
+        .await
+        .unwrap();
+
+    let (dry, sample) = s
+        .engine
+        .import_backfill_from(&streamed, source(), &[], BatchMode::DryRun)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(dry, want);
+    assert_eq!(dry.census, upload(HOME).census);
+    assert_eq!(sample, want_sample);
+    assert_eq!(sample.len(), 2);
+
+    let preview = dry.preview;
+    let (write, sample) = s
+        .engine
+        .import_backfill_from(&streamed, source(), &[], BatchMode::Write { preview })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(write.committed);
+    assert_eq!(write.items, want.items);
+    assert_eq!(sample, []);
+}
+
+/// A source that fails after it handed items over answers its own error and applies nothing.
+#[tokio::test]
+async fn a_source_that_fails_late_applies_nothing() {
+    let s = Store::new();
+    let before = s.tables();
+    let failing = |sink: &mut dyn FnMut(ImportItem)| {
+        an_upload().into_iter().take(2).for_each(sink);
+        Err("cut short")
+    };
+
+    let answer = s
+        .engine
+        .import_backfill_from(&upload(HOME), failing, &[], BatchMode::DryRun)
+        .await
+        .unwrap();
+
+    assert_eq!(answer.unwrap_err(), "cut short");
+    assert_eq!(s.tables(), before);
+}
+
 /// The digest's bytes do not depend on how it is computed: the preview of a batch out of order,
 /// with memories between its events, a refused and a skipped item, is what it was before the
 /// effects were hashed one at a time (#1189).

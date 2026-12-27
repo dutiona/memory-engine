@@ -64,6 +64,10 @@ const GATED: &[(&str, &str)] = &[
     ("record_injection", "an_injection_redacts_every_free_value"),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
+        "import_backfill_from",
+        "an_import_redacts_with_the_denylist",
+    ),
+    (
         "preview_backfill_with_event_sample",
         "sampled_backfill_dry_run_returns_the_stored_redacted_texts",
     ),
@@ -2091,16 +2095,15 @@ async fn an_import_redacts_with_the_denylist() {
             .await
             .unwrap();
         assert!(!dry.source.contains(host) && !dry.source.contains(&c.aws));
-        let write = store
+        let census = upload.census.clone();
+        let source = move |sink: &mut dyn FnMut(ImportItem)| {
+            items.into_iter().for_each(sink);
+            Ok::<_, std::convert::Infallible>(census)
+        };
+        let preview = dry.preview;
+        let Ok((write, _)) = store
             .engine
-            .import_backfill(
-                &upload,
-                items,
-                &denylist,
-                BatchMode::Write {
-                    preview: dry.preview,
-                },
-            )
+            .import_backfill_from(&upload, source, &denylist, BatchMode::Write { preview })
             .await
             .unwrap();
         assert!(write.committed);

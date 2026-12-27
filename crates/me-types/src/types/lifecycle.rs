@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::types::{Duration as TimeDelta, Timestamp};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -415,6 +416,51 @@ pub struct Batch {
     pub held_by: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The SHA-256 of a value's JSON and the JSON's length in bytes.
+///
+/// The JSON goes into the hash as it is written and is never held, so the digest of a large value
+/// costs no memory (#1189). The bytes are those of [`serde_json::to_string`].
+///
+/// # Errors
+///
+/// As [`serde_json::to_writer`]: the value cannot be written as JSON. A [`Value`] always can.
+///
+/// # Examples
+///
+/// ```
+/// use me_types::types::lifecycle::json_digest;
+/// use sha2::{Digest, Sha256};
+///
+/// let value = serde_json::json!({ "b": [1.5, null], "a": "é" });
+/// let text = value.to_string();
+/// let (digest, bytes) = json_digest(&value)?;
+/// assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+/// assert_eq!(bytes, text.len() as u64);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+pub fn json_digest(value: &impl Serialize) -> serde_json::Result<([u8; 32], u64)> {
+    struct Hashing {
+        hash: Sha256,
+        bytes: u64,
+    }
+    impl std::io::Write for Hashing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.hash.update(bytes);
+            self.bytes += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hashing = Hashing {
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    serde_json::to_writer(&mut hashing, value)?;
+    Ok((hashing.hash.finalize().into(), hashing.bytes))
+}
+
 /// The preview of a batch (#1026): what a reviewer approves and a write must reproduce.
 ///
 /// It is the SHA-256 of `context`, the digest of every effect the batch would write, and of
@@ -753,6 +799,8 @@ pub struct Imported {
     pub preview: [u8; 32],
     /// The upload's source as stored: redacted with every rule and the denylist.
     pub source: String,
+    /// The reader's counts of the upload: its source's answer, else [`Upload::census`].
+    pub census: Value,
     /// Each item's outcome and summary, in order-key order.
     pub items: Vec<(ImportOutcome, ItemSummary)>,
     /// Every memory made, or a commit would make.

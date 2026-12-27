@@ -78,7 +78,7 @@ pub trait Lifecycle: Send + Sync {
         &self,
         machine: &str,
         received_at: Timestamp,
-        items: Vec<Keyed>,
+        items: std::sync::Arc<[Keyed]>,
         context: [u8; 32],
         mode: BatchMode,
     ) -> Result<Batch>;
