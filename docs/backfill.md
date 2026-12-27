@@ -193,6 +193,21 @@ turns one store into one JSON Lines file per project, each one upload.
   `erase --fact` keeps the upload's event and receipt, so the erased fact stays deleted when you send the same file
   again. The resend counts each entry with a surviving matching receipt as a duplicate. Entries that overlapped live
   capture replay as `live_overlap`.
+- **One memory, to import it again** once what was wrong with it is fixed: `erase --fact <id> --with-receipt` also
+  deletes the receipt its upload left, and the event unless another fact names it. For a memory file or a `claude-mem`
+  observation or summary only:
+  1. stop the unit;
+  2. `memory-engine-cli erase --dry-run --fact <id> --with-receipt`: it must show `receipts=1`, and names every fact that
+     would go, those derived from it included;
+  3. the same without `--dry-run`, then start the unit;
+  4. send the file again, dry run first: it shows the memory `created`, or `reinforced` when an identical one is in its
+     Home. It has a new ID and none of the old one's history.
+
+  Only the upload that created the memory is freed: another upload that reinforced it keeps its receipt, and stays a
+  duplicate. The command refuses, and erases nothing, for a memory of a session (a final message or a compaction
+  summary, from a transcript or a claude-memory export), whose turn its session's segment has already counted; for one
+  no upload created; and for a forgotten text, which stays blocked: `unforget` it first. A memory already erased without
+  the flag cannot be freed this way.
 - **A whole host**: `memory-engine-cli erase --machine <host>`, with the unit stopped. It takes every row the host's
   uploads wrote, beside its live captures: events, facts, queue rows, activities, receipts and segments.
 

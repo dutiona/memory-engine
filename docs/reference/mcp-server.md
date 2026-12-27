@@ -922,7 +922,8 @@ their kind; otherwise, where another import (a transcript, the other store) alre
 actor and kind on that machine, they are `superseded` and write nothing. A copy never yields to its own store, a
 transcript never yields to a copy, and a store's observations and summaries never yield. Both are read inside the
 import's transaction, so a live capture or an import that commits while an upload is being prepared still wins.
-`erase --fact` keeps the erased fact's event and receipt, so a resend finds the receipt and the fact stays deleted.
+`erase --fact` keeps the erased fact's event and receipt, so a resend finds the receipt and the fact stays deleted;
+`--with-receipt` drops both for an imported memory, so a resend creates it again (#1188).
 
 **One transaction.** The engine redacts and maps the whole upload outside any lock, then applies it in one
 `BEGIN IMMEDIATE`, in order-key order. The **preview** is a SHA-256 over every effect the upload would write (the items'
