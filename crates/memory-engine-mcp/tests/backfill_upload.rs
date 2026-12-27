@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use memory_engine::types::{EraseReport, EraseTarget};
 use memory_engine_mcp::adapters::claude_code::{claude_mem, claude_memory};
 use serde_json::{Value, json};
@@ -52,7 +53,8 @@ fn memory_file(name: &str) -> Vec<u8> {
 #[derive(Clone)]
 struct Upload {
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    /// Shared, so a large one is held once however often it is sent.
+    body: Bytes,
 }
 
 impl Upload {
@@ -92,7 +94,7 @@ impl Upload {
                 .iter()
                 .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
                 .collect(),
-            body,
+            body: body.into(),
         }
     }
 
@@ -120,7 +122,7 @@ impl Upload {
     }
 
     fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
-        self.body = body.into();
+        self.body = Bytes::from(body.into());
         self
     }
 
@@ -388,9 +390,18 @@ async fn the_upload_checks_run_in_order() {
     let both = codex.clone().without("ME-Client-Version");
     assert_eq!(send(&server, "laptop", &both).await.0, 400);
 
-    // 5: a declared size over 256 MiB, from the headers alone.
-    let over = u64::try_from(memory_engine::BACKFILL_BODY_BYTES).unwrap() + 1;
+    // 5: a declared size over the kind's limit, from the headers alone.
+    let over = u64::try_from(memory_engine::BACKFILL_TRANSCRIPT_BYTES).unwrap() + 1;
     assert_eq!(status_from_headers(&server, &ok, over).await, 413);
+    for kind in ["memory-file", "claude-mem", "claude-memory"] {
+        let upload = memory.clone().header("ME-Backfill-Kind", kind);
+        let over = u64::try_from(memory_engine::BACKFILL_BODY_BYTES).unwrap() + 1;
+        assert_eq!(
+            status_from_headers(&server, &upload, over).await,
+            413,
+            "{kind}"
+        );
+    }
     assert_eq!(
         status_from_headers(&server, &kind, over).await,
         422,
@@ -813,6 +824,48 @@ fn one_turn(prefix: &str, cwd: &str, text: &dyn Fn(&str) -> String) -> Vec<u8> {
     let mut body = lines.join("\n");
     body.push('\n');
     body.into_bytes()
+}
+
+/// A transcript larger than every other kind may be is imported to its last line: two turns with
+/// more than 256 MiB of blank lines between them give what the two turns alone give (#1190).
+#[tokio::test]
+async fn a_transcript_over_256_mib_is_read_to_its_end() {
+    let turn = |p: &str| one_turn(p, "/work/fixture/p", &|what| format!("{p} {what}"));
+    let mut blank = vec![b' '; 1 << 20];
+    *blank.last_mut().unwrap() = b'\n';
+    // What the store holds, but for the times of receipt.
+    let stored = |server: &TestServer| -> Vec<String> {
+        let conn = rusqlite::Connection::open(server.db()).unwrap();
+        [
+            "SELECT json_group_array(json_array(id, content, fact_type, t_created, metadata,
+                    source_event_id, scope_id, importance)) FROM facts",
+            "SELECT json_group_array(json_array(id, session_id, number, start_key, last_key, counts,
+                    main_turns, final_key, final_fact, ended_by)) FROM lifecycle_segments",
+            "SELECT json_group_array(json_array(machine, event_id, hex(body_sha256), event_row))
+               FROM lifecycle_receipts",
+            "SELECT json_group_array(json_array(id, tool_name, args_hash, occurrence_count,
+                    last_seen)) FROM activities",
+        ]
+        .map(|sql| conn.query_row(sql, [], |r| r.get(0)).unwrap())
+        .into()
+    };
+    let mut answers = Vec::new();
+    for blanks in [0, 257] {
+        let mut body = turn("a");
+        for _ in 0..blanks {
+            body.extend_from_slice(&blank);
+        }
+        body.extend(turn("b"));
+        let size = body.len();
+        let server = TestServer::start_with_denylist(&[]).await;
+        let (_, write) = dry_run_then_write(&server, &Upload::transcript().body(body)).await;
+        assert_eq!(write["body"]["bytes"], size);
+        assert_eq!(write["events"]["stored"], 8, "{write}");
+        let stored = stored(&server);
+        assert!(stored[0].contains("b final"), "{}", stored[0]);
+        answers.push((write["facts"].clone(), imported_events(&server), stored));
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 /// An uploaded transcript is imported as if captured live: every event in the log, in order,

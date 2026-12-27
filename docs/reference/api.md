@@ -248,7 +248,8 @@ its `Imported::held_by` (per session, the other origins holding it), each memory
 `ToolUse { line, input, result }`, no content-bearing `Debug`, #1170); and the store's batch, `Keyed`, `MemoryWrite`,
 `Batch` with `Batch::held_by` and `preview_digest`, which the store computes and the engine relies on. `json_digest` is
 the SHA-256 and the length of a value's JSON, hashed as it is written (#1189). `BACKFILL_BODY_BYTES` (256 MiB) is the
-route's body limit and the importer's stream bound. The readers use two parts of ADR-0009's importer,
+route's body limit and the importer's stream bound; `BACKFILL_TRANSCRIPT_BYTES` (512 MiB) is the route's limit for a
+transcript (#1190). The readers use two parts of ADR-0009's importer,
 `bootstrap::each_json_line` (its bounded JSONL loop, which hands over one JSON object per line with its line number;
 `bootstrap::read_json_lines` returns them as a list) and `bootstrap::memory_item` (a memory file read without redaction
 or embedding), its timestamp grammar, `bootstrap::parse_timestamp`, and `bootstrap::records_an_interrupt`, the one rule
@@ -362,7 +363,7 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Embedding queue** (#1021): `Backoff`, `Settled`, `read_embed_queue_status`, and the queue types `PendingEmbedding`, `NextEmbedding`, `EmbedQueueStatus`; `EmbedderError` beside `MemoryError`
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
 - **Nightly job** (#1289): `PreparedUnit` and `read_last_nightly`; the record types are `memory_engine::types::nightly`
-- **Backfill** (#1026): `BACKFILL_BODY_BYTES`; the import types are `memory_engine::types::lifecycle`, and
+- **Backfill** (#1026): `BACKFILL_BODY_BYTES` and `BACKFILL_TRANSCRIPT_BYTES`; the import types are `memory_engine::types::lifecycle`, and
   `each_json_line`, `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt` are in
   `memory_engine::bootstrap`
 

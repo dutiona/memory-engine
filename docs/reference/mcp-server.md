@@ -834,9 +834,9 @@ answer but a 200 to a write:
 | 2 | 400 | A required header is missing, repeated, too long or off its grammar; a write without a well-formed preview |
 | 3 | 422 | No reader for the harness and kind |
 | 4 | 503 | The server holds no author denylist (below), dry runs included |
-| 5 | 413 | `Content-Length` is over 256 MiB (268,435,456 bytes, `BACKFILL_BODY_BYTES`) |
+| 5 | 413 | `Content-Length` is over the kind's limit: 512 MiB for a `transcript` (536,870,912 bytes, `BACKFILL_TRANSCRIPT_BYTES`), 256 MiB for any other kind (268,435,456 bytes, `BACKFILL_BODY_BYTES`) |
 | 6 | 503 | Another upload is in flight: there is one slot, taken before the body is read |
-| 7 | 413, 408, 400 | The body grows past 256 MiB; no byte arrives for 60 s; the body is broken |
+| 7 | 413, 408, 400 | The body grows past that limit; no byte arrives for 60 s; the body is broken |
 | 8 | 503 | The server is stopping |
 | 9 | 422 | The reader cannot read the body at all: no line with a session, a transcript or a store export over 1,000,000 lines (refused whole, never imported as its first lines), a memory file that is not UTF-8, or a store export with no row of its store |
 | 10 | 409 | A write only: an item's key is held with other content; the answer is the report |
@@ -846,7 +846,8 @@ answer but a 200 to a write:
 
 Every answer but a 401 is JSON: the report, or `{"error": "<fixed phrase>"}` naming a header or a reason, never a value
 or a byte of the body. A 5xx always means the same request can work later, after the configuration is fixed for step 4.
-A file over 256 MiB is refused whole, never truncated.
+A file over its kind's limit is refused whole, and a file within it is read to its end (#1190). A single line over 8 MiB
+is skipped and counted in `census.malformed`.
 
 **The author denylist.** The route redacts with the literals of `ME_REDACT_DENYLIST_FILE`, read once at start: harvested
 history is the input most likely to hold the author's names, hosts and paths. Set and readable, the file's literals
@@ -945,7 +946,8 @@ write connection while an upload's insert phase runs.
 **Memory.** The server holds the body until it is read, and of what the body says only what the store would write: a
 transcript or a `claude-mem` export is read one line at a time, and an item's text is cut before the next line is read
 (#1189). Two things wait whole for a later line: a tool call's input for its result, and a message's texts for its end. A synthetic transcript of 150 MB took 292 MiB at its peak, and one of 14 MB took 41 MiB, 12 MiB of it the
-idle server. A `claude-memory` export is still held whole while it is read, because a session's messages are sorted
+idle server. One of 333 MB took 540 MiB for its dry run and 584 MiB for its write, about 10 s each, and the server still
+held 278 MiB afterwards. A `claude-memory` export is still held whole while it is read, because a session's messages are sorted
 first, and takes several times its size.
 
 **The report.** One JSON schema for both modes and for a 409, for an operator to read with `jq`:
