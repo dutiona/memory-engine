@@ -200,8 +200,8 @@ turns one store into one JSON Lines file per project, each one upload.
   2. `memory-engine-cli erase --dry-run --fact <id> --with-receipt`: it must show `receipts=1`, and names every fact that
      would go, those derived from it included;
   3. the same without `--dry-run`, then start the unit;
-  4. send the file again, dry run first: it shows the memory `created`, or `reinforced` when an identical one is in its
-     Home. It has a new ID and none of the old one's history.
+  4. send the file again: a dry run, its review, then the write. The memory is `created`, with a new ID and none of the
+     old one's history, or an identical one already in its Home is `reinforced`.
 
   Only the upload that created the memory is freed: another upload that reinforced it keeps its receipt, and stays a
   duplicate. The command refuses, and erases nothing, for a memory of a session (a final message or a compaction
