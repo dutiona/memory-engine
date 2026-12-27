@@ -9,7 +9,7 @@ use me_types::types::{EventFilter, ForgetOutcome, NewFact, UnforgetOutcome};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{DIM, new_event, new_fact, seed_facts};
-use super::lifecycle::{deliver, injection, key, prompt, vectorless};
+use super::lifecycle::{self, deliver, injection, key, prompt, vectorless};
 
 /// Two Homes (`h`, `u`), another scope `o`, and the forget's record path.
 struct Homes {
@@ -347,6 +347,7 @@ pub async fn is_forgotten_matches_content_in_any_scope<F: ConformanceBackend>(f:
 
 // --- erase -------------------------------------------------------------------------------
 
+use me_types::types::lifecycle::{Applied, DeliveryWrite};
 use me_types::types::{
     ActivityStatus, EraseReport, EraseTarget, NewEdge, NewLineageRecord, PromotionProvenance,
     RelationType,
@@ -571,6 +572,120 @@ pub async fn erase_fact_keeps_its_source_event_and_links_it<F: ConformanceBacken
     assert!(records[0].get("machine").is_none(), "[{}]", f.name());
 }
 
+/// An imported memory's `(event, fact)` rows, delivered under the key `id`.
+async fn import(be: &Arc<dyn StorageBackend>, id: &str, write: DeliveryWrite) -> (i64, i64) {
+    match deliver(be, "laptop", id, 0, write).await.unwrap() {
+        Applied::Stored {
+            event,
+            fact: Some(fact),
+            reinforced: false,
+            ..
+        } => (event, fact),
+        other => panic!("not a new memory: {other:?}"),
+    }
+}
+
+/// An erasure with receipts takes each import's receipt and event, and no other key's, so the same
+/// delivery stores the memory again. Its dry run reports the same and keeps everything; a missing
+/// id is skipped.
+pub async fn erase_with_receipts_frees_the_import<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let keys = ["a", "b"];
+    let (event, fact) = import(&be, "a", lifecycle::memory("h", "alpha")).await;
+    let (other_event, _) = import(&be, "b", lifecycle::memory("h", "beta")).await;
+    let target = EraseTarget::FactsWithReceipts(vec![fact, 4242]);
+
+    let before = lifecycle::state(&be, &keys).await;
+    let dry = be.erase_dry_run(&target, Timestamp::now()).await.unwrap();
+    assert_eq!(lifecycle::state(&be, &keys).await, before, "[{}]", f.name());
+
+    let report = erase(&be, target).await;
+    assert_eq!(report.deleted, dry.deleted, "[{}]", f.name());
+    assert_eq!(report.erased_facts, [fact], "[{}]", f.name());
+    for kind in ["events", "facts", "receipts"] {
+        assert_eq!(report.deleted[kind], 1, "[{}] {kind}", f.name());
+    }
+    assert!(be.get_event(event).await.is_err(), "[{}]", f.name());
+    assert!(be.get_event(other_event).await.is_ok(), "[{}]", f.name());
+    assert_eq!(
+        erase_records(&be).await[0]["linked"],
+        serde_json::json!([]),
+        "[{}]",
+        f.name()
+    );
+    let held = deliver(&be, "laptop", "b", 0, DeliveryWrite::Check).await;
+    assert_eq!(held.unwrap(), Applied::Duplicate, "[{}]", f.name());
+    import(&be, "a", lifecycle::memory("h", "alpha")).await;
+}
+
+/// The import's event stays, and stays linked, while a fact that is kept names it, a forgotten one
+/// included; the receipt goes all the same.
+pub async fn erase_with_receipts_keeps_an_event_another_fact_names<F: ConformanceBackend>(f: &F) {
+    for forgotten in [false, true] {
+        let be = f.make().await;
+        let name = format!("[{}] forgotten={forgotten}", f.name());
+        let (event, fact) = import(&be, "a", lifecycle::memory("h", "alpha")).await;
+        let mut second = at("beta", be.ensure_scope_path("h").await.unwrap());
+        second.source_event_id = Some(event);
+        let second = seed_facts(&be, &[second]).await[0];
+        if forgotten {
+            forget(&be, second, &[be.ensure_scope_path("h").await.unwrap()]).await;
+        }
+        let report = erase(&be, EraseTarget::FactsWithReceipts(vec![fact])).await;
+        assert_eq!(report.erased_facts, [fact], "{name}");
+        assert_eq!(report.deleted["events"], 0, "{name}");
+        assert_eq!(report.deleted["receipts"], 1, "{name}");
+        assert!(be.get_event(event).await.is_ok(), "{name}");
+        assert_eq!(
+            erase_records(&be).await[0]["linked"],
+            serde_json::json!([{ "fact": fact, "source_event": event }]),
+            "{name}"
+        );
+        import(&be, "a", lifecycle::memory("h", "alpha")).await;
+    }
+}
+
+/// A fact no upload would restore refuses the whole erasure, dry or not, alone or beside an
+/// imported memory: one that was never imported, one a session's capture made, one whose text a
+/// forget blocks.
+pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: ConformanceBackend>(
+    f: &F,
+) {
+    let be = f.make().await;
+    let keys = ["good", "stop", "gone"];
+    let (_, good) = import(&be, "good", lifecycle::memory("h", "alpha")).await;
+    let mut stop = prompt("s", key(0, 1, "stop"));
+    stop.fact = Some(vectorless("a final message"));
+    let (_, captured) = import(&be, "stop", DeliveryWrite::Capture(Box::new(stop))).await;
+    let added = seed_facts(&be, &[new_fact("added by hand")]).await[0];
+    let (_, gone) = import(&be, "gone", lifecycle::memory("h", "beta")).await;
+    forget(&be, gone, &[be.ensure_scope_path("h").await.unwrap()]).await;
+
+    let before = lifecycle::state(&be, &keys).await;
+    for (refused, why) in [
+        (captured, "no import receipt"),
+        (added, "no import receipt"),
+        (gone, "unforget"),
+    ] {
+        for ids in [vec![refused], vec![good, refused]] {
+            let target = EraseTarget::FactsWithReceipts(ids);
+            for result in [
+                be.erase_dry_run(&target, Timestamp::now()).await,
+                be.erase(&target, Timestamp::now()).await,
+            ] {
+                let error = result.expect_err("refused").to_string();
+                assert!(
+                    error.contains(why) && error.contains(&refused.to_string()),
+                    "[{}] {target:?}: {error}",
+                    f.name()
+                );
+            }
+        }
+    }
+    assert_eq!(lifecycle::state(&be, &keys).await, before, "[{}]", f.name());
+    assert!(erase_records(&be).await.is_empty(), "[{}]", f.name());
+}
+
 /// Facts a deleted successor had replaced are reported as orphans; identical text left
 /// behind is reported as copies.
 pub async fn erase_reports_orphans_and_copies<F: ConformanceBackend>(f: &F) {
@@ -733,7 +848,7 @@ pub async fn erase_of_a_missing_fact_deletes_nothing<F: ConformanceBackend>(f: &
 /// Two machines' captured deliveries in one project, the same session, tool and arguments:
 /// laptop's two events and a quarantine, desktop's one event and a quarantine.
 async fn seed_lifecycle(be: &Arc<dyn StorageBackend>) {
-    use me_types::types::lifecycle::{CaptureWrite, DeliveryWrite};
+    use me_types::types::lifecycle::CaptureWrite;
 
     let capture = |machine: &str, id: &str, secs: i64, text: &str, activity: bool| {
         let mut event = new_event("s");
@@ -777,7 +892,7 @@ async fn seed_lifecycle(be: &Arc<dyn StorageBackend>) {
 /// An erasure by machine takes the machine's recall log with it, its injections and the uptake
 /// rows of its completed stops; another machine's stay until it is erased itself.
 pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
-    use me_types::types::lifecycle::{CaptureWrite, DeliveryWrite, Kind};
+    use me_types::types::lifecycle::{CaptureWrite, Kind};
 
     let be = f.make().await;
     let name = f.name();
@@ -825,8 +940,6 @@ pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
 /// that sit in a project scope. Another machine's stay, its activity for the same session, tool
 /// and arguments included.
 pub async fn erase_machine_takes_its_lifecycle_rows<F: ConformanceBackend>(f: &F) {
-    use me_types::types::lifecycle::{Applied, DeliveryWrite};
-
     let be = f.make().await;
     let name = f.name();
     seed_lifecycle(&be).await;

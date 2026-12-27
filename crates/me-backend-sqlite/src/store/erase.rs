@@ -20,7 +20,7 @@ use me_types::types::{EraseReport, EraseTarget, is_dns_label, machine_bucket};
 use super::UpcasterRegistry;
 use super::edges::EdgeStore;
 use super::facts::FactStore;
-use super::tombstones::append_maintenance;
+use super::tombstones::{self, append_maintenance};
 
 fn ids(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(sql).map_err(StorageError::backend)?;
@@ -39,13 +39,14 @@ fn exec(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<u
         .map_err(|e| StorageError::backend(e).into())
 }
 
-/// What an erasure takes: the bucket's path and subtree (by machine), the machine's events,
-/// and every fact it deletes, wisdom closure included.
+/// What an erasure takes: the bucket's path and subtree (by machine), the events it deletes, the
+/// import events whose receipts it deletes, and every fact it deletes, wisdom closure included.
 struct Selection {
     machine: Option<String>,
     bucket: Option<String>,
     subtree: Vec<i64>,
     events: Vec<i64>,
+    imported: Vec<i64>,
     taken: Vec<i64>,
 }
 
@@ -61,16 +62,67 @@ pub(crate) fn validate(target: &EraseTarget) -> Result<()> {
     }
 }
 
+/// The events that recorded the import of `facts`, one receipt each.
+///
+/// # Errors
+///
+/// `Conflict(PolicyParameter)` when dropping a receipt would not bring one of them back: it has
+/// none, or a forget blocks its text. A session's capture counts as having none: its segment
+/// counted the event, and would count it again. Only a capture's event has a session.
+fn import_events(conn: &Connection, facts: &[i64]) -> Result<Vec<i64>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.id, f.content, e.id FROM facts f
+             LEFT JOIN events e ON e.id = f.source_event_id AND e.session_id IS NULL
+                   AND EXISTS (SELECT 1 FROM lifecycle_receipts r WHERE r.event_row = e.id)
+             WHERE f.id IN (SELECT value FROM json_each(?1)) ORDER BY f.id",
+        )
+        .map_err(StorageError::backend)?;
+    let rows = stmt
+        .query_map(params![json_ids(facts)?], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(StorageError::backend)?
+        .collect::<rusqlite::Result<Vec<(i64, String, Option<i64>)>>>()
+        .map_err(StorageError::backend)?;
+    let (mut events, mut without, mut forgotten) = (Vec::new(), Vec::new(), Vec::new());
+    for (fact, content, event) in rows {
+        match event {
+            None => without.push(fact),
+            Some(_) if tombstones::blocks(conn, &content)? => forgotten.push(fact),
+            Some(event) => events.push(event),
+        }
+    }
+    let refuse = |why: String| {
+        Err(MemoryError::Conflict(ConflictError::PolicyParameter(
+            format!("nothing erased: {why}"),
+        )))
+    };
+    if !without.is_empty() {
+        return refuse(format!(
+            "facts {without:?} have no import receipt to drop; only a memory imported from a \
+             memory file or a claude-mem store has one"
+        ));
+    }
+    if !forgotten.is_empty() {
+        return refuse(format!(
+            "a forget blocks the text of facts {forgotten:?}, so no upload could bring them back; \
+             unforget them first"
+        ));
+    }
+    Ok(events)
+}
+
 fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
     // The bucket subtree, the machine's events and the facts seeding the erasure.
-    let (bucket, subtree, events, seed) = match target {
+    let (bucket, subtree, mut events, seed) = match target {
         EraseTarget::Fact(id) => (
             None,
             Vec::new(),
             Vec::new(),
             ids(conn, "SELECT id FROM facts WHERE id = ?1", params![id])?,
         ),
-        EraseTarget::Facts(wanted) => (
+        EraseTarget::Facts(wanted) | EraseTarget::FactsWithReceipts(wanted) => (
             None,
             Vec::new(),
             Vec::new(),
@@ -123,14 +175,29 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
          SELECT id FROM taken ORDER BY id",
         params![json_ids(&seed)?],
     )?;
+    let mut imported = Vec::new();
+    if let EraseTarget::FactsWithReceipts(_) = target {
+        imported = import_events(conn, &seed)?;
+        events = ids(
+            conn,
+            "SELECT value FROM json_each(?1)
+             WHERE NOT EXISTS (SELECT 1 FROM facts
+                               WHERE source_event_id = value
+                                 AND id NOT IN (SELECT value FROM json_each(?2)))",
+            params![json_ids(&imported)?, json_ids(&taken)?],
+        )?;
+    }
     Ok(Selection {
         machine: match target {
             EraseTarget::Machine(machine) => Some(machine.clone()),
-            EraseTarget::Fact(_) | EraseTarget::Facts(_) => None,
+            EraseTarget::Fact(_) | EraseTarget::Facts(_) | EraseTarget::FactsWithReceipts(_) => {
+                None
+            }
         },
         bucket,
         subtree,
         events,
+        imported,
         taken,
     })
 }
@@ -172,8 +239,9 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
         None => 0,
     };
     // A machine's receipts name its events, which go below; a segment names a fact.
-    let (receipts, quarantined, segments, injections, uptake) = match &sel.machine {
-        Some(machine) => (
+    let (receipts, quarantined, segments, injections, uptake) = if let Some(machine) = &sel.machine
+    {
+        (
             exec(
                 conn,
                 "DELETE FROM lifecycle_receipts WHERE machine = ?1 AND quarantine IS NULL",
@@ -200,8 +268,15 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
                 "DELETE FROM recall_uptake WHERE machine = ?1",
                 params![machine],
             )?,
-        ),
-        None => (0, 0, 0, 0, 0),
+        )
+    } else {
+        let freed = exec(
+            conn,
+            "DELETE FROM lifecycle_receipts
+                 WHERE event_row IN (SELECT value FROM json_each(?1))",
+            params![json_ids(&sel.imported)?],
+        )?;
+        (freed, 0, 0, 0, 0)
     };
     super::embed_queue::forget_errors_of(conn, &sel.taken)?;
     let facts = FactStore::new(conn, dim).hard_delete_ids(&sel.taken)?;

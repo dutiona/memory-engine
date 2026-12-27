@@ -75,6 +75,9 @@ pub trait Retraction: Send + Sync {
     ///   events stay, so a `remember`'s call record stays linkable through the erasure
     ///   record. The facts go in one transaction with one purge, however many they are; an
     ///   id that names no fact is skipped, so it is in no [`EraseReport::erased_facts`].
+    /// - [`EraseTarget::FactsWithReceipts`]: the same for imported memories, and the receipt of
+    ///   each import, so that the same upload can store it again; the import's event goes too,
+    ///   unless a fact that is kept names it.
     /// - [`EraseTarget::Machine`]: the facts whose `metadata.machine` names it or that sit
     ///   in its bucket subtree, the events whose top-level `payload.machine` names it or that
     ///   sit there, the facts built on those events, the bucket's activities and session
@@ -96,7 +99,9 @@ pub trait Retraction: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `Conflict(PolicyParameter)` for a machine name that is not a lowercase DNS label;
+    /// `Conflict(PolicyParameter)` for a machine name that is not a lowercase DNS label, and for a
+    /// receipt that no upload could use again: the fact has none, a session's capture made it, or
+    /// a forget blocks its text;
     /// `Conflict(PayloadTooLarge)` when the erasure record would exceed the event limit.
     async fn erase(&self, target: &EraseTarget, now: Timestamp) -> Result<EraseReport>;
 
