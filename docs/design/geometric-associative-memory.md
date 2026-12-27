@@ -46,7 +46,7 @@ Sparse autoencoders (Elhage et al. 2022; Bricken et al. 2023) are a higher-inter
 
 **GW feasibility cap.** GW (Frank-Wolfe + Sinkhorn) is NP-hard. Scetbon et al. (2022) low-rank couplings reduce the coupling T to rank r but do not reduce the ground cost matrix, which remains O(N_c²) per cluster pair. Clusters must be hard-capped via recursive split before any cost matrix is formed; the budget is O(max_cluster²), not O(mean²). GW is dream-cycle/offline only; it is never on any real-time or blocking path.
 
-**What is refuted and will not be rebuilt:** relation-as-offset / analogy arithmetic for abstract relations. Verified failure at ~9–11% on lexicographic BATS, degraded further on anisotropic Qwen3. The geometric reason: cosine-offset is a flat zero-curvature tool on a curved anisotropic manifold. Superseded by parallel transport (curvature-aware) and GW (coordinate-free). Do not rebuild it.
+**What is refuted and will not be rebuilt:** relation-as-offset / analogy arithmetic for abstract relations. Verified failure at ~9–11% on lexicographic BATS (Drozd et al. 2016, Table 3, p. 3523), degraded further on anisotropic Qwen3. The geometric reason: cosine-offset is a flat zero-curvature tool on a curved anisotropic manifold. Superseded by parallel transport (curvature-aware) and GW (coordinate-free). Do not rebuild it.
 
 ### Prediction
 
@@ -108,7 +108,7 @@ Strips the domain-identity subspace from embeddings to expose the relational ske
 
 **Dim:** d (random/learned). **When built:** ingest (incremental, relation-types only). **Compute:** real-time (O(d log d) bind/unbind via FFT). **Status: new** (global matrix blob; not a per-fact `embedding_spaces` row — this is a global binding dictionary, not a per-fact coordinate system).
 
-Stores one hypervector per relation type (`cites`, `extends`, `supersedes`). HRR bind/unbind (Plate 1995; Frady et al. 2017; Kleyko et al. 2022) enables typed-edge traversal within a shared space at O(d log d). Capacity is lossy: SNR ∝ √(d/M), reliable superposition at M ≪ ~100 edges per node, unbinding is approximate and requires a clean-up codebook. This does not bridge two anisotropic domains — it replaces refuted offset arithmetic for within-space typed relation traversal only.
+Stores one hypervector per relation type (`cites`, `extends`, `supersedes`). HRR bind/unbind (Plate 1995; Frady et al. 2017; Kleyko et al. 2022) enables typed-edge traversal within a shared space at O(d log d). Capacity is lossy: SNR ∝ √(d/M) (Frady et al. 2017, eq. 30, p. 13, for large M and independent random code vectors), reliable superposition at M ≪ ~100 edges per node (the operator survey's working threshold, §10, not in that paper), unbinding is approximate and requires a clean-up codebook. This does not bridge two anisotropic domains — it replaces refuted offset arithmetic for within-space typed relation traversal only.
 
 ### Hyperbolic Poincaré space
 
