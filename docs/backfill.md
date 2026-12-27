@@ -125,7 +125,7 @@ removing that field and keep both.
 | 408, 503 | Retry. A 503 naming `ME_REDACT_DENYLIST_FILE` needs the configuration fixed and a restart first |
 | 409 | Stop the file and look at its `collisions` |
 | 412 | The file, the denylist or the store changed since the dry run, or the server was upgraded: run a new dry run and review it again |
-| 413 | Stop the file: it is over 256 MiB and is refused whole |
+| 413 | Stop the file: it is over its kind's limit, 512 MiB for a transcript and 256 MiB for any other kind, and is refused whole |
 | 422 | Stop the file and look: the reader could not read it, or its import failed |
 
 A write whose answer never arrives may have committed: once the body is read, the import runs to its
