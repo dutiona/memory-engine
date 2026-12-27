@@ -659,7 +659,12 @@ pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: Conform
     let (_, captured) = import(&be, "stop", DeliveryWrite::Capture(Box::new(stop))).await;
     let mut naming = new_fact("added by hand, about the import");
     naming.source_event_id = Some(event);
-    let added = seed_facts(&be, &[new_fact("added by hand"), naming]).await;
+    let mut stamped = NewFact {
+        content: "added by hand, as laptop".into(),
+        ..naming.clone()
+    };
+    stamped.metadata = serde_json::json!({ "machine": "laptop" });
+    let added = seed_facts(&be, &[new_fact("added by hand"), naming, stamped]).await;
     let (_, gone) = import(&be, "gone", lifecycle::memory("h", "beta")).await;
     forget(&be, gone, &[be.ensure_scope_path("h").await.unwrap()]).await;
 
@@ -668,6 +673,7 @@ pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: Conform
         (captured, "no import receipt"),
         (added[0], "no import receipt"),
         (added[1], "no import receipt"),
+        (added[2], "no import receipt"),
         (gone, "unforget"),
     ] {
         for ids in [vec![refused], vec![good, refused]] {
