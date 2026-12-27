@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 /// The body's size, large beside what the server holds anyway.
 const BODY_BYTES: usize = 32_000_000;
 
-/// The peak's growth over the idle server, in bodies: 6.5 when the server held every entry, 1.6
-/// with one at a time (#1189).
-const BUDGET: usize = 4;
+/// The most the peak may grow over the idle server: two and a half bodies. It grew by 6.5 when the
+/// server held every entry, and grows by 1.6 with one at a time (#1189): the body and what the
+/// store would write. Another copy of the body goes over.
+const BUDGET: usize = BODY_BYTES / 2 * 5;
 
 /// `field` of `/proc/<pid>/status`, in bytes.
 fn status(server: &ServerProcess, field: &str) -> usize {
@@ -119,7 +120,7 @@ fn a_transcript_upload_needs_little_more_than_its_body() {
     let growth = status(&server, "VmHWM:") - idle;
     println!("a body of {bytes} bytes grew the server's peak by {growth}");
     assert!(
-        growth < BUDGET * bytes,
-        "a body of {bytes} bytes grew the server's peak by {growth}, over {BUDGET} bodies"
+        growth < BUDGET,
+        "a body of {bytes} bytes grew the server's peak by {growth}, over {BUDGET}"
     );
 }
