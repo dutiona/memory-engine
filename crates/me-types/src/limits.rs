@@ -41,11 +41,17 @@ pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// bounded expansion.
 pub const LIFECYCLE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// The backfill route's body limit, 256 MiB (#1026): the largest source file one upload takes.
+/// The backfill route's body limit, 256 MiB (#1026), for every kind of source file but a
+/// transcript ([`BACKFILL_TRANSCRIPT_BYTES`]). A larger file is refused whole, never truncated.
 ///
-/// It is the stream bound of ADR-0009's JSONL importer, so a transcript the CLI could import is
-/// never too large to upload. A larger file is refused whole, never truncated.
+/// It is the stream bound of ADR-0009's JSONL importer too.
 pub const BACKFILL_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// The backfill route's body limit for a transcript, 512 MiB (#1190).
+///
+/// A transcript is read one line at a time, so it costs the server little more than its body. No
+/// other kind needs more than its limit, and a claude-memory export takes several times its size.
+pub const BACKFILL_TRANSCRIPT_BYTES: usize = 2 * BACKFILL_BODY_BYTES;
 
 /// Safety cap for the O(N·M) consolidation dedup pass (`compute_dedup`).
 ///

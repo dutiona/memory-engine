@@ -218,8 +218,8 @@ pub const MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// is treated as a (final) malformed/oversized line rather than parsed.
 ///
 /// 256 MiB is generously above any real Claude Code session file while keeping
-/// the worst-case I/O bounded. It is the backfill route's body limit too
-/// ([`crate::BACKFILL_BODY_BYTES`]). Surfaced as
+/// the worst-case I/O bounded. It is [`crate::BACKFILL_BODY_BYTES`], the backfill
+/// route's body limit for every kind but a transcript. Surfaced as
 /// [`crate::bootstrap::BootstrapConfig::max_session_bytes`].
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = crate::limits::BACKFILL_BODY_BYTES as u64;
 

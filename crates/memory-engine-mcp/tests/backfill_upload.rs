@@ -388,9 +388,18 @@ async fn the_upload_checks_run_in_order() {
     let both = codex.clone().without("ME-Client-Version");
     assert_eq!(send(&server, "laptop", &both).await.0, 400);
 
-    // 5: a declared size over 256 MiB, from the headers alone.
-    let over = u64::try_from(memory_engine::BACKFILL_BODY_BYTES).unwrap() + 1;
+    // 5: a declared size over the kind's limit, from the headers alone.
+    let over = u64::try_from(memory_engine::BACKFILL_TRANSCRIPT_BYTES).unwrap() + 1;
     assert_eq!(status_from_headers(&server, &ok, over).await, 413);
+    for kind in ["memory-file", "claude-mem", "claude-memory"] {
+        let upload = memory.clone().header("ME-Backfill-Kind", kind);
+        let over = u64::try_from(memory_engine::BACKFILL_BODY_BYTES).unwrap() + 1;
+        assert_eq!(
+            status_from_headers(&server, &upload, over).await,
+            413,
+            "{kind}"
+        );
+    }
     assert_eq!(
         status_from_headers(&server, &kind, over).await,
         422,
@@ -813,6 +822,25 @@ fn one_turn(prefix: &str, cwd: &str, text: &dyn Fn(&str) -> String) -> Vec<u8> {
     let mut body = lines.join("\n");
     body.push('\n');
     body.into_bytes()
+}
+
+/// A transcript larger than every other kind may be is imported to its last line: two turns with
+/// more than 256 MiB of blank lines between them give what the two turns alone give (#1190).
+#[tokio::test]
+async fn a_transcript_over_256_mib_is_read_to_its_end() {
+    let turn = |p: &str| one_turn(p, "/work/fixture/p", &|what| format!("{p} {what}"));
+    let blank = [vec![b' '; (1 << 20) - 1], b"\n".to_vec()].concat();
+    let mut answers = Vec::new();
+    for blanks in [0, 257] {
+        let body = [turn("a"), blank.repeat(blanks), turn("b")].concat();
+        let size = body.len();
+        let server = TestServer::start_with_denylist(&[]).await;
+        let (_, write) = dry_run_then_write(&server, &Upload::transcript().body(body)).await;
+        assert_eq!(write["body"]["bytes"], size);
+        assert_eq!(write["events"]["stored"], 8, "{write}");
+        answers.push((write["facts"].clone(), imported_events(&server)));
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 /// An uploaded transcript is imported as if captured live: every event in the log, in order,

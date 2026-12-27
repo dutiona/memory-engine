@@ -34,8 +34,14 @@ use crate::lifecycle::{BODY_STALL, BodyError, error_class, event_time, field, re
 use crate::project::{KEY_RULES_VERSION, ProjectFacts, decode};
 use crate::server::MemoryMcpServer;
 
-/// The body limit, 256 MiB: a larger file is refused whole, never truncated.
-pub const BODY_LIMIT: usize = memory_engine::BACKFILL_BODY_BYTES;
+/// The body limit of a kind, the one bound on an upload's size: a larger file is refused whole,
+/// and no reader stops short of the end of the body it is given.
+fn body_limit(kind: &str) -> usize {
+    match kind {
+        "transcript" => memory_engine::BACKFILL_TRANSCRIPT_BYTES,
+        _ => memory_engine::BACKFILL_BODY_BYTES,
+    }
+}
 
 /// `ME-Backfill-Event-Sample`: the dry run's opt-in for the event sample (#1170).
 const SAMPLE_HEADER: &str = "ME-Backfill-Event-Sample";
@@ -256,8 +262,13 @@ pub(crate) async fn uploads(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > BODY_LIMIT as u64) {
-        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the body is over 256 MiB");
+    let limit = body_limit(&envelope.kind);
+    let too_large = || {
+        let why = format!("the body is over {} MiB", limit >> 20);
+        refuse(StatusCode::PAYLOAD_TOO_LARGE, &why)
+    };
+    if declared.is_some_and(|n| n > limit as u64) {
+        return too_large();
     }
     let Ok(slot) = std::sync::Arc::clone(&server.uploads).try_acquire_owned() else {
         return refuse(
@@ -265,11 +276,9 @@ pub(crate) async fn uploads(
             "another upload is in flight",
         );
     };
-    let body = match read_body(Body::new(body), BODY_LIMIT, BODY_STALL).await {
+    let body = match read_body(Body::new(body), limit, BODY_STALL).await {
         Ok(body) => body,
-        Err(BodyError::TooLarge) => {
-            return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the body is over 256 MiB");
-        }
+        Err(BodyError::TooLarge) => return too_large(),
         Err(BodyError::Stalled) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body stalled"),
         Err(BodyError::Broken) => return refuse(StatusCode::BAD_REQUEST, "the body is broken"),
     };

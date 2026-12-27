@@ -67,6 +67,10 @@ pub(crate) fn is_event_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+/// No bound on the bytes read of a body: the route bounded it, and a second bound here would cut a
+/// larger body without a word (#1190).
+const NO_BOUND: u64 = 0;
+
 /// A body's JSON objects, up to the entry limit: the objects with their line, and the
 /// lines that are not objects, else the phrase naming the limit.
 #[expect(
@@ -78,8 +82,7 @@ pub(crate) fn json_objects(
     max_entries: usize,
     over_the_limit: &'static str,
 ) -> Result<(Vec<(usize, Value)>, usize), &'static str> {
-    let (objects, malformed, truncated) =
-        read_json_lines(body, memory_engine::BACKFILL_BODY_BYTES as u64, max_entries);
+    let (objects, malformed, truncated) = read_json_lines(body, NO_BOUND, max_entries);
     if truncated {
         return Err(over_the_limit);
     }
@@ -95,8 +98,7 @@ pub(crate) fn each_json_object(
     over_the_limit: &'static str,
     each: impl FnMut(usize, Map<String, Value>),
 ) -> Result<(usize, usize), &'static str> {
-    let bound = memory_engine::BACKFILL_BODY_BYTES as u64;
-    let (objects, malformed, truncated) = each_json_line(body, bound, max_entries, each);
+    let (objects, malformed, truncated) = each_json_line(body, NO_BOUND, max_entries, each);
     if truncated {
         return Err(over_the_limit);
     }
