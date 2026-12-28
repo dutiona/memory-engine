@@ -59,13 +59,14 @@ impl Kind {
 /// A file, read once: the import walks it more than once, and a log can grow meanwhile.
 struct Body {
     bytes: Vec<u8>,
+    /// To the second, as an upload states it.
     modified: Timestamp,
 }
 
 /// Read at most `limit` bytes of `path` and one more, which says that there are more.
 fn read_file(path: &Path, limit: usize) -> std::io::Result<Body> {
     let file = std::fs::File::open(path)?;
-    let modified = file.metadata()?.modified()?.into();
+    let modified = Timestamp::from(file.metadata()?.modified()?).truncate_to_second();
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     Ok(Body { bytes, modified })

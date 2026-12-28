@@ -720,7 +720,9 @@ pub struct ItemSummary {
 /// A memory an import made, or a commit would make.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FactPreview {
-    /// The event ID of the item it comes from.
+    /// The event ID of the item it comes from. An identifier, so never redacted: a serialized preview
+    /// leaves it out.
+    #[serde(skip)]
     pub event_id: String,
     /// What it was made of: `final_message`, `compaction_summary` or `memory`.
     pub capture: &'static str,

@@ -198,12 +198,13 @@ async fn a_bootstrap_makes_the_facts_a_backfill_makes() {
                 continue;
             }
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-            let modified = memory_engine::types::Timestamp::from(modified).truncate_to_second();
+            // Half a second past the date the upload states.
+            let modified = Duration::from_millis(1_773_990_000_500);
+            let stated = memory_engine::types::Timestamp::from_timestamp(1_773_990_000, 0).unwrap();
 
             let server = TestServer::start_with_denylist(&[]).await;
             let upload = Upload::of(kind, &name, std::fs::read(&path).unwrap())
-                .header("ME-Backfill-Mtime", &modified.to_utc_seconds());
+                .header("ME-Backfill-Mtime", &stated.to_utc_seconds());
             dry_run_then_write(&server, &upload).await;
             let uploaded = facts_of(&server.engine).await;
 
@@ -211,11 +212,7 @@ async fn a_bootstrap_makes_the_facts_a_backfill_makes() {
             let copy = alone.path().join(&name);
             std::fs::copy(&path, &copy).unwrap();
             let file = std::fs::File::options().write(true).open(&copy).unwrap();
-            file.set_modified(
-                std::time::UNIX_EPOCH
-                    + Duration::from_secs(modified.timestamp().try_into().unwrap()),
-            )
-            .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + modified).unwrap();
             let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
             let config = memory_engine::BootstrapConfig {
                 scope: Some("project:p".into()),

@@ -229,32 +229,46 @@ pub async fn run(db: &Path, args: &BootstrapArgs, format: OutputFormat) -> anyho
 }
 
 /// The arguments of a run that goes on where this one stopped: the store exists now, and records its
-/// dimension. A key given on the command line is not repeated.
+/// dimension. A key given on the command line, alone or in the embedder's URL, is not repeated.
 fn again(args: impl Iterator<Item = String>) -> impl Iterator<Item = String> {
-    let mut drop_value = false;
-    let mut hide_value = false;
-    args.filter_map(move |arg| {
-        if std::mem::take(&mut drop_value) {
-            return None;
-        }
-        if std::mem::take(&mut hide_value) {
-            return Some("<key>".to_owned());
-        }
-        match arg.as_str() {
-            "--create" => None,
-            "--embed-dim" => {
-                drop_value = true;
-                None
+    let mut args = args;
+    std::iter::from_fn(move || {
+        loop {
+            let arg = args.next()?;
+            let (flag, value) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+                _ => (arg.as_str(), None),
+            };
+            match (flag, value) {
+                ("--create", _) | ("--embed-dim", Some(_)) => {}
+                ("--embed-dim", None) => drop(args.next()),
+                ("--embed-api-key", _) => {
+                    if value.is_none() {
+                        args.next();
+                    }
+                    return Some("--embed-api-key=<key>".to_owned());
+                }
+                ("--embed-url", _) => {
+                    let url = value.map(str::to_owned).or_else(|| args.next())?;
+                    return Some(format!("--embed-url={}", without_key(&url)));
+                }
+                _ => return Some(arg),
             }
-            "--embed-api-key" => {
-                hide_value = true;
-                Some(arg)
-            }
-            _ if arg.starts_with("--embed-dim=") => None,
-            _ if arg.starts_with("--embed-api-key=") => Some("--embed-api-key=<key>".to_owned()),
-            _ => Some(arg),
         }
     })
+}
+
+/// `url` with `<key>` for its userinfo and its query, where a gateway may take a key.
+fn without_key(url: &str) -> String {
+    let (url, query) = url
+        .split_once('?')
+        .map_or((url, ""), |(url, _)| (url, "?<key>"));
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host
+        .rsplit_once('@')
+        .map_or_else(|| host.to_owned(), |(_, host)| format!("<key>@{host}"));
+    format!("{scheme}://{host}{path}{query}")
 }
 
 /// A store the memory service writes is not for this command: the memories would be filed where no
@@ -278,9 +292,10 @@ async fn preview(
 ) -> anyhow::Result<()> {
     let report = if db.exists() {
         ensure_store_exists(db)?;
-        ensure_embedded(db)?;
         // Not closed: closing rewrites the snapshot sidecar, and nothing changed.
         let (engine, _) = open_engine_writable_or_event_log(db, false)?;
+        // Under the lock the open took: no server writes the store from here on.
+        ensure_embedded(db)?;
         import(&engine, args, config).await?
     } else {
         eprintln!("no store at {}: this previews a new one", db.display());
@@ -371,12 +386,14 @@ mod tests {
 
     #[test]
     fn the_retry_creates_nothing_and_shows_no_key() {
-        let args = "--db m.db bootstrap --jsonl-dir logs --create --embed-dim 768 --embed-api-key k1 \
-                    --embed-api-key=k2 --embed-dim=768 --embed-model m";
+        let args = "--db m.db bootstrap --jsonl-dir a=b --create --embed-dim 768 --embed-api-key k1 \
+                    --embed-api-key=k2 --embed-dim=768 --embed-url https://u:k3@h:1/v1/e?key=k4 \
+                    --embed-url=http://localhost:11434/v1/e --embed-model m";
         let again: Vec<String> = again(args.split_whitespace().map(str::to_owned)).collect();
         assert_eq!(
             again.join(" "),
-            "--db m.db bootstrap --jsonl-dir logs --embed-api-key <key> --embed-api-key=<key> \
+            "--db m.db bootstrap --jsonl-dir a=b --embed-api-key=<key> --embed-api-key=<key> \
+             --embed-url=https://<key>@h:1/v1/e?<key> --embed-url=http://localhost:11434/v1/e \
              --embed-model m"
         );
     }
