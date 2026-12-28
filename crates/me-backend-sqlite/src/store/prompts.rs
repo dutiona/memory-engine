@@ -24,15 +24,14 @@ const DUE: &str = "NOT (embedded_by IS ?1 AND (embedding IS NOT NULL OR failed_a
 /// The backlog, whoever asks: no vector and no refusal. The predicate of `idx_prompts_waiting`.
 const WAITING: &str = "embedding IS NULL AND failed_at IS NULL";
 
-/// What another identity than `?1` embedded or refused, the rest of [`DUE`], as three ranges of
-/// `idx_prompts_stamped`, whose predicate opens each: the stamps below `?1`, those above, and
-/// none. Each is one seek, read in the index's own order, so a store where every stamp is
-/// `?1`'s answers without reading a row.
-const STALE: [&str; 3] = [
-    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by < ?1",
-    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by > ?1",
-    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by IS NULL AND ?1 IS NOT NULL",
-];
+/// What another identity embedded or refused, the rest of [`DUE`], read stamp by stamp from
+/// `idx_prompts_stamped`, whose predicate opens each: the earliest prompt of the first stamp
+/// after `?1`, below `?2` in the first, and the earliest prompt with no stamp at all. Each is
+/// one seek in the index's own order, and a store has few stamps, one per model it knew.
+const STALE_BELOW: &str = "(embedding IS NOT NULL OR failed_at IS NOT NULL)
+                           AND embedded_by > ?1 AND embedded_by < ?2";
+const STALE_ABOVE: &str = "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by > ?1";
+const STALE_NONE: &str = "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by IS NULL";
 
 /// Keep the prompt of event `event_id`, due for its vector at `now`; `false` when the event
 /// already has its row.
@@ -78,10 +77,9 @@ pub(crate) fn insert(
 /// The backlog goes first: the prompt with no vector and no refusal that has the smallest
 /// `(next_attempt_at, event_id)`, when it is due. Only when none of those is due does a prompt
 /// that another identity embedded or refused go: new prompts are found by their vectors before
-/// the old ones are made again. Among those, each side of `identity`'s stamp offers the
-/// earliest prompt of its first stamp only. So where two models before left vectors on one
-/// side, a prompt of the first that keeps backing off holds back the second's until it is
-/// embedded or refused; with one model before, the usual case, the order is exact.
+/// the old ones are made again. Those are read stamp by stamp, the earliest prompt of each, so
+/// a prompt that keeps backing off never hides a due one of another model. When none is due,
+/// the answer is the earliest time any of them is.
 ///
 /// # Errors
 ///
@@ -89,14 +87,14 @@ pub(crate) fn insert(
 pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPrompt> {
     // The backlog first (`idx_prompts_waiting`), then what another identity stamped
     // (`idx_prompts_stamped`): indexed reads in their index's order, so a step of the drain
-    // reads no row but the one it takes, however many prompts are kept.
-    let read = |filter: &str, order: &str, identity: Option<&str>| {
+    // reads a few candidate rows, however many prompts are kept.
+    let read = |filter: &str, order: &str, bounds: &[&str]| {
         conn.query_row(
             &format!(
-                "SELECT event_id, content, attempts, next_attempt_at FROM prompts
+                "SELECT event_id, content, attempts, next_attempt_at, embedded_by FROM prompts
                   WHERE {filter} ORDER BY {order} LIMIT 1"
             ),
-            rusqlite::params_from_iter(identity),
+            rusqlite::params_from_iter(bounds),
             |r| {
                 Ok((
                     PendingPrompt {
@@ -105,33 +103,50 @@ pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPro
                         attempts: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(u32::MAX),
                     },
                     parse_timestamp(&r.get::<_, String>(3)?)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(StorageError::backend)
     };
-    let mut row = read(WAITING, "next_attempt_at, event_id", None)?;
-    if row.as_ref().is_none_or(|(_, at)| *at > now) {
-        // None is due in the backlog: another identity's may be. Each range gives the earliest
-        // prompt of its first stamp, and the earliest of all the candidates is the answer.
-        for range in STALE {
-            let stale = read(
-                range,
-                "embedded_by, next_attempt_at, event_id",
-                Some(identity),
-            )?;
-            row = match (row, stale) {
-                (Some(a), Some(b)) => Some(if (b.1, b.0.event_id) < (a.1, a.0.event_id) {
-                    b
-                } else {
-                    a
-                }),
-                (a, b) => a.or(b),
+    // The earliest candidate so far: once one is due, it is the answer.
+    let mut best: Option<(PendingPrompt, Timestamp)> = None;
+    let mut offer = |item: PendingPrompt, at: Timestamp| {
+        if best
+            .as_ref()
+            .is_none_or(|(held, held_at)| (at, item.event_id) < (*held_at, held.event_id))
+        {
+            best = Some((item, at));
+        }
+        at <= now
+    };
+    let by_stamp = "embedded_by, next_attempt_at, event_id";
+    let mut due = read(WAITING, "next_attempt_at, event_id", &[])?
+        .is_some_and(|(item, at, _)| offer(item, at));
+    if !due && let Some((item, at, _)) = read(STALE_NONE, by_stamp, &[])? {
+        due = offer(item, at);
+    }
+    // Stamp by stamp on each side of the asker's: a stamp whose earliest prompt backs off
+    // must not hide the next stamp's, which may be due.
+    for (filter, before) in [(STALE_BELOW, Some(identity)), (STALE_ABOVE, None)] {
+        let mut after = if before.is_some() {
+            String::new()
+        } else {
+            identity.to_owned()
+        };
+        while !due {
+            let bounds: Vec<&str> = std::iter::once(after.as_str()).chain(before).collect();
+            let Some((item, at, stamp)) = read(filter, by_stamp, &bounds)? else {
+                break;
             };
+            due = offer(item, at);
+            // The filter gives rows with a stamp only.
+            let Some(stamp) = stamp else { break };
+            after = stamp;
         }
     }
-    Ok(match row {
+    Ok(match best {
         None => NextPrompt::Idle,
         Some((item, at)) if at <= now => NextPrompt::Due(item),
         Some((_, at)) => NextPrompt::NotBefore(at),
@@ -547,6 +562,45 @@ mod tests {
         assert!(matches!(error, MemoryError::Storage(_)), "{error}");
     }
 
+    /// Two models before left vectors, and the earliest prompt of the first one backs off: it
+    /// does not hide the prompt of the second, which is due.
+    #[test]
+    fn a_prompt_that_backs_off_hides_no_due_prompt_of_another_stamp() {
+        let conn = store(&[
+            "why does the heron wade",
+            "where does the kestrel nest",
+            "when does the osprey fish",
+        ]);
+        complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "a", 4).unwrap();
+        complete(&conn, 2, &[1.0, 0.0, 0.0, 0.0], "b", 4).unwrap();
+        complete(&conn, 3, &[1.0, 0.0, 0.0, 0.0], "c", 4).unwrap();
+        let retry = |minute| EmbeddingFailure::Retry {
+            at: at(minute),
+            answered: true,
+        };
+        // Asked from above the three stamps, then from below them.
+        for asker in ["z", "0"] {
+            record_failure(&conn, 1, "busy", retry(5_000), asker, at(10)).unwrap();
+            assert_eq!(due(&conn, asker), Some(2), "{asker}");
+            record_failure(&conn, 2, "busy", retry(4_000), asker, at(10)).unwrap();
+            assert_eq!(due(&conn, asker), Some(3), "{asker}");
+            // None is due: the earliest time any of them is.
+            record_failure(&conn, 3, "busy", retry(6_000), asker, at(10)).unwrap();
+            assert_eq!(
+                next(&conn, at(1_000), asker).unwrap(),
+                NextPrompt::NotBefore(at(4_000)),
+                "{asker}"
+            );
+            for id in 1..=3 {
+                conn.execute(
+                    "UPDATE prompts SET next_attempt_at = ?2 WHERE event_id = ?1",
+                    params![id, at(id).to_rfc3339()],
+                )
+                .unwrap();
+            }
+        }
+    }
+
     #[test]
     fn a_retry_waits_for_its_time_and_a_hold_changes_nothing() {
         let conn = store(&["why does the heron wade"]);
@@ -690,14 +744,19 @@ mod tests {
         );
         // What another identity stamped is found by a seek in its own index, in the index's
         // order: with every stamp the asker's, a step of the drain reads no row.
-        for range in STALE {
+        let seeks: [(&str, &[&str]); 3] = [
+            (STALE_BELOW, &["", "new"]),
+            (STALE_ABOVE, &["new"]),
+            (STALE_NONE, &[]),
+        ];
+        for (range, bounds) in seeks {
             let plan: Vec<String> = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN SELECT event_id FROM prompts WHERE {range}
                      ORDER BY embedded_by, next_attempt_at, event_id LIMIT 1"
                 ))
                 .unwrap()
-                .query_map(["new"], |r| r.get(3))
+                .query_map(rusqlite::params_from_iter(bounds), |r| r.get(3))
                 .unwrap()
                 .map(std::result::Result::unwrap)
                 .collect();
