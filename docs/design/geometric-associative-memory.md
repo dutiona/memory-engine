@@ -46,7 +46,7 @@ Sparse autoencoders (Elhage et al. 2022; Bricken et al. 2023) are a higher-inter
 
 **GW feasibility cap.** GW (Frank-Wolfe + Sinkhorn) is NP-hard. Scetbon et al. (2022) low-rank couplings reduce the coupling T to rank r but do not reduce the ground cost matrix, which remains O(N_c²) per cluster pair. Clusters must be hard-capped via recursive split before any cost matrix is formed; the budget is O(max_cluster²), not O(mean²). GW is dream-cycle/offline only; it is never on any real-time or blocking path.
 
-**What is refuted and will not be rebuilt:** relation-as-offset / analogy arithmetic for abstract relations. Verified failure at ~9–11% on lexicographic BATS (Drozd et al. 2016, Table 3, p. 3523), degraded further on anisotropic Qwen3. The geometric reason: cosine-offset is a flat zero-curvature tool on a curved anisotropic manifold. Superseded by parallel transport (curvature-aware) and GW (coordinate-free). Do not rebuild it.
+**What is refuted and will not be rebuilt:** relation-as-offset / analogy arithmetic for abstract relations. Verified failure at ~9–11% on lexicographic BATS (Drozd et al. 2016, Table 3, p. 3523). The operator survey (§3) adds that it degrades further on anisotropic Qwen3, without citing a measurement, and gives a geometric reason, which is the survey's own and not that paper's: cosine-offset is a flat zero-curvature tool on a curved anisotropic manifold. Superseded by parallel transport (curvature-aware) and GW (coordinate-free). Do not rebuild it.
 
 ### Prediction
 
