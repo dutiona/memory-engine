@@ -743,8 +743,8 @@ fn all_nine_indexes_created() {
             |r| r.get(0),
         )
         .unwrap();
-    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20) + 2 nightly (v22: reports by Home, outcome events)
-    assert_eq!(count, 45);
+    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20) + 2 nightly (v22: reports by Home, outcome events) + 4 prompts (v23: by Home, the backlog, by stamp, the tombstone's name)
+    assert_eq!(count, 49);
 }
 
 // --- Migration framework tests ---
@@ -1623,6 +1623,9 @@ CREATE INDEX idx_events_timestamp ON events(timestamp);
 -- index: idx_fact_tombstones_hash
 CREATE INDEX idx_fact_tombstones_hash ON fact_tombstones(content_hash);
 
+-- index: idx_fact_tombstones_prompt
+CREATE UNIQUE INDEX idx_fact_tombstones_prompt ON fact_tombstones(prompt_event_id) WHERE prompt_event_id IS NOT NULL;
+
 -- index: idx_fact_tombstones_record
 CREATE INDEX idx_fact_tombstones_record ON fact_tombstones(record_event_id);
 
@@ -1683,6 +1686,15 @@ CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 -- index: idx_nightly_units_home
 CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
 
+-- index: idx_prompts_home
+CREATE INDEX idx_prompts_home ON prompts(scope_id, at DESC);
+
+-- index: idx_prompts_stamped
+CREATE INDEX idx_prompts_stamped ON prompts(embedded_by, next_attempt_at, event_id) WHERE embedding IS NOT NULL OR failed_at IS NOT NULL;
+
+-- index: idx_prompts_waiting
+CREATE INDEX idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
+
 -- index: idx_recall_injections_session
 CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 
@@ -1717,7 +1729,7 @@ CREATE TABLE embedding_spaces ( name TEXT PRIMARY KEY, model TEXT NOT NULL, prov
 CREATE TABLE events ( id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL, session_id TEXT, scope_id INTEGER NOT NULL DEFAULT 1 REFERENCES scopes(id), origin_node_id TEXT NOT NULL DEFAULT 'local', sequence_id INTEGER NOT NULL DEFAULT 0, created_at TEXT, event_revision INTEGER NOT NULL DEFAULT 1 );
 
 -- table: fact_tombstones
-CREATE TABLE fact_tombstones ( id INTEGER PRIMARY KEY, fact_id INTEGER UNIQUE REFERENCES facts(id) ON DELETE SET NULL, content_hash TEXT NOT NULL, reason TEXT, forgotten_at TEXT NOT NULL, record_event_id INTEGER REFERENCES events(id) ON DELETE SET NULL, prior_t_expired TEXT, prior_t_invalid TEXT );
+CREATE TABLE fact_tombstones ( id INTEGER PRIMARY KEY, fact_id INTEGER UNIQUE REFERENCES facts(id) ON DELETE SET NULL, content_hash TEXT NOT NULL, reason TEXT, forgotten_at TEXT NOT NULL, record_event_id INTEGER REFERENCES events(id) ON DELETE SET NULL, prior_t_expired TEXT, prior_t_invalid TEXT, prompt_event_id INTEGER REFERENCES prompts(event_id) ON DELETE SET NULL );
 
 -- table: fact_vectors
 CREATE TABLE fact_vectors ( fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, space_id TEXT NOT NULL REFERENCES embedding_spaces(name) ON DELETE CASCADE, embedding BLOB NOT NULL, PRIMARY KEY (fact_id, space_id) ) WITHOUT ROWID;
@@ -1752,6 +1764,24 @@ CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact
 -- table: nightly_units
 CREATE TABLE nightly_units ( id INTEGER PRIMARY KEY, run TEXT NOT NULL, home INTEGER NOT NULL, report TEXT NOT NULL CHECK(json_valid(report)) );
 
+-- table: prompts
+CREATE TABLE prompts ( event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, scope_id INTEGER NOT NULL REFERENCES scopes(id), machine TEXT NOT NULL, session_id TEXT NOT NULL, at TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL, embedding BLOB, embedded_by TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT, failed_at TEXT );
+
+-- table: prompts_fts
+CREATE VIRTUAL TABLE prompts_fts USING fts5( content, content='prompts', content_rowid='event_id', tokenize='porter unicode61' );
+
+-- table: prompts_fts_config
+CREATE TABLE 'prompts_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
+
+-- table: prompts_fts_data
+CREATE TABLE 'prompts_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
+
+-- table: prompts_fts_docsize
+CREATE TABLE 'prompts_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
+
+-- table: prompts_fts_idx
+CREATE TABLE 'prompts_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+
 -- table: recall_injections
 CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
 
@@ -1777,7 +1807,16 @@ CREATE TRIGGER facts_fts_ad AFTER DELETE ON facts BEGIN INSERT INTO facts_fts(fa
 CREATE TRIGGER facts_fts_ai AFTER INSERT ON facts BEGIN INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;
 
 -- trigger: facts_fts_au
-CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;";
+CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;
+
+-- trigger: prompts_fts_ad
+CREATE TRIGGER prompts_fts_ad AFTER DELETE ON prompts BEGIN INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content); END;
+
+-- trigger: prompts_fts_ai
+CREATE TRIGGER prompts_fts_ai AFTER INSERT ON prompts BEGIN INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content); END;
+
+-- trigger: prompts_fts_au
+CREATE TRIGGER prompts_fts_au AFTER UPDATE OF event_id, content ON prompts BEGIN INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content); INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content); END;";
 
     assert_eq!(
         actual, expected,
@@ -2720,6 +2759,12 @@ fn fresh_vs_migrated_tombstones_converge() {
     simulate_v15(&migrated);
     migrate(&migrated, None).unwrap();
     for obj in V16_OBJECTS {
+        // Schema 23 adds a column to the migrated table, so its SQL text differs from the fresh
+        // one; its columns must not.
+        if obj == "fact_tombstones" {
+            assert_eq!(table_columns(&fresh, obj), table_columns(&migrated, obj));
+            continue;
+        }
         assert_eq!(
             normalized_object_sql(&fresh, obj),
             normalized_object_sql(&migrated, obj),
@@ -3267,7 +3312,7 @@ fn fresh_vs_migrated_recall_log_converge() {
 /// release: the tests execute the documented file.
 fn simulate_v19(conn: &Connection) {
     init_schema(conn).unwrap();
-    conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
+    conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
         .unwrap();
 }
 
@@ -3378,7 +3423,7 @@ fn the_way_back_refuses_a_schema_it_does_not_know() {
         }
         let trigger = normalized_object_sql(&conn, "facts_fts_au");
 
-        conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
             .expect_err("an unknown schema is refused");
         if !conn.is_autocommit() {
             conn.execute_batch("ROLLBACK").unwrap();
@@ -3408,7 +3453,23 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     )
     .unwrap();
 
-    for version in ["22", "21", "20", "19"] {
+    // A prompt and the forget that names it, written at 23.
+    conn.execute_batch(
+        "INSERT INTO events (id, timestamp, event_type, payload, source, scope_id)
+              VALUES (7, '2026-01-01T00:00:00Z', 'Interaction', '{}', 'lifecycle', 1),
+                     (8, '2026-01-01T00:00:01Z', 'Interaction', '{}', 'lifecycle', 1);
+         INSERT INTO prompts (event_id, scope_id, machine, session_id, at, content, content_hash,
+                              next_attempt_at)
+              VALUES (7, 1, 'laptop', 's', '2026-01-01T00:00:00Z', 'why does the heron wade', 'h',
+                      '2026-01-01T00:00:00Z'),
+                     (8, 1, 'desktop', 's', '2026-01-01T00:00:01Z', 'where does the osprey fish',
+                      'o', '2026-01-01T00:00:01Z');
+         INSERT INTO fact_tombstones (content_hash, forgotten_at, prompt_event_id)
+              VALUES ('h', '2026-01-02T00:00:00Z', 7);",
+    )
+    .unwrap();
+
+    for version in ["23", "22", "21", "20", "19"] {
         set_config(&conn, "schema_version", version).unwrap();
         // A text changed behind the trigger's back.
         conn.execute_batch(
@@ -3417,7 +3478,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         .unwrap();
         check_text_index(&conn).expect_err("the index is out of step");
 
-        conn.execute_batch(include_str!("downgrade_v22_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
             .unwrap();
         assert_eq!(
             get_config(&conn, "schema_version").unwrap().as_deref(),
@@ -3432,8 +3493,11 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
              INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END"
         );
     }
-    // The release at 19 writes a segment with its own column list.
+    // The release at 19 writes a segment with its own column list, and erases a machine: it
+    // deletes the machine's events and knows nothing of the prompts.
     insert_ended_segment(&conn, "written-at-19");
+    conn.execute("DELETE FROM events WHERE id = 8", []).unwrap();
+    check_prompt_index(&conn);
 
     let before = text_index_rows(&conn);
     migrate(&conn, None).unwrap();
@@ -3446,7 +3510,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     let content: String = conn
         .query_row("SELECT content FROM facts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(content, "kestrel nest nest nest nest");
+    assert_eq!(content, "kestrel nest nest nest nest nest");
     assert_eq!(
         dreamt_at(&conn, "marked").as_deref(),
         Some("2026-01-02T00:00:00Z")
@@ -3463,6 +3527,19 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         reports,
         [("2026-01-02T00:00:00Z".to_string(), 1, "{}".to_string())]
     );
+    // What schema 23 added came back as it was: the prompt, its index entry and the name on its
+    // tombstone, so its forget can still be reversed.
+    assert_eq!(prompts_matching(&conn, "heron"), [7]);
+    assert_eq!(prompts_matching(&conn, "osprey"), Vec::<i64>::new());
+    let named: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM fact_tombstones WHERE prompt_event_id = 7",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, 1);
+    check_prompt_index(&conn);
 }
 
 // --- v21 → v22 (the nightly job's segment mark and kept reports, #1289) ---
@@ -3568,4 +3645,154 @@ fn the_outcome_count_reads_its_index() {
         plan.iter().any(|step| step.contains("idx_events_outcome")),
         "{plan:?}"
     );
+}
+
+// --- v22 → v23 (the prompts of past sessions, #1339) ---
+
+/// What schema 23 adds beside the `fact_tombstones.prompt_event_id` column.
+const PROMPT_OBJECTS: [&str; 9] = [
+    "prompts",
+    "prompts_fts",
+    "prompts_fts_ai",
+    "prompts_fts_ad",
+    "prompts_fts_au",
+    "idx_prompts_home",
+    "idx_prompts_waiting",
+    "idx_prompts_stamped",
+    "idx_fact_tombstones_prompt",
+];
+
+/// Roll a fresh DB back to a simulated v22 state: drop the v23 column with its index, the
+/// table (its triggers and index go with it) and its full-text index.
+fn simulate_v22(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_fact_tombstones_prompt;
+         ALTER TABLE fact_tombstones DROP COLUMN prompt_event_id;
+         DROP TABLE prompts;
+         DROP TABLE prompts_fts;",
+    )
+    .unwrap();
+    set_config(conn, "schema_version", "22").unwrap();
+}
+
+/// The prompts the full-text index finds for `word`.
+fn prompts_matching(conn: &Connection, word: &str) -> Vec<i64> {
+    conn.prepare("SELECT rowid FROM prompts_fts WHERE prompts_fts MATCH ?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([word], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+}
+
+/// The strict FTS5 check: the index holds exactly what the table does.
+fn check_prompt_index(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO prompts_fts(prompts_fts, rank) VALUES ('integrity-check', 1)",
+        [],
+    )
+    .expect("prompts_fts matches prompts");
+}
+
+fn object_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = ?1",
+        [name],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn migrate_v22_to_v23_adds_the_prompts_and_the_tombstone_name() {
+    let conn = open_memory().unwrap();
+    simulate_v22(&conn);
+    for obj in PROMPT_OBJECTS {
+        assert!(!object_exists(&conn, obj), "{obj} is gone at 22");
+    }
+    // A tombstone written by a release at 22, with its own column list.
+    conn.execute(
+        "INSERT INTO fact_tombstones (content_hash, forgotten_at) VALUES ('h', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    for obj in PROMPT_OBJECTS {
+        assert!(object_exists(&conn, obj), "{obj}");
+    }
+    assert!(has_column(&conn, "fact_tombstones", "prompt_event_id"));
+    let named: Option<i64> = conn
+        .query_row("SELECT prompt_event_id FROM fact_tombstones", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(named, None);
+}
+
+#[test]
+fn fresh_vs_migrated_prompts_converge() {
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+    let migrated = open_memory().unwrap();
+    simulate_v22(&migrated);
+    migrate(&migrated, None).unwrap();
+
+    // The altered table's SQL text differs from the fresh one; its columns must not.
+    assert_eq!(
+        table_columns(&fresh, "fact_tombstones"),
+        table_columns(&migrated, "fact_tombstones")
+    );
+    for obj in PROMPT_OBJECTS {
+        assert_eq!(
+            normalized_object_sql(&fresh, obj),
+            normalized_object_sql(&migrated, obj),
+            "fresh-init and migrated {obj} DDL must converge"
+        );
+    }
+}
+
+/// The events' foreign key takes a prompt with its event, and the delete trigger keeps the
+/// full-text index in step: what an older release's `erase --machine` relies on after a way
+/// back, since it knows nothing of the table.
+#[test]
+fn a_prompt_goes_with_its_event_and_leaves_the_index_in_step() {
+    let conn = open_memory().unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO events (id, timestamp, event_type, payload, source, scope_id)
+              VALUES (7, '2026-01-01T00:00:00Z', 'Interaction', '{}', 'lifecycle', 1),
+                     (8, '2026-01-01T00:00:01Z', 'Interaction', '{}', 'lifecycle', 1);
+         INSERT INTO prompts (event_id, scope_id, machine, session_id, at, content, content_hash,
+                              next_attempt_at)
+              VALUES (7, 1, 'laptop', 's', '2026-01-01T00:00:00Z', 'why does the heron wade', 'h',
+                      '2026-01-01T00:00:00Z'),
+                     (8, 1, 'laptop', 's', '2026-01-01T00:00:01Z', 'where does the kestrel nest',
+                      'k', '2026-01-01T00:00:01Z');
+         INSERT INTO fact_tombstones (content_hash, forgotten_at, prompt_event_id)
+              VALUES ('h', '2026-01-02T00:00:00Z', 7);",
+    )
+    .unwrap();
+    assert_eq!(prompts_matching(&conn, "heron"), [7]);
+
+    conn.execute("DELETE FROM events WHERE id = 7", []).unwrap();
+
+    assert_eq!(prompts_matching(&conn, "heron"), Vec::<i64>::new());
+    assert_eq!(prompts_matching(&conn, "kestrel"), [8]);
+    check_prompt_index(&conn);
+    // The tombstone keeps its block and loses its name.
+    let named: Option<i64> = conn
+        .query_row(
+            "SELECT prompt_event_id FROM fact_tombstones WHERE content_hash = 'h'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, None);
 }

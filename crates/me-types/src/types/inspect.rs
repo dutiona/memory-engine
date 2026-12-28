@@ -190,6 +190,38 @@ pub struct LifecycleSegmentSnapshot {
     pub ended_at: Option<Timestamp>,
 }
 
+/// One `prompts` row in a snapshot (#1339): a main-agent prompt kept for `recall`, with its
+/// vector and where the drain stands with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptSnapshot {
+    /// The prompt's event (FK → `events.id`), which is also its key.
+    pub event_id: i64,
+    /// The scope it is filed under (FK → `scopes.id`).
+    pub scope_id: i64,
+    /// The machine the session ran on.
+    pub machine: String,
+    /// The session's identifier.
+    pub session_id: String,
+    /// When it was sent.
+    pub at: Timestamp,
+    /// Its searchable text.
+    pub content: String,
+    /// The text's hash, as the fact store computes it.
+    pub content_hash: String,
+    /// Its vector; empty while it waits for one.
+    pub embedding: Vec<f32>,
+    /// The digest of the embedding identity that made the vector, or refused the text.
+    pub embedded_by: Option<String>,
+    /// Attempts that ended in a retry.
+    pub attempts: u32,
+    /// When the drain may take it next.
+    pub next_attempt_at: Timestamp,
+    /// The last error, already redacted.
+    pub last_error: Option<String>,
+    /// When the embedder refused it for good under `embedded_by`.
+    pub failed_at: Option<Timestamp>,
+}
+
 /// Logical content-schema version of an [`EngineSnapshot`] — **backend-independent**.
 ///
 /// A snapshot is a portable `serde_json` blob of `me-types` DTOs, so its compatibility gate
@@ -255,6 +287,10 @@ pub struct EngineSnapshot {
     /// The lifecycle route's segments (#1025). Absent in pre-v18 snapshots — defaults to empty.
     #[serde(default)]
     pub lifecycle_segments: Vec<LifecycleSegmentSnapshot>,
+    /// The prompts kept for `recall` (#1339). Absent in older snapshots: defaults to empty, and
+    /// `index-prompts` builds them again from the events.
+    #[serde(default)]
+    pub prompts: Vec<PromptSnapshot>,
     pub config: BTreeMap<String, String>,
     /// The store's id high-water marks, `sqlite_sequence` as `table → seq` (#1131): the
     /// highest id each table ever gave, erased and archived rows included. A restore starts
@@ -300,6 +336,9 @@ mod tests {
         "lifecycle_segments": [{"id":1,"machine":"m","session_id":"s","number":1,"start_key":"a","last_key":"b",
             "received_at":"2026-01-01T00:00:00Z","counts":{},"main_turns":0,"final_key":null,"final_fact":null,
             "ended_by":null,"ended_at":null}],
+        "prompts": [{"event_id":1,"scope_id":1,"machine":"m","session_id":"s","at":"2026-01-01T00:00:00Z",
+            "content":"c","content_hash":"h","embedding":[],"embedded_by":null,"attempts":0,
+            "next_attempt_at":"2026-01-01T00:00:00Z","last_error":null,"failed_at":null}],
         "config": {"k":"v"},
         "sequences": {"facts":1}
     }"#;

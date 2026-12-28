@@ -9,7 +9,8 @@ use rusqlite::{Connection, MAIN_DB};
 
 use crate::error::{EmbedderError, MemoryError, Result, StorageError};
 use crate::types::{
-    EmbedQueueStatus, EmbeddingFailure, EmbeddingFingerprint, NextEmbedding, PendingEmbedding,
+    EmbedQueueStatus, EmbeddingFailure, EmbeddingFingerprint, NextEmbedding, NextPrompt,
+    PendingEmbedding, PendingPrompt, PromptQueueStatus,
 };
 
 use super::MemoryEngine;
@@ -266,28 +267,7 @@ impl MemoryEngine {
             },
             Err(error) => error,
         };
-        let (failure, settled) = match &error {
-            MemoryError::Embedder(EmbedderError::Unreachable(_)) => (
-                EmbeddingFailure::Hold { paused: false },
-                Settled::Unreachable,
-            ),
-            MemoryError::Embedder(EmbedderError::KeyRejected(_)) => (
-                EmbeddingFailure::Hold { paused: true },
-                Settled::KeyRejected,
-            ),
-            MemoryError::Embedder(EmbedderError::InputRejected(_)) => {
-                (EmbeddingFailure::Fail, Settled::Rejected)
-            }
-            other => {
-                let delay = backoff.delay(item.attempts.saturating_add(1));
-                let at = TimeDelta::try_from(delay)
-                    .ok()
-                    .and_then(|delay| now.checked_add(delay))
-                    .unwrap_or(Timestamp::MAX);
-                let answered = !matches!(other, MemoryError::Embedder(EmbedderError::NoAnswer(_)));
-                (EmbeddingFailure::Retry { at, answered }, Settled::Retrying)
-            }
-        };
+        let (failure, settled) = failure_of(&error, item.attempts, backoff, now);
         // #1024: the error can quote an upstream body; it is stored and shown by `status`.
         let (text, found) =
             crate::redact::scrub_with(&error.to_string(), &[]).unwrap_or_else(|_| {
@@ -302,6 +282,142 @@ impl MemoryEngine {
         self.tally(found, 0).await;
         Ok(settled)
     }
+
+    /// The prompt to embed next (#1339) under `fingerprint`, the identity of the provider the
+    /// caller runs with: the drain asks only when no memory is due, so a new memory never waits
+    /// behind the history. A prompt this identity has embedded or refused is not taken again;
+    /// one that another identity embedded or refused is.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on a read failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::{EmbeddingFingerprint, MemoryEngine, NextPrompt};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = MemoryEngine::builder(4).build()?;
+    /// let fingerprint = EmbeddingFingerprint::new("model", "provider", 4);
+    /// assert_eq!(engine.next_prompt_embedding(&fingerprint).await?, NextPrompt::Idle);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn next_prompt_embedding(
+        &self,
+        fingerprint: &EmbeddingFingerprint,
+    ) -> Result<NextPrompt> {
+        self.storage
+            .next_prompt(Timestamp::now(), &fingerprint.digest())
+            .await
+    }
+
+    /// Settle the embedder's `result` for the prompt `item` (#1339), as
+    /// [`settle_embedding`](Self::settle_embedding) does for a memory, with two differences. The
+    /// vector and a refusal are stamped with `fingerprint`'s digest, and the store's recorded
+    /// identity is neither read nor set: each row says what made its vector. And an unreachable
+    /// embedder or a rejected key changes nothing in the store, the queue-wide pause included,
+    /// which stays the memories' own.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::ReadOnly` on a read-only engine,
+    /// `MemoryError::EmbeddingReopenRequired` on a fenced one, or a store error; the
+    /// embedder's own failures are outcomes, not errors.
+    pub async fn settle_prompt_embedding(
+        &self,
+        item: &PendingPrompt,
+        result: Result<Vec<f32>>,
+        fingerprint: &EmbeddingFingerprint,
+        backoff: Backoff,
+    ) -> Result<Settled> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let now = Timestamp::now();
+        let identity = fingerprint.digest();
+        let error = match result {
+            Ok(vector) => match self
+                .storage
+                .complete_prompt(item.event_id, &vector, &identity, self.embed_dim)
+                .await
+            {
+                Ok(()) => return Ok(Settled::Embedded),
+                Err(refused @ MemoryError::EmbeddingDimension { .. }) => refused,
+                Err(store) => return Err(store),
+            },
+            Err(error) => error,
+        };
+        let (failure, settled) = failure_of(&error, item.attempts, backoff, now);
+        let (text, found) =
+            crate::redact::scrub_with(&error.to_string(), &[]).unwrap_or_else(|_| {
+                (
+                    "embedding failed; its error text did not settle redaction".into(),
+                    0,
+                )
+            });
+        self.storage
+            .record_prompt_failure(item.event_id, &text, failure, &identity, now)
+            .await?;
+        self.tally(found, 0).await;
+        Ok(settled)
+    }
+
+    /// The prompts kept, those with no vector yet and those the embedder refused (#1339).
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on a read failure.
+    pub async fn prompt_queue_status(&self) -> Result<PromptQueueStatus> {
+        self.ensure_open()?;
+        self.storage.prompt_queue_status().await
+    }
+}
+
+/// How the embedder's `error` changes the item it answered, and what the drain is told.
+fn failure_of(
+    error: &MemoryError,
+    attempts: u32,
+    backoff: Backoff,
+    now: Timestamp,
+) -> (EmbeddingFailure, Settled) {
+    match error {
+        MemoryError::Embedder(EmbedderError::Unreachable(_)) => (
+            EmbeddingFailure::Hold { paused: false },
+            Settled::Unreachable,
+        ),
+        MemoryError::Embedder(EmbedderError::KeyRejected(_)) => (
+            EmbeddingFailure::Hold { paused: true },
+            Settled::KeyRejected,
+        ),
+        MemoryError::Embedder(EmbedderError::InputRejected(_)) => {
+            (EmbeddingFailure::Fail, Settled::Rejected)
+        }
+        other => {
+            let delay = backoff.delay(attempts.saturating_add(1));
+            let at = TimeDelta::try_from(delay)
+                .ok()
+                .and_then(|delay| now.checked_add(delay))
+                .unwrap_or(Timestamp::MAX);
+            let answered = !matches!(other, MemoryError::Embedder(EmbedderError::NoAnswer(_)));
+            (EmbeddingFailure::Retry { at, answered }, Settled::Retrying)
+        }
+    }
+}
+
+/// The prompts of the store at `db` as `status` reports them, read as
+/// [`read_embed_queue_status`] reads the queue (#1339).
+///
+/// # Errors
+///
+/// As [`read_embed_queue_status`].
+pub fn read_prompt_queue_status(db: &Path) -> Result<PromptQueueStatus> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    crate::store::prompts::status(&tx)
 }
 
 /// Report the embedding queue of the store at `db` without building an engine (#1021).
@@ -834,5 +950,117 @@ mod tests {
             NextEmbedding::Idle,
             "never retried"
         );
+    }
+
+    /// A main-agent prompt of session `s`, delivered live by `laptop`.
+    async fn deliver_prompt(engine: &crate::MemoryEngine, id: &str, text: &str) {
+        use crate::types::lifecycle::{Actor, Content, Delivery, NeutralRecord, Recorded};
+        let now = Timestamp::now();
+        let delivery = Delivery {
+            machine: "laptop".into(),
+            event_id: id.into(),
+            time: now,
+            seq: 1,
+            harness: "claude-code".into(),
+            client_version: "1.0.0".into(),
+            body_sha256: [0; 32],
+            body_size: 42,
+            received_at: now,
+            home: "user:alice/project:demo".into(),
+            provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+        };
+        let record = NeutralRecord {
+            session_id: "s".into(),
+            actor: Actor::Main,
+            cwd: None,
+            harness_version: None,
+            content: Content::Prompt {
+                text: Some(text.into()),
+            },
+        };
+        let recorded = engine
+            .record_lifecycle_event(&delivery, Ok(record), &[])
+            .await
+            .unwrap();
+        assert_eq!(recorded, Recorded::Stored { fact: None });
+    }
+
+    /// #1339, decision 11: a prompt's vector names the identity that made it. Another identity
+    /// takes the prompt again, also when the model changed while it was being embedded, and a
+    /// refusal holds only for the identity that refused. The store records no identity for it.
+    #[tokio::test]
+    async fn a_prompt_vector_of_another_model_is_made_again() {
+        use crate::types::{NextPrompt, PromptQueueStatus};
+        let engine = crate::MemoryEngine::builder(4).build().unwrap();
+        let (old, new) = (
+            EmbeddingFingerprint::new("old", "provider", 4),
+            EmbeddingFingerprint::new("new", "provider", 4),
+        );
+        deliver_prompt(&engine, "e1", "why does the heron wade in the shallows").await;
+        deliver_prompt(&engine, "e2", "ok").await;
+        assert_eq!(
+            engine.prompt_queue_status().await.unwrap(),
+            PromptQueueStatus {
+                kept: 1,
+                waiting: 1,
+                failed: 0
+            }
+        );
+
+        // Taken under the old model; the server that settles it runs the new one.
+        let NextPrompt::Due(item) = engine.next_prompt_embedding(&old).await.unwrap() else {
+            panic!("the prompt waits for its vector");
+        };
+        let vector = || Ok(vec![1.0, 0.0, 0.0, 0.0]);
+        let settled = engine
+            .settle_prompt_embedding(&item, vector(), &new, Backoff::DEFAULT)
+            .await
+            .unwrap();
+        assert_eq!(settled, Settled::Embedded);
+        assert_eq!(
+            engine.next_prompt_embedding(&new).await.unwrap(),
+            NextPrompt::Idle
+        );
+        assert_eq!(
+            engine.next_prompt_embedding(&old).await.unwrap(),
+            NextPrompt::Due(item.clone())
+        );
+        // No memory was embedded, and a prompt's vector sets no store identity.
+        assert_eq!(
+            engine.storage.load_embedding_fingerprint().await.unwrap(),
+            None
+        );
+
+        // The old model refuses it: taken once, not in a loop, and again only under another.
+        let refusal = Err(EmbedderError::InputRejected("too long".into()).into());
+        let settled = engine
+            .settle_prompt_embedding(&item, refusal, &old, Backoff::DEFAULT)
+            .await
+            .unwrap();
+        assert_eq!(settled, Settled::Rejected);
+        assert_eq!(
+            engine.next_prompt_embedding(&old).await.unwrap(),
+            NextPrompt::Idle
+        );
+        assert!(matches!(
+            engine.next_prompt_embedding(&new).await.unwrap(),
+            NextPrompt::Due(_)
+        ));
+
+        // An unreachable embedder or a rejected key changes no prompt and pauses nothing.
+        let down = Err(EmbedderError::KeyRejected("401".into()).into());
+        let settled = engine
+            .settle_prompt_embedding(&item, down, &new, Backoff::DEFAULT)
+            .await
+            .unwrap();
+        assert_eq!(settled, Settled::KeyRejected);
+        assert_eq!(
+            engine.embed_queue_status().await.unwrap().paused_since,
+            None
+        );
+        assert!(matches!(
+            engine.next_prompt_embedding(&new).await.unwrap(),
+            NextPrompt::Due(_)
+        ));
     }
 }

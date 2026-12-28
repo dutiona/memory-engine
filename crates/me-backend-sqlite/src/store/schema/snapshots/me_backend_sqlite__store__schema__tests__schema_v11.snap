@@ -65,6 +65,9 @@ CREATE INDEX idx_events_timestamp ON events(timestamp);
 -- index: idx_fact_tombstones_hash
 CREATE INDEX idx_fact_tombstones_hash ON fact_tombstones(content_hash);
 
+-- index: idx_fact_tombstones_prompt
+CREATE UNIQUE INDEX idx_fact_tombstones_prompt ON fact_tombstones(prompt_event_id) WHERE prompt_event_id IS NOT NULL;
+
 -- index: idx_fact_tombstones_record
 CREATE INDEX idx_fact_tombstones_record ON fact_tombstones(record_event_id);
 
@@ -125,6 +128,15 @@ CREATE UNIQUE INDEX idx_lineage_wisdom_fact_id ON lineage(wisdom_fact_id);
 -- index: idx_nightly_units_home
 CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
 
+-- index: idx_prompts_home
+CREATE INDEX idx_prompts_home ON prompts(scope_id, at DESC);
+
+-- index: idx_prompts_stamped
+CREATE INDEX idx_prompts_stamped ON prompts(embedded_by, next_attempt_at, event_id) WHERE embedding IS NOT NULL OR failed_at IS NOT NULL;
+
+-- index: idx_prompts_waiting
+CREATE INDEX idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
+
 -- index: idx_recall_injections_session
 CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 
@@ -159,7 +171,7 @@ CREATE TABLE embedding_spaces ( name TEXT PRIMARY KEY, model TEXT NOT NULL, prov
 CREATE TABLE events ( id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL, session_id TEXT, scope_id INTEGER NOT NULL DEFAULT 1 REFERENCES scopes(id), origin_node_id TEXT NOT NULL DEFAULT 'local', sequence_id INTEGER NOT NULL DEFAULT 0, created_at TEXT, event_revision INTEGER NOT NULL DEFAULT 1 );
 
 -- table: fact_tombstones
-CREATE TABLE fact_tombstones ( id INTEGER PRIMARY KEY, fact_id INTEGER UNIQUE REFERENCES facts(id) ON DELETE SET NULL, content_hash TEXT NOT NULL, reason TEXT, forgotten_at TEXT NOT NULL, record_event_id INTEGER REFERENCES events(id) ON DELETE SET NULL, prior_t_expired TEXT, prior_t_invalid TEXT );
+CREATE TABLE fact_tombstones ( id INTEGER PRIMARY KEY, fact_id INTEGER UNIQUE REFERENCES facts(id) ON DELETE SET NULL, content_hash TEXT NOT NULL, reason TEXT, forgotten_at TEXT NOT NULL, record_event_id INTEGER REFERENCES events(id) ON DELETE SET NULL, prior_t_expired TEXT, prior_t_invalid TEXT, prompt_event_id INTEGER REFERENCES prompts(event_id) ON DELETE SET NULL );
 
 -- table: fact_vectors
 CREATE TABLE fact_vectors ( fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, space_id TEXT NOT NULL REFERENCES embedding_spaces(name) ON DELETE CASCADE, embedding BLOB NOT NULL, PRIMARY KEY (fact_id, space_id) ) WITHOUT ROWID;
@@ -194,6 +206,24 @@ CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact
 -- table: nightly_units
 CREATE TABLE nightly_units ( id INTEGER PRIMARY KEY, run TEXT NOT NULL, home INTEGER NOT NULL, report TEXT NOT NULL CHECK(json_valid(report)) );
 
+-- table: prompts
+CREATE TABLE prompts ( event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, scope_id INTEGER NOT NULL REFERENCES scopes(id), machine TEXT NOT NULL, session_id TEXT NOT NULL, at TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL, embedding BLOB, embedded_by TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL, last_error TEXT, failed_at TEXT );
+
+-- table: prompts_fts
+CREATE VIRTUAL TABLE prompts_fts USING fts5( content, content='prompts', content_rowid='event_id', tokenize='porter unicode61' );
+
+-- table: prompts_fts_config
+CREATE TABLE 'prompts_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
+
+-- table: prompts_fts_data
+CREATE TABLE 'prompts_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
+
+-- table: prompts_fts_docsize
+CREATE TABLE 'prompts_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
+
+-- table: prompts_fts_idx
+CREATE TABLE 'prompts_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+
 -- table: recall_injections
 CREATE TABLE recall_injections ( machine TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT, project_key TEXT, start_key TEXT NOT NULL, read_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)), candidates TEXT NOT NULL CHECK(json_valid(candidates)), items TEXT NOT NULL CHECK(json_valid(items)), block_bytes INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (machine, event_id) ) WITHOUT ROWID;
 
@@ -220,3 +250,12 @@ CREATE TRIGGER facts_fts_ai AFTER INSERT ON facts BEGIN INSERT INTO facts_fts(ro
 
 -- trigger: facts_fts_au
 CREATE TRIGGER facts_fts_au AFTER UPDATE OF id, content ON facts BEGIN INSERT INTO facts_fts(facts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO facts_fts(rowid, content) VALUES (new.id, new.content); END;
+
+-- trigger: prompts_fts_ad
+CREATE TRIGGER prompts_fts_ad AFTER DELETE ON prompts BEGIN INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content); END;
+
+-- trigger: prompts_fts_ai
+CREATE TRIGGER prompts_fts_ai AFTER INSERT ON prompts BEGIN INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content); END;
+
+-- trigger: prompts_fts_au
+CREATE TRIGGER prompts_fts_au AFTER UPDATE OF event_id, content ON prompts BEGIN INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content); INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content); END;

@@ -374,7 +374,7 @@ async fn erase_dry_run_prints_what_would_go_and_names_the_unknown() {
         .success()
         .stdout(
             "would erase: activities=0 checkpoints=0 edges=0 events=0 facts=2 injections=0 \
-             quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
+             prompts=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
              would erase facts: [1, 2]\n",
         );
     cli(&db)
@@ -432,7 +432,7 @@ async fn erase_machine_prints_the_counts_line_alone() {
         .success()
         .stdout(
             "erased: activities=0 checkpoints=0 edges=0 events=2 facts=2 injections=0 \
-             quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n",
+             prompts=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n",
         );
 }
 
@@ -549,7 +549,7 @@ async fn erase_with_receipt_takes_the_event_and_the_receipt() {
         .success()
         .stdout(
             "erased: activities=0 checkpoints=0 edges=0 events=1 facts=1 injections=0 \
-             quarantined=0 receipts=1 segments=0 summaries=0 uptake=0\n\
+             prompts=0 quarantined=0 receipts=1 segments=0 summaries=0 uptake=0\n\
              erased facts: [2]\n",
         );
     assert_eq!(sql_i64(&db, RECEIPTS), 0);
@@ -615,7 +615,7 @@ async fn erase_prints_its_copies_and_orphans() {
         .success()
         .stdout(
             "erased: activities=0 checkpoints=0 edges=1 events=0 facts=1 injections=0 \
-             quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
+             prompts=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0\n\
              erased facts: [1]\n\
              copies left: [4]\n\
              orphaned (still expired): [2]\n",
@@ -657,4 +657,156 @@ async fn erase_refuses_while_the_store_is_held() {
         .args(["erase", "--machine", "laptop"])
         .assert()
         .success();
+}
+
+/// A store where `laptop` typed one prompt; its event's row.
+async fn store_with_a_prompt() -> (TempDir, PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    assert_eq!(
+        deliver_the_prompt(&db).await,
+        memory_engine::types::lifecycle::Recorded::Stored { fact: None }
+    );
+    let event = sql_i64(&db, "SELECT event_id FROM prompts");
+    (dir, db, event)
+}
+
+/// Deliver laptop's one prompt to the store at `db`, as its hook would, and close the store.
+async fn deliver_the_prompt(db: &Path) -> memory_engine::types::lifecycle::Recorded {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    let mut engine = memory_engine::MemoryEngine::builder(4)
+        .path(db.to_path_buf())
+        .build()
+        .unwrap();
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: "e1".into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: [0; 32],
+        body_size: 42,
+        received_at: now,
+        home: "user:alice/project:demo".into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record = NeutralRecord {
+        session_id: "s".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some(format!("why does the {SENTINEL} wade in the shallows")),
+        },
+    };
+    let recorded = engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    recorded
+}
+
+/// #1339, decision 9: `erase --prompt` takes the prompt out of recall for good and says what it
+/// does not do: the event keeps the text, and only `--machine` removes it from the log.
+#[tokio::test]
+async fn erase_prompt_takes_the_prompt_and_leaves_its_event() {
+    let (_dir, db, event) = store_with_a_prompt().await;
+    let id = format!("-{event}");
+    cli(&db)
+        .args(["status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "prompts: 1 kept; 1 waiting for a vector; 0 failed",
+        ));
+
+    let dry = json_report(&db, &["--prompt", &id, "--dry-run"]);
+    assert_eq!(dry["deleted"], serde_json::json!({ "prompts": 1 }));
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 1);
+
+    cli(&db)
+        .args(["erase", "--prompt", &id])
+        .assert()
+        .success()
+        .stdout(
+            "erased: prompts=1\nthe prompt's text stays in its event: only `erase --machine` removes \
+             it from the log\n",
+        );
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 0);
+    assert_eq!(
+        sql_i64(
+            &db,
+            "SELECT COUNT(*) FROM prompts_fts WHERE prompts_fts MATCH 'shallows'"
+        ),
+        0
+    );
+    // Its text is blocked by a tombstone that names nothing, and its event still holds it.
+    assert_eq!(
+        sql_i64(
+            &db,
+            "SELECT COUNT(*) FROM fact_tombstones
+              WHERE fact_id IS NULL AND prompt_event_id IS NULL AND record_event_id IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        sql_i64(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE id = {event} AND payload LIKE '%{SENTINEL}%'"
+            )
+        ),
+        1
+    );
+
+    // `dump events` still shows the text, and a repeated delivery is a duplicate: no row again.
+    cli(&db)
+        .args(["--format", "json", "dump", "events"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(SENTINEL));
+    assert_eq!(
+        deliver_the_prompt(&db).await,
+        memory_engine::types::lifecycle::Recorded::Duplicate
+    );
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 0);
+
+    // Erased twice, or never kept: not found. A positive number is no prompt's ID.
+    cli(&db)
+        .args(["erase", "--prompt", &id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("prompt {id} not found")));
+    cli(&db).args(["erase", "--prompt", "7"]).assert().failure();
+
+    // The machine's erasure takes the event, and with it the text.
+    cli(&db)
+        .args(["erase", "--machine", "laptop"])
+        .assert()
+        .success();
+    assert_eq!(
+        sql_i64(
+            &db,
+            &format!("SELECT COUNT(*) FROM events WHERE payload LIKE '%{SENTINEL}%'")
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn erase_machine_takes_its_prompts() {
+    let (_dir, db, _event) = store_with_a_prompt().await;
+    let report = json_report(&db, &["--machine", "laptop"]);
+    assert_eq!(report["deleted"]["prompts"], 1);
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 0);
+    assert_eq!(
+        sql_i64(
+            &db,
+            "SELECT COUNT(*) FROM prompts_fts WHERE prompts_fts MATCH 'shallows'"
+        ),
+        0
+    );
 }

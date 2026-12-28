@@ -293,6 +293,7 @@ pub fn validate_snapshot(snapshot: &EngineSnapshot) -> Result<()> {
     // key only after the write began, so refuse it here, as the edge checks do (#257).
     let fact_ids: std::collections::HashSet<i64> = snapshot.facts.iter().map(|f| f.id).collect();
     let event_ids: std::collections::HashSet<i64> = snapshot.events.iter().map(|e| e.id).collect();
+    validate_prompts(snapshot, &event_ids)?;
     for stone in &snapshot.tombstones {
         let dangling_fact = stone.fact_id.is_some_and(|id| !fact_ids.contains(&id));
         let dangling_record = stone
@@ -325,6 +326,41 @@ pub fn validate_snapshot(snapshot: &EngineSnapshot) -> Result<()> {
         ));
     }
 
+    Ok(())
+}
+
+/// A prompt (#1339) names an event and a scope of this snapshot; a tombstone may name a prompt of
+/// this snapshot.
+fn validate_prompts(
+    snapshot: &EngineSnapshot,
+    event_ids: &std::collections::HashSet<i64>,
+) -> Result<()> {
+    let scope_ids: std::collections::HashSet<i64> = snapshot.scopes.iter().map(|s| s.id).collect();
+    for prompt in &snapshot.prompts {
+        // A vector's width is its own: one made before a change of dimension waits to be made
+        // again (#1339, decision 11).
+        if !event_ids.contains(&prompt.event_id)
+            || !(prompt.scope_id == 1 || scope_ids.contains(&prompt.scope_id))
+        {
+            return Err(MemoryError::Internal(format!(
+                "snapshot prompt {} is invalid: its event, or its scope {}",
+                prompt.event_id, prompt.scope_id
+            )));
+        }
+    }
+    let prompt_ids: std::collections::HashSet<i64> =
+        snapshot.prompts.iter().map(|p| p.event_id).collect();
+    for stone in &snapshot.tombstones {
+        if stone
+            .prompt_event_id
+            .is_some_and(|id| !prompt_ids.contains(&id))
+        {
+            return Err(MemoryError::Internal(format!(
+                "snapshot tombstone names prompt {:?}, which the snapshot lacks",
+                stone.prompt_event_id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -406,7 +442,8 @@ fn assert_empty_db(conn: &Connection) -> Result<()> {
 
     let lifecycle_count: i64 = conn
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM lifecycle_receipts) + (SELECT COUNT(*) FROM lifecycle_segments)",
+            "SELECT (SELECT COUNT(*) FROM lifecycle_receipts) + (SELECT COUNT(*) FROM lifecycle_segments)
+                    + (SELECT COUNT(*) FROM prompts)",
             [],
             |r| r.get(0),
         )
@@ -592,8 +629,9 @@ fn restore_tombstones(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()
     let mut stmt = conn
         .prepare(
             "INSERT INTO fact_tombstones (fact_id, content_hash, reason, forgotten_at,
-                                          record_event_id, prior_t_expired, prior_t_invalid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                          record_event_id, prior_t_expired, prior_t_invalid,
+                                          prompt_event_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(StorageError::backend)?;
     for stone in &snapshot.tombstones {
@@ -605,6 +643,7 @@ fn restore_tombstones(conn: &Connection, snapshot: &EngineSnapshot) -> Result<()
             stone.record_event_id,
             stone.prior_t_expired.map(|t| t.to_rfc3339()),
             stone.prior_t_invalid.map(|t| t.to_rfc3339()),
+            stone.prompt_event_id,
         ])
         .map_err(StorageError::backend)?;
     }
@@ -797,7 +836,9 @@ pub fn restore_snapshot_into(conn: &Connection, snapshot: &EngineSnapshot) -> Re
     //     3-5: facts) so both foreign keys resolve.
     restore_fact_vectors(&tx, snapshot)?;
 
-    // 8d. Restore the tombstones (#1023) — after facts and events, which they reference.
+    // 8d. Restore the prompts (#1339), after the events and scopes they name, then the
+    //     tombstones (#1023), after the facts, events and prompts they name.
+    crate::store::prompts::restore(&tx, &snapshot.prompts)?;
     restore_tombstones(&tx, snapshot)?;
 
     // 8e. Restore the lifecycle receipts and segments (#1025) — after events and facts.
@@ -966,6 +1007,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
         validate_snapshot(&at(SNAPSHOT_SCHEMA_VERSION)).expect("the stamp a dump writes restores");
@@ -991,6 +1033,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
         let err = validate_snapshot(&snapshot).unwrap_err();
@@ -1015,6 +1058,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
         let err = validate_snapshot(&snapshot).unwrap_err();
@@ -1045,6 +1089,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
         let err = validate_snapshot(&snapshot).unwrap_err();
@@ -1069,6 +1114,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
         validate_snapshot(&snapshot).unwrap();
@@ -1251,6 +1297,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config,
         };
 
@@ -1604,6 +1651,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         }
     }
@@ -2123,6 +2171,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
 
@@ -2355,6 +2404,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config,
         };
 
@@ -2485,6 +2535,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config: BTreeMap::new(),
         };
 
@@ -2901,6 +2952,7 @@ mod tests {
                         tombstones: vec![],
                         lifecycle_receipts: vec![],
                         lifecycle_segments: vec![],
+                        prompts: vec![],
                         config,
                     }
                 })
@@ -3132,6 +3184,87 @@ mod tests {
         assert_eq!(again, Recorded::Duplicate);
         restored.close().await.unwrap();
         assert_eq!(crate::read_quarantined(&db).unwrap(), 1);
+    }
+
+    /// #1339: a restored export holds the same prompts and tombstones, names included; an older
+    /// release's export, with no prompts and no names, restores as before; a tombstone that names
+    /// a prompt the snapshot lacks is refused before the write.
+    #[tokio::test]
+    async fn json_round_trip_keeps_prompts_and_the_tombstones_that_name_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = MemoryEngine::builder(DIM).build().unwrap();
+        let recorded = source
+            .record_lifecycle_event(
+                &Delivery {
+                    event_id: "p".into(),
+                    home: "user:alice/project:demo".into(),
+                    ..quarantined_delivery()
+                },
+                Ok(NeutralRecord {
+                    session_id: "s".into(),
+                    actor: Actor::Main,
+                    cwd: None,
+                    harness_version: None,
+                    content: Content::Prompt {
+                        text: Some("why does the heron wade in the shallows".into()),
+                    },
+                }),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded, Recorded::Stored { fact: None });
+        let mut before = dumped(&source, dir.path(), "before.json").await;
+        let [prompt] = before.prompts.as_slice() else {
+            panic!("one prompt: {:?}", before.prompts);
+        };
+        assert_eq!(prompt.content, "why does the heron wade in the shallows");
+        // The forget of slice 2, written as the store keeps it: a tombstone that names the prompt.
+        before.tombstones.push(crate::types::Tombstone {
+            fact_id: None,
+            content_hash: prompt.content_hash.clone(),
+            reason: Some("typed by mistake".into()),
+            forgotten_at: prompt.at,
+            record_event_id: None,
+            prior_t_expired: None,
+            prior_t_invalid: None,
+            prompt_event_id: Some(prompt.event_id),
+        });
+        let write = |name: &str, snapshot: &serde_json::Value| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, serde_json::to_vec(snapshot).unwrap()).unwrap();
+            path
+        };
+        let restore = |name: &str, path: &std::path::Path| {
+            let config = crate::engine::EngineConfig::new(dir.path().join(name), DIM);
+            MemoryEngine::restore_json(path, &config)
+        };
+
+        let full = write("full.json", &serde_json::to_value(&before).unwrap());
+        let restored = restore("full.db", &full).unwrap();
+        let after = dumped(&restored, dir.path(), "after.json").await;
+        assert_eq!(after.prompts, before.prompts);
+        assert_eq!(after.tombstones, before.tombstones);
+
+        // An older release's export: no prompts, no name on the tombstone.
+        let mut older = serde_json::to_value(&before).unwrap();
+        older.as_object_mut().unwrap().remove("prompts").unwrap();
+        older["tombstones"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("prompt_event_id")
+            .unwrap();
+        let restored = restore("older.db", &write("older.json", &older)).unwrap();
+        let after = dumped(&restored, dir.path(), "older-after.json").await;
+        assert_eq!(after.prompts.len(), 0);
+        assert_eq!(after.tombstones.len(), 1);
+        assert_eq!(after.tombstones[0].prompt_event_id, None);
+
+        // A name with no prompt behind it.
+        let mut dangling = serde_json::to_value(&before).unwrap();
+        dangling.as_object_mut().unwrap().remove("prompts").unwrap();
+        let refused = restore("dangling.db", &write("dangling.json", &dangling)).unwrap_err();
+        assert!(refused.to_string().contains("names prompt"), "{refused}");
     }
 
     #[tokio::test]

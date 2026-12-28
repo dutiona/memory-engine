@@ -20,6 +20,9 @@ struct StatusReport {
     last_success_at: Option<String>,
     last_error_at: Option<String>,
     last_error: Option<String>,
+    /// The prompts kept for `recall`, those with no vector yet and those the embedder refused
+    /// (#1339): apart from the memories' queue above.
+    prompts: memory_engine::PromptQueueStatus,
     /// Secrets redacted on write, store-wide (#1024).
     redacted: u64,
     /// Activities stored as sensitive-path stubs, store-wide (#1024).
@@ -43,6 +46,7 @@ struct StatusReport {
 pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     ensure_store_exists(db)?;
     let status = memory_engine::read_embed_queue_status(db)?;
+    let prompts = memory_engine::read_prompt_queue_status(db)?;
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
@@ -59,6 +63,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         last_success_at: time(status.last_success_at),
         last_error_at: time(status.last_error_at),
         last_error: status.last_error,
+        prompts,
         redacted: counts.redacted,
         stubbed: counts.stubbed,
         quarantined,
@@ -91,6 +96,9 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             );
             println!("last_error_at={}", value(report.last_error_at.as_deref()));
             println!("last_error={}", value(report.last_error.as_deref()));
+            println!("prompts.kept={}", report.prompts.kept);
+            println!("prompts.waiting={}", report.prompts.waiting);
+            println!("prompts.failed={}", report.prompts.failed);
             println!("redacted={}", report.redacted);
             println!("stubbed={}", report.stubbed);
             println!("quarantined={}", report.quarantined);
@@ -131,6 +139,10 @@ fn print_table(report: &StatusReport) {
         ),
         None => println!("last embed error: never"),
     }
+    println!(
+        "prompts: {} kept; {} waiting for a vector; {} failed",
+        report.prompts.kept, report.prompts.waiting, report.prompts.failed
+    );
     println!(
         "redaction: {} redacted, {} stubbed",
         report.redacted, report.stubbed

@@ -280,6 +280,33 @@ impl EmbeddingFingerprint {
         })
     }
 
+    /// The whole identity as one stable name (#1339): the SHA-256 of its JSON, in lowercase hex.
+    /// Two fingerprints share it exactly when [`ensure_matches`](Self::ensure_matches) accepts
+    /// them, so a row stamped with it says which model made its vector, whatever the space is
+    /// called.
+    ///
+    /// ```
+    /// use me_types::types::EmbeddingFingerprint;
+    ///
+    /// let a = EmbeddingFingerprint::new("m", "p", 8);
+    /// assert_eq!(a.digest(), a.clone().digest());
+    /// assert_ne!(a.digest(), EmbeddingFingerprint::new("m", "p", 4).digest());
+    /// assert_eq!(a.digest().len(), 64);
+    /// ```
+    #[must_use]
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        // Serializing a struct of strings, integers and options cannot fail.
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        Sha256::digest(&json)
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
     /// Construct a fingerprint for a Matryoshka-truncated `float32` embedding space,
     /// recording the native `base_dim` the model emits before truncation to `dim`.
     #[must_use]

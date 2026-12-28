@@ -708,7 +708,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(ma
 
 /// The Home index (#1228): each scope's active facts, newest work first (`t_valid` when it is
 /// earlier than the receipt), with the two columns a session start filters on, so that finding a
-/// Home's facts reads no fact row. One index, no data move; `downgrade_v22_to_v19.sql` undoes it.
+/// Home's facts reads no fact row. One index, no data move; `downgrade_v23_to_v19.sql` undoes it.
 pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v20 index, never the live DDL constant.
     tx.execute_batch(
@@ -723,7 +723,7 @@ pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
 
 /// The full-text index follows a fact's text and id only (#1250): an update of any other column
 /// (a vector, a score, an expiry) no longer deletes and re-adds the whole text. One trigger
-/// replaced, no data move; `downgrade_v22_to_v19.sql` undoes it.
+/// replaced, no data move; `downgrade_v23_to_v19.sql` undoes it.
 pub(super) fn migrate_v20_to_v21(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v21 trigger, never the live DDL constant.
     tx.execute_batch(
@@ -741,7 +741,7 @@ END;",
 /// (`lifecycle_segments.dreamt_at`), one report per unit (`nightly_units`) with its index by Home,
 /// and the partial index that keeps the outcome count off the rest of the event log. No data move:
 /// `ADD COLUMN` only if `pragma_table_info` lacks it and the rest is `IF NOT EXISTS`, because
-/// `downgrade_v22_to_v19.sql` leaves all of it in place.
+/// `downgrade_v23_to_v19.sql` leaves all of it in place.
 pub(super) fn migrate_v21_to_v22(tx: &Transaction) -> Result<()> {
     let present: bool = tx
         .query_row(
@@ -764,6 +764,72 @@ pub(super) fn migrate_v21_to_v22(tx: &Transaction) -> Result<()> {
 );
 CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
 CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';",
+    )
+    .map_err(StorageError::backend)?;
+    Ok(())
+}
+
+/// The prompts of past sessions, kept for `recall` (#1339): the `prompts` table with its
+/// full-text index, triggers and indexes, and the name a forget's tombstone gives its prompt
+/// (`fact_tombstones.prompt_event_id`). No data move: the prompts already stored are added by
+/// `index-prompts`. `ADD COLUMN` only if `pragma_table_info` lacks it and the rest is `IF NOT
+/// EXISTS`, because `downgrade_v23_to_v19.sql` leaves all of it in place.
+pub(super) fn migrate_v22_to_v23(tx: &Transaction) -> Result<()> {
+    // Frozen snapshot of the v23 objects, never the live DDL constants.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS prompts (
+    event_id        INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    scope_id        INTEGER NOT NULL REFERENCES scopes(id),
+    machine         TEXT    NOT NULL,
+    session_id      TEXT    NOT NULL,
+    at              TEXT    NOT NULL,
+    content         TEXT    NOT NULL,
+    content_hash    TEXT    NOT NULL,
+    embedding       BLOB,
+    embedded_by     TEXT,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT    NOT NULL,
+    last_error      TEXT,
+    failed_at       TEXT
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
+    content,
+    content='prompts',
+    content_rowid='event_id',
+    tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS prompts_fts_ai AFTER INSERT ON prompts BEGIN
+    INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS prompts_fts_ad AFTER DELETE ON prompts BEGIN
+    INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS prompts_fts_au AFTER UPDATE OF event_id, content ON prompts BEGIN
+    INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content);
+    INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content);
+END;
+CREATE INDEX IF NOT EXISTS idx_prompts_home ON prompts(scope_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_prompts_stamped ON prompts(embedded_by, next_attempt_at, event_id) WHERE embedding IS NOT NULL OR failed_at IS NOT NULL;",
+    )
+    .map_err(StorageError::backend)?;
+    let present: bool = tx
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('fact_tombstones') WHERE name = 'prompt_event_id'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StorageError::backend)?;
+    if !present {
+        tx.execute_batch(
+            "ALTER TABLE fact_tombstones
+                 ADD COLUMN prompt_event_id INTEGER REFERENCES prompts(event_id) ON DELETE SET NULL;",
+        )
+        .map_err(StorageError::backend)?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_fact_tombstones_prompt
+             ON fact_tombstones(prompt_event_id) WHERE prompt_event_id IS NOT NULL;",
     )
     .map_err(StorageError::backend)?;
     Ok(())

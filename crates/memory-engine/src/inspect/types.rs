@@ -600,6 +600,7 @@ mod tests {
             tombstones: vec![],
             lifecycle_receipts: vec![],
             lifecycle_segments: vec![],
+            prompts: vec![],
             config,
         };
         // EngineSnapshot does not derive `PartialEq` (it nests `serde_json::Value`

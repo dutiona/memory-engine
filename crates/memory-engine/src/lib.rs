@@ -192,10 +192,13 @@ pub use archive::{ArchiveManifestEntry, ArchivePolicy, ArchiveStats, ArchiveVeri
 pub use bootstrap::{BootstrapConfig, BootstrapReport, KeywordExtractor, SessionExtractor};
 pub use engine::activity_filter::{ActivityFilterConfig, ActivityFilterDecision, PromoteAction};
 pub use engine::builder::{File, InMemory, MemoryEngineBuilder};
-pub use engine::embed_queue::{Backoff, Settled, read_embed_queue_status};
+pub use engine::embed_queue::{
+    Backoff, Settled, read_embed_queue_status, read_prompt_queue_status,
+};
 pub use engine::lane_corrections::Relaned;
 pub use engine::lifecycle::{check_injection_identifiers, read_capture_skips, read_quarantined};
 pub use engine::nightly::{PreparedUnit, read_last_nightly};
+pub use engine::prompts;
 pub use engine::read_recorded_embedding;
 pub use engine::redaction_counts::read_redaction_counts;
 pub use engine::{EngineConfig, MemoryEngine, NewestFacts};
@@ -308,11 +311,12 @@ pub use me_types::types::{
     ConsolidationProposal, DreamCycleConfig, Edge, EmbedQueueStatus, EmbeddingFingerprint, Event,
     EventFilter, EventType, Fact, FactId, FactScoringRow, FactType, Insight, LineageId,
     LineageRecord, LineageSnapshotEntry, MemoryKind, MergeGroup, NewActivity, NewEdge, NewEvent,
-    NewFact, NewFactBuilder, NewLineageRecord, NewSummary, NextEmbedding, Outcome, OutcomeClass,
-    OutcomeCounts, ParseActivityStatusError, PendingEmbedding, ProjectContext, PromoteOutcome,
-    PromoteRequest, PromotionProvenance, PromotionResult, RecordActivityRequest,
-    RecordActivityResult, RecordedEmbedding, RelationType, ScopeNode, ScopeQuery, ServedArtifact,
-    SessionCheckpoint, SessionFact, Summary, VisibilityClass,
+    NewFact, NewFactBuilder, NewLineageRecord, NewSummary, NextEmbedding, NextPrompt, Outcome,
+    OutcomeClass, OutcomeCounts, ParseActivityStatusError, PendingEmbedding, PendingPrompt,
+    ProjectContext, PromoteOutcome, PromoteRequest, PromotionProvenance, PromotionResult,
+    PromptQueueStatus, RecordActivityRequest, RecordActivityResult, RecordedEmbedding,
+    RelationType, ScopeNode, ScopeQuery, ServedArtifact, SessionCheckpoint, SessionFact, Summary,
+    VisibilityClass,
 };
 
 // Storage port — tight flat re-export of the umbrella + cross-cutting types only.

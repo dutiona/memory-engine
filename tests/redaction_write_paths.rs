@@ -52,6 +52,10 @@ const GATED: &[(&str, &str)] = &[
     ("forget_fact", "forget_and_move_records_redact"),
     ("checkpoint_session", "checkpoints_redact_and_stay_whole"),
     ("settle_embedding", "a_recorded_embedder_error_is_redacted"),
+    (
+        "settle_prompt_embedding",
+        "a_kept_prompt_and_its_embedder_error_are_redacted",
+    ),
     ("record_activity", "tests/activity_stream_test.rs"),
     (
         "record_lifecycle_event",
@@ -139,6 +143,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ("injection_standing", "a read: no write"),
     ("effective_lane", "a read: no write"),
     ("embed_queue_status", "a read: no write"),
+    ("prompt_queue_status", "a read: no write"),
+    ("next_prompt_embedding", "reads the prompts"),
+    ("searchable", "pure: it cuts a text already redacted"),
+    ("as_str", "a label of an enum"),
     ("embeddings_refused", "a read: no write"),
     ("newest_facts", "a read: no write"),
     ("recent_homes", "a read: no write"),
@@ -253,6 +261,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("get_config", "read"),
     ("resolve_scope_path", "read"),
     ("read_embed_queue_status", "read"),
+    ("read_prompt_queue_status", "read"),
     ("read_redaction_counts", "read"),
     ("read_quarantined", "read"),
     ("read_capture_skips", "read"),
@@ -1042,6 +1051,68 @@ async fn a_recorded_embedder_error_is_redacted() {
     let (_dir, db) = store.close().await;
     let last = read_embed_queue_status(&db).unwrap().last_error.unwrap();
     assert!(last.contains("[REDACTED:aws-access-key]"), "{last}");
+    assert_store_files_clean(db.parent().unwrap(), &c);
+}
+
+/// #1339: a kept prompt is the redacted text of its event, and the error its embedding leaves on
+/// its row is redacted as a memory's is.
+#[tokio::test]
+async fn a_kept_prompt_and_its_embedder_error_are_redacted() {
+    use memory_engine::types::NextPrompt;
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    let c = Canaries::new();
+    let store = Store::new();
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: "p1".into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: [3; 32],
+        body_size: 42,
+        received_at: now,
+        home: "user:u/project:p".into(),
+        provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record = NeutralRecord {
+        session_id: "s".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some(format!("please look at this and tell me why: {}", c.text())),
+        },
+    };
+    store
+        .engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+    let fingerprint = EmbeddingFingerprint::new("test", "test", DIM);
+    let NextPrompt::Due(item) = store
+        .engine
+        .next_prompt_embedding(&fingerprint)
+        .await
+        .unwrap()
+    else {
+        panic!("the prompt is kept and waits for its vector")
+    };
+    assert!(item.content.contains(SCRUBBED), "{}", item.content);
+    let error = MemoryError::from(EmbedderError::Failed(format!("upstream said {}", c.aws)));
+    store
+        .engine
+        .settle_prompt_embedding(&item, Err(error), &fingerprint, Backoff::DEFAULT)
+        .await
+        .unwrap();
+    let (_dir, db) = store.close().await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let last: String = conn
+        .query_row("SELECT last_error FROM prompts", [], |r| r.get(0))
+        .unwrap();
+    assert!(last.contains("[REDACTED:aws-access-key]"), "{last}");
+    drop(conn);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 

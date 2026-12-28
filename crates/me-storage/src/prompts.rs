@@ -1,0 +1,55 @@
+//! The prompts kept for `recall` (#1339): their vectors, made by the embedding drain once no
+//! memory is due. The rows themselves commit with their events, through
+//! [`Lifecycle`](crate::Lifecycle).
+
+use async_trait::async_trait;
+use me_types::error::Result;
+use me_types::types::{EmbeddingFailure, NextPrompt, PromptQueueStatus, Timestamp};
+
+/// The prompts' vectors.
+///
+/// `identity` is everywhere the digest of the embedding identity the caller runs with
+/// ([`EmbeddingFingerprint::digest`](me_types::types::EmbeddingFingerprint::digest)): a row is
+/// stamped with it, so the store needs no recorded identity to tell whose vector it holds.
+///
+/// # Errors
+/// Every method returns [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a
+/// backend failure; a write on a read-only backend returns
+/// [`MemoryError::ReadOnly`](me_types::error::MemoryError::ReadOnly).
+#[async_trait]
+pub trait PromptStore: Send + Sync {
+    /// The prompt to embed next under `identity`: the smallest `(next_attempt_at, event_id)`
+    /// among the prompts this identity has neither embedded nor refused. A vector or a refusal
+    /// of another identity counts for nothing, so a change of model takes every prompt again.
+    async fn next_prompt(&self, now: Timestamp, identity: &str) -> Result<NextPrompt>;
+
+    /// Write the vector `identity` made for prompt `event_id`, over any other. A prompt erased
+    /// meanwhile writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`EmbeddingDimension`](me_types::error::MemoryError::EmbeddingDimension) for a vector not
+    /// `expected_dim` wide; nothing is written on any error.
+    async fn complete_prompt(
+        &self,
+        event_id: i64,
+        embedding: &[f32],
+        identity: &str,
+        expected_dim: usize,
+    ) -> Result<()>;
+
+    /// Record a failed attempt of `identity` on prompt `event_id`: `Retry` reschedules it,
+    /// `Fail` refuses it under this identity, `Hold` changes nothing. `error` is kept on the
+    /// row.
+    async fn record_prompt_failure(
+        &self,
+        event_id: i64,
+        error: &str,
+        failure: EmbeddingFailure,
+        identity: &str,
+        now: Timestamp,
+    ) -> Result<()>;
+
+    /// The prompts kept, those with no vector yet and those the embedder refused.
+    async fn prompt_queue_status(&self) -> Result<PromptQueueStatus>;
+}

@@ -290,6 +290,11 @@ fn stream_snapshot<W: Write>(conn: &Connection, embed_dim: usize, writer: &mut W
             }),
         )?;
 
+        // The prompts kept for `recall` (#1339), streamed: they name events and scopes.
+        map.serialize_entry(
+            "prompts",
+            &SeqStreamer::new(&store_err, |cb| crate::store::prompts::for_each(conn, cb)),
+        )?;
         map.serialize_entry("config", &config)?;
         map.serialize_entry("sequences", &sequences)?;
 
@@ -1324,6 +1329,7 @@ mod tests {
             fact: None,
             call: None,
             copy: false,
+            prompt: None,
         };
         let key = ReceiptKey {
             machine: "laptop",
