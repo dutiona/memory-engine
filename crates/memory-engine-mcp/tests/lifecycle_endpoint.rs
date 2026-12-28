@@ -449,6 +449,29 @@ async fn a_ten_megabyte_tool_result_is_stored_truncated() {
         );
     }
 }
+
+/// #1362: an input of about 1 MiB whose keys all redact to one text is answered while the hook still
+/// waits. It gives up after 60 s and sends the same event again, which would hold the queue for good.
+#[tokio::test]
+async fn an_input_full_of_secret_keys_is_answered_in_time() {
+    let server = TestServer::start().await;
+    let input: serde_json::Map<String, Value> = (0..40_000)
+        .map(|i| (format!("AKIA{i:016}"), json!(0)))
+        .collect();
+    let input = Value::Object(input);
+    assert!((1_000_000..=1 << 20).contains(&input.to_string().len()));
+    let full = fixture("post-tool-use-mcp-me-recall").json(|v| v["tool_input"] = input.clone());
+
+    let posted = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        server.post_event("laptop", &full),
+    )
+    .await
+    .expect("an answer before the hook gives up");
+
+    assert!(posted.is(204, Some("stored")), "{posted:?}");
+}
+
 // --- The capture contract over HTTP (ADR-0020 §5, §6, §8, §11) ---
 
 fn saying(fixture: common::Fixture, member: &str, text: &str) -> common::Fixture {

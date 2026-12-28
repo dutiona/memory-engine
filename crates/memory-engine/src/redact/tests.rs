@@ -199,6 +199,54 @@ fn scrub_json_redacts_keys_and_keeps_every_member() {
     );
 }
 
+/// A key that already reads like a suffixed one keeps its name, and the search goes past it.
+#[test]
+fn a_colliding_key_takes_the_first_free_suffix() {
+    let secret = |i: usize| format!("AKIA{i:016}");
+    let clean = "[REDACTED:aws-access-key]";
+    let mut v = Value::Object((0..4).map(|i| (secret(i), json!(i))).collect());
+    v[format!("{}~2", secret(0))] = json!("written so");
+
+    scrub_json(&mut v, &[]).unwrap();
+
+    assert_eq!(
+        v,
+        json!({
+            clean: 0,
+            format!("{clean}~2"): "written so",
+            format!("{clean}~1"): 1,
+            format!("{clean}~3"): 2,
+            format!("{clean}~4"): 3,
+        })
+    );
+}
+
+/// #1362: eight times the keys take about eight times as long, not sixty-four.
+#[test]
+fn colliding_keys_take_linear_time() {
+    let time = |keys: usize| {
+        let object = Value::Object(
+            (0..keys)
+                .map(|i| (format!("AKIA{i:016}"), json!(0)))
+                .collect(),
+        );
+        (0..3)
+            .map(|_| {
+                let mut v = object.clone();
+                let start = std::time::Instant::now();
+                assert_eq!(scrub_json(&mut v, &[]).unwrap(), keys as u64);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (time(1_000), time(8_000));
+    assert!(
+        large < small * 24,
+        "{small:?} for 1,000 keys, {large:?} for 8,000"
+    );
+}
+
 #[test]
 fn a_hex_leaf_is_redacted_when_its_key_is_a_context_word() {
     let hex = "0123456789abcdef".repeat(2);
