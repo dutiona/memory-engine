@@ -77,8 +77,11 @@ pub(crate) fn insert(
 ///
 /// The backlog goes first: the prompt with no vector and no refusal that has the smallest
 /// `(next_attempt_at, event_id)`, when it is due. Only when none of those is due does a prompt
-/// that another identity embedded or refused go, by the same order: new prompts are found by
-/// their vectors before the old ones are made again.
+/// that another identity embedded or refused go: new prompts are found by their vectors before
+/// the old ones are made again. Among those, each side of `identity`'s stamp offers the
+/// earliest prompt of its first stamp only. So where two models before left vectors on one
+/// side, a prompt of the first that keeps backing off holds back the second's until it is
+/// embedded or refused; with one model before, the usual case, the order is exact.
 ///
 /// # Errors
 ///
