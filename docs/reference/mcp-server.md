@@ -602,13 +602,14 @@ The 200 answer is `application/json`:
   "systemMessage": "memory: OK; outbox 2 queued, 1 parked",
   "hookSpecificOutput": {
     "hookEventName": "SessionStart",
-    "additionalContext": "memory: OK; outbox 2 queued, 1 parked\nRecalled memories follow. ..."
+    "additionalContext": "memory: OK; outbox 2 queued, 1 parked\nThere may be more in memory: ...\nRecalled memories follow. ..."
   }
 }
 ```
 
 `systemMessage` is the status line, the only field Claude Code shows the user; `additionalContext` is the block, which only
-the model sees, and its first line repeats the status line. The status line is `memory: ` and `OK`, or `degraded (cause)`
+the model sees: its first line repeats the status line, and its second says when to search for more with `recall`. The
+status line is `memory: ` and `OK`, or `degraded (cause)`
 with `, N waiting, oldest A` when the embedding queue is not empty, then `; outbox Q queued, P parked` when either client
 count is not zero. A read that finished and offered no memory ends its state in `, nothing relevant`
 (`memory: OK, nothing relevant`, or after a degraded state), never a timed-out one. A degraded cause is this read's own (`embedder down`, `embedder slow`, `embedder key rejected`,
@@ -659,7 +660,7 @@ handler has 3,000 ms, which leaves 100 ms under ADR-0020's 3,100 ms for the answ
 before its fused answer serves
 what is ready, under `memory: degraded (context lexical fallback)`: both searches' full-text answers (`mode`
 `full-text only`, `ended_ms.full_text` set), else the seed's memories (`mode` `seed only`; their candidates carry no
-scores and the lane `seed`). With nothing ready, or past the handler's 3,000 ms, the block is the status line alone,
+scores and the lane `seed`). With nothing ready, or past the handler's 3,000 ms, the block holds no memory, under
 `memory: degraded (context timed out)`; the row's `ended_ms` tells the two apart. `settings.embed` says whether the
 query embed was `sent`, found the one embed slot `busy`, or reused the Home's vector (`cached`).
 
@@ -686,7 +687,7 @@ shows its last good block when a later start gets no usable answer. The line is 
 
 | Second line | When | The client |
 |---|---|---|
-| `,"hookSpecificOutput":{"additionalContext":"memory: the server gave no usable answer to this start. These memories were recalled at 2026-12-25T14:10:05Z; some may have been corrected or forgotten since.\nRecalled memories follow. ...","hookEventName":"SessionStart"}}` | the block holds memories | keeps the line in place of any other; to show it, prints `{"systemMessage":"<its own status line>"` followed by the line, unparsed |
+| `,"hookSpecificOutput":{"additionalContext":"memory: the server gave no usable answer to this start. These memories were recalled at 2026-12-25T14:10:05Z; some may have been corrected or forgotten since.\nThere may be more in memory: ...\nRecalled memories follow. ...","hookEventName":"SessionStart"}}` | the block holds memories | keeps the line in place of any other; to show it, prints `{"systemMessage":"<its own status line>"` followed by the line, unparsed |
 | `none` | the read finished and offered no memory | drops the block it kept |
 | `last` | the read answered `context timed out` | shows the block it kept, if any, instead of the first line |
 

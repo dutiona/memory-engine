@@ -125,9 +125,11 @@ async fn an_empty_store_says_nothing_relevant() {
     let answer = server.read_context("laptop", &start(), None).await;
     let body = answer.body.as_ref().unwrap();
     assert_eq!(body["systemMessage"], "memory: OK, nothing relevant");
-    assert_eq!(
-        answer.block().map(str::trim_end),
-        Some("memory: OK, nothing relevant")
+    let block = answer.block().unwrap();
+    assert_eq!(first_line(block), "memory: OK, nothing relevant");
+    assert!(
+        block.contains("search it with `recall`"),
+        "nothing shown is not nothing stored: {block}"
     );
     assert_eq!(
         injections(&server, 1).await[0].status,

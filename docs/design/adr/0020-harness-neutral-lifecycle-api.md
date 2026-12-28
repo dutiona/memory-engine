@@ -570,7 +570,7 @@ An injection records what the server served, not what the session saw: a link ca
 | Budget | Value | Past it |
 |---|---|---|
 | Recall embed time limit | 500 ms for `recall`, 2,000 ms for the context build (the #1270 amendment): an absolute deadline that ends every HTTP attempt and failover step | Full-text search, flagged as degraded |
-| SessionStart server budget | 3,100 ms from request to response (the #1270 amendment) | A block that holds only the status line, `degraded (context timed out)`, so the model is told too |
+| SessionStart server budget | 3,100 ms from request to response (the #1270 amendment) | A block without memories, under `degraded (context timed out)`, so the model is told too |
 | Client timeout on the context read | 4 s in all, 1 s to connect. For the Claude Code client: `curl --connect-timeout 1 --max-time 4`, inside the hook's 8 s | The client's fallback line, with the project's kept block when there is one (§12) |
 
 500 ms is about four times the embedder's measured 95th percentile under load. The session start waits longer on purpose (the #1270 amendment): its fused answer is worth a few seconds at the start of a session. 4 s adds connection setup over a slow link to the server's 3,100 ms, and a machine that cannot reach the server gives up after one second. Inside the server budget the retrieval has 2,500 ms, and the last 500 ms of the handler's 3,000 are for choosing the block and checking it against the store; the row is written after the answer (the second #1228 amendment). At the build deadline the read serves what is ready (the #1237 amendment), and only a read with nothing ready, or with a memory gone stale at its check, answers `context timed out`.
@@ -591,6 +591,7 @@ The context route returns the harness's finished hook output, rendered by its ad
 
 - `systemMessage` carries the status line. It is the only field Claude Code shows the user.
 - `additionalContext` carries the context block, which only the model sees. Its first line repeats the status line, so the model also knows when recall is degraded.
+- Its second line is one fixed sentence of the server's own, with or without memories below it: `recall` can search for more, and when to (#1344). The MCP `instructions` say the same. A harness that loads tools on demand shows a session their names only, and in 659 counted sessions one loaded them. The sentence stands above the memories and their frame, never among them.
 - The block is at most 9,000 bytes of UTF-8. That is at most 9,000 characters however they are counted, under Claude Code's cap of 10,000.
 - Every start source gets a block. A repeated read for the same event is the one exception (§3): its answer is the same object without `hookSpecificOutput`, so `systemMessage` alone.
 - The context read carries the same body and the same header file as the queued session-start event (so the session ID, the start source, the event ID and the project facts), plus the two outbox counts.
@@ -632,7 +633,7 @@ age   = N ( "m" / "h" / "d" )
 - The outbox part appears when either count is not zero. The server folds in the counts the client sent.
 - The waiting part appears when the embedding queue is not empty. `OK` never takes it.
 - Degraded means that this read fell back to full-text search, that the embedding queue is paused, or that a context read served what was ready at its build deadline. It never means merely that items wait.
-- `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again just before the answer. With nothing ready, or a memory gone stale, the block is the status line alone, `context timed out`.
+- `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again just before the answer. With nothing ready, or a memory gone stale, the block holds no memory, under `context timed out`.
 - `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`); never on a timed-out read.
 - `age` uses the largest whole unit.
 - `showing memories of`: the client had no usable answer and shows its kept block (§12). `time` is the UTC time of the start that got the block, `YYYY-MM-DDTHH:MM:SSZ`.

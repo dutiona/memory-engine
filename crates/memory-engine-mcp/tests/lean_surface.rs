@@ -823,7 +823,7 @@ async fn every_other_name_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
-async fn the_instructions_name_exactly_the_listed_tools() {
+async fn the_instructions_name_exactly_the_listed_tools_and_say_when_to_search() {
     let server = TestServer::start().await;
     let response: Value = server
         .rpc(Some("laptop"), "initialize", &common::initialize_params())
@@ -839,4 +839,8 @@ async fn the_instructions_name_exactly_the_listed_tools() {
         "{instructions}"
     );
     assert!(!instructions.contains("memory_"), "{instructions}");
+    assert!(
+        instructions.contains("Search it with recall") && instructions.contains("before asking"),
+        "{instructions}"
+    );
 }

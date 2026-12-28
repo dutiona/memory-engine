@@ -147,12 +147,15 @@ impl MemoryMcpServer {
     }
 }
 
-/// The instructions name exactly the listed tools, so the two cannot drift apart.
+/// The instructions name exactly the listed tools, so the two cannot drift apart. They say when to
+/// search because a client that loads tools on demand shows a session no description (#1344).
 fn instructions() -> String {
     let names: Vec<_> = tools::definitions().into_iter().map(|t| t.name).collect();
     format!(
-        "memory-engine: long-term memory shared by your sessions. Tools: {}. The first line of \
-         every answer is its call ID.",
+        "memory-engine: long-term memory shared by your sessions. Search it with recall (load the \
+         tool first if needed) before asking the user what they may already have answered, and \
+         before work that may repeat or contradict an earlier session. Tools: {}. The first line \
+         of every answer is its call ID.",
         names.join(", ")
     )
 }
