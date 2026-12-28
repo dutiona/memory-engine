@@ -60,7 +60,7 @@ memory-engine-cli --format json stats
 memory-engine-cli --format plain stats   # scriptable: facts.active=42
 ```
 
-Shows fact counts (total, active, expired, pinned, due), edge counts, event count, scope depth, and storage size. It also
+Shows fact counts (total, active, expired, pinned, and due: reminders whose date has come), edge counts, event count, scope depth, and storage size. It also
 reads a store that holds events and no fact (see the dimension note below).
 
 #### `inspect <id>` — Fact Details

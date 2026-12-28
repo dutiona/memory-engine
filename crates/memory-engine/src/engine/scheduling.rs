@@ -8,7 +8,10 @@ use super::{MemoryEngine, apply_surfaced_stamps};
 impl MemoryEngine {
     // --- Public API: Scheduling ---
 
-    /// Returns active facts where `t_valid <= now` and `t_valid IS NOT NULL`.
+    /// Returns the active reminders that are due: `t_valid` has come (`t_valid <= now`) and was still
+    /// ahead when the fact was recorded (`t_valid > t_created`). A captured or imported memory is
+    /// dated by its own past and is none (#1359). Those never surfaced come first, the oldest
+    /// `t_valid` first; then the others, the latest first.
     ///
     /// On first return, stamps `surfaced_at` for facts that have not yet been
     /// surfaced. Subsequent calls return the original timestamp. The returned
@@ -43,7 +46,7 @@ impl MemoryEngine {
     }
 
     /// Scheduling hint: when should the consumer next call `list_due()`?
-    /// Returns the earliest `t_valid` among active future-dated facts.
+    /// Returns the earliest `t_valid` still ahead among the active facts recorded before it.
     ///
     /// # Errors
     ///

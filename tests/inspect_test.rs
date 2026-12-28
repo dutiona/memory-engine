@@ -70,8 +70,9 @@ async fn inspection_lifecycle() {
         .await
         .unwrap();
 
-    // Due fact (t_valid in the past)
+    // Due fact: recorded two hours ago for one hour ago
     let due_opts = AddFactOptions {
+        t_created: Some(Timestamp::now() - Duration::hours(2)),
         t_valid: Some(Timestamp::now() - Duration::hours(1)),
         ..Default::default()
     };
@@ -116,14 +117,14 @@ async fn inspection_lifecycle() {
     assert_eq!(due_hist.fact_id, due_id);
     // Due fact has t_created + t_valid = 2 entries
     assert_eq!(due_hist.timeline.len(), 2);
-    // First entry should be BecameValid (t_valid is 1 hour ago, before t_created=now)
+    // A reminder is recorded before the date from which it is valid.
     assert!(matches!(
         due_hist.timeline[0].kind,
-        HistoryEventKind::BecameValid
+        HistoryEventKind::Created
     ));
     assert!(matches!(
         due_hist.timeline[1].kind,
-        HistoryEventKind::Created
+        HistoryEventKind::BecameValid
     ));
 
     let active_hist = engine.fact_history(active_id).await.unwrap();
@@ -189,8 +190,9 @@ async fn stamp_surfaced_on_list_due() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
     let now = Timestamp::now();
 
-    // Add a fact with t_valid in the past so it is immediately due.
+    // A reminder recorded two hours ago for one hour ago is due.
     let opts = AddFactOptions {
+        t_created: Some(now - Duration::hours(2)),
         t_valid: Some(now - Duration::hours(1)),
         ..Default::default()
     };

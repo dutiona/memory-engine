@@ -1219,6 +1219,7 @@ mod tests {
     use me_types::types::Timestamp;
 
     use super::super::SqliteBackend;
+    use super::super::convert::build_filter_sql;
     use crate::pool::ConnectionPool;
     use crate::store::facts::FactStore;
     use crate::store::upcaster::UpcasterRegistry;
@@ -1367,6 +1368,64 @@ mod tests {
         assert_eq!(capped.len(), 1, "limit=1 must cap at one pinned fact");
     }
 
+    /// #477, #1359: `ValidDue` states the rule of `list_due` and selects the same facts.
+    #[test]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "write guard is intentionally held across the test"
+    )]
+    fn valid_due_selects_what_list_due_does() {
+        use me_types::types::Duration as TimeDelta;
+
+        let pool = ConnectionPool::open_memory(DIM).unwrap();
+        let conn = pool.write();
+        let store = FactStore::new(&conn, DIM);
+        let now = Timestamp::now();
+        let at = |hours: i64| now + TimeDelta::hours(hours);
+        // (recorded, valid from, valid until)
+        for (i, (created, valid, invalid)) in [
+            (-3, Some(-1), None),
+            (-3, Some(0), Some(1)),
+            (-3, Some(-2), Some(-1)),
+            (-3, Some(1), None),
+            (-3, None, None),
+            (-1, Some(-1), None),
+            (0, Some(-1), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut f = fact(&format!("fact {i}"), [0.1; DIM]);
+            f.t_created = at(created);
+            f.t_valid = valid.map(at);
+            f.t_invalid = invalid.map(at);
+            store.insert(&f).unwrap();
+        }
+        let filter =
+            me_storage::FactFilter::new().temporal(me_storage::TemporalFilter::ValidDue(now));
+        let sql = build_filter_sql(&filter, "").unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id FROM facts WHERE {} ORDER BY id",
+                sql.where_clause
+            ))
+            .unwrap();
+        let ids: Vec<i64> = stmt
+            .query_map(rusqlite::params_from_iter(sql.params), |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut due: Vec<i64> = store
+            .list_due(now, &[], &[], None)
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        due.sort_unstable();
+        assert_eq!(ids, due);
+        assert_eq!(ids.len(), 2, "the two reminders whose date has come");
+    }
+
     /// #396: `list_due_facts` honors `exclude` + `limit` through the port, and the
     /// uncapped scheduling shape (`exclude=[]`, `limit=None`) returns every due
     /// fact — matching the direct `FactStore` oracle.
@@ -1387,6 +1446,7 @@ mod tests {
             // Four due facts (ascending t_valid) + one future (never due).
             for i in 0..4 {
                 let mut f = fact(&format!("due {i}"), [0.1; DIM]);
+                f.t_created = now - TimeDelta::hours(5);
                 f.t_valid = Some(now - TimeDelta::hours(i64::from(4 - i)));
                 seeded_ids.push(store.insert(&f).unwrap());
             }

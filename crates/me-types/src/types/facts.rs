@@ -117,9 +117,8 @@ pub struct Fact {
     pub t_expired: Option<Timestamp>,
     /// Valid-time start: when the fact became true in the world. `None` = "valid since
     /// creation" (unbounded/unknown). Active-at queries treat `None` as valid from the
-    /// beginning, but the due/scheduling query requires a concrete `t_valid`. Bootstrap
-    /// intentionally leaves this `None`: valid-time is not externally asserted for
-    /// retro-observed session facts (see issue #521).
+    /// beginning, but the due/scheduling query requires a concrete `t_valid`, later than
+    /// `t_created`. A captured or imported memory has the time of its message here.
     pub t_valid: Option<Timestamp>,
     /// Valid-time end: when the fact stopped being true; `None` = still valid.
     pub t_invalid: Option<Timestamp>,
@@ -214,10 +213,11 @@ impl Fact {
         }
     }
 
-    /// Whether this fact is **temporally due** at `now`: it has a concrete
-    /// valid-time start that has arrived (`t_valid` is `Some` and `<= now`) and is
-    /// not yet bi-temporally invalidated (`t_invalid` is `None` or strictly after
-    /// `now`).
+    /// Whether this fact is **temporally due** at `now`: a reminder whose date has come. Its
+    /// valid-time start has arrived (`t_valid` is `Some` and `<= now`), was still ahead when the
+    /// fact was recorded (`t_valid > t_created`; a captured or imported memory is dated by its own
+    /// past, #1359), and the fact is not yet bi-temporally invalidated (`t_invalid` is `None` or
+    /// strictly after `now`).
     ///
     /// This is the single source of truth for the in-Rust due predicate, shared by
     /// the resume surfacing walk and the `explain` `FactState::Due` classifier so
@@ -237,7 +237,9 @@ impl Fact {
     ///   surfacing concern, not a due concern, and stays at the call site.
     #[must_use]
     pub fn is_temporally_due(&self, now: Timestamp) -> bool {
-        self.t_valid.is_some_and(|tv| tv <= now) && self.t_invalid.is_none_or(|ti| ti > now)
+        self.t_valid
+            .is_some_and(|tv| self.t_created < tv && tv <= now)
+            && self.t_invalid.is_none_or(|ti| ti > now)
     }
 
     /// Whether a dream cycle has processed this memory: it carries the `dream_cycle` mark.

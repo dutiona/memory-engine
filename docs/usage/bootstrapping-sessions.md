@@ -188,8 +188,7 @@ route:
 - A memory is a turn's final message or a compaction summary, whole. Before, it was a prompt and its answers when a keyword
   matched, cut to 2,000 bytes.
 - The same text in two sessions is two memories.
-- Every memory has a date from which it is valid, that of its message. So `resume_context` takes it for a due fact, and gives the
-  oldest of those first; the old facts, which had no such date, came under `recent`.
+- Every memory has a date from which it is valid, that of its message.
 - A session that an older release imported is left out, and the report counts it. `--reprocess` imports it too, but its old facts
   stay beside the new memories: start from a new store instead.
 - A second run no longer reinforces the memory files it knows, and the same file, by name and text, in two folders is one memory.

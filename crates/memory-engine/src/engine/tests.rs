@@ -2062,6 +2062,7 @@ async fn resume_stamps_surfaced_at_on_pinned_due_fact() {
                 opts: Some(AddFactOptions {
                     pinned: Some(true),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     base_importance: Some(0.9),
                     ..Default::default()
                 }),
@@ -2111,6 +2112,7 @@ async fn resume_stamps_surfaced_at_on_high_importance_due_fact() {
                 opts: Some(AddFactOptions {
                     base_importance: Some(0.9),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2159,6 +2161,7 @@ async fn resume_does_not_stamp_invalidated_pinned_due_fact() {
                 opts: Some(AddFactOptions {
                     pinned: Some(true),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     t_invalid: Some(past_invalid),
                     base_importance: Some(0.9),
                     ..Default::default()
@@ -2218,6 +2221,7 @@ async fn resume_surfaced_at_is_idempotent() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2279,6 +2283,7 @@ async fn list_due_surfaced_at_is_idempotent() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2481,6 +2486,7 @@ async fn list_due_returns_scheduled_facts() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
