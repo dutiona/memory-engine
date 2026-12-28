@@ -1768,6 +1768,10 @@ fn erasing_a_machine_takes_its_imported_rows() {
         ));
         assert_eq!(post(machine, &memory)["committed"], true);
     }
+    // The four tools' records and memories name the machine too (#1356).
+    let content = json!({ "content": format!("{laptop} remembered") });
+    let reply = server.tool("laptop", "remember", &content);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert!(server.terminate().success(), "{}", server.stderr());
     let db = dir.path().join("memory.db");
     let report = erase(&db, &EraseTarget::Machine("laptop".into()));

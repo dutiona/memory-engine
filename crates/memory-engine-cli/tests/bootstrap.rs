@@ -103,6 +103,7 @@ fn cli() -> Command {
             cli.env_remove(name);
         }
     }
+    cli.env_remove("ME_REDACT_DENYLIST_FILE");
     cli
 }
 

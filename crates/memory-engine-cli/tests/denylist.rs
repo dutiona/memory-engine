@@ -213,6 +213,14 @@ async fn an_unreadable_list_refuses_the_commands_that_store_a_text_alone() {
             )
             .unwrap()
     };
+    let older = memory_engine::CURRENT_SCHEMA_VERSION.saturating_sub(1);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE config SET value = ?1 WHERE key = 'schema_version'",
+            [older.to_string()],
+        )
+        .unwrap();
     let before = (texts(&db), schema(&db));
     let mut batch = vec!["batch-ingest", "--file", input];
     batch.extend(embed_args(url));
@@ -233,9 +241,13 @@ async fn an_unreadable_list_refuses_the_commands_that_store_a_text_alone() {
         "o",
     ];
     let fact = add_fact("a fact", "{}");
+    let logs = dir.path().to_str().unwrap();
+    let mut bootstrap = vec!["bootstrap", "--jsonl-dir", logs];
+    bootstrap.extend(embed_args(url));
     let refused: Vec<Vec<&str>> = vec![
         fact.iter().map(String::as_str).collect(),
         batch.clone(),
+        bootstrap,
         vec!["consolidate"],
         llm,
         relane.to_vec(),
@@ -269,4 +281,10 @@ async fn an_unreadable_list_refuses_the_commands_that_store_a_text_alone() {
     ] {
         cli(&db, &absent).args(&args).assert().success();
     }
+    // It opened the store and answered about the memory: the list did not stop it.
+    cli(&db, &absent)
+        .args(["unforget", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("fact 1 is not forgotten"));
 }

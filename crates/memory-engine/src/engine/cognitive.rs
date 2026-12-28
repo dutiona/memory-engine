@@ -1235,9 +1235,10 @@ mod tests {
                 ..stub_provenance()
             },
         };
+        let ctx: &dyn DreamCtx = &EngineDreamCtx(&engine);
         for hidden in [aws.as_str(), name] {
-            let err = engine
-                .promote_with_lineage(&request(format!("wisdom {hidden}")))
+            let err = ctx
+                .promote(&request(format!("wisdom {hidden}")))
                 .await
                 .unwrap_err();
             assert!(
@@ -1266,10 +1267,7 @@ mod tests {
         let mut replaced = request("replaced wisdom".into());
         replaced.metadata = serde_json::json!({ "promotion_provenance": "p".repeat(me_types::limits::MAX_PAYLOAD_BYTES - 64) });
         engine.promote_with_lineage(&replaced).await.unwrap();
-        let result = engine
-            .promote_with_lineage(&request("plain wisdom".into()))
-            .await
-            .unwrap();
+        let result = ctx.promote(&request("plain wisdom".into())).await.unwrap();
         let fact = engine.get_fact(result.fact_id).await.unwrap();
         assert_eq!(fact.content, "plain wisdom");
         assert_eq!(

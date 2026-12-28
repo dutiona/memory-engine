@@ -73,7 +73,7 @@ const GATED: &[(&str, &str)] = &[
     ),
     (
         "preview_backfill_with_event_sample",
-        "sampled_backfill_dry_run_returns_the_stored_redacted_texts",
+        "a_dry_run_is_the_same_whoever_gave_the_list (tests/backfill_import_test.rs)",
     ),
     (
         "bootstrap_directory",
@@ -81,7 +81,7 @@ const GATED: &[(&str, &str)] = &[
     ),
     (
         "bootstrap_memory_directory",
-        "memory_dir_import_routes_backdates_redacts_and_is_idempotent (tests/bootstrap_memory_dir.rs)",
+        "the_denylist_never_renames_a_metadata_member (tests/bootstrap_memory_dir.rs)",
     ),
     (
         "add_fact_precomputed",
@@ -122,11 +122,11 @@ const GATED: &[(&str, &str)] = &[
     ),
     (
         "promote_with_lineage",
-        "a_caller_vector_beside_unredacted_text_is_refused",
+        "promote_refuses_unredacted_text (engine/cognitive.rs)",
     ),
     (
         "impl:DreamCtx for EngineDreamCtx::promote",
-        "a_caller_vector_beside_unredacted_text_is_refused (DreamCtx delegates)",
+        "promote_refuses_unredacted_text (engine/cognitive.rs)",
     ),
 ];
 

@@ -194,7 +194,7 @@ assignment, since the same text now redacts to another one.
 
 ## The denylist's reach
 
-The author denylist governs what is stored, answered and injected. The engine holds it
+The author denylist governs what is stored, and what is recalled and injected from the store. The engine holds it
 (`MemoryEngineBuilder::denylist`), so every write path below stores its content without the listed names, whichever
 tool, route or command brought it (#1356); the methods that also take a list add it to the engine's. A session-start read scrubs its recall-log row and
 each injected item's header and content before the block is measured and rendered, so a memory stored before its name
@@ -207,8 +207,10 @@ write, and refuses uploads. `memory-engine-cli status` [shows](cli-inspector.md)
 It leaves alone:
 
 - **Queries.** Embedding inputs are exempt (owner decision, 2026-12-10): the session-start retrieval seed and
-  `recall`'s query reach the configured embedder without a denylist pass, and the search runs on the words as typed. The
-  query that the log keeps loses the listed names.
+  `recall`'s query reach the configured embedder without a denylist pass, and the search runs without one too; both take the
+  built-in rules ([below](#queries)). The query that the log keeps loses the listed names.
+- **The answer to a refused call**, which quotes the caller's own argument back to it. The record of the call keeps the
+  message without the listed names.
 - **Identifiers**: those of a [captured event](#captured-events), the name of a machine the engine declares, session
   and event IDs, scope paths, and the actor of a lane correction. The list holds host names, which are machine names, and a redacted machine
   would hide a row from `erase --machine`.
@@ -391,7 +393,8 @@ The store keeps two totals in its `config` table, shown by `memory-engine-cli st
 - `stub_count`: activities stored as sensitive-path stubs, not counting their duplicates.
 
 Uncounted: text scrubbed before the engine sees it (the MCP server's refusal errors and forget reasons,
-`ScrubbingProposer`'s summaries, embedder and proposer error bodies) and queries, which are never stored. The totals
+`ScrubbingProposer`'s summaries, embedder and proposer error bodies) and a `recall`'s query as it is searched and
+embedded; what the denylist replaces in the query that the log keeps is counted. The totals
 start at 0 on upgrade, and a crash between a write's commit and its count undercounts that write. A cycle's counts
 are taken just before its apply, so a forget that commits between the two can count the findings of a delta the
 apply then skips.

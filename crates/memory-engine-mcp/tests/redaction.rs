@@ -510,6 +510,18 @@ async fn a_call_record_keeps_its_identifiers_under_any_list() {
     let payload: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(payload["call"], call.as_str());
     assert_eq!(payload["machine"], "laptop");
+    // The captured result of that call still finds its record.
+    let result = common::event("post-tool-use-mcp-me-recall", "linked", 0, 1).json(|v| {
+        v["tool_response"] = json!([{ "type": "text", "text": format!("call {call}\n{{}}") }]);
+    });
+    let posted = server.post_event("laptop", &result).await;
+    assert!(posted.is(204, Some("stored")), "{posted:?}");
+    let linked =
+        server.number("SELECT call_event FROM lifecycle_receipts WHERE event_id = 'linked'");
+    let record = format!(
+        "SELECT COUNT(*) FROM events WHERE id = {linked} AND json_extract(payload, '$.call') = '{call}'"
+    );
+    assert_eq!(server.number(&record), 1);
 
     // Without the server's own `project` block these members are content.
     let mut bare = remembered.clone();
