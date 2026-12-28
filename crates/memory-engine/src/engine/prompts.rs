@@ -1,8 +1,6 @@
 //! Which prompts of a session become searchable (#1339, decision 2): one rule for live capture,
 //! imports and the first pass over stored events.
 
-use std::collections::BTreeSet;
-
 /// Why a prompt is not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotKept {
@@ -40,15 +38,42 @@ pub const LEFT_OUT: &str = "[pasted text left out]";
 const END_BYTES: usize = MAX_BYTES / 2;
 const PLACEHOLDER: &str = "[REDACTED:";
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes the scans below read, so a test can tell a pass from a rescan.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a scan that read `hay` up to `at`, or whole: nothing outside tests.
+#[cfg_attr(not(test), expect(unused_variables, clippy::missing_const_for_fn))]
+fn scanned(hay: &str, at: Option<usize>) -> Option<usize> {
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + at.unwrap_or(hay.len()) + 1));
+    at
+}
+
+/// `hay.find(pattern)`. Every scan of a prompt's text goes through here or through
+/// [`find_char`]: in tests they count the bytes read, which is how
+/// `the_work_grows_with_the_length` holds the rule to one pass.
+fn find(hay: &str, pattern: &str) -> Option<usize> {
+    scanned(hay, hay.find(pattern))
+}
+
+/// The first character of `hay` that `is` accepts, counted as [`find`] is.
+fn find_char(hay: &str, is: impl Fn(char) -> bool) -> Option<usize> {
+    scanned(hay, hay.find(is))
+}
+
 /// The name of the tag that opens `text`: the run of ASCII alphanumerics, `_` and `-` after a `<`
 /// that an ASCII letter follows.
 fn tag_name(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('<')?;
     rest.starts_with(|c: char| c.is_ascii_alphabetic())
         .then(|| {
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .unwrap_or(rest.len());
+            let end = find_char(rest, |c| {
+                !(c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .unwrap_or(rest.len());
             &rest[..end]
         })
 }
@@ -58,20 +83,25 @@ fn is_block(name: &str) -> bool {
     name.starts_with("ide_") || name == "pasted_content"
 }
 
-/// `text` with each editor or paste block replaced by [`LEFT_OUT`], up to its closing tag or, when
-/// it never closes, to the end.
+/// `text` with each editor or paste block replaced by [`LEFT_OUT`], up to the end of its closing
+/// tag or, when it never closes, to the end.
 fn without_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find('<') {
+    while let Some(at) = find(rest, "<") {
         let (before, from) = rest.split_at(at);
         out.push_str(before);
         if let Some(name) = tag_name(from).filter(|name| is_block(name)) {
             out.push_str(LEFT_OUT);
-            let close = format!("</{name}>");
-            rest = from
-                .find(&close)
-                .map_or("", |end| &from[end + close.len()..]);
+            // A real paste closes as `</pasted_content id="1">`: the closing tag may repeat the
+            // opening one's attributes.
+            let close = format!("</{name}");
+            rest = find(from, &close)
+                .and_then(|end| {
+                    let after = &from[end + close.len()..];
+                    find(after, ">").map(|gt| &after[gt + 1..])
+                })
+                .unwrap_or("");
         } else {
             out.push('<');
             rest = &from[1..];
@@ -83,23 +113,38 @@ fn without_blocks(text: &str) -> String {
 
 /// The distinct words of the user's own in `text`, counted up to [`MIN_WORDS`]: not the markers
 /// of what was left out or redacted, nor a slash command's name.
+///
+/// One pass that stops at the floor: a prompt at the body limit that holds nothing but
+/// placeholders costs its length once, on the path of the hook's delivery.
 fn own_words(text: &str) -> usize {
-    let mut own = text.replace(LEFT_OUT, " ");
-    while let Some(start) = own.find(PLACEHOLDER) {
-        let end = own[start..].find(']').map_or(own.len(), |e| start + e + 1);
-        own.replace_range(start..end, " ");
-    }
-    let own = if own.starts_with('/') {
-        own.split_once(char::is_whitespace)
+    let mut rest = if text.starts_with('/') {
+        text.split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest)
     } else {
-        own.as_str()
+        text
     };
-    let lowered = own.to_lowercase();
-    let words: BTreeSet<&str> = lowered
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let mut words: Vec<String> = Vec::with_capacity(MIN_WORDS);
+    while words.len() < MIN_WORDS {
+        if let Some(after) = rest.strip_prefix(LEFT_OUT) {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(PLACEHOLDER) {
+            rest = find(after, "]").map_or("", |end| &after[end + 1..]);
+        } else {
+            let end = find_char(rest, |c| !c.is_alphanumeric()).unwrap_or(rest.len());
+            let Some(first) = rest.chars().next() else {
+                break;
+            };
+            if end == 0 {
+                rest = &rest[first.len_utf8()..];
+                continue;
+            }
+            let word = rest[..end].to_lowercase();
+            if !words.contains(&word) {
+                words.push(word);
+            }
+            rest = &rest[end..];
+        }
+    }
     words.len()
 }
 
@@ -176,6 +221,32 @@ mod tests {
                 Err(NotKept::Markup),
             ),
             ("<command-name>/clear</command-name>", Err(NotKept::Markup)),
+            // The other openings met in 7,228 prompts of real session records.
+            (
+                "<system-reminder>four words of reminder</system-reminder>",
+                Err(NotKept::Markup),
+            ),
+            (
+                "<local-command-caveat>the messages below were generated</local-command-caveat>",
+                Err(NotKept::Markup),
+            ),
+            (
+                "<command-message>the review skill is running</command-message>",
+                Err(NotKept::Markup),
+            ),
+            (
+                "<external-cli-output>four words of output</external-cli-output>",
+                Err(NotKept::Markup),
+            ),
+            // A paste as the harness writes it: its closing tag repeats the id.
+            (
+                "<pasted_content id=\"1\">a long log line</pasted_content id=\"1\">\nwhy does this log say so?",
+                Ok("[pasted text left out]\nwhy does this log say so?"),
+            ),
+            (
+                "<pasted_content id=\"1\">a pasted text and nothing else</pasted_content id=\"1\">",
+                Err(NotKept::TooShort),
+            ),
             (
                 "<local-command-stdout>four words of output</local-command-stdout>",
                 Err(NotKept::Markup),
@@ -254,5 +325,49 @@ mod tests {
             head.len() + tail.len() + left_out.parse::<usize>().unwrap(),
             text.len()
         );
+    }
+
+    /// The bytes `searchable` reads on `text`.
+    fn work(text: &str) -> usize {
+        SCANNED.with(|n| n.set(0));
+        let _ = searchable(text);
+        SCANNED.with(std::cell::Cell::get)
+    }
+
+    /// The rule runs on the path of the hook's delivery, on texts up to the body limit, so its
+    /// work must grow with the length, not with its square: every scan is counted, and eight
+    /// times the text may read at most nine times as much. A rescan from the start, as the first
+    /// version did after each placeholder, reads 64 times as much. No clock is involved.
+    #[test]
+    fn the_work_grows_with_the_length() {
+        let cases: [(&str, &dyn Fn(usize) -> String); 7] = [
+            ("placeholders", &|n| {
+                "[REDACTED:aws-access-key]\u{1} ".repeat(n)
+            }),
+            ("an unclosed placeholder each", &|n| {
+                "[REDACTED:x ".repeat(n)
+            }),
+            ("closed blocks", &|n| {
+                "<ide_selection>x</ide_selection> ".repeat(n)
+            }),
+            ("unclosed blocks", &|n| "<ide_selection>x ".repeat(n)),
+            ("nested blocks", &|n| {
+                format!("{}{}", "<ide_a>".repeat(n), "</ide_a>".repeat(n))
+            }),
+            ("closing tags that never end", &|n| {
+                format!("why is that so {}", "<ide_a>x</ide_a ".repeat(n))
+            }),
+            ("angle brackets and one repeated word", &|n| {
+                "<a< ".repeat(n)
+            }),
+        ];
+        for (name, make) in cases {
+            let (small, large) = (work(&make(1_000)), work(&make(8_000)));
+            assert!(small > 0, "{name}: nothing was counted");
+            assert!(
+                large <= small * 9,
+                "{name}: {small} bytes read for 1,000 units, {large} for 8,000"
+            );
+        }
     }
 }
