@@ -571,26 +571,73 @@ lock_release() {
 	lock_check && rm -rf "$O/lock"
 }
 
-send() {
+# post CURL-ARGUMENT...: one request to the event route; CODE := its status, 000 when nothing answered.
+post() {
 	CODE=$(printf 'Authorization: Bearer %s\n' "$TOK" |
 		curl -q -g -s --noproxy '*' -o /dev/null -w '%{http_code}' --connect-timeout 5 --speed-limit 8192 \
-			--speed-time 60 -H @- -H "@$1/headers" --data-binary "@$1/body" "$URL/lifecycle/events") || CODE=000
+			--speed-time 60 -H @- "$@" "$URL/lifecycle/events") || CODE=000
 }
 
-# drain: deliver the queue oldest first; fails on a stop, with every event not yet answered still queued.
+# ready: this flusher still holds the lock, stamped now, and the endpoint is the one it read.
+ready() {
+	lock_check || return 1
+	read_line "$O/endpoint" && [ "$RL" = "$URL" ] || return 1
+	lock_renew
+}
+
+# read_head ID: N := how often event ID got no answer from a server that was up, AT := when that was written; fails, with N
+# empty, when outbox/head is not a whole line about ID.
+read_head() {
+	N=
+	read_line "$O/head" || return 1
+	case $RL in "$1 "[0-4]" "[1-9]*) ;; *) return 1 ;; esac
+	AT=${RL##* }
+	case $AT in *[!0-9]* | ?????????????*) return 1 ;; esac
+	_n=${RL#* }
+	_n=${_n%% *}
+	[ "$RL" = "$1 $_n $AT" ] && N=$_n
+}
+
+# unanswered ID: write down that event ID got no answer once more; succeeds at the fifth time the server was up.
+unanswered() {
+	N=$((${N:--1} + 1))
+	[ "$N" -lt 5 ] || return 0
+	now && lock_check && printf '%s %s %s\n' "$1" "$N" "$NOW" >"$O/tmp/$$.head" && mv "$O/tmp/$$.head" "$O/head"
+	return 1
+}
+
+# leave: forget the head's line before its event leaves the queue, so that one sent again by hand starts from nothing.
+leave() {
+	[ -z "$N" ] || rm -f "$O/head"
+}
+
+park() {
+	leave
+	mv "$1" "$O/rejected/${1##*/}" || { heal && mv "$1" "$O/rejected/${1##*/}"; }
+}
+
+# drain: deliver the queue oldest first; fails on a stop, with every event not yet answered still queued. An event that got no
+# answer is sent again, at most once a minute, only to a server that answers an empty request, with the 400 of a request that
+# names no event; after five such tries it is parked, so that it does not hold the queue for good (#1363).
 drain() {
 	for _ev in "$O"/[0-9]*; do
 		[ -d "$_ev" ] || continue
-		lock_check || return 1
-		read_line "$O/endpoint" && [ "$RL" = "$URL" ] || return 1
-		lock_renew
-		send "$_ev"
+		_id=${_ev##*/}
+		ready || return 1
+		if read_head "$_id"; then
+			[ "$N" -gt 0 ] && [ "$NOW" -ge "$AT" ] && [ $((NOW - AT)) -lt 60 ] && return 1
+			post --data-binary ''
+			[ "$CODE" = 400 ] && ready || return 1
+		fi
+		post -H "@$_ev/headers" --data-binary "@$_ev/body"
 		case $CODE in
-		204) rm -rf "$_ev" ;;
-		400 | 409 | 413 | 422)
-			mv "$_ev" "$O/rejected/${_ev##*/}" || { heal && mv "$_ev" "$O/rejected/${_ev##*/}"; } || return 1
+		204)
+			leave
+			rm -rf "$_ev"
 			;;
-		# Retry (408, 429, 5xx, 000) and hold (everything else) both end the flush with the queue intact; they differ
+		400 | 409 | 413 | 422) park "$_ev" || return 1 ;;
+		000 | 408 | 502 | 504) unanswered "$_id" && park "$_ev" || return 1 ;;
+		# Retry (429, any other 5xx) and hold (everything else) both end the flush with the queue intact; they differ
 		# only in what the session-start status line reports (#1030).
 		*) return 1 ;;
 		esac
