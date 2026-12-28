@@ -82,7 +82,13 @@ pub trait Retraction: Send + Sync {
     ///   in its bucket subtree, the events whose top-level `payload.machine` names it or that
     ///   sit there, the facts built on those events, the bucket's activities and session
     ///   checkpoints, the activities it captured (wherever they sit), and its lifecycle
-    ///   receipts, quarantine records and segments.
+    ///   receipts, quarantine records and segments. The prompts kept for its events go with
+    ///   them (#1339).
+    /// - [`EraseTarget::Prompt`]: one kept prompt, by its event's row. Its row goes, with its
+    ///   full-text index entry and its vector; a tombstone that names nothing blocks its text
+    ///   for good, and one that named the prompt loses the name. Its event stays, with the
+    ///   text: only [`EraseTarget::Machine`] removes that. A prompt that is not kept deletes
+    ///   nothing and records nothing.
     ///
     /// Every target adds every wisdom fact whose lineage names a taken fact (transitively), the
     /// summaries naming one, the activities that promoted one, and every incident edge. A

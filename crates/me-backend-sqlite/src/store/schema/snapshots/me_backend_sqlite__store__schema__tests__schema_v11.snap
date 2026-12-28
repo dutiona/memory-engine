@@ -131,6 +131,9 @@ CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
 -- index: idx_prompts_home
 CREATE INDEX idx_prompts_home ON prompts(scope_id, at DESC);
 
+-- index: idx_prompts_waiting
+CREATE INDEX idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
+
 -- index: idx_recall_injections_session
 CREATE INDEX idx_recall_injections_session ON recall_injections(machine, session_id, start_key);
 

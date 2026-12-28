@@ -134,8 +134,8 @@ impl MemoryEngine {
         self.storage.unforget_fact(id, Timestamp::now()).await
     }
 
-    /// Erase `target`, the store's one hard delete: facts, or everything a machine
-    /// wrote (#1023). What it takes and leaves is
+    /// Erase `target`, the store's one hard delete: facts, everything a machine wrote
+    /// (#1023), or one kept prompt (#1339). What it takes and leaves is
     /// [`Retraction::erase`](me_storage::Retraction::erase)'s contract; the in-memory graph
     /// drops the erased facts' nodes and edges after the commit. This is a maintenance
     /// operation, never a model tool (ADR-0020 §8), and backups keep their copies.

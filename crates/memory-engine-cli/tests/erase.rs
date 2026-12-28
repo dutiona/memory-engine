@@ -661,11 +661,21 @@ async fn erase_refuses_while_the_store_is_held() {
 
 /// A store where `laptop` typed one prompt; its event's row.
 async fn store_with_a_prompt() -> (TempDir, PathBuf, i64) {
-    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("memory.db");
+    assert_eq!(
+        deliver_the_prompt(&db).await,
+        memory_engine::types::lifecycle::Recorded::Stored { fact: None }
+    );
+    let event = sql_i64(&db, "SELECT event_id FROM prompts");
+    (dir, db, event)
+}
+
+/// Deliver laptop's one prompt to the store at `db`, as its hook would, and close the store.
+async fn deliver_the_prompt(db: &Path) -> memory_engine::types::lifecycle::Recorded {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
     let mut engine = memory_engine::MemoryEngine::builder(4)
-        .path(db.clone())
+        .path(db.to_path_buf())
         .build()
         .unwrap();
     let now = memory_engine::types::Timestamp::now();
@@ -691,13 +701,12 @@ async fn store_with_a_prompt() -> (TempDir, PathBuf, i64) {
             text: Some(format!("why does the {SENTINEL} wade in the shallows")),
         },
     };
-    engine
+    let recorded = engine
         .record_lifecycle_event(&delivery, Ok(record), &[])
         .await
         .unwrap();
     engine.close().await.unwrap();
-    let event = sql_i64(&db, "SELECT event_id FROM prompts");
-    (dir, db, event)
+    recorded
 }
 
 /// #1339, decision 9: `erase --prompt` takes the prompt out of recall for good and says what it
@@ -752,6 +761,18 @@ async fn erase_prompt_takes_the_prompt_and_leaves_its_event() {
         ),
         1
     );
+
+    // `dump events` still shows the text, and a repeated delivery is a duplicate: no row again.
+    cli(&db)
+        .args(["--format", "json", "dump", "events"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(SENTINEL));
+    assert_eq!(
+        deliver_the_prompt(&db).await,
+        memory_engine::types::lifecycle::Recorded::Duplicate
+    );
+    assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 0);
 
     // Erased twice, or never kept: not found. A positive number is no prompt's ID.
     cli(&db)

@@ -1039,13 +1039,15 @@ A kept prompt whose text a forget blocks still gets its row; reads will filter i
 **Vectors.** The [drain](#embedding-queue) embeds a prompt only when no memory is due: a new memory waits at most for
 the one prompt being embedded, never behind the history, and while memories keep coming due, during an import for
 instance, the prompts wait, with no bound.
-[`status`](cli-inspector.md) shows how many. The answers of the table above apply to a prompt as to a memory, with two
-differences. A vector and a refusal are stamped with the identity of the embedding provider the server runs with
+[`status`](cli-inspector.md) shows how many. What the embedder answers decides what happens to a prompt as the table
+under [Embedding queue](#embedding-queue) says for an item, and never touches the queue's pause, which no prompt sets
+or clears. Two more differences. A vector and a refusal are stamped with the identity of the embedding provider the server runs with
 (ADR-0015, the served artifact included): the drain makes again every vector stamped otherwise and leaves alone a
 prompt refused under its own identity, so a change of model needs no step, and a prompt's vector neither sets nor
-needs the store's recorded identity. It records the store's dimension where none is recorded, as a memory stored
-before its vector does, so that a store whose only vectors are prompts' still exports. And a rejected key met on a prompt does not pause the queue: the pause stays the
-memories' own.
+needs the store's recorded identity; a kept prompt records the store's dimension where none is recorded, as a memory
+stored before its vector does, so that a store whose only rows are prompts still exports. And the drain reads the
+backlog, the prompts with no vector, through an index; the prompts that another identity embedded or refused are found
+by a scan of the table, once per step, which a change of model pays and a day's work does not.
 
 **Erasing.** `erase --machine` takes a machine's prompts with their events. `erase --prompt` takes one prompt out of
 recall for good and leaves its text in the event log ([CLI reference](cli-inspector.md), under `erase`).

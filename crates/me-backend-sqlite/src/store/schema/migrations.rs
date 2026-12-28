@@ -808,7 +808,8 @@ CREATE TRIGGER IF NOT EXISTS prompts_fts_au AFTER UPDATE OF event_id, content ON
     INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content);
     INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content);
 END;
-CREATE INDEX IF NOT EXISTS idx_prompts_home ON prompts(scope_id, at DESC);",
+CREATE INDEX IF NOT EXISTS idx_prompts_home ON prompts(scope_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;",
     )
     .map_err(StorageError::backend)?;
     let present: bool = tx

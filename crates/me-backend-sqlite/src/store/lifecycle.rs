@@ -407,6 +407,10 @@ fn capture_event(
             prompt,
             key.received_at,
         )?;
+        // As a memory stored before its vector does: a store whose only rows are prompts must
+        // still open for the commands that need its dimension, an export among them. The
+        // identity stays the memories' own.
+        super::embedding_meta::record_dim_if_unknown(tx, embed_dim)?;
     }
     if let Some((activity, window)) = &capture.activity {
         let mut activity = activity.clone();
@@ -1395,6 +1399,10 @@ mod tests {
             asked.to_owned(),
         )];
         assert_eq!(rows(), kept);
+        assert_eq!(
+            crate::store::embedding_meta::load_recorded(&h.conn).unwrap(),
+            me_types::types::RecordedEmbedding::Dimension(4)
+        );
 
         // A repeated delivery is a duplicate and adds none.
         assert_eq!(

@@ -329,21 +329,21 @@ pub fn validate_snapshot(snapshot: &EngineSnapshot) -> Result<()> {
     Ok(())
 }
 
-/// A prompt (#1339) names an event and a scope of this snapshot and holds a vector of the store's
-/// width or none; a tombstone may name a prompt of this snapshot.
+/// A prompt (#1339) names an event and a scope of this snapshot; a tombstone may name a prompt of
+/// this snapshot.
 fn validate_prompts(
     snapshot: &EngineSnapshot,
     event_ids: &std::collections::HashSet<i64>,
 ) -> Result<()> {
     let scope_ids: std::collections::HashSet<i64> = snapshot.scopes.iter().map(|s| s.id).collect();
     for prompt in &snapshot.prompts {
-        let width = prompt.embedding.len();
+        // A vector's width is its own: one made before a change of dimension waits to be made
+        // again (#1339, decision 11).
         if !event_ids.contains(&prompt.event_id)
             || !(prompt.scope_id == 1 || scope_ids.contains(&prompt.scope_id))
-            || !(width == 0 || width == snapshot.embed_dim)
         {
             return Err(MemoryError::Internal(format!(
-                "snapshot prompt {} is invalid: its event, its scope {} or its vector's width {width}",
+                "snapshot prompt {} is invalid: its event, or its scope {}",
                 prompt.event_id, prompt.scope_id
             )));
         }

@@ -21,6 +21,9 @@ use super::{
 /// or refused.
 const DUE: &str = "NOT (embedded_by IS ?1 AND (embedding IS NOT NULL OR failed_at IS NOT NULL))";
 
+/// The backlog, whoever asks: no vector and no refusal. The predicate of `idx_prompts_waiting`.
+const WAITING: &str = "embedding IS NULL AND failed_at IS NULL";
+
 /// Keep the prompt of event `event_id`, due for its vector at `now`; `false` when the event
 /// already has its row.
 ///
@@ -66,13 +69,16 @@ pub(crate) fn insert(
 ///
 /// `MemoryError::Storage` on a query failure or an unparseable timestamp.
 pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPrompt> {
-    let row = conn
-        .query_row(
+    // The backlog first, through its index (`idx_prompts_waiting`): the prompts with no vector
+    // and no refusal, whoever asks. Only when none is left does the scan for what another
+    // identity embedded or refused run, once per call: a change of model, not the daily path.
+    let read = |filter: &str, identity: Option<&str>| {
+        conn.query_row(
             &format!(
                 "SELECT event_id, content, attempts, next_attempt_at FROM prompts
-                  WHERE {DUE} ORDER BY next_attempt_at, event_id LIMIT 1"
+                  WHERE {filter} ORDER BY next_attempt_at, event_id LIMIT 1"
             ),
-            [identity],
+            rusqlite::params_from_iter(identity),
             |r| {
                 Ok((
                     PendingPrompt {
@@ -85,7 +91,22 @@ pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPro
             },
         )
         .optional()
-        .map_err(StorageError::backend)?;
+        .map_err(StorageError::backend)
+    };
+    let waiting = read(WAITING, None)?;
+    let row = match waiting {
+        Some((_, at)) if at <= now => waiting,
+        // None is due in the backlog: another identity's may be, and the earlier of the two
+        // is the answer.
+        _ => match (waiting, read(DUE, Some(identity))?) {
+            (Some(a), Some(b)) => Some(if (b.1, b.0.event_id) < (a.1, a.0.event_id) {
+                b
+            } else {
+                a
+            }),
+            (a, b) => a.or(b),
+        },
+    };
     Ok(match row {
         None => NextPrompt::Idle,
         Some((item, at)) if at <= now => NextPrompt::Due(item),
@@ -95,8 +116,7 @@ pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPro
 
 /// Write the vector `identity` made for prompt `event_id`, over any other.
 ///
-/// `false` when the prompt is gone. A store that records neither an identity nor a dimension
-/// records the vector's width, as a memory stored before its vector does.
+/// `false` when the prompt is gone.
 ///
 /// # Errors
 ///
@@ -115,8 +135,7 @@ pub fn complete(
             actual: embedding.len(),
         });
     }
-    let tx = conn.unchecked_transaction().map_err(classify)?;
-    let written = tx
+    let written = conn
         .execute(
             "UPDATE prompts SET embedding = ?2, embedded_by = ?3, attempts = 0, last_error = NULL,
                                 failed_at = NULL
@@ -124,12 +143,6 @@ pub fn complete(
             params![event_id, serialize_embedding(embedding), identity],
         )
         .map_err(classify)?;
-    if written == 1 {
-        // The width, never the identity: a store whose only vectors are prompts' must still
-        // open for the commands that need its dimension, an export among them.
-        super::embedding_meta::record_dim_if_unknown(&tx, expected_dim)?;
-    }
-    tx.commit().map_err(classify)?;
     Ok(written == 1)
 }
 
@@ -252,54 +265,47 @@ pub(crate) fn optimize(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Every prompt, in event order (the JSON export).
+/// Every prompt, in event order, one at a time (the JSON export streams them).
+///
+/// A vector is read at its own width: after a change of model to another dimension, the
+/// prompts keep the vectors of the model before until the drain makes them again.
 ///
 /// # Errors
 ///
-/// `MemoryError::Storage` on a query failure, or a vector that is not `dim` wide.
-pub fn list_all(conn: &Connection, dim: usize) -> Result<Vec<PromptSnapshot>> {
+/// `MemoryError::Storage` on a query failure or a vector whose bytes are no whole `f32`s; the
+/// error of `f`, which stops the read.
+pub fn for_each(conn: &Connection, f: &mut dyn FnMut(PromptSnapshot) -> Result<()>) -> Result<()> {
     let mut stmt = conn
         .prepare(
             "SELECT event_id, scope_id, machine, session_id, at, content, content_hash, embedding,
                     embedded_by, attempts, next_attempt_at, last_error, failed_at
                FROM prompts ORDER BY event_id",
         )
-        .map_err(StorageError::backend)?;
-    let rows = stmt
-        .query_map([], |r| {
-            let at: String = r.get(4)?;
-            let next_attempt_at: String = r.get(10)?;
-            let failed_at: Option<String> = r.get(12)?;
-            Ok((
-                PromptSnapshot {
-                    event_id: r.get(0)?,
-                    scope_id: r.get(1)?,
-                    machine: r.get(2)?,
-                    session_id: r.get(3)?,
-                    at: parse_timestamp(&at)?,
-                    content: r.get(5)?,
-                    content_hash: r.get(6)?,
-                    embedding: Vec::new(),
-                    embedded_by: r.get(8)?,
-                    attempts: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(u32::MAX),
-                    next_attempt_at: parse_timestamp(&next_attempt_at)?,
-                    last_error: r.get(11)?,
-                    failed_at: parse_optional_timestamp(failed_at.as_deref())?,
-                },
-                r.get::<_, Option<Vec<u8>>>(7)?,
-            ))
-        })
-        .map_err(StorageError::backend)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(StorageError::backend)?;
-    rows.into_iter()
-        .map(|(mut prompt, blob)| {
-            if let Some(blob) = blob {
-                prompt.embedding = deserialize_embedding(&blob, dim)?;
-            }
-            Ok(prompt)
-        })
-        .collect()
+        .map_err(classify)?;
+    let mut rows = stmt.query([]).map_err(classify)?;
+    while let Some(r) = rows.next().map_err(classify)? {
+        let at: String = r.get(4).map_err(classify)?;
+        let next_attempt_at: String = r.get(10).map_err(classify)?;
+        let failed_at: Option<String> = r.get(12).map_err(classify)?;
+        let blob: Option<Vec<u8>> = r.get(7).map_err(classify)?;
+        let blob = blob.unwrap_or_default();
+        f(PromptSnapshot {
+            event_id: r.get(0).map_err(classify)?,
+            scope_id: r.get(1).map_err(classify)?,
+            machine: r.get(2).map_err(classify)?,
+            session_id: r.get(3).map_err(classify)?,
+            at: parse_timestamp(&at).map_err(classify)?,
+            content: r.get(5).map_err(classify)?,
+            content_hash: r.get(6).map_err(classify)?,
+            embedding: deserialize_embedding(&blob, blob.len() / 4)?,
+            embedded_by: r.get(8).map_err(classify)?,
+            attempts: u32::try_from(r.get::<_, i64>(9).map_err(classify)?).unwrap_or(u32::MAX),
+            next_attempt_at: parse_timestamp(&next_attempt_at).map_err(classify)?,
+            last_error: r.get(11).map_err(classify)?,
+            failed_at: parse_optional_timestamp(failed_at.as_deref()).map_err(classify)?,
+        })?;
+    }
+    Ok(())
 }
 
 /// Write `prompts` back as exported (the JSON restore), after the events and scopes they name
@@ -366,6 +372,16 @@ mod tests {
             assert!(insert(&conn, n, 1, "laptop", "s", at(n), text, at(n)).unwrap());
         }
         conn
+    }
+
+    fn list_all(conn: &Connection) -> Vec<PromptSnapshot> {
+        let mut all = Vec::new();
+        for_each(conn, &mut |prompt| {
+            all.push(prompt);
+            Ok(())
+        })
+        .unwrap();
+        all
     }
 
     fn due(conn: &Connection, identity: &str) -> Option<i64> {
@@ -447,21 +463,18 @@ mod tests {
         assert_eq!(due(&conn, "a"), Some(1));
     }
 
-    /// A prompt's vector records the store's width and no identity; once the store records an
-    /// identity, `status` counts as waiting what that identity has not embedded.
+    /// Once the store records an identity, `status` counts as waiting what that identity has
+    /// not embedded; a prompt's vector sets none.
     #[test]
     fn status_counts_under_the_identity_the_store_records() {
-        use me_types::types::{EmbeddingFingerprint, RecordedEmbedding};
+        use me_types::types::EmbeddingFingerprint;
         let conn = store(&["why does the heron wade", "where does the kestrel nest"]);
         let (old, new) = (
             EmbeddingFingerprint::new("old", "provider", 4),
             EmbeddingFingerprint::new("new", "provider", 4),
         );
         complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], &old.digest(), 4).unwrap();
-        assert_eq!(
-            crate::store::embedding_meta::load_recorded(&conn).unwrap(),
-            RecordedEmbedding::Dimension(4)
-        );
+        assert_eq!(crate::store::embedding_meta::load(&conn).unwrap(), None);
         assert_eq!(status(&conn).unwrap().waiting, 1);
 
         // The store now records the new model: the old model's vector is work to do again.
@@ -582,19 +595,66 @@ mod tests {
         check_index(&conn);
     }
 
+    /// The vectors come back at their own width: after a change of model to another dimension
+    /// the prompts keep the old ones until the drain makes them again, and an export must not
+    /// fail meanwhile.
     #[test]
     fn an_export_restored_holds_the_same_prompts() {
-        let conn = store(&["why does the heron wade", "where does the kestrel nest"]);
+        let conn = store(&[
+            "why does the heron wade",
+            "where does the kestrel nest",
+            "when does the osprey fish",
+        ]);
         complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "a", 4).unwrap();
         record_failure(&conn, 2, "too long", EmbeddingFailure::Fail, "a", at(10)).unwrap();
-        let exported = list_all(&conn, 4).unwrap();
+        complete(&conn, 3, &[1.0, 0.0], "narrow", 2).unwrap();
+        let exported = list_all(&conn);
         assert_eq!(exported[0].embedding, [1.0, 0.0, 0.0, 0.0]);
         assert!(exported[1].embedding.is_empty() && exported[1].failed_at == Some(at(10)));
+        assert_eq!(exported[2].embedding, [1.0, 0.0]);
 
         conn.execute("DELETE FROM prompts", []).unwrap();
         restore(&conn, &exported).unwrap();
-        assert_eq!(list_all(&conn, 4).unwrap(), exported);
+        assert_eq!(list_all(&conn), exported);
         assert_eq!(matching(&conn, "kestrel"), [2]);
         check_index(&conn);
+    }
+
+    /// The backlog is read through its index, and another identity's work only when the
+    /// backlog holds nothing due.
+    #[test]
+    fn the_backlog_is_read_through_its_index() {
+        let conn = store(&["why does the heron wade", "where does the kestrel nest"]);
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT event_id FROM prompts WHERE {WAITING}
+                 ORDER BY next_attempt_at, event_id LIMIT 1"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.contains("idx_prompts_waiting")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+
+        // A prompt of the backlog that backs off does not hide what another identity left due.
+        complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "old", 4).unwrap();
+        let retry = EmbeddingFailure::Retry {
+            at: at(5_000),
+            answered: true,
+        };
+        record_failure(&conn, 2, "busy", retry, "new", at(10)).unwrap();
+        assert_eq!(due(&conn, "new"), Some(1));
+        assert_eq!(
+            next(&conn, at(1_000), "old").unwrap(),
+            NextPrompt::NotBefore(at(5_000))
+        );
     }
 }

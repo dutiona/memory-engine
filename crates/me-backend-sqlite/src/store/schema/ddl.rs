@@ -367,4 +367,5 @@ CREATE INDEX IF NOT EXISTS idx_facts_home ON facts(scope_id, min(coalesce(t_vali
 CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
 CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
 CREATE INDEX IF NOT EXISTS idx_prompts_home ON prompts(scope_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
 ";
