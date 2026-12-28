@@ -222,7 +222,7 @@ The four tiers are mutually exclusive (a fact appears in at most one tier). The 
 The Memory layer supports two complementary sub-modes:
 
 - **Retrospective memory** — what happened. Bi-temporal facts with Ebbinghaus decay, the consolidation pipeline, and the conflict arbiter. This is the path most of the engine surface area exercises.
-- **Prospective memory** — what should happen _when_. Time-anchored intentions whose "due" status is a function of `t_valid` versus the current clock plus the active scope filter. An intention is recorded before its date: a fact whose `t_valid` was past already when it was recorded is retrospective.
+- **Prospective memory** — what should happen _when_. Time-anchored intentions whose "due" status is a function of `t_valid` versus the current clock plus the active scope filter. An intention is recorded before its date: a fact whose `t_valid` was not ahead when it was recorded is retrospective.
 
 This split is shipped, not aspirational. The cognitive-science basis is the prospective-memory literature (McDaniel & Einstein 2007, _Prospective Memory: An Overview and Synthesis of an Emerging Field_) and the framing is consistent with DeepMind's cognitive taxonomy §7.5.4 "Prospective memory" sub-faculty (Burnell et al. 2026).
 

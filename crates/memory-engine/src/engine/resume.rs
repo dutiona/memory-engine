@@ -106,7 +106,7 @@ impl MemoryEngine {
         };
 
         // Step 3: Stamp surfaced_at on ALL due facts across ALL tiers (#93).
-        // A fact is "due" if t_valid <= now AND not bi-temporally invalidated,
+        // A fact is "due" if t_created < t_valid <= now AND not bi-temporally invalidated,
         // regardless of which tier claimed it. The valid-time test is the shared
         // `Fact::is_temporally_due` predicate (#477) — the single source of truth
         // the SQL `list_due` and `explain`'s FactState::Due both mirror, so they

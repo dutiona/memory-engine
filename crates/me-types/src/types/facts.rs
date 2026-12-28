@@ -118,7 +118,8 @@ pub struct Fact {
     /// Valid-time start: when the fact became true in the world. `None` = "valid since
     /// creation" (unbounded/unknown). Active-at queries treat `None` as valid from the
     /// beginning, but the due/scheduling query requires a concrete `t_valid`, later than
-    /// `t_created`. A captured or imported memory has the time of its message here.
+    /// `t_created`. A captured or imported memory has the time of its message here, or that of its
+    /// receipt when the message claims a later one.
     pub t_valid: Option<Timestamp>,
     /// Valid-time end: when the fact stopped being true; `None` = still valid.
     pub t_invalid: Option<Timestamp>,

@@ -60,7 +60,7 @@ memory-engine-cli --format json stats
 memory-engine-cli --format plain stats   # scriptable: facts.active=42
 ```
 
-Shows fact counts (total, active, expired, pinned, and due: reminders whose date has come), edge counts, event count, scope depth, and storage size. It also
+Shows fact counts (total, active, expired, pinned, and due: reminders whose date has come, and was still ahead when they were recorded), edge counts, event count, scope depth, and storage size. It also
 reads a store that holds events and no fact (see the dimension note below).
 
 #### `inspect <id>` — Fact Details
@@ -78,7 +78,7 @@ Shows all 17 fields of a fact: content, type, importance scores, bi-temporal tim
 memory-engine-cli explain 42
 ```
 
-Shows why a fact is in its current state: active/expired/pinned/due, scope path, importance breakdown (base vs composite), access count, source event ID, and graph context (degree, component size, neighbor IDs). A forgotten fact shows `Expired { reason: Forgotten { at, reason, record_event_id } }`: when, why, and the forget's call record (#1023).
+Shows why a fact is in its current state: active/expired/pinned/due (its date has come, and was still ahead when it was recorded, so a captured memory is never due), scope path, importance breakdown (base vs composite), access count, source event ID, and graph context (degree, component size, neighbor IDs). A forgotten fact shows `Expired { reason: Forgotten { at, reason, record_event_id } }`: when, why, and the forget's call record (#1023).
 
 #### `query <text>` — Full-Text + (optional) Vector Search
 

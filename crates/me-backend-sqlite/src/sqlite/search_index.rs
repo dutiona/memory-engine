@@ -354,6 +354,10 @@ mod tests {
             f.base_importance = if i % 10 < 5 { 0.2 } else { 0.8 };
             // In every scope: a start or an end, before now or after it.
             f.t_valid = (i % 8 == 2).then(|| now + me_types::types::Duration::hours(i - 24));
+            if f.t_valid.is_some() {
+                // Recorded before its date: a reminder, or `ValidDue` would match nothing.
+                f.t_created = now - me_types::types::Duration::hours(30);
+            }
             f.t_invalid = (i % 8 == 5).then(|| now + me_types::types::Duration::hours(i - 23));
             store.insert(&f).unwrap();
         }

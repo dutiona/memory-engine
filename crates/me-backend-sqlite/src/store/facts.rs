@@ -331,9 +331,9 @@ impl<'a> FactStore<'a> {
     ///
     /// A text an import meets again strengthens its memory instead of making a second one: "memory
     /// decays unless reinforced". `access_count` goes up by one, `last_accessed` moves to the later time
-    /// and `t_created` to the earlier, so first and last seen do not depend on the order of the imports.
-    /// But `t_created` never moves before the `t_valid` of a memory that was valid when it was recorded:
-    /// that would make a reminder of it (#1359). `t_valid` itself never moves.
+    /// and `t_created` to the earlier. But `t_created` never moves before the `t_valid` of a memory that
+    /// was valid when it was recorded: that would make a reminder of it (#1359). `t_valid` itself never
+    /// moves, so of two copies with different dates the one stored first keeps its own.
     /// `is_pinned` and the importance keep the stronger of the two; how often a text comes back does not
     /// raise its importance. The same text in another scope is another memory, and an expired one is
     /// never reinforced.
@@ -1024,7 +1024,7 @@ impl<'a> FactStore<'a> {
 
     /// Earliest future `t_valid` among active reminders: the next instant at which
     /// [`list_due`](Self::list_due) has one more.
-    /// Excludes bi-temporally invalidated facts.
+    /// Excludes a fact that stops being valid before its date comes.
     ///
     /// # Errors
     ///
@@ -1033,7 +1033,7 @@ impl<'a> FactStore<'a> {
         let now_str = now.to_rfc3339();
         let base = "SELECT MIN(t_valid) FROM facts
              WHERE t_expired IS NULL AND t_valid IS NOT NULL AND t_valid > ?1
-             AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > ?1)";
+             AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > t_valid)";
         // Scope filtering via `json_each(?2)`: a single serialized-array param,
         // length-independent — the unified IN-list strategy shared by every
         // scope-filtered query in this store (#405).
@@ -3506,6 +3506,25 @@ mod tests {
         fs.insert(&f).unwrap();
         let before_it = recorded - TimeDelta::hours(2);
         assert_eq!(fs.next_due_time(before_it, &[]).unwrap(), None);
+    }
+
+    /// A reminder withdrawn before its date never comes, and does not hide the next one.
+    #[test]
+    fn next_due_time_skips_a_reminder_that_ends_before_its_date() {
+        let conn = setup();
+        let fs = FactStore::new(&conn, DIM);
+        let now = Timestamp::now();
+        let mut withdrawn = make_fact("withdrawn", vec![0.1; DIM]);
+        withdrawn.t_valid = Some(now + TimeDelta::hours(1));
+        withdrawn.t_invalid = Some(now + TimeDelta::minutes(30));
+        fs.insert(&withdrawn).unwrap();
+        assert_eq!(fs.next_due_time(now, &[]).unwrap(), None);
+
+        let mut kept = make_fact("kept", vec![0.1; DIM]);
+        kept.t_valid = Some(now + TimeDelta::hours(2));
+        fs.insert(&kept).unwrap();
+        let next = fs.next_due_time(now, &[]).unwrap().unwrap();
+        assert_eq!(fs.list_due(next, &[], &[], None).unwrap().len(), 1);
     }
 
     /// `next_due_time` honors the scope filter for 0, 1, and N scope ids: the
