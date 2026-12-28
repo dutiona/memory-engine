@@ -331,7 +331,9 @@ impl<'a> FactStore<'a> {
     ///
     /// A text an import meets again strengthens its memory instead of making a second one: "memory
     /// decays unless reinforced". `access_count` goes up by one, `last_accessed` moves to the later time
-    /// and `t_created` to the earlier, so first and last seen do not depend on the order of the imports.
+    /// and `t_created` to the earlier. But `t_created` never moves before the `t_valid` of a memory that
+    /// was valid when it was recorded: that would make a reminder of it (#1359). `t_valid` itself never
+    /// moves, so of two copies with different dates the one stored first keeps its own.
     /// `is_pinned` and the importance keep the stronger of the two; how often a text comes back does not
     /// raise its importance. The same text in another scope is another memory, and an expired one is
     /// never reinforced.
@@ -368,7 +370,9 @@ impl<'a> FactStore<'a> {
             .execute(
                 "UPDATE facts
                  SET access_count = access_count + 1,
-                     t_created = min(t_created, ?1),
+                     t_created = CASE WHEN t_valid <= t_created
+                                      THEN max(min(t_created, ?1), t_valid)
+                                      ELSE min(t_created, ?1) END,
                      last_accessed = max(last_accessed, ?2),
                      is_pinned = max(is_pinned, ?3),
                      importance = max(importance, ?4)
@@ -926,8 +930,12 @@ impl<'a> FactStore<'a> {
         }
     }
 
-    /// List active, valid facts where `t_valid <= now` and `t_valid IS NOT NULL`.
+    /// List the reminders that are due: active facts whose `t_valid` has come and was still ahead
+    /// when they were recorded (`t_created < t_valid <= now`). A fact dated by its own past, as a
+    /// captured or imported memory is, is none (#1359).
     /// Excludes facts where `t_invalid <= now` (bi-temporally invalidated).
+    ///
+    /// Those never surfaced come first, the oldest `t_valid` first; then the others, the latest first.
     ///
     /// `exclude` is an id set removed in SQL (`id NOT IN (json_each(?))`); pass an
     /// empty slice for no exclusion. `limit` caps the result in SQL (`LIMIT ?`);
@@ -957,7 +965,7 @@ impl<'a> FactStore<'a> {
         let base = format!(
             "SELECT {FACT_COLUMNS} FROM facts
              WHERE t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ?1
-             AND (t_invalid IS NULL OR t_invalid > ?1)"
+             AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > ?1)"
         );
 
         // Build the dynamic clauses and the matching positional params together so
@@ -997,7 +1005,12 @@ impl<'a> FactStore<'a> {
         });
 
         let sql =
-            format!("{base}{scope_clause}{exclude_clause} ORDER BY t_valid ASC{limit_clause}");
+            // Those never shown first, the oldest first; then those shown, the latest first.
+            format!(
+                "{base}{scope_clause}{exclude_clause}
+                 ORDER BY surfaced_at IS NOT NULL,
+                          CASE WHEN surfaced_at IS NULL THEN t_valid END, t_valid DESC{limit_clause}"
+            );
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
         let dim = self.embed_dim;
         let rows = stmt
@@ -1009,8 +1022,9 @@ impl<'a> FactStore<'a> {
             .map_err(|e| StorageError::backend(e).into())
     }
 
-    /// Earliest future `t_valid` among active facts with `t_valid > now`.
-    /// Excludes bi-temporally invalidated facts.
+    /// Earliest future `t_valid` among active reminders: the next instant at which
+    /// [`list_due`](Self::list_due) has one more.
+    /// Excludes a fact that stops being valid before its date comes.
     ///
     /// # Errors
     ///
@@ -1019,7 +1033,7 @@ impl<'a> FactStore<'a> {
         let now_str = now.to_rfc3339();
         let base = "SELECT MIN(t_valid) FROM facts
              WHERE t_expired IS NULL AND t_valid IS NOT NULL AND t_valid > ?1
-             AND (t_invalid IS NULL OR t_invalid > ?1)";
+             AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > t_valid)";
         // Scope filtering via `json_each(?2)`: a single serialized-array param,
         // length-independent — the unified IN-list strategy shared by every
         // scope-filtered query in this store (#405).
@@ -3111,8 +3125,14 @@ mod tests {
         let now = Timestamp::now();
 
         let mut past = make_fact("past reminder", vec![0.1; DIM]);
-        past.t_valid = Some(now - me_types::types::Duration::hours(1));
+        past.t_created = now - TimeDelta::hours(2);
+        past.t_valid = Some(now - TimeDelta::hours(1));
         fs.insert(&past).unwrap();
+
+        // Dated by its message when it was recorded, as a captured or imported memory is.
+        let mut dated = make_fact("captured memory", vec![0.1; DIM]);
+        dated.t_valid = Some(dated.t_created);
+        fs.insert(&dated).unwrap();
 
         let mut future = make_fact("future reminder", vec![0.2; DIM]);
         #[allow(
@@ -3131,6 +3151,75 @@ mod tests {
         assert!(result[0].content.contains("past"));
     }
 
+    /// #1359: those never shown come first, the oldest first; then those shown, the latest first.
+    #[test]
+    fn list_due_puts_the_reminders_never_shown_first() {
+        let conn = setup();
+        let fs = FactStore::new(&conn, DIM);
+        let now = Timestamp::now();
+        let mut ids = Vec::new();
+        for hours in [6, 5, 4, 3, 2] {
+            let mut f = make_fact(&format!("reminder of {hours} h ago"), vec![0.1; DIM]);
+            f.t_created = now - TimeDelta::hours(10);
+            f.t_valid = Some(now - TimeDelta::hours(hours));
+            ids.push(fs.insert(&f).unwrap());
+        }
+        fs.stamp_surfaced(&[ids[0], ids[1], ids[4]], now).unwrap();
+        let listed = |limit| -> Vec<i64> {
+            let due = fs.list_due(now, &[], &[], limit).unwrap();
+            due.iter().map(|f| f.id).collect()
+        };
+        assert_eq!(listed(None), [ids[2], ids[3], ids[4], ids[1], ids[0]]);
+        assert_eq!(listed(Some(3)), [ids[2], ids[3], ids[4]]);
+    }
+
+    /// #1359: an older copy of a text moves the date of recording back, and must not make a reminder
+    /// of a memory that was none. When a memory holds, `t_valid`, never moves.
+    #[test]
+    fn a_repeated_text_keeps_its_kind_and_its_valid_time() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let (old, new, now) = (
+            at("2026-11-01T09:00:00Z"),
+            at("2026-12-20T09:00:00Z"),
+            at("2026-12-28T09:00:00Z"),
+        );
+        let copy = |t_created, t_valid| {
+            let mut f = make_fact("the lock sits beside the store", vec![0.1; DIM]);
+            f.t_created = t_created;
+            f.t_valid = t_valid;
+            f
+        };
+        // (what is stored, the copy that comes after, t_created then, due then)
+        let cases = [
+            (copy(new, Some(new)), copy(old, Some(old)), new, false),
+            (copy(old, Some(old)), copy(new, Some(new)), old, false),
+            // A live capture is dated by its message and recorded a little later.
+            (copy(now, Some(new)), copy(old, Some(old)), new, false),
+            (copy(new, None), copy(old, Some(old)), old, false),
+            // A reminder made in November for December, and an older copy of its text.
+            (
+                copy(at("2026-11-10T00:00:00Z"), Some(new)),
+                copy(old, Some(old)),
+                old,
+                true,
+            ),
+        ];
+        for (i, (stored, again, t_created, due)) in cases.into_iter().enumerate() {
+            let conn = setup();
+            let fs = FactStore::new(&conn, DIM);
+            let (id, _) = insert_or_reinforce(&fs, &stored);
+            assert_eq!(insert_or_reinforce(&fs, &again), (id, true), "case {i}");
+            let got = fs.get(id).unwrap();
+            assert_eq!(got.t_created, t_created, "case {i}");
+            assert_eq!(got.t_valid, stored.t_valid, "case {i}");
+            assert_eq!(
+                fs.list_due(now, &[], &[], None).unwrap().len(),
+                usize::from(due),
+                "case {i}"
+            );
+        }
+    }
+
     /// #396: the SQL `exclude` + `LIMIT` returns the SAME set the old resume Tier-3
     /// Rust path did — `list_due(now, scope).filter(|f| !seen.contains).take(cap)` —
     /// and the uncapped scheduling shape (`exclude=[]`, `limit=None`) is unaffected.
@@ -3140,11 +3229,11 @@ mod tests {
         let fs = FactStore::new(&conn, DIM);
         let now = Timestamp::now();
 
-        // Six due facts, all in the past so all are due; ascending t_valid so the
-        // `ORDER BY t_valid ASC` selection (and thus what LIMIT keeps) is unambiguous.
+        // Six due facts never shown, their dates ascending, so that what LIMIT keeps is unambiguous.
         let mut ids = Vec::new();
         for i in 0..6 {
             let mut f = make_fact(&format!("due {i}"), vec![0.1; DIM]);
+            f.t_created = now - TimeDelta::hours(7);
             f.t_valid = Some(now - TimeDelta::hours(i64::from(6 - i)));
             ids.push(fs.insert(&f).unwrap());
         }
@@ -3160,12 +3249,12 @@ mod tests {
         // Exclude the two earliest (the first two in t_valid ASC order) and cap.
         let seen: std::collections::HashSet<i64> = [ids[0], ids[1]].into_iter().collect();
         for cap in [0_usize, 1, 2, 4, 99] {
-            // Oracle: the pre-#396 Rust path over the uncapped query.
-            let rust: Vec<i64> = all_due
+            // Oracle: the insertion order, which is the order of their dates.
+            let rust: Vec<i64> = ids
                 .iter()
-                .filter(|f| !seen.contains(&f.id))
+                .copied()
+                .filter(|id| !seen.contains(id))
                 .take(cap)
-                .map(|f| f.id)
                 .collect();
             // SQL pushdown.
             let exclude: Vec<i64> = seen.iter().copied().collect();
@@ -3201,20 +3290,25 @@ mod tests {
 
         // A corpus spanning every meaningful (t_valid, t_invalid) combination,
         // including the boundary instants (== now) the predicate hinges on.
-        let cases: &[(&str, Ts, Ts)] = &[
-            ("no_tvalid", None, None), // t_valid None → never due
-            ("no_tvalid_invalidated", None, Some(future)),
-            ("past_tvalid", Some(past), None),     // due
-            ("tvalid_eq_now", Some(now), None),    // due (boundary: t_valid <= now)
-            ("future_tvalid", Some(future), None), // not yet valid
-            ("past_then_invalid_future", Some(past), Some(future)), // due (invalid still ahead)
-            ("past_then_invalid_past", Some(past), Some(past)), // invalidated
-            ("invalid_eq_now", Some(past), Some(now)), // invalidated (boundary: t_invalid > now is false)
+        let before = past - TimeDelta::hours(1);
+        let cases: &[(&str, Timestamp, Ts, Ts)] = &[
+            ("no_tvalid", before, None, None), // t_valid None → never due
+            ("no_tvalid_invalidated", before, None, Some(future)),
+            ("past_tvalid", before, Some(past), None), // due
+            ("tvalid_eq_now", before, Some(now), None), // due (boundary: t_valid <= now)
+            ("future_tvalid", before, Some(future), None), // not yet valid
+            ("past_then_invalid_future", before, Some(past), Some(future)), // due (invalid still ahead)
+            ("past_then_invalid_past", before, Some(past), Some(past)),     // invalidated
+            ("invalid_eq_now", before, Some(past), Some(now)), // invalidated (boundary: t_invalid > now is false)
+            // #1359: valid already when it was recorded, so never a reminder.
+            ("recorded_at_tvalid", past, Some(past), None),
+            ("recorded_after_tvalid", now, Some(past), None),
         ];
 
         let mut active_facts = Vec::new();
-        for (label, t_valid, t_invalid) in cases {
+        for (label, t_created, t_valid, t_invalid) in cases {
             let mut f = make_fact(label, vec![0.1; DIM]);
+            f.t_created = *t_created;
             f.t_valid = *t_valid;
             f.t_invalid = *t_invalid;
             let id = fs.insert(&f).unwrap();
@@ -3226,6 +3320,7 @@ mod tests {
         // because is_temporally_due deliberately does not test t_expired (its
         // documented scope — the caller's active-only read owns that).
         let mut expired = make_fact("expired_due", vec![0.2; DIM]);
+        expired.t_created = before;
         expired.t_valid = Some(past);
         let expired_id = fs.insert(&expired).unwrap();
         fs.expire(expired_id, now).unwrap();
@@ -3257,6 +3352,10 @@ mod tests {
         );
         // Sanity: the due set is non-empty (3 due cases above).
         assert_eq!(sql_ids.len(), 3, "exactly the three due cases");
+
+        // The statistics state the rule too.
+        let stats = crate::inspect::statistics::compute_statistics(&conn, None).unwrap();
+        assert_eq!(stats.facts.due, 3, "the statistics count the same facts");
     }
 
     #[test]
@@ -3341,6 +3440,7 @@ mod tests {
             let mut f = make_fact(&format!("fact in scope {scope}"), vec![0.1; DIM]);
             f.scope_id = scope;
             f.base_importance = 0.1; // dormant: importance_score = 0.1 < threshold
+            f.t_created = now - TimeDelta::hours(2);
             f.t_valid = Some(now - TimeDelta::hours(1)); // due
             by_scope.insert(scope, store.insert(&f).unwrap());
         }
@@ -3392,6 +3492,39 @@ mod tests {
             !due_ids(&[1, 3, 4]).contains(&by_scope[&2]),
             "scope 2 was not requested and must be excluded"
         );
+    }
+
+    /// #1359: the hint names no date at which `list_due` would have nothing.
+    #[test]
+    fn next_due_time_skips_what_was_valid_when_recorded() {
+        let conn = setup();
+        let fs = FactStore::new(&conn, DIM);
+        let recorded = Timestamp::now();
+        let mut f = make_fact("captured memory", vec![0.1; DIM]);
+        f.t_created = recorded;
+        f.t_valid = Some(recorded - TimeDelta::hours(1));
+        fs.insert(&f).unwrap();
+        let before_it = recorded - TimeDelta::hours(2);
+        assert_eq!(fs.next_due_time(before_it, &[]).unwrap(), None);
+    }
+
+    /// A reminder withdrawn before its date never comes, and does not hide the next one.
+    #[test]
+    fn next_due_time_skips_a_reminder_that_ends_before_its_date() {
+        let conn = setup();
+        let fs = FactStore::new(&conn, DIM);
+        let now = Timestamp::now();
+        let mut withdrawn = make_fact("withdrawn", vec![0.1; DIM]);
+        withdrawn.t_valid = Some(now + TimeDelta::hours(1));
+        withdrawn.t_invalid = Some(now + TimeDelta::minutes(30));
+        fs.insert(&withdrawn).unwrap();
+        assert_eq!(fs.next_due_time(now, &[]).unwrap(), None);
+
+        let mut kept = make_fact("kept", vec![0.1; DIM]);
+        kept.t_valid = Some(now + TimeDelta::hours(2));
+        fs.insert(&kept).unwrap();
+        let next = fs.next_due_time(now, &[]).unwrap().unwrap();
+        assert_eq!(fs.list_due(next, &[], &[], None).unwrap().len(), 1);
     }
 
     /// `next_due_time` honors the scope filter for 0, 1, and N scope ids: the

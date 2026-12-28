@@ -210,7 +210,7 @@ and `pool/` — the S2 scope — are **no longer facade modules**; they physical
 
 1. **Pinned** -- facts never pruned (`is_pinned = true`), cross-scope, sorted by `importance_score` descending.
 2. **High-importance** -- facts with materialized `importance_score` above a configurable threshold.
-3. **Due** -- future-memory facts whose `t_valid` has arrived (`t_valid <= now`).
+3. **Due** -- future-memory facts whose `t_valid` has arrived (`t_created < t_valid <= now`), those never surfaced first.
 4. **Recent** -- most recent facts from scope ancestors.
    Tiers are mutually exclusive (a fact appears in at most one tier).
 

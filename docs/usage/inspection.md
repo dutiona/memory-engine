@@ -43,7 +43,7 @@ println!("DB size:      {} bytes", stats.storage.main_db_bytes);
 
 `EngineStatistics` contains:
 
-- `facts: FactStats` — total, active, expired, pinned, due (bi-temporal query at `Timestamp::now()`)
+- `facts: FactStats` — total, active, expired, pinned, due (reminders whose date has come, at `Timestamp::now()`)
 - `edges: EdgeStats` — total, active, expired
 - `summaries: SummaryStats` — total, breakdown by `ConsolidationLevel`
 - `scopes: ScopeStats` — total, max depth
@@ -86,7 +86,7 @@ The state is determined by the **first matching** rule:
 1. `t_expired.is_some()` → `Expired` (overrides everything)
 2. `t_invalid <= now` → `Invalidated` (no longer valid but not garbage-collected)
 3. `is_pinned` → `Pinned`
-4. `t_valid <= now` and not invalidated → `Due`
+4. `t_created < t_valid <= now` and not invalidated → `Due`
 5. Otherwise → `Active`
 
 ### Provenance and source event

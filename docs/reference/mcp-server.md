@@ -506,7 +506,9 @@ ignores `Content-Type`.
 | Committed | 204, `ME-Event-Outcome: stored` |
 
 A 5xx means only that the same request will work later: the two causes are the stopping server and a store that
-cannot take a write now. An event-specific fault is never a 5xx, because a client that retries stops its queue. A 422
+cannot take a write now. An event-specific fault is never a 5xx, because a client that retries stops its queue. An event that
+gets no answer at all, or a proxy's 502 or 504, is the client's to set aside, after five tries on a server that is up (ADR-0020,
+the #1363 amendment). It asks with an empty request: the token and no envelope header, which gets the 400 of the first row. A 422
 leaves no key, so the client parks the event whole and it replays after an upgrade. The client acknowledges with a 204
 and removes its copy only then; a 204 whose answer was lost is a `duplicate` on the resend.
 

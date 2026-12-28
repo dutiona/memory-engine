@@ -299,8 +299,8 @@ readers: `Raw`, `Keyer`, `each_json_object`, `is_event_id`, `tool_content`, `res
 
 | Method          | Signature                                                               | Description                                                                                                                                                                                                                                                                                                                       |
 | --------------- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_due`      | `async (&self, now: Timestamp, scope: Option<&str>) -> Result<Vec<Fact>>` | List active facts whose `t_valid <= now` (future memory that has surfaced). Stamps `surfaced_at` on first return so callers can distinguish newly-due from previously-surfaced facts — the old heuristic (`access_count > 0 && last_accessed > t_valid`) was unreliable for bootstrap/past-dated facts. `None` scope = root only. |
-| `next_due_time` | `async (&self, scope: Option<&str>) -> Result<Option<Timestamp>>`         | Scheduling hint: earliest `t_valid` among active future-dated facts. `None` scope = root only.                                                                                                                                                                                                                                    |
+| `list_due`      | `async (&self, now: Timestamp, scope: Option<&str>) -> Result<Vec<Fact>>` | List the active reminders that are due: `t_valid <= now`, and `t_valid` was still ahead when the fact was recorded (`t_valid > t_created`), so a captured or imported memory, whose date is never ahead of its recording, is none (#1359). Those never surfaced come first, the oldest first; then the others, the latest first. Stamps `surfaced_at` on first return so callers can distinguish newly-due from previously-surfaced facts — the old heuristic (`access_count > 0 && last_accessed > t_valid`) was unreliable for bootstrap/past-dated facts. `None` scope = root only. |
+| `next_due_time` | `async (&self, scope: Option<&str>) -> Result<Option<Timestamp>>`         | Scheduling hint: earliest future `t_valid` among the active reminders, the facts `list_due` will return. `None` scope = root only.                                                                                                                                                                                                                                    |
 
 ### Resume
 
@@ -322,7 +322,7 @@ readers: `Raw`, `Keyer`, `each_json_object`, `is_event_id`, `tool_content`, `res
 
 - `pinned: Vec<Fact>` -- tier 1: facts never pruned, cross-scope, sorted by `importance_score` descending.
 - `high_importance: Vec<Fact>` -- tier 2: top facts by materialized `importance_score`.
-- `due: Vec<Fact>` -- tier 3: future-memory facts whose `t_valid` has arrived.
+- `due: Vec<Fact>` -- tier 3: the reminders `list_due` lists, those never surfaced first.
 - `recent: Vec<Fact>` -- tier 4: most recent facts from scope ancestors.
 
 ### Bootstrap

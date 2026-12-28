@@ -12,7 +12,7 @@
 //! | `Active`               | `t_expired IS NULL`                                       |
 //! | `IncludeExpired`       | *(no system-time predicate)*                              |
 //! | `AsOf(t)`              | `t_expired IS NULL AND (t_valid IS NULL OR t_valid <= ?) AND (t_invalid IS NULL OR t_invalid > ?)` |
-//! | `ValidDue(t)`          | `t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ? AND (t_invalid IS NULL OR t_invalid > ?)` |
+//! | `ValidDue(t)`          | `t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ? AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > ?)` |
 //! | `InPeriod{start,end}`  | `t_expired IS NULL AND (t_valid IS NULL OR t_valid < end) AND (t_invalid IS NULL OR t_invalid > start)`; `0` when `start >= end` |
 //! | `fact_type`            | `fact_type = ?`                                           |
 //! | `scope_ids` / `ids`    | `<col> IN (SELECT value FROM json_each(?))`              |
@@ -152,6 +152,7 @@ fn push_temporal(
             preds.push(format!(
                 "{prefix}t_expired IS NULL \
                  AND {prefix}t_valid IS NOT NULL AND {prefix}t_valid <= ? \
+                 AND {prefix}t_valid > {prefix}t_created \
                  AND ({prefix}t_invalid IS NULL OR {prefix}t_invalid > ?)"
             ));
             params.push(Box::new(t.to_rfc3339()));

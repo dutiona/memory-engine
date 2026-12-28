@@ -123,7 +123,7 @@ engine
 The scheduling API provides active retrieval of due facts without requiring a full query:
 
 ```rust
-// Get root-scope facts whose t_valid has arrived.
+// Get the root scope's reminders whose t_valid has arrived.
 // Pass a scope path (e.g. Some("user:alice")) to check child scopes;
 // None resolves to the root scope only.
 let due_facts = engine.list_due(Timestamp::now(), None).await?;
@@ -137,7 +137,7 @@ if let Some(next) = engine.next_due_time(None).await? {
 }
 ```
 
-`list_due(now, scope)` returns active facts where `t_valid <= now` and `t_valid IS NOT NULL`, excluding bi-temporally invalidated facts (`t_invalid <= now`). On first return, each fact's `surfaced_at` column is stamped with the current time so callers can distinguish newly-due facts from previously-surfaced ones. `next_due_time(scope)` returns the earliest `t_valid` among facts where `t_valid > now`, allowing the consumer to schedule its next poll without busy-waiting. Both methods resolve `None` to the root scope only — pass an explicit scope path to include child scopes.
+`list_due(now, scope)` returns active facts where `t_created < t_valid <= now`, excluding bi-temporally invalidated facts (`t_invalid <= now`): the date has come, and was still ahead when the fact was recorded. A fact whose date was not ahead when it was recorded is no reminder: that is so of every captured or imported memory. Those never surfaced come first, the oldest first; then the others, the latest first. On first return, each fact's `surfaced_at` column is stamped with the current time so callers can distinguish newly-due facts from previously-surfaced ones. `next_due_time(scope)` returns the earliest `t_valid > now` among the same kind of facts, one that is invalid before its date left out, allowing the consumer to schedule its next poll without busy-waiting. Both methods resolve `None` to the root scope only — pass an explicit scope path to include child scopes.
 
 **Historical queries**. Query what the agent knew at a past point in time by setting `valid_at` to a historical timestamp.
 

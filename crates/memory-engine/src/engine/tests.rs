@@ -2087,6 +2087,7 @@ async fn resume_stamps_surfaced_at_on_pinned_due_fact() {
                 opts: Some(AddFactOptions {
                     pinned: Some(true),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     base_importance: Some(0.9),
                     ..Default::default()
                 }),
@@ -2136,6 +2137,7 @@ async fn resume_stamps_surfaced_at_on_high_importance_due_fact() {
                 opts: Some(AddFactOptions {
                     base_importance: Some(0.9),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2184,6 +2186,7 @@ async fn resume_does_not_stamp_invalidated_pinned_due_fact() {
                 opts: Some(AddFactOptions {
                     pinned: Some(true),
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     t_invalid: Some(past_invalid),
                     base_importance: Some(0.9),
                     ..Default::default()
@@ -2243,6 +2246,7 @@ async fn resume_surfaced_at_is_idempotent() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2304,6 +2308,7 @@ async fn list_due_surfaced_at_is_idempotent() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -2506,6 +2511,7 @@ async fn list_due_returns_scheduled_facts() {
                 scope: None,
                 opts: Some(AddFactOptions {
                     t_valid: Some(past),
+                    t_created: Some(past - crate::types::Duration::hours(1)),
                     ..Default::default()
                 }),
             },
@@ -7648,4 +7654,40 @@ async fn newest_facts_where_drops_refused_kinds_before_the_limit() {
         .unwrap();
     assert_eq!(found.facts.iter().map(|f| f.id).collect::<Vec<_>>(), [kept]);
     assert!(!found.capped);
+}
+
+/// #1359: of twelve reminders already shown and one new, a session start gives the new one, then the
+/// nine latest of the others.
+#[tokio::test]
+async fn a_new_reminder_comes_before_those_already_shown() {
+    let engine = MemoryEngine::builder(DIM).build().unwrap();
+    let now = Timestamp::now();
+    let hours = crate::types::Duration::hours;
+    let remind = |text: String, ago: i64| AddFactRequest {
+        content: text,
+        fact_type: FactType::Semantic,
+        source_event_id: None,
+        scope: None,
+        opts: Some(AddFactOptions {
+            t_created: Some(now - hours(48)),
+            t_valid: Some(now - hours(ago)),
+            ..AddFactOptions::default()
+        }),
+    };
+    for ago in 1..=12 {
+        let request = remind(format!("shown, {ago} h ago"), ago);
+        engine.add_fact_deferred(&request).await.unwrap();
+    }
+    assert_eq!(engine.list_due(now, None).await.unwrap().len(), 12);
+    let request = remind("new, 20 h ago".into(), 20);
+    engine.add_fact_deferred(&request).await.unwrap();
+
+    let start = engine
+        .resume_context(&ResumeConfig::default())
+        .await
+        .unwrap();
+    let due: Vec<String> = start.due.into_iter().map(|f| f.content).collect();
+    let mut expected = vec!["new, 20 h ago".to_owned()];
+    expected.extend((1..=9).map(|ago| format!("shown, {ago} h ago")));
+    assert_eq!(due, expected);
 }

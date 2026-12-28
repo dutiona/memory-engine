@@ -6,6 +6,9 @@ files in DIR at request time, so a test changes the stub's behaviour by writing 
 - DIR/status: the status for POST /lifecycle/events (default 204);
 - DIR/token: when present, any other Authorization than "Bearer <token>" gets 401.
 
+As on the server, a POST /lifecycle/events without an ME-Event-Id gets 400 once its token passed (#1363). It is a line in DIR/probes, the
+size of its body, and nothing else.
+
 POST /lifecycle/context (#1030) is the session-start read. It is recorded as DIR/ctx/<n>.headers and DIR/ctx/<n>.body, never in
 DIR/log, and answered from DIR/context.status (default 200), DIR/context.body and DIR/context.type (default
 application/json), after DIR/context.delay seconds when that file is present. The token check applies as above.
@@ -75,6 +78,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             status = int(read("status", "204"))
         event_id = self.headers.get("ME-Event-Id", "-")
+        if event_id == "-" and status != 401:
+            with LOCK, open(os.path.join(DIR, "probes"), "a") as f:
+                f.write("%d\n" % len(body))
+            self.answer(400)
+            return
         with LOCK:
             STATE["n"] += 1
             n = STATE["n"]

@@ -331,7 +331,7 @@ async fn the_bi_temporal_guide_runs() -> Result<(), memory_engine::MemoryError> 
         .add_fact(&request, Arc::clone(&embedder), None)
         .await?;
 
-    // Get root-scope facts whose t_valid has arrived.
+    // Get the root scope's reminders whose t_valid has arrived.
     // Pass a scope path (e.g. Some("user:alice")) to check child scopes;
     // None resolves to the root scope only.
     let due_facts = engine.list_due(Timestamp::now(), None).await?;

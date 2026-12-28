@@ -162,6 +162,7 @@ pub async fn scope_ids_empty_slice_means_all<F: ConformanceBackend>(f: &F) {
     let fact = NewFact::builder("all-method fact", vec![0.1_f32; DIM], FactType::Episodic)
         .scope_id(1)
         .is_pinned(true)
+        .t_created(instant("2019-01-01T00:00:00Z"))
         .t_valid(past)
         .base_importance(0.9)
         .build();
