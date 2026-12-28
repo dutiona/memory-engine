@@ -593,13 +593,39 @@ fn an_excerpt_is_settled_and_within_the_cap() {
 
 #[test]
 fn every_placeholder_is_a_fixpoint() {
-    let rules = SECRET_PREFIXES
-        .iter()
-        .map(|&(rule, _, _)| rule)
-        .chain(FIXED_RULES.iter().copied());
-    for rule in rules {
+    for rule in rules() {
         let text = format!("x [REDACTED:{rule}] y");
-        assert_eq!(scrub_with(&text, &[]).unwrap(), (text.clone(), 0), "{rule}");
+        // Not even a list that holds the marker's own words changes it.
+        let list = ["REDACTED".to_owned(), rule.to_owned()];
+        assert_eq!(
+            scrub_with(&text, &list).unwrap(),
+            (text.clone(), 0),
+            "{rule}"
+        );
+    }
+}
+
+/// Only a placeholder of ours hides its inside from the denylist: a text that merely holds
+/// `[REDACTED:` hides nothing up to the next bracket.
+#[test]
+fn a_false_marker_hides_no_listed_name() {
+    let list = ["orion-host".to_owned()];
+    for (text, clean) in [
+        (
+            "x [REDACTED:foo orion-host] y",
+            "x [REDACTED:foo [REDACTED:denylist]] y",
+        ),
+        (
+            "it writes `[REDACTED:` before the rule; orion-host runs it, see [1]",
+            "it writes `[REDACTED:` before the rule; [REDACTED:denylist] runs it, see [1]",
+        ),
+        (
+            "[REDACTED:denylist orion-host] and [REDACTED:denylist]",
+            "[REDACTED:denylist [REDACTED:denylist]] and [REDACTED:denylist]",
+        ),
+    ] {
+        assert_eq!(scrub_with(text, &list).unwrap(), (clean.to_owned(), 1));
+        assert_eq!(scrub_with(clean, &list).unwrap(), (clean.to_owned(), 0));
     }
 }
 

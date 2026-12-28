@@ -380,30 +380,34 @@ const FIXED_RULES: &[&str] = &[
 fn placeholder_ending_at(text: &str, end: usize) -> Option<usize> {
     let head = &text[..end];
     let rest = head.strip_suffix(']')?;
+    rules().find_map(|rule| {
+        rest.strip_suffix(rule)?
+            .strip_suffix("[REDACTED:")
+            .map(str::len)
+    })
+}
+
+/// Every rule whose placeholder the engine emits.
+fn rules() -> impl Iterator<Item = &'static str> {
     SECRET_PREFIXES
         .iter()
         .map(|&(rule, _, _)| rule)
         .chain(FIXED_RULES.iter().copied())
-        .find_map(|rule| {
-            rest.strip_suffix(rule)?
-                .strip_suffix("[REDACTED:")
-                .map(str::len)
-        })
 }
 
+/// The placeholders this engine emits. Any other text after `[REDACTED:` is content: it hides
+/// nothing from the denylist up to the next bracket.
 fn placeholder_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(rel) = text[from..].find("[REDACTED:") {
-        let start = from + rel;
-        let Some(close) = text[start..].find(']') else {
-            break;
-        };
-        let end = start + close + 1;
-        out.push((start, end));
-        from = end;
-    }
-    out
+    text.match_indices("[REDACTED:")
+        .filter_map(|(start, open)| {
+            let name = start + open.len();
+            let rule = rules().find(|rule| {
+                let rest = text[name..].strip_prefix(rule);
+                rest.is_some_and(|rest| rest.starts_with(']'))
+            })?;
+            Some((start, name + rule.len() + 1))
+        })
+        .collect()
 }
 
 const fn is_word_byte(b: u8) -> bool {
