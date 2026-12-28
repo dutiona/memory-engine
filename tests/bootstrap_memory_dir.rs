@@ -1,16 +1,5 @@
-//! #551 — native `.md` memory-directory import.
-//!
-//! Exercises `MemoryEngine::bootstrap_memory_directory` end-to-end against a
-//! temp tree of native memory files, asserting the four properties the
-//! acceptance criteria call out:
-//!   1. parse + type-routing — frontmatter `type:` maps to the right `FactType`;
-//!   2. backdating — `t_created` comes from the frontmatter date (or mtime),
-//!      never `Timestamp::now()`;
-//!   3. redaction-before-write — a planted secret never reaches the store;
-//!   4. idempotency — a re-run creates 0 facts and reinforces instead;
-//!   5. sources read-only — every `.md` byte is unchanged after a run.
-//!
-//! Hermetic: in-memory engine + zero-vector embedder. No network, no Ollama.
+//! The import of native `.md` memory files (#551, #1172), end to end over a directory: a file's type
+//! and date, redaction, a second run, twins, and the files themselves left as they are.
 
 #![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
 
@@ -18,20 +7,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use memory_engine::bootstrap::BootstrapTotals;
 use memory_engine::types::FactType;
-use memory_engine::{
-    BootstrapConfig, EmbeddingFingerprint, EmbeddingProvider, MemoryEngine, MemoryError,
-};
+use memory_engine::{BootstrapConfig, MemoryEngine};
 
-/// Zero-vector embedder (dim 4) — retrieval is irrelevant here.
-struct TestEmbedder;
-impl EmbeddingProvider for TestEmbedder {
-    fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-        Ok(vec![0.0; 4])
+fn config() -> BootstrapConfig {
+    BootstrapConfig {
+        scope: Some("project:demo".into()),
+        ..BootstrapConfig::default()
     }
-    fn fingerprint(&self) -> EmbeddingFingerprint {
-        EmbeddingFingerprint::new("mock", "test", 4)
-    }
+}
+
+/// Import `dir` with `config`: the sums of its report.
+async fn import(engine: &MemoryEngine, dir: &Path, config: &BootstrapConfig) -> BootstrapTotals {
+    let report = engine.bootstrap_memory_directory(dir, config).await;
+    report.unwrap().totals()
 }
 
 /// A planted AWS-access-key literal (matches the `aws-access-key` detector).
@@ -113,38 +103,19 @@ async fn memory_dir_import_routes_backdates_redacts_and_is_idempotent() {
     let before = snapshot_bytes(root);
 
     let engine = MemoryEngine::builder(4).build().unwrap();
-    let config = BootstrapConfig::default(); // redact = true
-
     // --- First pass ---
-    let report = engine
-        .bootstrap_memory_directory(
-            root,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
+    let sums = import(&engine, root, &config()).await;
+    assert_eq!(sums.files, 8, "every file is read");
     assert_eq!(
-        report.memory_files_parsed, 5,
-        "5 fact files (the stub and both MEMORY.md indexes skipped), got {}",
-        report.memory_files_parsed
+        sums.created, 5,
+        "one memory per file with a body, but the indexes"
     );
     assert_eq!(
-        report.memory_files_skipped, 3,
-        "the frontmatter-only stub and both indexes are skipped"
+        sums.unchanged, 3,
+        "the frontmatter-only stub and both indexes"
     );
-    assert_eq!(report.facts_created, 5, "one fact per parsed file");
-    assert_eq!(
-        report.facts_reinforced, 0,
-        "first pass creates, never reinforces"
-    );
-    assert!(
-        report.secrets_redacted >= 1,
-        "the planted AWS key must be counted as redacted, got {}",
-        report.secrets_redacted
-    );
+    assert_eq!(sums.reinforced, 0);
+    assert_eq!(sums.redacted, 1, "the planted key");
 
     // --- Redaction: the secret is nowhere in the store ---
     let stored = engine.list_active_facts(None).await.unwrap();
@@ -198,28 +169,11 @@ async fn memory_dir_import_routes_backdates_redacts_and_is_idempotent() {
     // explicitly-dated project fact is historical.
     assert!(project.t_created < memory_engine::types::Timestamp::now());
 
-    // --- Idempotency: re-run creates nothing, reinforces everything ---
-    let report2 = engine
-        .bootstrap_memory_directory(
-            root,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(report2.facts_created, 0, "re-run must create 0 facts");
-    assert_eq!(report2.facts_reinforced, 5, "re-run reinforces all 5");
-    assert_eq!(report2.memory_files_parsed, 5);
-    assert_eq!(
-        report2.secrets_redacted, 0,
-        "secrets_redacted is create-gated: a reinforced re-run re-scrubs but re-counts nothing"
-    );
-    assert_eq!(
-        engine.list_active_facts(None).await.unwrap().len(),
-        5,
-        "store still holds exactly 5 facts after re-run"
-    );
+    // --- A second run writes nothing ---
+    let again = import(&engine, root, &config()).await;
+    assert_eq!((again.events, again.unchanged), (0, 8));
+    assert_eq!(again.redacted, 0, "nothing stored, nothing counted");
+    assert_eq!(engine.list_active_facts(None).await.unwrap(), stored);
 
     // --- Sources read-only: every byte unchanged ---
     let after = snapshot_bytes(root);
@@ -243,16 +197,7 @@ async fn filename_encoded_date_backdates_when_no_frontmatter_date() {
     );
 
     let engine = MemoryEngine::builder(4).build().unwrap();
-    let config = BootstrapConfig::default();
-    engine
-        .bootstrap_memory_directory(
-            root,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
+    import(&engine, root, &config()).await;
 
     let stored = engine.list_active_facts(None).await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -280,23 +225,9 @@ async fn frontmatter_secret_in_description_is_redacted() {
     );
 
     let engine = MemoryEngine::builder(4).build().unwrap();
-    let config = BootstrapConfig::default();
-    let report = engine
-        .bootstrap_memory_directory(
-            root,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
+    let sums = import(&engine, root, &config()).await;
 
-    assert_eq!(report.facts_created, 1);
-    assert!(
-        report.secrets_redacted >= 1,
-        "the description secret must be counted as redacted, got {}",
-        report.secrets_redacted
-    );
+    assert_eq!((sums.created, sums.redacted), (1, 1));
 
     let stored = engine.list_active_facts(None).await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -315,13 +246,11 @@ async fn frontmatter_secret_in_description_is_redacted() {
     );
 }
 
-/// #1024 (decision 6): a bootstrap run adds its reported `secrets_redacted` to the store's
-/// redaction total, once: a re-run that creates nothing adds nothing.
+/// #1024 (decision 6): an import adds what it redacted to the store's total, once.
 #[tokio::test]
-async fn a_bootstrap_run_adds_its_redactions_to_the_store_total() {
+async fn an_import_adds_its_redactions_to_the_store_total() {
     let tmp = tempfile::tempdir().unwrap();
     let notes = tmp.path().join("notes");
-    fs::create_dir(&notes).unwrap();
     write_file(
         &notes,
         "incident.md",
@@ -331,67 +260,53 @@ async fn a_bootstrap_run_adds_its_redactions_to_the_store_total() {
     );
     let db = tmp.path().join("memory.db");
     let mut engine = MemoryEngine::builder(4).path(&db).build().unwrap();
-    let embedder = || std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>;
-    let config = BootstrapConfig::default();
-    let first = engine
-        .bootstrap_memory_directory(&notes, embedder(), &config, None)
-        .await
-        .unwrap();
-    assert_eq!(first.secrets_redacted, 2);
-    let again = engine
-        .bootstrap_memory_directory(&notes, embedder(), &config, None)
-        .await
-        .unwrap();
-    assert_eq!(again.secrets_redacted, 0);
+    assert_eq!(import(&engine, &notes, &config()).await.redacted, 2);
+    assert_eq!(import(&engine, &notes, &config()).await.redacted, 0);
     engine.close().await.unwrap();
-    assert_eq!(
-        memory_engine::read_redaction_counts(&db).unwrap().redacted,
-        2
-    );
+    let counted = memory_engine::read_redaction_counts(&db).unwrap();
+    assert_eq!(counted.redacted, 2);
 }
 
-/// Fails every embed after the first.
-struct FailsAfterOne(std::sync::atomic::AtomicUsize);
-impl EmbeddingProvider for FailsAfterOne {
-    fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-        if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            Ok(vec![0.0; 4])
-        } else {
-            Err(MemoryError::Internal("embedder down".into()))
-        }
-    }
-    fn fingerprint(&self) -> EmbeddingFingerprint {
-        EmbeddingFingerprint::new("mock", "test", 4)
-    }
-}
+const NOTE: &str = "Keep the public API small.\n";
 
-/// #1024 (decision 6): each memory file commits on its own, so its redactions count when it
-/// commits, even when a later file fails the run.
+/// A store that an older release filled holds the file's text without a receipt: it is a twin.
 #[tokio::test]
-async fn a_failed_run_still_counts_the_files_it_committed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let notes = tmp.path().join("notes");
-    fs::create_dir(&notes).unwrap();
-    write_file(
-        &notes,
-        "a.md",
-        &format!("---\nname: a\n---\nThe key {PLANTED_SECRET} is rotated.\n"),
-    );
-    write_file(&notes, "b.md", "---\nname: b\n---\nA plain note.\n");
-    let db = tmp.path().join("memory.db");
-    let mut engine = MemoryEngine::builder(4).path(&db).build().unwrap();
-    let embedder = std::sync::Arc::new(FailsAfterOne(std::sync::atomic::AtomicUsize::new(0)));
-    let err = engine
-        .bootstrap_memory_directory(&notes, embedder, &BootstrapConfig::default(), None)
+async fn a_memory_file_an_older_release_imported_is_reinforced() {
+    use memory_engine::AddFactRequest;
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "rule.md", NOTE);
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    engine
+        .add_fact_deferred(&AddFactRequest {
+            content: NOTE.trim().into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some("project:demo".into()),
+            opts: None,
+        })
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("embedder down"), "{err}");
+        .unwrap();
+    let sums = import(&engine, dir.path(), &config()).await;
+    assert_eq!((sums.created, sums.reinforced), (0, 1));
     assert_eq!(engine.list_active_facts(None).await.unwrap().len(), 1);
-    engine.close().await.unwrap();
-    assert_eq!(
-        memory_engine::read_redaction_counts(&db).unwrap().redacted,
-        1
-    );
+}
+
+/// A file is known by its name and text: the same one in two folders is one memory. Under another
+/// name its text is a twin, and with another text it is another memory.
+#[tokio::test]
+async fn one_file_in_two_folders_is_one_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a/rule.md", NOTE);
+    write_file(dir.path(), "b/rule.md", NOTE);
+    write_file(dir.path(), "b/same_text.md", NOTE);
+    let engine = MemoryEngine::builder(4).build().unwrap();
+    let sums = import(&engine, dir.path(), &config()).await;
+    assert_eq!((sums.created, sums.unchanged, sums.reinforced), (1, 1, 1));
+
+    write_file(dir.path(), "a/rule.md", "Keep the public API tiny.\n");
+    let sums = import(&engine, dir.path(), &config()).await;
+    assert_eq!((sums.created, sums.unchanged), (1, 2));
+    assert_eq!(engine.list_active_facts(None).await.unwrap().len(), 2);
 }
 
 /// The metadata names the importer writes are its schema (ADR-0009 D5 queries them): a denylist
@@ -408,17 +323,9 @@ async fn the_denylist_never_renames_a_metadata_member() {
     let engine = MemoryEngine::builder(4).build().unwrap();
     let config = BootstrapConfig {
         denylist: vec!["memory_type".to_owned()],
-        ..BootstrapConfig::default()
+        ..config()
     };
-    engine
-        .bootstrap_memory_directory(
-            root,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
+    import(&engine, root, &config).await;
 
     let fact = &engine.list_active_facts(None).await.unwrap()[0];
     assert_eq!(fact.metadata["memory_type"], "feedback");

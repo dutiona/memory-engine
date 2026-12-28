@@ -73,20 +73,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "parse_session_file"
-path = "fuzz_targets/parse_session_file.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "parse_content_blocks"
-path = "fuzz_targets/parse_content_blocks.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "fact_deserialize"
 path = "fuzz_targets/fact_deserialize.rs"
 test = false

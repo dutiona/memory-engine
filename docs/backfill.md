@@ -17,9 +17,9 @@ The allowlist of a host splits its copy in two:
 The claude-mem and claude-memory plugin stores go through the route too, exported first: see
 [Plugin stores](#plugin-stores).
 
-Never run `memory-engine-cli bootstrap` on the service store. It is ADR-0009's offline importer for an embedded store:
-it extracts by keywords, embeds inline and writes one marker per session, a second import mechanism beside the route,
-and it needs the store lock the running server holds.
+`memory-engine-cli bootstrap` refuses the service's store. It reads the same files through the same import, for an
+embedded store ([Importing your session logs](usage/bootstrapping-sessions.md)): it knows neither the machine nor the
+project of a log, so a session would never find what it files.
 
 ## Before a host
 

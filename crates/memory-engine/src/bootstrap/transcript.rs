@@ -5,25 +5,25 @@
 //!
 //! A field of an unexpected type drops that field, never the line: a harvest spans many Claude
 //! Code versions. What the reader makes of each entry is the table of the fixture README
-//! (`tests/fixtures/claude-code-transcripts/README.md`).
+//! (`crates/memory-engine-mcp/tests/fixtures/claude-code-transcripts/README.md`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use memory_engine::bootstrap::{parse_timestamp, records_an_interrupt};
-use memory_engine::types::Timestamp;
-use memory_engine::types::lifecycle::{
+use serde_json::{Map, Value, json};
+
+use super::parse::{INTERRUPTED, MAX_ENTRIES, parse_timestamp, records_an_interrupt};
+use super::records::{Keyer, Mapped, Raw, each_json_object, is_event_id};
+use super::tool_call::{result_text, tool_content};
+use crate::types::Timestamp;
+use crate::types::lifecycle::{
     Actor, Content, ImportItem, NeutralRecord, StopOutcome, TASK_NOTIFICATION, ToolOutcome,
     json_digest,
 };
-use serde_json::{Map, Value, json};
-
-use super::{INTERRUPTED, result_text, tool_content};
-use crate::adapters::{Keyer, Mapped, Raw, each_json_object, is_event_id};
 
 /// The model of the messages Claude Code writes itself.
 const SYNTHETIC: &str = "<synthetic>";
 
-/// Why a transcript of more entries than ADR-0009's importer keeps is refused whole.
+/// Why a transcript of more than [`MAX_ENTRIES`] entries is refused whole.
 const OVER_THE_LIMIT: &str = "the transcript is over the 1,000,000-entry limit";
 
 fn text<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
@@ -261,7 +261,7 @@ fn message_digest(object: &Map<String, Value>) -> [u8; 32] {
 /// Read a Claude Code transcript into neutral records keyed for the backfill route (#1026).
 ///
 /// Every prompt, finished tool call, completed final message, API error and compaction summary
-/// becomes one [`ImportEvent`](memory_engine::types::lifecycle::ImportEvent), in file order; everything else is counted in the census by
+/// becomes one [`ImportEvent`](crate::types::lifecycle::ImportEvent), in file order; everything else is counted in the census by
 /// reason. A record's event ID is `bf.<entry uuid>.<tag>` (`p`, `s`, `c`, or `t<k>` for the
 /// `k`-th `tool_use` block of an entry, from 0), and its digest the SHA-256 of its canonical
 /// JSON without its session ID and working directory, so a forked session repeating an entry
@@ -274,14 +274,14 @@ fn message_digest(object: &Map<String, Value>) -> [u8; 32] {
 /// # Errors
 ///
 /// `"no session"` when no line is an object with a `sessionId`; a fixed phrase naming the entry
-/// limit when the body holds more than ADR-0009's 1,000,000 entries, so no prefix of it is
+/// limit when the body holds more than 1,000,000 entries, so no prefix of it is
 /// imported.
 ///
 /// # Examples
 ///
 /// ```
 /// use memory_engine::types::lifecycle::{Content, ImportItem};
-/// use memory_engine_mcp::adapters::claude_code::transcript::read;
+/// use memory_engine::bootstrap::transcript::read;
 ///
 /// let body = br#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-03-19T10:00:00.120Z","message":{"content":"Add a flag."}}
 /// {"type":"progress","uuid":"u2","sessionId":"s1"}
@@ -295,10 +295,7 @@ fn message_digest(object: &Map<String, Value>) -> [u8; 32] {
 /// # Ok::<(), &'static str>(())
 /// ```
 pub fn read(body: &[u8]) -> Result<Mapped, &'static str> {
-    read_capped(
-        body,
-        memory_engine::bootstrap::BootstrapConfig::default().max_entries,
-    )
+    read_capped(body, MAX_ENTRIES)
 }
 
 /// [`read`] with an explicit entry limit (test seam).
@@ -316,12 +313,8 @@ fn read_capped(body: &[u8], max_entries: usize) -> Result<Mapped, &'static str> 
 /// # Errors
 ///
 /// As [`read`], before any item is made.
-pub(crate) fn read_each(
-    body: &[u8],
-    sink: &mut dyn FnMut(ImportItem),
-) -> Result<Mapped, &'static str> {
-    let max_entries = memory_engine::bootstrap::BootstrapConfig::default().max_entries;
-    read_each_capped(body, max_entries, sink)
+pub fn read_each(body: &[u8], sink: &mut dyn FnMut(ImportItem)) -> Result<Mapped, &'static str> {
+    read_each_capped(body, MAX_ENTRIES, sink)
 }
 
 /// [`read_each`] with an explicit entry limit (test seam).
@@ -459,8 +452,7 @@ impl Reader<'_> {
         self.push(line, entry, "p", Content::Prompt { text: Some(text) });
     }
 
-    /// A `tool_result` block: the record of the call it names, at this entry. The CLI bootstrap
-    /// pairs by this same rule (`memory_engine` `bootstrap/filter.rs`, #1159).
+    /// A `tool_result` block: the record of the call it names, at this entry (#1159).
     fn result(&mut self, line: usize, entry: &Entry<'_>, block: &Value) {
         let Some(call) = block
             .get("tool_use_id")
@@ -604,17 +596,15 @@ fn canonical(raw: &Raw) -> Value {
 mod tests {
     use std::path::PathBuf;
 
-    use memory_engine::types::lifecycle::{Actor, Content, ImportEvent, ImportItem};
-    use serde_json::{Value, json};
-
     use super::*;
+    use crate::types::lifecycle::ImportEvent;
 
     const SESSION: &str = "52c6c7b7-c890-43ec-81a5-a1cf99d3cc84";
     const FORK: &str = "23373885-a3be-4158-a1ab-d7e505bf6c04";
 
     fn fixture(path: &str) -> Vec<u8> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/claude-code-transcripts/-work-fixture-p");
+            .join("../memory-engine-mcp/tests/fixtures/claude-code-transcripts/-work-fixture-p");
         std::fs::read(dir.join(path)).unwrap()
     }
 
@@ -1636,11 +1626,7 @@ mod tests {
         let mut handed = 0;
         read_each_capped(&body(&lines), 3, &mut |_| handed += 1).unwrap_err();
         assert_eq!(handed, 0, "refused before its first item");
-        assert_eq!(
-            memory_engine::bootstrap::BootstrapConfig::default().max_entries,
-            1_000_000,
-            "the phrase names the limit"
-        );
+        assert_eq!(MAX_ENTRIES, 1_000_000, "the phrase names the limit");
     }
 
     #[test]
@@ -1654,24 +1640,9 @@ mod tests {
         assert_eq!(read(skipped.as_bytes()).unwrap().items, []);
     }
 
-    /// A zero-vector embedder: the bootstrap needs one, and the test reads only its outcome counts.
-    struct Zero;
-    impl memory_engine::EmbeddingProvider for Zero {
-        fn embed(&self, _text: &str) -> Result<Vec<f32>, memory_engine::MemoryError> {
-            Ok(vec![0.0; 4])
-        }
-        fn fingerprint(&self) -> memory_engine::EmbeddingFingerprint {
-            memory_engine::EmbeddingFingerprint::new("zero", "test", 4)
-        }
-    }
-
-    /// Both transcript readers judge a tool call interrupted by the same rule (#1154): each shape's
-    /// call goes through the backfill reader (its `ToolOutcome`) and the bootstrap (its session
-    /// counted `failure` when its last call was interrupted).
-    #[tokio::test]
-    async fn both_readers_agree_on_an_interrupted_call() {
-        use memory_engine::types::lifecycle::ToolOutcome;
-
+    /// Every shape in which Claude Code records an interrupt makes the call interrupted (#1154).
+    #[test]
+    fn an_interrupted_call_is_known_by_every_shape() {
         let shapes: [(&str, Value, Value, bool); 6] = [
             (
                 "flag",
@@ -1737,72 +1708,29 @@ mod tests {
             let bytes = body(&lines);
 
             let mapped = read(&bytes).unwrap();
-            let backfill = events(&mapped)
+            let interrupted = events(&mapped)
                 .iter()
                 .find_map(|e| match &e.record.content {
                     Content::ToolUse { outcome, .. } => Some(*outcome == ToolOutcome::Interrupted),
                     _ => None,
                 })
                 .unwrap();
-
-            let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
-            let report = engine
-                .bootstrap_session(
-                    std::io::Cursor::new(bytes.clone()),
-                    std::sync::Arc::new(Zero),
-                    std::sync::Arc::new(memory_engine::KeywordExtractor),
-                    &memory_engine::BootstrapConfig::default(),
-                    None,
-                )
-                .await
-                .unwrap();
-            let bootstrap = report.outcome_counts.failure == 1;
-
-            if (backfill, bootstrap) != (expected, expected) {
-                wrong.push(format!(
-                    "{name}: expected {expected}, backfill {backfill}, bootstrap {bootstrap}"
-                ));
+            if interrupted != expected {
+                wrong.push(format!("{name}: expected {expected}, got {interrupted}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// Both transcript readers pair a tool result with the call its `tool_use_id` names (#1159),
-    /// held to one expected table: two readers wrong the same way would agree.
-    #[tokio::test]
+    /// A tool result goes to the call its `tool_use_id` names (#1159), whatever the order of the
+    /// rows.
+    #[test]
     #[allow(clippy::too_many_lines)] // one table, seven cases
-    async fn both_readers_pair_results_by_tool_use_id() {
-        use std::collections::BTreeMap;
-
-        use memory_engine::bootstrap::{
-            CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
-        };
-
-        struct Recorder(std::sync::Mutex<Vec<(String, Option<String>)>>);
-
-        impl SessionExtractor for Recorder {
-            fn extract(
-                &self,
-                episode: &CandidateEpisode,
-                _outcome: &SessionOutcome,
-            ) -> memory_engine::Result<Vec<ExtractedFact>> {
-                for turn in &episode.turns {
-                    for call in &turn.tool_calls {
-                        self.0
-                            .lock()
-                            .unwrap()
-                            .push((call.tool_name.clone(), call.stdout.clone()));
-                    }
-                }
-                Ok(Vec::new())
-            }
-        }
-
+    fn results_pair_by_id_in_every_order() {
         struct Case {
             name: &'static str,
             lines: Vec<String>,
-            backfill: Vec<(&'static str, Option<&'static str>)>,
-            bootstrap: Vec<(&'static str, Option<&'static str>)>,
+            calls: Vec<(&'static str, Option<&'static str>)>,
             orphan: bool,
         }
 
@@ -1896,8 +1824,7 @@ mod tests {
                         true,
                     ),
                 ],
-                backfill: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
-                bootstrap: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
+                calls: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
                 orphan: false,
             },
             Case {
@@ -1942,8 +1869,7 @@ mod tests {
                         true,
                     ),
                 ],
-                backfill: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
-                bootstrap: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
+                calls: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
                 orphan: false,
             },
             Case {
@@ -1974,8 +1900,7 @@ mod tests {
                         false,
                     ),
                 ],
-                backfill: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
-                bootstrap: vec![("Grep", Some("out-grep")), ("Read", None)],
+                calls: vec![("Grep", Some("out-grep")), ("Read", Some("out-read"))],
                 orphan: false,
             },
             Case {
@@ -2006,8 +1931,7 @@ mod tests {
                         true,
                     ),
                 ],
-                backfill: vec![("Read", Some("out-read"))],
-                bootstrap: vec![("Read", Some("out-read"))],
+                calls: vec![("Read", Some("out-read"))],
                 orphan: true,
             },
             Case {
@@ -2037,8 +1961,7 @@ mod tests {
                         true,
                     ),
                 ],
-                backfill: vec![("Grep", Some("out-grep"))],
-                bootstrap: vec![("Grep", Some("out-grep")), ("Read", None)],
+                calls: vec![("Grep", Some("out-grep"))],
                 orphan: false,
             },
             Case {
@@ -2061,8 +1984,7 @@ mod tests {
                         true,
                     ),
                 ],
-                backfill: vec![("Read", Some("out-read"))],
-                bootstrap: vec![("Grep", None), ("Read", Some("out-read"))],
+                calls: vec![("Read", Some("out-read"))],
                 orphan: false,
             },
             Case {
@@ -2085,8 +2007,7 @@ mod tests {
                         json!([call("t_read", "Read")]),
                     ),
                 ],
-                backfill: vec![],
-                bootstrap: vec![("Read", None)],
+                calls: vec![],
                 orphan: false,
             },
         ];
@@ -2096,53 +2017,22 @@ mod tests {
             let bytes = body(&case.lines);
 
             let mapped = read(&bytes).unwrap();
-            let backfill: BTreeMap<String, Option<String>> = events(&mapped)
+            let calls: BTreeMap<String, Option<String>> = events(&mapped)
                 .iter()
                 .filter_map(|e| match &e.record.content {
                     Content::ToolUse { tool, result, .. } => Some((tool.clone(), result.clone())),
                     _ => None,
                 })
                 .collect();
-            let expected = table(&case.backfill);
-            if backfill != expected {
-                wrong.push(format!(
-                    "{}: backfill {backfill:?}, expected {expected:?}",
-                    case.name
-                ));
+            let expected = table(&case.calls);
+            if calls != expected {
+                wrong.push(format!("{}: {calls:?}, expected {expected:?}", case.name));
             }
             if case.orphan {
                 let got = mapped.skipped.get("orphan tool_result");
                 if got != Some(&1) {
                     wrong.push(format!("{}: orphan skipped {got:?}", case.name));
                 }
-            }
-
-            let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
-            let recorder = std::sync::Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
-            let report = engine
-                .bootstrap_session(
-                    std::io::Cursor::new(bytes.clone()),
-                    std::sync::Arc::new(Zero),
-                    recorder.clone(),
-                    &memory_engine::BootstrapConfig::default(),
-                    None,
-                )
-                .await
-                .unwrap();
-            if report.turns_reconstructed != 1 {
-                wrong.push(format!(
-                    "{}: turns_reconstructed = {}",
-                    case.name, report.turns_reconstructed
-                ));
-            }
-            let bootstrap: BTreeMap<String, Option<String>> =
-                recorder.0.lock().unwrap().iter().cloned().collect();
-            let expected = table(&case.bootstrap);
-            if bootstrap != expected {
-                wrong.push(format!(
-                    "{}: bootstrap {bootstrap:?}, expected {expected:?}",
-                    case.name
-                ));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

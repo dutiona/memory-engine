@@ -76,16 +76,12 @@ const GATED: &[(&str, &str)] = &[
         "sampled_backfill_dry_run_returns_the_stored_redacted_texts",
     ),
     (
-        "bootstrap_session",
-        "tests/bootstrap_test.rs (bootstrap's own pipeline)",
-    ),
-    (
         "bootstrap_directory",
-        "tests/bootstrap_test.rs (bootstrap's own pipeline)",
+        "planted_secrets_reach_no_table_and_no_report (tests/bootstrap_test.rs)",
     ),
     (
         "bootstrap_memory_directory",
-        "tests/bootstrap_memory_dir.rs (bootstrap's own pipeline)",
+        "memory_dir_import_routes_backdates_redacts_and_is_idempotent (tests/bootstrap_memory_dir.rs)",
     ),
     (
         "add_fact_precomputed",

@@ -1,1027 +1,482 @@
-//! Integration tests for the bootstrap pipeline.
+//! The import of Claude Code session logs into an embedded store (#1172): what becomes a memory, what
+//! a dry run says, and what a second run, a grown log, a fork, an edit and an older release's marker
+//! do. That it makes the facts the backfill route makes is tested beside the route
+//! (`crates/memory-engine-mcp/tests/backfill_upload.rs`).
 
-#![allow(clippy::unwrap_used)] // test/bench code: panic-on-unwrap is the intended failure signal (#725)
+#![allow(clippy::unwrap_used)] // test code: panic-on-unwrap is the intended failure signal (#725)
 
-use std::io::Cursor;
+use std::path::Path;
 
-use memory_engine::types::Timestamp;
-use memory_engine::{
-    BootstrapConfig, EmbeddingFingerprint, EmbeddingProvider, KeywordExtractor, MemoryEngine,
-    MemoryError,
-};
-
-/// Dummy embedder for testing — returns a fixed-length zero vector.
-struct TestEmbedder;
-
-impl EmbeddingProvider for TestEmbedder {
-    fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-        Ok(vec![0.0; 4])
-    }
-    fn fingerprint(&self) -> EmbeddingFingerprint {
-        EmbeddingFingerprint::new("mock", "test", 4)
-    }
-}
+use memory_engine::bootstrap::{BootstrapReport, FileOutcome, FileReport, MACHINE};
+use memory_engine::inspect_types::ReplayFilter;
+use memory_engine::types::{EventType, Fact, FactType, NewEvent, Timestamp};
+use memory_engine::{BootstrapConfig, MemoryEngine, ResumeConfig};
+use serde_json::{Value, json};
 
 fn engine() -> MemoryEngine {
     MemoryEngine::builder(4).build().unwrap()
 }
 
-const fn success_fixture() -> &'static str {
-    include_str!("fixtures/success_session.jsonl")
-}
-
-/// Build a UUID-linked multi-turn JSONL session: each `(user, assistant)` pair
-/// becomes one reconstructable turn, chained `userN -> assistantN -> userN+1`,
-/// with one-minute-apart timestamps. Used to exercise `max_turns` truncation,
-/// which keeps the TAIL of the turn list.
-fn multi_turn_session(sid: &str, turns: &[(&str, &str)]) -> String {
-    let mut out = String::new();
-    let mut prev_uuid = String::new();
-    for (i, (user, assistant)) in turns.iter().enumerate() {
-        let u_uuid = format!("u{i}");
-        let a_uuid = format!("a{i}");
-        let minute = i; // distinct, monotonically increasing minute per turn
-        let user_entry = serde_json::json!({
-            "type": "user", "sessionId": sid,
-            "timestamp": format!("2024-06-01T10:{minute:02}:00Z"),
-            "uuid": u_uuid,
-            "parentUuid": if prev_uuid.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(prev_uuid.clone()) },
-            "message": {"role": "user", "content": [{"type": "text", "text": user}]}
-        });
-        let asst_entry = serde_json::json!({
-            "type": "assistant", "sessionId": sid,
-            "timestamp": format!("2024-06-01T10:{minute:02}:05Z"),
-            "uuid": a_uuid, "parentUuid": u_uuid,
-            "message": {"role": "assistant", "content": [{"type": "text", "text": assistant}]}
-        });
-        out.push_str(&user_entry.to_string());
-        out.push('\n');
-        out.push_str(&asst_entry.to_string());
-        out.push('\n');
-        prev_uuid = u_uuid;
+fn config() -> BootstrapConfig {
+    BootstrapConfig {
+        scope: Some("project:demo".into()),
+        ..BootstrapConfig::default()
     }
-    out
 }
 
-const fn failed_fixture() -> &'static str {
-    include_str!("fixtures/failed_session.jsonl")
+/// An entry of session `session`: `kind` is `user` or `assistant`, `second` its time.
+fn entry(session: &str, kind: &str, uuid: &str, second: u32, message: &Value) -> String {
+    json!({
+        "type": kind, "uuid": uuid, "sessionId": session, "cwd": "/work/demo",
+        "timestamp": format!("2026-03-19T10:00:{second:02}Z"), "message": message,
+    })
+    .to_string()
 }
 
-#[tokio::test]
-async fn bootstrap_success_session() {
-    let engine = engine();
-    let extractor = KeywordExtractor;
-    let config = BootstrapConfig::default();
-
-    let reader = Cursor::new(success_fixture());
-    let report = engine
-        .bootstrap_session(
-            reader,
-            std::sync::Arc::new(TestEmbedder),
-            std::sync::Arc::new(extractor),
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(report.sessions_processed, 1);
-    assert_eq!(report.sessions_skipped, 0);
-    assert!(report.entries_parsed > 0, "should parse some entries");
-    assert!(report.turns_reconstructed > 0, "should reconstruct turns");
-    // Success session should be classified as Success or Indeterminate
-    // (depends on fixture content matching heuristics)
-    assert!(
-        report.outcome_counts.success > 0 || report.outcome_counts.indeterminate > 0,
-        "should classify as success or indeterminate"
-    );
-    assert_eq!(report.events_ingested, 1, "one marker event per session");
-    assert_eq!(
-        report.outcome_counts.success, 1,
-        "the test and commit calls make it a success"
-    );
-}
-
-#[tokio::test]
-async fn the_reference_transcript_loses_only_its_cut_line() {
-    let bytes = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../memory-engine-mcp/tests/fixtures/claude-code-transcripts/-work-fixture-p/52c6c7b7-c890-43ec-81a5-a1cf99d3cc84.jsonl"
-    ))
-    .unwrap();
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(bytes),
-            std::sync::Arc::new(TestEmbedder),
-            std::sync::Arc::new(KeywordExtractor),
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        report.entries_malformed, 1,
-        "only the fixture's cut line (README line 41) is malformed"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_leaves_t_valid_none_visible_but_unscheduled() {
-    // #521: bootstrap intentionally leaves t_valid = None (valid-time is not externally
-    // asserted for retro-observed facts; t_created carries the recency signal). Pin the
-    // observable consequences: such facts are visible to active-at queries (None =
-    // unbounded-valid) but are NOT scheduled by list_due (which requires t_valid IS NOT NULL).
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let reader = Cursor::new(success_fixture());
-    let report = engine
-        .bootstrap_session(
-            reader,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(report.facts_created > 0, "fixture should create facts");
-
-    // Visible, and every bootstrapped fact carries t_valid = None.
-    let active = engine.list_active_facts(None).await.unwrap();
-    assert_eq!(
-        active.len(),
-        report.facts_created,
-        "all bootstrapped facts should be active/visible"
-    );
-    assert!(
-        active.iter().all(|f| f.t_valid.is_none()),
-        "bootstrap must leave t_valid = None on every created fact"
-    );
-
-    // Unscheduled: list_due requires t_valid IS NOT NULL, so none are due.
-    let due = engine.list_due(Timestamp::now(), None).await.unwrap();
-    assert!(
-        due.is_empty(),
-        "facts with t_valid = None must not be scheduled by list_due; got {} due",
-        due.len()
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_failure_session() {
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let reader = Cursor::new(failed_fixture());
-    let report = engine
-        .bootstrap_session(
-            reader,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(report.sessions_processed, 1);
-    assert!(report.entries_parsed > 0);
-    assert_eq!(report.events_ingested, 1);
-    assert_eq!(
-        report.outcome_counts.failure, 1,
-        "three equal error stderrs make it a failure"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_empty_file() {
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let reader = Cursor::new("");
-    let report = engine
-        .bootstrap_session(
-            reader,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    // Empty file → no session_id found → returns early
-    assert_eq!(report.sessions_processed, 0);
-    assert_eq!(report.sessions_skipped, 0);
-    assert_eq!(report.facts_created, 0);
-}
-
-#[tokio::test]
-async fn bootstrap_idempotency() {
-    let engine = engine();
-    let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(TestEmbedder);
-    let extractor: std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor> =
-        std::sync::Arc::new(KeywordExtractor);
-    let config = BootstrapConfig {
-        skip_existing: true,
-        ..Default::default()
-    };
-
-    // First run
-    let reader1 = Cursor::new(success_fixture());
-    let report1 = engine
-        .bootstrap_session(reader1, embedder.clone(), extractor.clone(), &config, None)
-        .await
-        .unwrap();
-    assert_eq!(report1.sessions_processed, 1);
-    assert_eq!(report1.sessions_skipped, 0);
-
-    // Second run with same session → should be skipped
-    let reader2 = Cursor::new(success_fixture());
-    let report2 = engine
-        .bootstrap_session(reader2, embedder.clone(), extractor.clone(), &config, None)
-        .await
-        .unwrap();
-    assert_eq!(report2.sessions_processed, 0);
-    assert_eq!(report2.sessions_skipped, 1);
-    assert_eq!(report2.facts_created, 0);
-}
-
-#[tokio::test]
-async fn bootstrap_skip_existing_false_allows_reimport() {
-    let engine = engine();
-    let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(TestEmbedder);
-    let extractor: std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor> =
-        std::sync::Arc::new(KeywordExtractor);
-    let config = BootstrapConfig {
-        skip_existing: false,
-        ..Default::default()
-    };
-
-    // First run
-    let reader1 = Cursor::new(success_fixture());
-    let report1 = engine
-        .bootstrap_session(reader1, embedder.clone(), extractor.clone(), &config, None)
-        .await
-        .unwrap();
-    let first_facts = report1.facts_created;
-
-    // Second run with skip_existing=false → should process again
-    let reader2 = Cursor::new(success_fixture());
-    let report2 = engine
-        .bootstrap_session(reader2, embedder.clone(), extractor.clone(), &config, None)
-        .await
-        .unwrap();
-    assert_eq!(report2.sessions_processed, 1);
-    assert_eq!(report2.sessions_skipped, 0);
-    // Re-processed (not skipped), but dedup-with-reinforcement (#520) reinforces the
-    // already-stored facts instead of duplicating them.
-    assert_eq!(
-        report2.facts_created, 0,
-        "re-import creates no new rows — the facts already exist"
-    );
-    assert_eq!(
-        report2.facts_reinforced, first_facts,
-        "re-import reinforces the existing facts"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_directory_multiple() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // Write two fixture files
-    std::fs::write(dir.path().join("sess1.jsonl"), success_fixture()).unwrap();
-    std::fs::write(dir.path().join("sess2.jsonl"), failed_fixture()).unwrap();
-    // Non-jsonl file should be ignored
-    std::fs::write(dir.path().join("readme.txt"), "not a session").unwrap();
-
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let report = engine
-        .bootstrap_directory(
-            dir.path(),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    // Both sessions processed (may differ in outcome classification)
-    assert!(
-        report.sessions_processed >= 1,
-        "at least one session processed"
-    );
-    assert_eq!(report.sessions_skipped, 0);
-    assert!(report.entries_parsed > 0);
-}
-
-#[tokio::test]
-async fn bootstrap_directory_recurses_and_skips_subagents() {
-    // Real transcripts live one level down (`<project-slug>/<uuid>.jsonl`), and
-    // `subagents/` holds lower-value subagent logs we exclude. Regression: a flat
-    // top-level scan silently found nothing when pointed at `~/.claude/projects`.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("proj/subagents")).unwrap();
-    // Nested main transcript — must be discovered by recursion.
-    std::fs::write(dir.path().join("proj/main.jsonl"), success_fixture()).unwrap();
-    // Subagent transcript with a DISTINCT session id — must be skipped, so it
-    // does not add to sessions_processed even though it would yield a fact.
-    let subagent = "{\"type\":\"user\",\"sessionId\":\"subagent-xyz\",\"timestamp\":\"2024-03-01T10:00:00Z\",\"uuid\":\"sa-0\",\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the bug in parser.rs\"}]}}\n{\"type\":\"assistant\",\"sessionId\":\"subagent-xyz\",\"timestamp\":\"2024-03-01T10:00:30Z\",\"uuid\":\"sa-1\",\"parentUuid\":\"sa-0\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Found the root cause and applied the fix; tests pass.\"}]}}\n";
-    std::fs::write(dir.path().join("proj/subagents/sub.jsonl"), subagent).unwrap();
-
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let report = engine
-        .bootstrap_directory(
-            dir.path(),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        report.sessions_processed, 1,
-        "nested main.jsonl imported (recursion); subagents/ excluded"
-    );
-    assert!(report.entries_parsed > 0);
-}
-
-#[tokio::test]
-async fn redaction_runs_before_extraction() {
-    // #45/#51 (review P1): a pluggable SessionExtractor (the public API supports
-    // LLM-powered extractors reaching external services) must receive ALREADY
-    // REDACTED turns. Plant a secret in a turn, record what the extractor sees,
-    // and assert the secret never reaches it.
-    use std::sync::Mutex;
-
-    use memory_engine::bootstrap::{
-        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
-    };
-
-    const PLANTED: &str = "AKIAIOSFODNN7EXAMPLE";
-
-    #[derive(Default)]
-    struct RecordingExtractor {
-        seen: Mutex<Vec<String>>,
-    }
-    impl SessionExtractor for RecordingExtractor {
-        fn extract(
-            &self,
-            episode: &CandidateEpisode,
-            _outcome: &SessionOutcome,
-        ) -> memory_engine::Result<Vec<ExtractedFact>> {
-            for turn in &episode.turns {
-                self.seen.lock().unwrap().push(turn.user_text.clone());
-                self.seen.lock().unwrap().push(turn.assistant_text.clone());
-            }
-            Ok(vec![]) // we only care about the extractor's INPUT
-        }
-    }
-
-    let jsonl = format!(
-        "{}\n{}\n",
-        serde_json::json!({
-            "type": "user", "sessionId": "redact-extract", "timestamp": "2024-02-01T10:00:00Z",
-            "uuid": "r-0", "parentUuid": serde_json::Value::Null,
-            "message": {"role": "user", "content": [{"type": "text", "text": "Fix the bug in parser.rs"}]}
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "redact-extract", "timestamp": "2024-02-01T10:00:30Z",
-            "uuid": "r-1", "parentUuid": "r-0",
-            "message": {"role": "assistant", "content": [{"type": "text",
-                "text": format!("Found the root cause and applied the fix; tests pass. Token {PLANTED} leaked.")}]}
-        }),
-    );
-
-    let engine = engine();
-    let recorder = std::sync::Arc::new(RecordingExtractor::default());
-    let config = BootstrapConfig::default();
-
-    engine
-        .bootstrap_session(
-            Cursor::new(jsonl),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            recorder.clone() as std::sync::Arc<dyn SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let seen = recorder.seen.lock().unwrap().clone();
-    assert!(
-        !seen.is_empty(),
-        "extractor should have been offered a candidate"
-    );
-    for text in &seen {
-        assert!(
-            !text.contains(PLANTED),
-            "extractor received UNREDACTED turn text: {text:?}"
-        );
-    }
-    // And the redaction was actually applied (placeholder present somewhere).
-    assert!(
-        seen.iter().any(|t| t.contains("[REDACTED:")),
-        "expected a redaction placeholder in the extractor's input"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_with_scope() {
-    let engine = engine();
-    let config = BootstrapConfig {
-        scope: Some("project:test".into()),
-        ..Default::default()
-    };
-
-    let reader = Cursor::new(success_fixture());
-    let report = engine
-        .bootstrap_session(
-            reader,
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(report.sessions_processed, 1);
-    // Facts should be in the scoped namespace
-}
-
-#[tokio::test]
-async fn bootstrap_savepoint_rolls_back_on_embed_failure() {
-    // #302: the error path in bootstrap_within_savepoint issues
-    // `ROLLBACK TO bootstrap; RELEASE bootstrap` to keep the connection usable
-    // after a mid-pipeline failure. An embedder that errors AFTER the marker
-    // event is inserted is the natural trigger. Assert the session returns Err,
-    // then that a SECOND, successful session on the SAME engine still processes —
-    // proving the savepoint was rolled back (marker gone, so not skipped) and
-    // released (no dangling open transaction).
-    struct FailEmbedder;
-    impl EmbeddingProvider for FailEmbedder {
-        fn embed(&self, _text: &str) -> Result<Vec<f32>, MemoryError> {
-            Err(MemoryError::NotFound("inject embed failure".into()))
-        }
-        fn fingerprint(&self) -> EmbeddingFingerprint {
-            EmbeddingFingerprint::new("mock", "test", 4)
-        }
-    }
-
-    let engine = engine();
-    let extractor: std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor> =
-        std::sync::Arc::new(KeywordExtractor);
-    let config = BootstrapConfig::default();
-
-    // First session: embedding fails mid-pipeline (after the marker insert).
-    let err = engine.bootstrap_session(
-        Cursor::new(success_fixture()),
-        std::sync::Arc::new(FailEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-        extractor.clone(),
-        &config,
-        None,
-    );
-    assert!(
-        err.await.is_err(),
-        "embed failure must propagate as Err from bootstrap_session"
-    );
-
-    // Second session on the SAME engine with a working embedder: if the savepoint
-    // had been left open (or the marker not rolled back) this would fail or skip.
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(success_fixture()),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            extractor.clone(),
-            &config,
-            None,
-        )
-        .await
-        .expect("connection must remain usable after a rolled-back session");
-    assert_eq!(
-        report.sessions_processed, 1,
-        "second session must process (rollback removed the first marker; no open txn)"
-    );
-    assert_eq!(report.sessions_skipped, 0);
-    assert!(report.facts_created > 0, "second session must store facts");
-}
-
-#[tokio::test]
-async fn bootstrap_pins_facts_when_classifier_returns_true() {
-    // #301: the PersistenceClassifier branch in store_extracted_fact builds a
-    // temporary Fact, calls should_pin, and sets new_fact.is_pinned. Integration
-    // coverage existed only for should_pin == false (the dryrun recorder), so the
-    // is_pinned == true PROPAGATION into a stored bootstrap row was untested.
-    // Drive both poles and assert the stored flag follows the classifier.
-    use memory_engine::ClassifierInput;
-    use memory_engine::traits::PersistenceClassifier;
-
-    struct AlwaysPin;
-    impl PersistenceClassifier for AlwaysPin {
-        fn should_pin(&self, _input: &ClassifierInput) -> bool {
-            true
-        }
-    }
-    struct NeverPin;
-    impl PersistenceClassifier for NeverPin {
-        fn should_pin(&self, _input: &ClassifierInput) -> bool {
-            false
-        }
-    }
-
-    let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(TestEmbedder);
-    let extractor: std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor> =
-        std::sync::Arc::new(KeywordExtractor);
-
-    // AlwaysPin: every bootstrapped fact must land pinned.
-    let engine_pin = engine();
-    let report_pin = engine_pin
-        .bootstrap_session(
-            Cursor::new(success_fixture()),
-            embedder.clone(),
-            extractor.clone(),
-            &BootstrapConfig::default(),
-            Some(std::sync::Arc::new(AlwaysPin) as std::sync::Arc<dyn PersistenceClassifier>),
-        )
-        .await
-        .unwrap();
-    assert!(report_pin.facts_created > 0, "fixture should create facts");
-    let pinned = engine_pin.list_active_facts(None).await.unwrap();
-    assert_eq!(pinned.len(), report_pin.facts_created);
-    assert!(
-        pinned.iter().all(|f| f.is_pinned),
-        "AlwaysPin classifier must propagate is_pinned == true to every stored fact"
-    );
-
-    // NeverPin baseline: the flag is toggled by the classifier, not always true.
-    let engine_unpin = engine();
-    let report_unpin = engine_unpin
-        .bootstrap_session(
-            Cursor::new(success_fixture()),
-            embedder.clone(),
-            extractor.clone(),
-            &BootstrapConfig::default(),
-            Some(std::sync::Arc::new(NeverPin) as std::sync::Arc<dyn PersistenceClassifier>),
-        )
-        .await
-        .unwrap();
-    assert!(report_unpin.facts_created > 0);
-    let unpinned = engine_unpin.list_active_facts(None).await.unwrap();
-    assert!(
-        unpinned.iter().all(|f| !f.is_pinned),
-        "NeverPin classifier must leave every stored fact unpinned"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_max_entries_caps_parsed_entries() {
-    // #293 residual: a session of many small, individually-valid lines must be
-    // truncated at the per-stream entry-count cap surfaced on BootstrapConfig,
-    // bounding the in-memory entry Vec (and every downstream linear pass)
-    // regardless of file size. Build 50 valid entries but cap at 5.
-    let engine = engine();
-    let config = BootstrapConfig {
-        max_entries: 5,
-        skip_existing: false,
-        ..Default::default()
-    };
-
-    let jsonl: String = (0..50)
-        .map(|i| {
-            serde_json::json!({
-                "type": "user", "sessionId": "cap-sess", "timestamp": "2024-05-01T10:00:00Z",
-                "uuid": format!("u{i}"), "parentUuid": serde_json::Value::Null,
-                "message": {"role": "user", "content": [{"type": "text", "text": format!("line {i}")}]}
-            })
-            .to_string()
-        })
-        .map(|s| s + "\n")
-        .collect();
-
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(jsonl),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        report.entries_parsed, 5,
-        "entries_parsed must be capped at max_entries (5), got {}",
-        report.entries_parsed
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_max_session_bytes_caps_stream() {
-    // #293 residual: the per-stream byte ceiling stops the reader mid-file, so a
-    // huge session is bounded even before the entry-count cap. With a tight byte
-    // cap, only the prefix that fits is parsed; the rest is never read.
-    let engine = engine();
-
-    let line = "{\"type\":\"user\",\"sessionId\":\"bytes-sess\",\"uuid\":\"u0\",\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}";
-    let one = format!("{line}\n");
-    let mut jsonl = String::new();
-    for _ in 0..50 {
-        jsonl.push_str(&one);
-    }
-    // Admit roughly two lines' worth of bytes.
-    let cap = (one.len() * 2) as u64;
-    let config = BootstrapConfig {
-        max_session_bytes: cap,
-        skip_existing: false,
-        ..Default::default()
-    };
-
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(jsonl),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert!(
-        report.entries_parsed <= 3,
-        "per-stream byte cap must bound parsed entries to the admitted prefix, got {}",
-        report.entries_parsed
-    );
-    assert!(
-        report.entries_parsed >= 1,
-        "the admitted prefix should still parse at least one entry, got {}",
-        report.entries_parsed
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_max_turns_limits_processing() {
-    // #300: assert the DOWNSTREAM effect of max_turns truncation, not the
-    // pre-truncation `turns_reconstructed` count (which is set before the slice
-    // and so proves nothing). A 3-turn session where every turn carries a bug
-    // keyword yields 3 candidates uncapped; with max_turns=1 only the TAIL turn
-    // survives, so exactly 1 candidate/fact is produced — proving the slice fired.
-    let embedder: std::sync::Arc<dyn EmbeddingProvider> = std::sync::Arc::new(TestEmbedder);
-    let extractor: std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor> =
-        std::sync::Arc::new(KeywordExtractor);
-    let turns: &[(&str, &str)] = &[
-        ("first?", "The root cause was an off-by-one in turn one."),
-        ("second?", "The root cause was a null deref in turn two."),
-        (
-            "third?",
-            "The root cause was a race condition in turn three.",
-        ),
-    ];
-
-    // Uncapped baseline.
-    let engine_uncapped = engine();
-    let report_uncapped = engine_uncapped
-        .bootstrap_session(
-            Cursor::new(multi_turn_session("mt-uncapped", turns)),
-            embedder.clone(),
-            extractor.clone(),
-            &BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        report_uncapped.turns_reconstructed, 3,
-        "fixture must yield 3 turns"
-    );
-    assert_eq!(
-        report_uncapped.candidates_found, 3,
-        "uncapped: every turn is a Bug candidate"
-    );
-    assert_eq!(report_uncapped.facts_created, 3, "uncapped: 3 facts");
-
-    // Capped to the tail turn only.
-    let engine_capped = engine();
-    let report_capped = engine_capped
-        .bootstrap_session(
-            Cursor::new(multi_turn_session("mt-capped", turns)),
-            embedder.clone(),
-            extractor.clone(),
-            &BootstrapConfig {
-                max_turns: 1,
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(report_capped.sessions_processed, 1);
-    assert!(
-        report_capped.candidates_found < report_uncapped.candidates_found,
-        "max_turns must reduce candidates: capped={} uncapped={}",
-        report_capped.candidates_found,
-        report_uncapped.candidates_found
-    );
-    assert_eq!(
-        report_capped.candidates_found, 1,
-        "max_turns=1 keeps exactly the tail turn"
-    );
-    assert_eq!(
-        report_capped.facts_created, 1,
-        "max_turns=1 produces one fact (the tail turn)"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_mixed_session_fixture() {
-    // #424: mixed_session.jsonl is the only fixture exercising thinking blocks,
-    // progress-noise filtering, and Decision + Learning + Convention categories in
-    // one session with UUID pairing across progress noise — yet it was referenced
-    // by no test. Lock its behavior end to end.
-    let engine = engine();
-    let config = BootstrapConfig::default();
-
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(include_str!("fixtures/mixed_session.jsonl")),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(KeywordExtractor)
-                as std::sync::Arc<dyn memory_engine::bootstrap::SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(report.sessions_processed, 1);
-    assert!(report.entries_parsed > 0, "fixture entries must parse");
-    // Two genuine user/assistant pairs survive progress-noise filtering.
-    assert_eq!(
-        report.turns_reconstructed, 2,
-        "two turns reconstructed across the progress noise, got {}",
-        report.turns_reconstructed
-    );
-
-    // The categories come from real content keywords ("turns out"/"reason is" →
-    // Learning, "decided"/"went with" → Decision, "always use" → Convention), not
-    // from the thinking block (whose text "Let me look at the existing error
-    // handling patterns" carries no category keyword and seeds no spurious episode).
-    assert!(
-        report.category_counts.decision + report.category_counts.learning > 0,
-        "fixture must yield at least one Decision or Learning episode (d={}, l={})",
-        report.category_counts.decision,
-        report.category_counts.learning
-    );
-
-    // Stored facts must not contain the noise/thinking-only text as standalone
-    // leakage: every created fact traces to a keyword-matched turn.
-    assert!(report.facts_created > 0, "fixture must create facts");
-    let facts = engine.list_active_facts(None).await.unwrap();
-    assert!(
-        facts
-            .iter()
-            .all(|f| f.content.contains("User:") || f.content.contains("Assistant:")),
-        "every fact's content must come from reconstructed turn text"
-    );
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)] // eight transcript rows, written out
-async fn bootstrap_facts_never_store_thinking() {
-    // A turn's assistant_text is the non-empty visible text blocks of every
-    // assistant row it owns, joined by "\n": never a thinking block, never a
-    // row Claude Code writes itself (a `<synthetic>` model or an
-    // `isApiErrorMessage` row). Stored facts must not leak any of them.
-    use std::sync::Mutex;
-
-    use memory_engine::bootstrap::{
-        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
-    };
-
-    struct RecordingKeywordExtractor {
-        contents: Mutex<Vec<String>>,
-    }
-
-    impl SessionExtractor for RecordingKeywordExtractor {
-        fn extract(
-            &self,
-            episode: &CandidateEpisode,
-            outcome: &SessionOutcome,
-        ) -> memory_engine::Result<Vec<ExtractedFact>> {
-            let facts = KeywordExtractor.extract(episode, outcome).unwrap();
-            self.contents
-                .lock()
-                .unwrap()
-                .extend(facts.iter().map(|f| f.content.clone()));
-            Ok(facts)
-        }
-    }
-
-    let jsonl = [
-        serde_json::json!({
-            "type": "user", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:00Z", "uuid": "u1", "parentUuid": null,
-            "message": {"role": "user", "content": [{"type": "text", "text": "Fix the parser."}]},
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:01Z", "uuid": "a0", "parentUuid": "u1",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "thinking", "thinking": "PRIVATE-REASONING"}],
-            },
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:02Z", "uuid": "a1", "parentUuid": "a0",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "first"}]},
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:03Z", "uuid": "a2", "parentUuid": "a1",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}],
-            },
-        }),
-        serde_json::json!({
-            "type": "user", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:04Z", "uuid": "r1", "parentUuid": "a2",
-            "message": {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
-            },
-            "toolUseResult": "ok",
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:05Z", "uuid": "a3", "parentUuid": "r1",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:06Z", "uuid": "a4", "parentUuid": "a3",
-            "message": {
-                "role": "assistant",
-                "model": "<synthetic>",
-                "content": [{"type": "text", "text": "No response requested."}],
-            },
-        }),
-        serde_json::json!({
-            "type": "assistant", "sessionId": "thinking-sess",
-            "timestamp": "2026-03-19T10:00:07Z", "uuid": "a5", "parentUuid": "a4",
-            "isApiErrorMessage": true,
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "API Error: overloaded"}],
-            },
-        }),
-    ]
-    .iter()
-    .map(serde_json::Value::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let engine = engine();
-    let recorder = std::sync::Arc::new(RecordingKeywordExtractor {
-        contents: Mutex::new(Vec::new()),
+/// A turn: a prompt and its final message. Its entries are named after `turn`.
+fn turn(session: &str, turn: u32, prompt: &str, answer: &str) -> String {
+    let user = json!({ "role": "user", "content": prompt });
+    let assistant = json!({
+        "id": format!("m-{turn}"), "role": "assistant", "stop_reason": "end_turn",
+        "content": [{ "type": "text", "text": answer }],
     });
-    let config = BootstrapConfig::default();
-
-    engine
-        .bootstrap_session(
-            Cursor::new(jsonl),
-            std::sync::Arc::new(TestEmbedder) as std::sync::Arc<dyn EmbeddingProvider>,
-            recorder.clone() as std::sync::Arc<dyn SessionExtractor>,
-            &config,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let contents = recorder.contents.lock().unwrap().clone();
-    assert!(
-        !contents.is_empty(),
-        "an extractor must have been offered a candidate"
-    );
-    for content in &contents {
-        assert!(content.contains("first"), "visible text lost: {content}");
-        assert!(content.contains("done"), "visible text lost: {content}");
-        for forbidden in ["PRIVATE-REASONING", "No response requested.", "API Error"] {
-            assert!(
-                !content.contains(forbidden),
-                "forbidden text leaked into a fact: {content}"
-            );
-        }
-    }
+    format!(
+        "{}\n{}\n",
+        entry(session, "user", &format!("u-{turn}"), turn * 2, &user),
+        entry(
+            session,
+            "assistant",
+            &format!("a-{turn}"),
+            turn * 2 + 1,
+            &assistant
+        ),
+    )
 }
 
-/// #1024 (decision 6): a session bootstrap adds its reported `secrets_redacted`, turns scrubbed
-/// before extraction included, to the store's redaction total.
-#[tokio::test]
-async fn a_session_bootstrap_adds_its_redactions_to_the_store_total() {
-    let planted = format!("AKIA{}", "IOSFODNN7EXAMPLE");
-    let jsonl = multi_turn_session(
-        "redact-count",
-        &[(
-            "Fix the bug in parser.rs",
-            &format!(
-                "Found the root cause and applied the fix; tests pass. Token {planted} leaked."
-            ),
-        )],
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("memory.db");
-    let mut engine = MemoryEngine::builder(4).path(&db).build().unwrap();
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(jsonl),
-            std::sync::Arc::new(TestEmbedder),
-            std::sync::Arc::new(KeywordExtractor),
-            &BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(report.secrets_redacted >= 1, "{}", report.secrets_redacted);
-    engine.close().await.unwrap();
-    assert_eq!(
-        memory_engine::read_redaction_counts(&db).unwrap().redacted,
-        u64::try_from(report.secrets_redacted).unwrap()
-    );
+/// The log of one session of `turns` turns, `answer <n>` each.
+fn log(session: &str, turns: u32) -> String {
+    (0..turns)
+        .map(|n| turn(session, n, &format!("prompt {n}"), &format!("answer {n}")))
+        .collect()
 }
 
-/// #584: an extractor's importance is outside input. A fact whose importance is off `[0, 1]` is
-/// skipped, as an oversized one is, and the session's other facts are still stored.
-#[tokio::test]
-async fn a_fact_whose_importance_is_out_of_range_is_skipped() {
-    use memory_engine::bootstrap::{
-        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
-    };
+fn write(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
 
-    struct Scores;
-    impl SessionExtractor for Scores {
-        fn extract(
-            &self,
-            episode: &CandidateEpisode,
-            _outcome: &SessionOutcome,
-        ) -> memory_engine::Result<Vec<ExtractedFact>> {
-            let fact = |content: &str, importance: f64| ExtractedFact {
-                content: content.into(),
-                fact_type: memory_engine::FactType::Semantic,
-                importance,
-                category: episode.category,
-                metadata: serde_json::json!({}),
-            };
-            Ok(vec![
-                fact("above the range", 1.5),
-                fact("not a number", f64::NAN),
-                fact("in range", 1.0),
-            ])
-        }
-    }
+async fn import(engine: &MemoryEngine, dir: &Path, config: &BootstrapConfig) -> BootstrapReport {
+    engine.bootstrap_directory(dir, config).await.unwrap()
+}
 
-    let engine = engine();
+/// The report of a run over one file.
+async fn import_one(engine: &MemoryEngine, dir: &Path, config: &BootstrapConfig) -> FileReport {
+    let mut files = import(engine, dir, config).await.files;
+    assert_eq!(files.len(), 1, "{files:?}");
+    files.remove(0)
+}
+
+async fn facts(engine: &MemoryEngine) -> Vec<Fact> {
+    let mut facts = engine.list_active_facts(None).await.unwrap();
+    facts.sort_by(|a, b| a.content.cmp(&b.content));
+    facts
+}
+
+async fn texts(engine: &MemoryEngine) -> Vec<String> {
+    facts(engine).await.into_iter().map(|f| f.content).collect()
+}
+
+async fn event_count(engine: &MemoryEngine) -> usize {
     engine
-        .bootstrap_session(
-            Cursor::new(success_fixture()),
-            std::sync::Arc::new(TestEmbedder),
-            std::sync::Arc::new(Scores),
-            &BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-
-    let stored: Vec<String> = engine
-        .list_active_facts(None)
+        .replay_events(&ReplayFilter::default())
         .await
         .unwrap()
-        .into_iter()
-        .map(|f| f.content)
-        .collect();
-    assert_eq!(stored, ["in range"]);
+        .len()
+}
+
+#[tokio::test]
+async fn a_turns_final_message_is_one_episodic_memory_of_its_date() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "p/s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    let report = import_one(&engine, dir.path(), &config()).await;
+    assert_eq!(report.file, "p/s1.jsonl");
+    assert_eq!((report.events, report.memories.len()), (2, 1));
+
+    let fact = facts(&engine).await.remove(0);
+    let at = Timestamp::from_ymd_hms(2026, 3, 19, 10, 0, 1).unwrap();
+    assert_eq!(fact.content, "answer 0");
+    assert_eq!(fact.fact_type, FactType::Episodic);
+    assert_eq!((fact.t_created, fact.t_valid), (at, Some(at)));
+    assert_eq!(fact.metadata["machine"], MACHINE);
+    assert_eq!(
+        Some(fact.scope_id),
+        engine.resolve_scope_path("project:demo"),
+        "filed under the scope given"
+    );
+}
+
+/// Where the library files whatever names no scope, and where a session start without one looks.
+#[tokio::test]
+async fn without_a_scope_the_memories_are_at_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    import(&engine, dir.path(), &BootstrapConfig::default()).await;
+    let start = engine
+        .resume_context(&ResumeConfig::default())
+        .await
+        .unwrap();
+    // A memory with a date from which it is valid has come due.
+    assert_eq!(start.due[0].content, "answer 0");
+}
+
+/// The old importer cut every fact to its first 2,000 bytes.
+#[tokio::test]
+async fn a_long_final_message_is_stored_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("{}, and the conclusion.", "a finding ".repeat(500));
+    write(
+        dir.path(),
+        "s1.jsonl",
+        &turn("s1", 0, "Look into it.", &long),
+    );
+    let engine = engine();
+    import(&engine, dir.path(), &config()).await;
+    assert_eq!(texts(&engine).await, [long]);
+}
+
+#[tokio::test]
+async fn a_task_notification_makes_no_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let notice = json!({
+        "type": "user", "uuid": "n1", "sessionId": "s1", "timestamp": "2026-03-19T10:00:00Z",
+        "origin": { "kind": "task-notification" },
+        "message": { "role": "user", "content": "<task-notification>done</task-notification>" },
+    });
+    write(dir.path(), "s1.jsonl", &format!("{notice}\n"));
+    let engine = engine();
+    let report = import_one(&engine, dir.path(), &config()).await;
+    assert_eq!(report.census["skipped"]["task-notification"], 1);
+    assert_eq!((report.events, event_count(&engine).await), (0, 0));
+}
+
+#[tokio::test]
+async fn a_dry_run_writes_nothing_and_says_what_the_write_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a/s1.jsonl", &log("s1", 2));
+    write(
+        dir.path(),
+        "b/s2.jsonl",
+        &turn("s2", 9, "Another.", "Another answer."),
+    );
+    let engine = engine();
+    let dry = BootstrapConfig {
+        dry_run: true,
+        ..config()
+    };
+    let mut preview = import(&engine, dir.path(), &dry).await;
+    assert_eq!(
+        (facts(&engine).await.len(), event_count(&engine).await),
+        (0, 0)
+    );
+    assert_eq!(
+        preview.files[0].sample.len(),
+        2,
+        "the prompts, for a reader to check"
+    );
+
+    let written = import(&engine, dir.path(), &config()).await;
+    for file in &mut preview.files {
+        file.sample.clear();
+    }
+    assert_eq!(
+        preview, written,
+        "files that share no entry preview exactly"
+    );
+    assert_eq!((written.totals().events, written.totals().created), (6, 3));
+    assert_eq!(event_count(&engine).await, 6);
+}
+
+/// A forked session's file repeats the entries it was forked from.
+#[tokio::test]
+async fn a_shared_entry_counts_in_both_previews_and_is_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.jsonl", &log("s1", 1));
+    let fork =
+        log("s1", 1).replace("\"s1\"", "\"s2\"") + &turn("s2", 1, "And then?", "The fork's own.");
+    write(dir.path(), "b.jsonl", &fork);
+    let engine = engine();
+    let dry = BootstrapConfig {
+        dry_run: true,
+        ..config()
+    };
+    assert_eq!(import(&engine, dir.path(), &dry).await.totals().created, 3);
+    let written = import(&engine, dir.path(), &config()).await;
+    assert_eq!(written.totals().created, 2);
+    assert_eq!(written.files[1].known, 2);
+    assert_eq!(texts(&engine).await, ["The fork's own.", "answer 0"]);
+}
+
+#[tokio::test]
+async fn a_rerun_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 2));
+    let engine = engine();
+    import(&engine, dir.path(), &config()).await;
+    let again = import(&engine, dir.path(), &config()).await;
+    assert_eq!((again.files[0].events, again.files[0].known), (0, 4));
+    assert_eq!(again.totals().unchanged, 1);
+    assert_eq!(
+        (facts(&engine).await.len(), event_count(&engine).await),
+        (2, 4)
+    );
+}
+
+#[tokio::test]
+async fn a_grown_transcript_adds_its_new_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    import(&engine, dir.path(), &config()).await;
+    write(dir.path(), "s1.jsonl", &log("s1", 3));
+    let grown = import_one(&engine, dir.path(), &config()).await;
+    assert_eq!((grown.events, grown.known), (4, 2));
+    assert_eq!(texts(&engine).await, ["answer 0", "answer 1", "answer 2"]);
+}
+
+/// Claude Code may be writing the log while it is read.
+#[tokio::test]
+async fn a_log_cut_mid_line_gains_its_last_turn_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = log("s1", 2);
+    write(dir.path(), "s1.jsonl", &whole[..whole.len() - 20]);
+    let engine = engine();
+    let cut = import_one(&engine, dir.path(), &config()).await;
+    assert_eq!(cut.census["malformed"], 1);
+    assert_eq!(texts(&engine).await, ["answer 0"]);
+    write(dir.path(), "s1.jsonl", &whole);
+    import(&engine, dir.path(), &config()).await;
+    assert_eq!(texts(&engine).await, ["answer 0", "answer 1"]);
+}
+
+/// Mark `session` as the releases that bootstrapped by keywords did.
+async fn mark(engine: &MemoryEngine, session: &str) {
+    let marker = NewEvent {
+        timestamp: Timestamp::now(),
+        event_type: EventType::SystemEvent,
+        payload: json!({ "action": "bootstrap_session", "session_id": session }),
+        source: "bootstrap".into(),
+        session_id: Some(session.into()),
+        scope_id: 1,
+        origin_node_id: "bootstrap".into(),
+        sequence_id: 0,
+        created_at: None,
+    };
+    engine.ingest(&marker).await.unwrap();
+}
+
+/// The old importer marked a file under the first `sessionId` of any entry, those this one skips
+/// included. `reprocess` passes the marker, and never what this import stored.
+#[tokio::test]
+async fn a_session_an_older_release_marked_is_left_out_unless_reprocessed() {
+    let dir = tempfile::tempdir().unwrap();
+    let opening = json!({ "type": "progress", "sessionId": "old" });
+    write(
+        dir.path(),
+        "s1.jsonl",
+        &format!("{opening}\n{}", log("s1", 1)),
+    );
+    write(
+        dir.path(),
+        "s2.jsonl",
+        &turn("s2", 5, "New.", "A new session."),
+    );
+    let engine = engine();
+    mark(&engine, "old").await;
+    let report = import(&engine, dir.path(), &config()).await;
+    assert_eq!(report.files[0].outcome, FileOutcome::OlderImport);
+    assert_eq!(report.totals().older_imports, 1);
+    assert_eq!(texts(&engine).await, ["A new session."]);
+
+    let reprocess = BootstrapConfig {
+        reprocess: true,
+        ..config()
+    };
+    assert_eq!(
+        import(&engine, dir.path(), &reprocess)
+            .await
+            .totals()
+            .created,
+        1
+    );
+    assert_eq!(
+        import(&engine, dir.path(), &reprocess)
+            .await
+            .totals()
+            .events,
+        0
+    );
+}
+
+/// As the older release did: the marker is the file's, a fork's own turns included.
+#[tokio::test]
+async fn a_fork_that_opens_with_a_marked_session_is_left_out_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "fork.jsonl",
+        &(log("old", 1) + &turn("fork", 1, "Go on.", "Mine.")),
+    );
+    let engine = engine();
+    mark(&engine, "old").await;
+    let report = import_one(&engine, dir.path(), &config()).await;
+    assert_eq!(report.outcome, FileOutcome::OlderImport);
+    assert_eq!(texts(&engine).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_edited_entry_refuses_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    import(&engine, dir.path(), &config()).await;
+    write(
+        dir.path(),
+        "s1.jsonl",
+        &log("s1", 2).replace("answer 0", "edited"),
+    );
+    for dry_run in [true, false] {
+        let config = BootstrapConfig {
+            dry_run,
+            ..config()
+        };
+        let report = import_one(&engine, dir.path(), &config).await;
+        let why = "an entry changed since it was imported";
+        assert_eq!(
+            report.outcome,
+            FileOutcome::Refused(why),
+            "dry run: {dry_run}"
+        );
+    }
+    assert_eq!(
+        texts(&engine).await,
+        ["answer 0"],
+        "and none of its new turns"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_file_is_counted_and_the_rest_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.jsonl", "{\"no\":\"session\"}\n");
+    write(dir.path(), "b.jsonl", &log("s1", 1));
+    let engine = engine();
+    let report = import(&engine, dir.path(), &config()).await;
+    assert_eq!(report.files[0].outcome, FileOutcome::Refused("no session"));
+    let sums = report.totals();
+    assert_eq!((sums.files, sums.refused_files, sums.created), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn folders_are_walked_but_those_of_subagents() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "p/s1.jsonl", &log("s1", 1));
+    write(
+        dir.path(),
+        "p/s1/subagents/agent-1.jsonl",
+        &turn("s1", 7, "Sub.", "A subagent's."),
+    );
+    write(dir.path(), "p/notes.txt", "not a log");
+    let report = import(&engine(), dir.path(), &config()).await;
+    let names: Vec<_> = report.files.iter().map(|f| f.file.as_str()).collect();
+    assert_eq!(names, ["p/s1.jsonl"]);
+}
+
+/// A key the built-in rules know and a name only the author's list knows, in every text a log holds.
+#[tokio::test]
+async fn planted_secrets_reach_no_table_and_no_report() {
+    const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    const NAME: &str = "Zanzibarquill";
+    let secret = format!("{KEY} of {NAME}");
+    let dir = tempfile::tempdir().unwrap();
+    let call = json!({
+        "id": "m-c", "role": "assistant", "stop_reason": "tool_use",
+        "content": [{ "type": "tool_use", "id": "t1", "name": "Grep", "input": { "pattern": secret } }],
+    });
+    let result = json!({
+        "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": secret }],
+    });
+    let body = [
+        turn("s1", 0, &secret, &format!("Found {secret}.")),
+        entry("s1", "assistant", "c1", 20, &call) + "\n",
+        entry("s1", "user", "r1", 21, &result) + "\n",
+    ]
+    .concat()
+    .replace("/work/demo", &format!("/work/{NAME}"));
+    write(dir.path(), &format!("-work-{NAME}/s1.jsonl"), &body);
+
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("memory.db");
+    let mut engine = MemoryEngine::builder(4).path(&path).build().unwrap();
+    for dry_run in [true, false] {
+        let config = BootstrapConfig {
+            dry_run,
+            denylist: vec![NAME.into()],
+            ..config()
+        };
+        let report = import_one(&engine, dir.path(), &config).await;
+        assert_eq!(report.outcome, FileOutcome::Imported);
+        assert_eq!(report.events, 3);
+        assert!(report.redacted >= 8, "{}", report.redacted);
+        let shown = serde_json::to_string(&report).unwrap();
+        assert!(shown.contains("[REDACTED:denylist]"), "{shown}");
+        for planted in [KEY, NAME] {
+            assert!(!shown.contains(planted), "{planted} in {shown}");
+        }
+    }
+    engine.close().await.unwrap();
+    for file in std::fs::read_dir(db.path()).unwrap() {
+        let file = file.unwrap().path();
+        let bytes = std::fs::read(&file).unwrap();
+        for planted in [KEY, NAME] {
+            let found = bytes
+                .windows(planted.len())
+                .any(|w| w == planted.as_bytes());
+            assert!(!found, "{planted} in {}", file.display());
+        }
+    }
+}
+
+/// A forget keeps its text out of every import, in any scope.
+#[tokio::test]
+async fn a_forgotten_text_stays_out() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    import(&engine, dir.path(), &config()).await;
+    let id = facts(&engine).await[0].id;
+    let record = NewEvent {
+        timestamp: Timestamp::now(),
+        event_type: EventType::MemoryOp,
+        payload: json!({}),
+        source: "test".into(),
+        session_id: None,
+        scope_id: 1,
+        origin_node_id: "test".into(),
+        sequence_id: 0,
+        created_at: None,
+    };
+    let homes = ["project:demo".to_owned()];
+    engine
+        .forget_fact(id, &homes, "wrong", "unscoped:test", &record)
+        .await
+        .unwrap();
+
+    write(dir.path(), "s1.jsonl", "");
+    write(dir.path(), "s2.jsonl", &turn("s2", 3, "Again?", "answer 0"));
+    let report = import(&engine, dir.path(), &config()).await;
+    assert_eq!((report.totals().created, report.totals().blocked), (0, 1));
+    assert_eq!(texts(&engine).await, Vec::<String>::new());
 }

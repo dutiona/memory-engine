@@ -142,10 +142,6 @@ name = "archive_test"
 path = "../../tests/archive_test.rs"
 
 [[test]]
-name = "bootstrap_dryrun"
-path = "../../tests/bootstrap_dryrun.rs"
-
-[[test]]
 name = "bootstrap_memory_dir"
 path = "../../tests/bootstrap_memory_dir.rs"
 

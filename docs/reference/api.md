@@ -251,12 +251,11 @@ its `Imported::held_by` (per session, the other origins holding it), each memory
 `ToolUse { line, input, result }`, no content-bearing `Debug`, #1170); and the store's batch, `Keyed`, `MemoryWrite`,
 `Batch` with `Batch::held_by` and `preview_digest`, which the store computes and the engine relies on. `json_digest` is
 the SHA-256 and the length of a value's JSON, hashed as it is written (#1189). `BACKFILL_BODY_BYTES` (256 MiB) is the
-route's body limit and the importer's stream bound; `BACKFILL_TRANSCRIPT_BYTES` (512 MiB) is the route's limit for a
-transcript (#1190). The readers use two parts of ADR-0009's importer,
-`bootstrap::each_json_line` (its bounded JSONL loop, which hands over one JSON object per line with its line number;
-`bootstrap::read_json_lines` returns them as a list) and `bootstrap::memory_item` (a memory file read without redaction
-or embedding), its timestamp grammar, `bootstrap::parse_timestamp`, and `bootstrap::records_an_interrupt`, the one rule
-both transcript readers judge an interrupted tool call by (#1154).
+limit of a file, and `BACKFILL_TRANSCRIPT_BYTES` (512 MiB) that of a transcript (#1190), for the route and the bootstrap
+alike. The readers both use are in `memory_engine::bootstrap` (#1172): `transcript::read` and `transcript::read_each` for a
+session log, `read_memory_file` for a memory file, each a `Mapped`. What they are made of is public for the server's other
+readers: `Raw`, `Keyer`, `each_json_object`, `is_event_id`, `tool_content`, `result_text`, `each_json_line`,
+`read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt`.
 
 ### Conflict Resolution
 
@@ -324,29 +323,24 @@ both transcript readers judge an interrupted tool call by (#1154).
 
 ### Bootstrap
 
-| Method                | Signature                                                                                 | Description                                                                                                                                                    |
-| --------------------- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bootstrap_session`   | `async (&self, reader: impl BufRead + Send + 'static, embedder: Arc<dyn EmbeddingProvider>, extractor: Arc<dyn SessionExtractor>, config: &BootstrapConfig, classifier: Option<Arc<dyn PersistenceClassifier>>) -> Result<BootstrapReport>`     | Parse a single JSONL session log and import noteworthy episodes as historical facts. Uses savepoint transactions for crash safety and event-based idempotency. |
-| `bootstrap_directory` | `async (&self, dir: &Path, embedder: Arc<dyn EmbeddingProvider>, extractor: Arc<dyn SessionExtractor>, config: &BootstrapConfig, classifier: Option<Arc<dyn PersistenceClassifier>>) -> Result<BootstrapReport>` | Discover and bootstrap all top-level `*.jsonl` files in a directory. Individual session failures are logged and skipped. Returns an aggregated report.         |
+| Method | Signature | Description |
+| ------ | --------- | ----------- |
+| `bootstrap_directory` | `async (&self, dir: &Path, config: &BootstrapConfig) -> Result<BootstrapReport>` | Import every Claude Code session log (`*.jsonl`) under a directory, `subagents/` folders left out, each through the reader and the import of the backfill route (#1172). |
+| `bootstrap_memory_directory` | `async (&self, dir: &Path, config: &BootstrapConfig) -> Result<BootstrapReport>` | The same for native memory files (`*.md`), one memory per file. |
+
+Both redact first and store each file in a transaction of its own; the memories are queued for their vectors. A second run
+stores only what is new. See [Importing your session logs](../usage/bootstrapping-sessions.md).
 
 `BootstrapConfig` fields:
 
-- `scope: Option<String>` -- scope path for ingested facts (e.g., `"project:my-app"`). `None` = root scope.
-- `max_turns: usize` -- maximum turns to process per session. `0` = no limit.
-- `skip_existing: bool` -- skip sessions already bootstrapped (default: `true`).
-- `denylist: Vec<String>` -- author-seeded known-secret literals that augment the always-on signature detectors (`[]` = signatures-only).
-- `max_session_bytes: u64` -- maximum total bytes read from a single session stream before parsing stops (`0` = no limit; default 256 MiB).
-- `max_entries: usize` -- maximum parsed entries retained from a single session before parsing stops with a truncation `warn` (`0` = no limit; default 1,000,000).
+- `scope: Option<String>` -- the scope path every memory is filed under. `None` = the root.
+- `denylist: Vec<String>` -- the author's literals, redacted beside the built-in rules, which always run.
+- `reprocess: bool` -- import the transcripts that a release before 0.2.0-rc.18 bootstrapped too.
+- `dry_run: bool` -- report, and store nothing.
 
-`BootstrapReport` fields:
-
-- `sessions_processed`, `sessions_skipped`, `entries_parsed`, `entries_malformed` -- pipeline counters.
-- `turns_reconstructed`, `candidates_found`, `facts_created`, `events_ingested` -- per-stage metrics.
-- `facts_reinforced`, `facts_blocked`, `secrets_redacted` -- fact counters: existing facts reinforced instead of duplicated, facts not written (a tombstone blocks their content), and secret/PII findings scrubbed before storage.
-- `memory_files_parsed`, `memory_files_skipped` -- native `.md` memory files parsed, and skipped (unreadable, the `MEMORY.md` index, or no parseable body).
-- `outcome_counts: OutcomeCounts` -- breakdown by session outcome (success/failure/indeterminate).
-- `category_counts: CategoryCounts` -- breakdown by episode category (bug/decision/convention/learning).
-- `prewarm_metrics: PrewarmMetrics` -- fact-type distribution and average importance for cold-start analysis.
+`BootstrapReport` holds one `FileReport` per file: its path as redacted, its `FileOutcome` (`Imported`, `OlderImport` or
+`Refused` with the reason), the reader's census, the events stored, known and refused, the secrets redacted, the memories
+as `FactPreview`s and, on a dry run, the event sample. `BootstrapReport::totals` sums them as `BootstrapTotals`.
 
 ### Config
 
@@ -368,8 +362,8 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
 - **Nightly job** (#1289): `PreparedUnit` and `read_last_nightly`; the record types are `memory_engine::types::nightly`
 - **Backfill** (#1026): `BACKFILL_BODY_BYTES` and `BACKFILL_TRANSCRIPT_BYTES`; the import types are `memory_engine::types::lifecycle`, and
-  `each_json_line`, `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt` are in
-  `memory_engine::bootstrap`
+  the readers are in `memory_engine::bootstrap`
+- **Bootstrap** (#1172): `BootstrapConfig` and `BootstrapReport`; the types of the report are in `memory_engine::bootstrap`
 
 ## Feature Flags
 

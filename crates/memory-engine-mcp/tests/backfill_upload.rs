@@ -160,6 +160,80 @@ async fn dry_run_then_write(server: &TestServer, upload: &Upload) -> (Value, Val
     (dry, write)
 }
 
+/// The facts of a store, as what an importer decides of them.
+async fn facts_of(engine: &memory_engine::MemoryEngine) -> Vec<String> {
+    let mut facts: Vec<String> = engine
+        .list_active_facts(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            json!([
+                f.content,
+                f.fact_type,
+                f.t_created,
+                f.t_valid,
+                f.base_importance,
+                f.metadata["capture"],
+                f.metadata["memory_type"],
+            ])
+            .to_string()
+        })
+        .collect();
+    facts.sort();
+    facts
+}
+
+/// One file gives one set of facts, whichever importer reads it (#1172): each transcript and memory
+/// fixture, uploaded to a server and bootstrapped into an embedded store.
+#[tokio::test]
+async fn a_bootstrap_makes_the_facts_a_backfill_makes() {
+    let logs = fixtures_dir().join("claude-code-transcripts/-work-fixture-p");
+    let notes = fixtures_dir().join("claude-code-memory");
+    let mut made = 0;
+    for (kind, dir, extension) in [("transcript", logs, "jsonl"), ("memory-file", notes, "md")] {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != extension) {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            // Half a second past the date the upload states.
+            let modified = Duration::from_millis(1_773_990_000_500);
+            let stated = memory_engine::types::Timestamp::from_timestamp(1_773_990_000, 0).unwrap();
+
+            let server = TestServer::start_with_denylist(&[]).await;
+            let upload = Upload::of(kind, &name, std::fs::read(&path).unwrap())
+                .header("ME-Backfill-Mtime", &stated.to_utc_seconds());
+            dry_run_then_write(&server, &upload).await;
+            let uploaded = facts_of(&server.engine).await;
+
+            let alone = tempfile::tempdir().unwrap();
+            let copy = alone.path().join(&name);
+            std::fs::copy(&path, &copy).unwrap();
+            let file = std::fs::File::options().write(true).open(&copy).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + modified).unwrap();
+            let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+            let config = memory_engine::BootstrapConfig {
+                scope: Some("project:p".into()),
+                ..Default::default()
+            };
+            match kind {
+                "transcript" => engine.bootstrap_directory(alone.path(), &config).await,
+                _ => {
+                    engine
+                        .bootstrap_memory_directory(alone.path(), &config)
+                        .await
+                }
+            }
+            .unwrap();
+            assert_eq!(facts_of(&engine).await, uploaded, "{name}");
+            made += uploaded.len();
+        }
+    }
+    assert!(made > 8, "the fixtures make facts: {made}");
+}
+
 /// Open a connection, send `upload`'s headers with `Content-Length: claimed` and the first
 /// `sent` bytes of its body, and return the stream, its body left half-sent.
 async fn half_sent(
@@ -2163,7 +2237,7 @@ fn every_reader_mints_stable_event_ids_for_the_sample_ranking() {
     for (kind, body) in bodies {
         let read = || match kind {
             "transcript" => memory_engine_mcp::adapters::claude_code::transcript::read(&body),
-            "memory-file" => memory_engine_mcp::adapters::claude_code::memory::read(
+            "memory-file" => memory_engine::bootstrap::read_memory_file(
                 "feedback_tests_first.md",
                 "user:alice/project:p",
                 &body,

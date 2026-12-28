@@ -634,214 +634,24 @@ async fn add_fact_precomputed_records_or_compares_declared_identity() {
     );
 }
 
+/// #643: an import queues its memories, so the store takes its embedding identity from the first
+/// vector and never from the import.
 #[tokio::test]
-async fn noop_bootstrap_does_not_stamp_identity() {
-    // #643: bootstrapping a session that creates zero facts (here an empty reader)
-    // must NOT record the embedding identity. Previously the engine stamped before
-    // the inner import ran, so a no-op bootstrap permanently fixed the identity even
-    // though no vector was written.
+async fn an_import_stamps_no_embedding_identity() {
     let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let report = engine
-        .bootstrap_session(
-            std::io::Cursor::new(""),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(crate::KeywordExtractor)
-                as std::sync::Arc<dyn crate::bootstrap::SessionExtractor>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(report.facts_created, 0, "empty session creates no facts");
-    assert!(
-        engine
-            .storage()
-            .load_embedding_fingerprint()
-            .await
-            .unwrap()
-            .is_none(),
-        "a fact-less bootstrap must not stamp the embedding identity"
-    );
-}
-
-#[tokio::test]
-async fn noop_bootstrap_then_real_write_records_real_embedder() {
-    // #643 (the #614-era harm): a no-op bootstrap with embedder A must not shadow a
-    // later real first write with a different embedder B — B is the true identity.
-    struct EmbedderB {
-        dim: usize,
-    }
-    impl EmbeddingProvider for EmbedderB {
-        fn embed(&self, _t: &str) -> Result<Vec<f32>> {
-            Ok(vec![0.7; self.dim])
-        }
-        fn fingerprint(&self) -> EmbeddingFingerprint {
-            EmbeddingFingerprint::new("model-b", "provider-b", self.dim)
-        }
-    }
-
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    // No-op bootstrap with embedder A (MockEmbedder): zero facts ⇒ no stamp.
-    engine
-        .bootstrap_session(
-            std::io::Cursor::new(""),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(crate::KeywordExtractor)
-                as std::sync::Arc<dyn crate::bootstrap::SessionExtractor>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    // The store must be left UNSTAMPED by the no-op run (the crux of #643): this is
-    // what lets the first real writer below establish the identity.
-    assert!(
-        engine
-            .storage()
-            .load_embedding_fingerprint()
-            .await
-            .unwrap()
-            .is_none(),
-        "no-op bootstrap must leave the store unstamped"
-    );
-    // First real write with embedder B establishes the identity.
-    let req = AddFactRequest {
-        content: "real".into(),
-        fact_type: FactType::Semantic,
-        source_event_id: None,
-        scope: None,
-        opts: None,
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.md"), "Tabs, not spaces.\n").unwrap();
+    let config = crate::BootstrapConfig {
+        scope: Some("project:demo".into()),
+        ..crate::BootstrapConfig::default()
     };
-    engine
-        .add_fact(
-            &req,
-            std::sync::Arc::new(EmbedderB { dim: DIM }) as std::sync::Arc<dyn EmbeddingProvider>,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.storage().load_embedding_fingerprint().await.unwrap(),
-        Some(EmbedderB { dim: DIM }.fingerprint()),
-        "the real first writer's identity must win, not the no-op bootstrap's"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_creating_facts_stamps_identity() {
-    // Positive guard: a bootstrap that DOES create facts records the embedder
-    // identity (atomically, inside the session savepoint).
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let fixture = include_str!("../../../../tests/fixtures/success_session.jsonl");
     let report = engine
-        .bootstrap_session(
-            std::io::Cursor::new(fixture),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(crate::KeywordExtractor)
-                as std::sync::Arc<dyn crate::bootstrap::SessionExtractor>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
+        .bootstrap_memory_directory(dir.path(), &config)
         .await
         .unwrap();
-    assert!(report.facts_created > 0, "fixture should create facts");
-    assert_eq!(
-        engine.storage().load_embedding_fingerprint().await.unwrap(),
-        Some(crate::test_utils::MockEmbedder::new(DIM).fingerprint()),
-        "a fact-creating bootstrap records the embedder's fingerprint"
-    );
-}
-
-#[tokio::test]
-async fn noop_bootstrap_directory_does_not_stamp_identity() {
-    // #643 names all three bootstrap wrappers. `bootstrap_directory` stamps each
-    // session inside its own savepoint; an empty directory processes no session, so
-    // the store must be left unstamped.
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let report = engine
-        .bootstrap_directory(
-            dir.path(),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(crate::KeywordExtractor)
-                as std::sync::Arc<dyn crate::bootstrap::SessionExtractor>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(report.facts_created, 0, "empty directory creates no facts");
-    assert!(
-        engine
-            .storage()
-            .load_embedding_fingerprint()
-            .await
-            .unwrap()
-            .is_none(),
-        "a fact-less directory bootstrap must not stamp the embedding identity"
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_directory_creating_facts_stamps_identity() {
-    // Positive guard for the multi-file path: a directory with a fact-producing
-    // session records the embedder identity (inside that session's savepoint).
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("session.jsonl"),
-        include_str!("../../../../tests/fixtures/success_session.jsonl"),
-    )
-    .unwrap();
-    let report = engine
-        .bootstrap_directory(
-            dir.path(),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            std::sync::Arc::new(crate::KeywordExtractor)
-                as std::sync::Arc<dyn crate::bootstrap::SessionExtractor>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(report.facts_created > 0, "fixture should create facts");
-    assert_eq!(
-        engine.storage().load_embedding_fingerprint().await.unwrap(),
-        Some(crate::test_utils::MockEmbedder::new(DIM).fingerprint()),
-        "a fact-creating directory bootstrap records the embedder's fingerprint"
-    );
-}
-
-#[tokio::test]
-async fn memory_directory_stamps_identity_even_when_empty() {
-    // The deliberately RETAINED meta-first path (#643): `bootstrap_memory_directory`
-    // is autocommit-per-file, so it stamps BEFORE the first file for crash safety.
-    // An empty directory therefore still stamps — the harmless no-op stamp the other
-    // paths shed, kept here as the crash-safe choice. Pinning it guards against a
-    // future refactor that "consistently" defers this path and reopens the
-    // orphan-vector window.
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    engine
-        .bootstrap_memory_directory(
-            dir.path(),
-            std::sync::Arc::new(crate::test_utils::MockEmbedder::new(DIM))
-                as std::sync::Arc<dyn EmbeddingProvider>,
-            &crate::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.storage().load_embedding_fingerprint().await.unwrap(),
-        Some(crate::test_utils::MockEmbedder::new(DIM).fingerprint()),
-        "memory-directory import is meta-first: it stamps even with no files"
-    );
+    assert_eq!(report.totals().created, 1);
+    let identity = engine.storage().load_embedding_fingerprint().await.unwrap();
+    assert_eq!(identity, None);
 }
 
 #[tokio::test]

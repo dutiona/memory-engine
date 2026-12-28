@@ -191,8 +191,7 @@ async fn forget_and_set_level_answer_not_found_alike() {
     }
 }
 
-/// The acceptance: re-running the ADR-0009 `--memory-dir` importer on a forgotten memory's
-/// source leaves it absent.
+/// The acceptance: importing a forgotten memory's file again leaves it absent.
 #[tokio::test]
 async fn a_forgotten_import_stays_out_when_the_importer_reruns() {
     let server = TestServer::start().await;
@@ -202,22 +201,23 @@ async fn a_forgotten_import_stays_out_when_the_importer_reruns() {
         "---\nmetadata:\n  type: project\n---\nThe kestrel nests on the north ledge.\n",
     )
     .unwrap();
-    let embedder: std::sync::Arc<dyn memory_engine::EmbeddingProvider> =
-        server.provider.clone().expect("the test embedder");
-    let config = memory_engine::BootstrapConfig {
-        scope: Some("unscoped:laptop".into()),
-        ..Default::default()
-    };
-    let import = || {
-        server
+    let import = async |scope: &str| {
+        let config = memory_engine::BootstrapConfig {
+            scope: Some(scope.into()),
+            ..Default::default()
+        };
+        let report = server
             .engine
-            .bootstrap_memory_directory(dir.path(), embedder.clone(), &config, None)
+            .bootstrap_memory_directory(dir.path(), &config)
+            .await;
+        let sums = report.unwrap().totals();
+        (sums.created, sums.blocked)
     };
-    assert_eq!(import().await.unwrap().facts_created, 1);
+    assert_eq!(import("unscoped:laptop").await, (1, 0));
     let id = recall_ids(&server, "kestrel").await[0];
     assert_eq!(forget(&server, "laptop", id).await.body, "forgotten");
-    let rerun = import().await.unwrap();
-    assert_eq!((rerun.facts_created, rerun.facts_blocked), (0, 1));
+    assert_eq!(import("unscoped:laptop").await, (0, 0), "the file is known");
+    assert_eq!(import("user:alice").await, (0, 1), "its text is blocked");
     assert_eq!(recall_ids(&server, "kestrel").await, Vec::<i64>::new());
 }
 

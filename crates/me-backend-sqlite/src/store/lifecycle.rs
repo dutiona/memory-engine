@@ -57,7 +57,7 @@ pub(crate) fn record_delivery(
     write: &DeliveryWrite,
 ) -> Result<Applied> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
-    let applied = apply_one(&tx, registry, embed_dim, key, write, None)?;
+    let applied = apply_one(&tx, registry, embed_dim, key, write, None, named_home)?;
     tx.commit().map_err(classify)?;
     Ok(applied)
 }
@@ -138,6 +138,7 @@ pub(crate) fn record_deliveries(
             &key,
             &item.write,
             answer,
+            home_or_root,
         )?);
     }
     let preview = preview_digest(context, items, &applied);
@@ -239,6 +240,23 @@ fn is_the_held_copy(
         .is_some_and(|held| what_happened(&held) == what_happened(&new.payload)))
 }
 
+/// The scope node of the home a delivery names, created when it is new.
+fn named_home(scopes: &ScopeStore<'_>, home: &str) -> Result<i64> {
+    scopes.ensure_path(home)
+}
+
+/// [`named_home`], or the root for an import that names none (#1172): one into a store of its
+/// owner's, never the server's, whose homes all have a path.
+fn home_or_root(scopes: &ScopeStore<'_>, home: &str) -> Result<i64> {
+    if home.is_empty() {
+        return Ok(ROOT);
+    }
+    named_home(scopes, home)
+}
+
+/// The root scope's id.
+const ROOT: i64 = 1;
+
 /// Apply one delivery inside `tx`: the key is read first, and a held key answers
 /// [`Applied::Duplicate`] (same digest, or a subagent's entry read from its other file) or
 /// [`Applied::Collision`] (another) and writes nothing.
@@ -250,6 +268,7 @@ fn apply_one(
     key: &ReceiptKey<'_>,
     write: &DeliveryWrite,
     answer: Option<Applied>,
+    home: fn(&ScopeStore<'_>, &str) -> Result<i64>,
 ) -> Result<Applied> {
     let held: Option<Vec<u8>> = tx
         .query_row(
@@ -280,9 +299,16 @@ fn apply_one(
             Ok(Applied::Quarantined)
         }
         DeliveryWrite::Capture(capture) => {
-            answer.map_or_else(|| capture_event(tx, registry, embed_dim, key, capture), Ok)
+            let leaf = || home(&ScopeStore::new(tx), &capture.home);
+            answer.map_or_else(
+                || capture_event(tx, registry, embed_dim, key, capture, leaf()?),
+                Ok,
+            )
         }
-        DeliveryWrite::Memory(memory) => memory_event(tx, registry, embed_dim, key, memory),
+        DeliveryWrite::Memory(memory) => {
+            let leaf = home(&ScopeStore::new(tx), &memory.home)?;
+            memory_event(tx, registry, embed_dim, key, memory, leaf)
+        }
     }
 }
 
@@ -383,9 +409,8 @@ fn capture_event(
     embed_dim: usize,
     key: &ReceiptKey<'_>,
     capture: &CaptureWrite,
+    leaf: i64,
 ) -> Result<Applied> {
-    let scopes = ScopeStore::new(tx);
-    let leaf = scopes.ensure_path(&capture.home)?;
     let call_event = match &capture.call {
         Some(call) => linked_call(tx, call, key.machine)?,
         None => None,
@@ -442,7 +467,7 @@ fn capture_event(
         event: event_row,
         fact: fact_row,
         reinforced: false,
-        chain: scopes.chain(leaf)?,
+        chain: ScopeStore::new(tx).chain(leaf)?,
     })
 }
 
@@ -453,9 +478,8 @@ fn memory_event(
     embed_dim: usize,
     key: &ReceiptKey<'_>,
     memory: &MemoryWrite,
+    leaf: i64,
 ) -> Result<Applied> {
-    let scopes = ScopeStore::new(tx);
-    let leaf = scopes.ensure_path(&memory.home)?;
     let mut event = memory.event.clone();
     event.scope_id = leaf;
     let event_row = EventStore::new(tx, registry).insert(&event)?;
@@ -469,7 +493,7 @@ fn memory_event(
         event: event_row,
         fact: fact_row,
         reinforced,
-        chain: scopes.chain(leaf)?,
+        chain: ScopeStore::new(tx).chain(leaf)?,
     })
 }
 

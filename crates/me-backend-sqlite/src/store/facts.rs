@@ -6,7 +6,6 @@ use crate::store::tombstones;
 use crate::store::{
     classify, deserialize_embedding, parse_optional_timestamp, parse_timestamp, serialize_embedding,
 };
-use me_storage::ImportOutcome;
 use me_types::error::{ConflictError, MemoryError, Result, StorageError};
 use me_types::types::{Fact, FactType, NewFact};
 
@@ -327,63 +326,20 @@ impl<'a> FactStore<'a> {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Insert a fact, or reinforce an existing active fact with identical content
-    /// in the same scope.
+    /// Reinforce the active fact with `fact`'s content in `fact`'s scope, if there is one; returns its
+    /// id. Writes nothing otherwise, and reads no tombstone.
     ///
-    /// A bulk backfill (autonomous-agent-project#53) re-encounters recurring facts
-    /// (conventions, decisions) across many sessions; inserting each occurrence
-    /// duplicates rows. Instead, if an active (`t_expired IS NULL`) fact with the
-    /// same `content_hash` **and** identical content exists in the same `scope_id`,
-    /// this reinforces it — increments `access_count`, advances `last_accessed` to
-    /// the later timestamp, and rolls `t_created` back to the earlier one (so
-    /// first-seen and last-seen are independent of import order) — and returns its
-    /// id. Otherwise it inserts a new row.
+    /// A text an import meets again strengthens its memory instead of making a second one: "memory
+    /// decays unless reinforced". `access_count` goes up by one, `last_accessed` moves to the later time
+    /// and `t_created` to the earlier, so first and last seen do not depend on the order of the imports.
+    /// `is_pinned` and the importance keep the stronger of the two; how often a text comes back does not
+    /// raise its importance. The same text in another scope is another memory, and an expired one is
+    /// never reinforced.
     ///
-    /// Reinforcement also keeps the **strongest** per-occurrence signal: `is_pinned`
-    /// and `base_importance` move to the max across occurrences (a fact later judged
-    /// pinned or more important stays so). Frequency does not inflate `base_importance`
-    /// — only the independent per-occurrence score does.
+    /// A fact still waiting for its vector (#1021) keeps its empty one and its queue row: the drain
+    /// embeds it.
     ///
-    /// A matched fact still waiting for its vector (#1021) keeps `X''` and its queue row:
-    /// the drain embeds it, so the identity stamp and the vector index see its vector.
-    ///
-    /// This instantiates "memory decays unless reinforced": a re-mention strengthens
-    /// the recency/frequency signal rather than spawning a duplicate. It is
-    /// deliberately **not** a global `UNIQUE` constraint — identical content in
-    /// different scopes is legitimate, and the reinforce-vs-insert decision is
-    /// per-scope and active-only.
-    ///
-    /// The lookup-then-write is non-atomic but safe under the engine's single-writer
-    /// pool (one mutex-guarded write connection); a caller outside that serialization
-    /// must provide its own.
-    ///
-    /// A new row is never written for content a forget's tombstone blocks (#1023):
-    /// re-running an import over its source leaves a forgotten fact absent, in any scope.
-    /// An active twin is a live memory and is still reinforced.
-    ///
-    /// # Errors
-    ///
-    /// Returns `MemoryError::EmbeddingDimension` if embedding length != `embed_dim`.
-    /// Returns `MemoryError::Storage` on query or insert failure.
-    pub fn insert_or_reinforce(&self, fact: &NewFact) -> Result<ImportOutcome> {
-        if fact.embedding.len() != self.embed_dim {
-            return Err(MemoryError::EmbeddingDimension {
-                expected: self.embed_dim,
-                actual: fact.embedding.len(),
-            });
-        }
-        match self.reinforce_twin(fact)? {
-            Some(id) => Ok(ImportOutcome::Reinforced(id)),
-            None if tombstones::blocks(self.conn, &fact.content)? => Ok(ImportOutcome::Blocked),
-            None => Ok(ImportOutcome::Created(
-                self.insert_row(fact, self.embed_dim)?,
-            )),
-        }
-    }
-
-    /// Reinforce the active fact with `fact`'s content in `fact`'s scope, if there is one, as
-    /// [`insert_or_reinforce`](Self::insert_or_reinforce) does; returns its id. Writes nothing
-    /// otherwise, and reads no tombstone.
+    /// The lookup and the write are two statements: the caller holds the write transaction.
     ///
     /// # Errors
     ///
@@ -1921,7 +1877,7 @@ impl<'a> FactStore<'a> {
     /// The `t_expired < ?` comparison is a string comparison on the stored
     /// rfc3339 timestamps; this is correct because `Timestamp::to_rfc3339()` emits
     /// a lexicographically-ordered encoding (the same invariant
-    /// [`insert_or_reinforce`](Self::insert_or_reinforce) relies on for its
+    /// [`reinforce_twin`](Self::reinforce_twin) relies on for its
     /// `min`/`max` over `t_created`).
     ///
     /// **Precondition:** this equivalence holds *iff* `t_expired` is stored as
@@ -2045,19 +2001,12 @@ mod tests {
     use crate::store::schema::{init_schema, open_memory};
     use me_types::types::Duration as TimeDelta;
 
-    /// The pre-#1023 `(id, reinforced)` view of an import outcome that wrote a row.
-    trait Pair {
-        fn pair(self) -> (i64, bool);
-    }
-
-    impl Pair for ImportOutcome {
-        fn pair(self) -> (i64, bool) {
-            match self {
-                Self::Created(id) => (id, false),
-                Self::Reinforced(id) => (id, true),
-                Self::Blocked => panic!("blocked: no row"),
-            }
-        }
+    /// What an import does with a fact: reinforce its twin, else insert it.
+    fn insert_or_reinforce(store: &FactStore<'_>, fact: &NewFact) -> (i64, bool) {
+        store
+            .reinforce_twin(fact)
+            .unwrap()
+            .map_or_else(|| (store.insert(fact).unwrap(), false), |id| (id, true))
     }
 
     const DIM: usize = 768;
@@ -2633,47 +2582,19 @@ mod tests {
     }
 
     #[test]
-    fn insert_or_reinforce_blocks_only_the_create_branch() {
-        let conn = setup();
-        let store = FactStore::new(&conn, DIM);
-        let mut twin = make_fact("twin", vec![0.1; DIM]);
-        twin.scope_id = 1;
-        let live = store.insert(&twin).unwrap();
-        tombstone(&conn, "twin");
-        tombstone(&conn, "gone");
-        // An active twin is a live memory: it is still reinforced.
-        assert_eq!(
-            store.insert_or_reinforce(&twin).unwrap(),
-            ImportOutcome::Reinforced(live)
-        );
-        // Forgotten content with no active twin writes nothing, in any scope.
-        let gone = make_fact("gone", vec![0.1; DIM]);
-        assert_eq!(
-            store.insert_or_reinforce(&gone).unwrap(),
-            ImportOutcome::Blocked
-        );
-        assert_eq!(store.count_active().unwrap(), 1);
-        let fresh = make_fact("fresh", vec![0.1; DIM]);
-        assert!(matches!(
-            store.insert_or_reinforce(&fresh).unwrap(),
-            ImportOutcome::Created(_)
-        ));
-    }
-
-    #[test]
     fn insert_or_reinforce_dedups_and_reinforces_in_scope() {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
         let mut first = make_fact("always use rustfmt", vec![0.1; DIM]);
         first.t_created = "2024-07-20T14:00:00Z".parse().unwrap();
         first.last_accessed = first.t_created;
-        let (id, reinforced) = store.insert_or_reinforce(&first).unwrap().pair();
+        let (id, reinforced) = insert_or_reinforce(&store, &first);
         assert!(!reinforced, "first occurrence inserts");
 
         let mut again = make_fact("always use rustfmt", vec![0.9; DIM]);
         again.t_created = "2025-01-12T10:00:00Z".parse().unwrap();
         again.last_accessed = again.t_created;
-        let (id2, reinforced2) = store.insert_or_reinforce(&again).unwrap().pair();
+        let (id2, reinforced2) = insert_or_reinforce(&store, &again);
         assert_eq!(id2, id, "reinforce returns the existing id");
         assert!(reinforced2, "second occurrence reinforces");
 
@@ -2704,11 +2625,11 @@ mod tests {
         let mut late = make_fact("conv", vec![0.1; DIM]);
         late.t_created = "2025-01-12T10:00:00Z".parse().unwrap();
         late.last_accessed = late.t_created;
-        let (id, _) = store.insert_or_reinforce(&late).unwrap().pair();
+        let (id, _) = insert_or_reinforce(&store, &late);
         let mut early = make_fact("conv", vec![0.1; DIM]);
         early.t_created = "2024-07-20T14:00:00Z".parse().unwrap();
         early.last_accessed = early.t_created;
-        store.insert_or_reinforce(&early).unwrap();
+        insert_or_reinforce(&store, &early);
         let got = store.get(id).unwrap();
         assert_eq!(
             got.t_created.timestamp(),
@@ -2735,16 +2656,13 @@ mod tests {
         a.scope_id = 1;
         let mut b = make_fact("same text", vec![0.1; DIM]);
         b.scope_id = 2;
-        let (_, ra) = store.insert_or_reinforce(&a).unwrap().pair();
-        let (_, rb) = store.insert_or_reinforce(&b).unwrap().pair();
+        let (_, ra) = insert_or_reinforce(&store, &a);
+        let (_, rb) = insert_or_reinforce(&store, &b);
         assert!(
             !ra && !rb,
             "identical content in different scopes is not deduped"
         );
-        let (_, rc) = store
-            .insert_or_reinforce(&make_fact("different text", vec![0.1; DIM]))
-            .unwrap()
-            .pair();
+        let (_, rc) = insert_or_reinforce(&store, &make_fact("different text", vec![0.1; DIM]));
         assert!(!rc, "different content is not deduped");
         assert_eq!(store.list_active(None).unwrap().len(), 3);
     }
@@ -2753,15 +2671,10 @@ mod tests {
     fn insert_or_reinforce_ignores_expired_facts() {
         let conn = setup();
         let store = FactStore::new(&conn, DIM);
-        let (id, _) = store
-            .insert_or_reinforce(&make_fact("convention", vec![0.1; DIM]))
-            .unwrap()
-            .pair();
+        let (id, _) = insert_or_reinforce(&store, &make_fact("convention", vec![0.1; DIM]));
         store.expire(id, Timestamp::now()).unwrap();
-        let (id2, reinforced) = store
-            .insert_or_reinforce(&make_fact("convention", vec![0.1; DIM]))
-            .unwrap()
-            .pair();
+        let (id2, reinforced) =
+            insert_or_reinforce(&store, &make_fact("convention", vec![0.1; DIM]));
         assert!(!reinforced, "an expired fact must not be reinforced");
         assert_ne!(id2, id, "a fresh row is inserted instead");
     }
@@ -2773,13 +2686,13 @@ mod tests {
         let mut weak = make_fact("shared note", vec![0.1; DIM]);
         weak.is_pinned = false;
         weak.base_importance = 0.3;
-        let (id, _) = store.insert_or_reinforce(&weak).unwrap().pair();
+        let (id, _) = insert_or_reinforce(&store, &weak);
 
         // A later occurrence judged pinned + more important — the strongest signal wins.
         let mut strong = make_fact("shared note", vec![0.1; DIM]);
         strong.is_pinned = true;
         strong.base_importance = 0.9;
-        store.insert_or_reinforce(&strong).unwrap();
+        insert_or_reinforce(&store, &strong);
         let got = store.get(id).unwrap();
         assert!(got.is_pinned, "is_pinned rises to pinned on reinforcement");
         assert!(
@@ -2791,7 +2704,7 @@ mod tests {
         let mut weaker = make_fact("shared note", vec![0.1; DIM]);
         weaker.is_pinned = false;
         weaker.base_importance = 0.2;
-        store.insert_or_reinforce(&weaker).unwrap();
+        insert_or_reinforce(&store, &weaker);
         let got = store.get(id).unwrap();
         assert!(got.is_pinned, "pin is not lost by a weaker reinforcement");
         assert!(
@@ -2816,11 +2729,11 @@ mod tests {
         let mut first = make_fact("conv", vec![0.1; DIM]);
         first.t_created = late;
         first.last_accessed = late;
-        let (id, _) = store.insert_or_reinforce(&first).unwrap().pair();
+        let (id, _) = insert_or_reinforce(&store, &first);
         let mut second = make_fact("conv", vec![0.1; DIM]);
         second.t_created = early;
         second.last_accessed = early;
-        store.insert_or_reinforce(&second).unwrap();
+        insert_or_reinforce(&store, &second);
 
         let got = store.get(id).unwrap();
         assert_eq!(
@@ -2849,11 +2762,11 @@ mod tests {
         let mut w = make_fact("conv2", vec![0.1; DIM]);
         w.t_created = frac;
         w.last_accessed = whole;
-        let (id2, _) = store.insert_or_reinforce(&w).unwrap().pair();
+        let (id2, _) = insert_or_reinforce(&store, &w);
         let mut x = make_fact("conv2", vec![0.1; DIM]);
         x.t_created = whole;
         x.last_accessed = frac;
-        store.insert_or_reinforce(&x).unwrap();
+        insert_or_reinforce(&store, &x);
         let got2 = store.get(id2).unwrap();
         assert_eq!(
             got2.t_created.timestamp_micros(),

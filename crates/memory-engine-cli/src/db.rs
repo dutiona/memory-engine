@@ -75,7 +75,8 @@ pub fn peek_schema_version_from_db(path: &Path) -> anyhow::Result<u32> {
 /// an event of source `mcp`, and every captured or uploaded event a row in `lifecycle_receipts`.
 ///
 /// A store without that table is from before schema 18, which brought capture, so its events
-/// decide. A program that writes through the library's capture API counts as the service.
+/// decide. A program that writes through the library's capture API counts as the service, but for
+/// the bootstrap, whose every event says so in its `client_version` (#1172).
 pub fn written_by_the_service(path: &Path) -> anyhow::Result<bool> {
     let conn = peek(path)?;
     let answer = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
@@ -83,7 +84,18 @@ pub fn written_by_the_service(path: &Path) -> anyhow::Result<bool> {
     let captures = answer(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_receipts')",
     )?;
-    Ok(called || (captures && answer("SELECT EXISTS (SELECT 1 FROM lifecycle_receipts)")?))
+    if called || !captures {
+        return Ok(called);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM lifecycle_receipts r LEFT JOIN events e ON e.id = r.event_row
+              WHERE CASE WHEN json_valid(e.payload)
+                         THEN json_extract(e.payload, '$.client_version') END
+                    NOT GLOB ?1 || '*' IS NOT FALSE)",
+        [memory_engine::bootstrap::CLIENT],
+        |row| row.get(0),
+    )?)
 }
 
 /// Open a `MemoryEngine` in **read-only** mode.

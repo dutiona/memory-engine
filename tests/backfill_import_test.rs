@@ -537,6 +537,22 @@ async fn a_repeated_entry_in_another_session_is_a_duplicate() {
 }
 
 /// A forgotten text stays absent when its source, or another file holding it, is uploaded again.
+/// An import into a store of one's own may name no home (#1172): the root, as every write of the
+/// library without a scope.
+#[tokio::test]
+async fn an_import_with_no_home_files_at_the_root() {
+    let store = Store::new();
+    let items = [
+        main_item("e1", 0, stop(StopOutcome::Completed, "Shipped.")),
+        memory("m1", "Write the test first.", at(5)),
+    ];
+    store.write(&upload(""), &items, &[]).await;
+    let facts = store.engine.list_active_facts(None).await.unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(facts.iter().all(|f| f.scope_id == 1), "{facts:?}");
+    assert!(store.events().await.iter().all(|e| e.scope_id == 1));
+}
+
 #[tokio::test]
 async fn a_forgotten_text_is_blocked_on_reimport() {
     let s = Store::new();

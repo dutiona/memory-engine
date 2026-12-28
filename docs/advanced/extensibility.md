@@ -242,35 +242,6 @@ assert_eq!(engine.reranker_name(), Some("cross_encoder"));
 
 **Research rationale:** Four-layer cognitive architecture research shows cross-encoder reranking on top-20 candidates improves nDCG@10 by 5-15%. The engine is positioned at layer 2 (retrieval + reranking), while layers 3-4 (semantic extraction, context adaptation) are consumer responsibilities.
 
-### SessionExtractor
-
-Called during `bootstrap_session()` and `bootstrap_directory()` to extract facts from candidate episodes identified by the keyword pre-filter. Lives in the `bootstrap` module (not `traits.rs`) because it is domain-specific to the bootstrap pipeline.
-
-```rust
-pub trait SessionExtractor {
-    fn extract(
-        &self,
-        episode: &CandidateEpisode,
-        outcome: &SessionOutcome,
-    ) -> Result<Vec<ExtractedFact>>;
-}
-```
-
-The method receives a `CandidateEpisode` (pre-filtered conversation turns with matched keywords and a category) and the session's heuristic outcome. It returns zero or more `ExtractedFact` values, each with content, fact type, importance, category, and metadata. A fact whose importance is outside `[0, 1]` is skipped with a warning, and the rest of the session is imported.
-
-The default implementation (`KeywordExtractor`) maps `(category, outcome)` pairs to `(FactType, importance)` without requiring an LLM:
-
-```rust
-use memory_engine::bootstrap::KeywordExtractor;
-
-let extractor = KeywordExtractor;
-// Bug + Success → Procedural fact at importance 0.7
-// Convention + any → Procedural fact at importance 0.8
-// Decision + any → Semantic fact at importance 0.6
-```
-
-For higher-quality extraction, implement `SessionExtractor` with an LLM to produce parameterized procedural patterns or multi-fact outputs per episode.
-
 ## VectorSearchStrategy: Internal Dispatch Trait
 
 `VectorSearchStrategy` is the internal trait of an in-memory vector index. Unlike the consumer traits above, this is **not** implemented by consumers — it is an engine-internal abstraction.
@@ -329,7 +300,6 @@ This is a policy (parameter set), not a strategy (pluggable algorithm). See [For
 | `ConflictArbiter`       | consumer trait | `resolve_conflict()`  | Resolution logic                                  |
 | `PersistenceClassifier` | consumer trait | `add_fact()`          | Auto-pinning logic                                |
 | `Reranker`              | consumer trait | `query()`             | Cross-encoder reranking (Phase 4a)                |
-| `SessionExtractor`      | consumer trait | `bootstrap_session()` | Episode-to-fact extraction                        |
 | `PrunePolicy`          | struct         | `prune()`             | Decay parameters                                  |
 | `VectorSearchStrategy`  | internal trait | `query()`             | Engine (HnswStrategy)                             |
 | `SearchConfig`          | struct         | `builder()`           | ANN dispatch threshold                            |

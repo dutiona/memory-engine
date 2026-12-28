@@ -24,13 +24,13 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::edges::EdgeStore;
 use crate::store::facts::FactStore;
 use crate::store::scopes::ScopeStore;
-use me_storage::graph::{BootstrapIngestOutcome, FactGraph, ImportOutcome, ScopedWrite};
+use me_storage::graph::{FactGraph, ScopedWrite};
 use me_storage::{FactFilter, MetadataPredicate};
 use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
 use me_types::types::{
-    Edge, EmbeddingFailure, EmbeddingFingerprint, EventFilter, Fact, FactScoringRow, FactType,
-    NewEdge, NewEvent, NewFact, NextEmbedding, RelationType, ScopeNode, SessionFact,
+    Edge, EmbeddingFailure, EmbeddingFingerprint, Fact, FactScoringRow, FactType, NewEdge,
+    NewEvent, NewFact, NextEmbedding, RelationType, ScopeNode, SessionFact,
 };
 
 /// `(fact_ids, scope_ids_to_cache, embeddings)` — the result of the batch-insert
@@ -1121,95 +1121,6 @@ impl FactGraph for SqliteBackend {
                 id: event_id,
                 chain,
             })
-        })
-        .await
-    }
-
-    // WRITE — pre-embedded bootstrap batch (one savepoint) below the seam. The engine
-    // parses/extracts/embeds facade-side; this anchors the optional marker event,
-    // dedup-with-reinforces the batch, and stamps identity if any created. It does NOT
-    // fire the HNSW notify: bootstrap facts enter
-    // the vector index only on the next open — kept consistent across both paths.
-    async fn ingest_bootstrap_batch_atomic(
-        &self,
-        marker: Option<&NewEvent>,
-        skip_if_present: Option<&EventFilter>,
-        facts: Vec<NewFact>,
-        fingerprint: &EmbeddingFingerprint,
-        expected_dim: usize,
-    ) -> Result<BootstrapIngestOutcome> {
-        let upcaster = Arc::clone(&self.upcaster_registry);
-        let marker = marker.cloned();
-        let skip_if_present = skip_if_present.cloned();
-        let fingerprint = fingerprint.clone();
-        self.block_write(move |conn| {
-            // RAII transaction (#1000) — was a manual `SAVEPOINT ingest_bootstrap` dance;
-            // now a `Transaction` object so `record_if_absent`'s `&Transaction` contract
-            // is met and rollback is by drop. A block_write conn is in autocommit on the
-            // normal path (the `test-util` `raw_exec` seam aside), so this begins a fresh
-            // tx, as `insert_fact` already does.
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(StorageError::backend)?;
-            let outcome = (|| -> Result<BootstrapIngestOutcome> {
-                // Authoritative idempotency guard, checked FIRST inside the savepoint
-                // (under the write lock): a matching event ⟹ the batch is a no-op. This
-                // restores the pre-#816 check-and-write atomicity — before the seam trim
-                // the count and the marker insert shared one write connection, so
-                // concurrent same-session bootstraps could not both write a marker; after
-                // the trim the facade's `count_events` early-out runs on the READ pool,
-                // racing this write. Re-checking here closes that TOCTOU (#816 B1).
-                if let Some(filter) = &skip_if_present
-                    && crate::store::events::EventStore::new(&tx, &upcaster).count(filter)? > 0
-                {
-                    return Ok(BootstrapIngestOutcome::Skipped);
-                }
-                // Session path: insert the marker first; its id anchors the batch's
-                // provenance (backfilled onto every fact). Memory-dir path: no marker,
-                // facts keep their own `source_event_id` (`None`).
-                let marker_id = match &marker {
-                    Some(marker) => {
-                        Some(crate::store::events::EventStore::new(&tx, &upcaster).insert(marker)?)
-                    }
-                    None => None,
-                };
-                let fact_store = FactStore::new(&tx, expected_dim);
-                let mut out = Vec::with_capacity(facts.len());
-                let mut any_created = false;
-                for mut fact in facts {
-                    if let Some(marker_id) = marker_id {
-                        // #520 dedup keys on content, so a reinforced fact keeps its
-                        // original source event; only newly-created facts adopt this one.
-                        fact.source_event_id = Some(marker_id);
-                    }
-                    let outcome = fact_store.insert_or_reinforce(&fact)?;
-                    any_created |= matches!(outcome, ImportOutcome::Created(_));
-                    out.push(outcome);
-                }
-                // #643: stamp the embedding identity only once a new vector has actually
-                // been written, at the tail of the transaction so it commits atomically
-                // with the facts it describes.
-                if any_created {
-                    crate::store::embedding_meta::record_if_absent(
-                        &tx,
-                        &fingerprint,
-                        expected_dim,
-                    )?;
-                }
-                Ok(BootstrapIngestOutcome::Ingested(out))
-            })();
-            match outcome {
-                Ok(out) => {
-                    tx.commit().map_err(StorageError::backend)?;
-                    Ok(out)
-                }
-                Err(e) => {
-                    // `tx` rolls back on drop — no manual `ROLLBACK TO`/`RELEASE` (whose
-                    // failures were previously only logged).
-                    drop(tx);
-                    Err(e)
-                }
-            }
         })
         .await
     }
@@ -2341,79 +2252,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn bootstrap_batch_skips_under_lock_when_marker_present() {
-        // #816 B1: `skip_if_present` is the AUTHORITATIVE idempotency guard — it runs
-        // inside the savepoint (under the write lock), so a same-session bootstrap whose
-        // marker already exists is forced to a no-op. Deterministic proxy for the
-        // concurrent race the pre-fix TOCTOU allowed: pre-seed the marker via a first
-        // ingest, then a second call with the matching filter must return `Skipped` and
-        // leave the event log unchanged (no duplicate marker — the actual damage).
-        use me_storage::{BootstrapIngestOutcome, EventLog};
-        use me_types::types::{EmbeddingFingerprint, EventFilter, EventType, NewEvent};
-
-        let be = backend(Arc::new(ConnectionPool::open_memory(DIM).unwrap()));
-        let fp = EmbeddingFingerprint::new("mock", "test", DIM);
-        let marker = NewEvent {
-            timestamp: Timestamp::now(),
-            event_type: EventType::SystemEvent,
-            payload: serde_json::json!({ "action": "bootstrap_session", "session_id": "s1" }),
-            source: "bootstrap".into(),
-            session_id: Some("s1".into()),
-            scope_id: 1,
-            origin_node_id: "bootstrap".into(),
-            sequence_id: 0,
-            created_at: None,
-        };
-        let filter = EventFilter {
-            session_id: Some("s1".into()),
-            source: Some("bootstrap".into()),
-            ..EventFilter::default()
-        };
-
-        // 1st ingest: the filter matches nothing yet → Ingested (marker + one fact).
-        let first = be
-            .ingest_bootstrap_batch_atomic(
-                Some(&marker),
-                Some(&filter),
-                vec![fact("a", [0.1; DIM])],
-                &fp,
-                DIM,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(first, BootstrapIngestOutcome::Ingested(ref f) if f.len() == 1),
-            "first ingest must commit the batch"
-        );
-        assert_eq!(
-            be.count_events(&filter).await.unwrap(),
-            1,
-            "exactly one marker after the first ingest"
-        );
-
-        // 2nd ingest, SAME filter: the marker now exists → Skipped, nothing written.
-        let second = be
-            .ingest_bootstrap_batch_atomic(
-                Some(&marker),
-                Some(&filter),
-                vec![fact("b", [0.2; DIM])],
-                &fp,
-                DIM,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(second, BootstrapIngestOutcome::Skipped),
-            "second ingest must skip under the lock when the marker is already present"
-        );
-        assert_eq!(
-            be.count_events(&filter).await.unwrap(),
-            1,
-            "a skipped ingest must NOT insert a duplicate marker (the pre-fix TOCTOU damage)"
-        );
-    }
-
     /// Block `content` as a forget does (#1023).
     fn tombstone(pool: &ConnectionPool, content: &str) {
         pool.write()
@@ -2422,52 +2260,6 @@ mod tests {
                 [crate::store::facts::content_hash(content)],
             )
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn ingest_bootstrap_batch_reports_blocked_facts() {
-        use me_storage::{BootstrapIngestOutcome, ImportOutcome};
-        use me_types::types::EmbeddingFingerprint;
-        let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
-        tombstone(&pool, "forgotten");
-        let be = backend(Arc::clone(&pool));
-        let fp = EmbeddingFingerprint::new("mock", "test", DIM);
-        let marker = me_types::types::NewEvent {
-            timestamp: Timestamp::now(),
-            event_type: me_types::types::EventType::SystemEvent,
-            payload: serde_json::json!({}),
-            source: "bootstrap".into(),
-            session_id: Some("s".into()),
-            scope_id: 1,
-            origin_node_id: "bootstrap".into(),
-            sequence_id: 0,
-            created_at: None,
-        };
-        for marker in [Some(&marker), None] {
-            let outcome = be
-                .ingest_bootstrap_batch_atomic(
-                    marker,
-                    None,
-                    vec![fact("forgotten", [0.1; DIM]), fact("fresh", [0.2; DIM])],
-                    &fp,
-                    DIM,
-                )
-                .await
-                .unwrap();
-            let BootstrapIngestOutcome::Ingested(outcomes) = outcome else {
-                panic!("no skip filter, so the batch is ingested");
-            };
-            assert_eq!(outcomes[0], ImportOutcome::Blocked);
-            assert!(matches!(
-                outcomes[1],
-                ImportOutcome::Created(_) | ImportOutcome::Reinforced(_)
-            ));
-        }
-        assert_eq!(
-            be.list_all_facts().await.unwrap().len(),
-            1,
-            "only the fresh fact"
-        );
     }
 
     #[tokio::test]
@@ -2647,64 +2439,5 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM facts"), 0);
-    }
-
-    #[cfg(feature = "ann")]
-    #[tokio::test]
-    async fn reinforcing_a_deferred_fact_leaves_it_queued_and_unindexed() {
-        use crate::search::strategy::SearchConfig;
-        use me_storage::{BootstrapIngestOutcome, ImportOutcome, SchemaManager};
-        use me_types::types::EmbeddingFingerprint;
-
-        let pool = Arc::new(ConnectionPool::open_memory(DIM).unwrap());
-        let be = SqliteBackend::from_pool(Arc::clone(&pool), Arc::new(UpcasterRegistry::new()))
-            .with_search_config(SearchConfig { ann_threshold: 0 })
-            .unwrap();
-        let now = Timestamp::now();
-        let a = be
-            .insert_fact_deferred(&without_vector("convention a"), now)
-            .await
-            .unwrap();
-        let b = be
-            .insert_fact_deferred(&without_vector("convention b"), now)
-            .await
-            .unwrap();
-
-        let outcome = be
-            .ingest_bootstrap_batch_atomic(
-                None,
-                None,
-                vec![
-                    fact("convention a", [1.0, 0.0, 0.0, 0.0]),
-                    fact("convention b", [0.0, 1.0, 0.0, 0.0]),
-                ],
-                &EmbeddingFingerprint::new("mock", "test", DIM),
-                DIM,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            BootstrapIngestOutcome::Ingested(ref out)
-                if out == &[ImportOutcome::Reinforced(a), ImportOutcome::Reinforced(b)]
-        ));
-        assert_eq!(
-            be.hnsw.as_ref().unwrap().active_count(),
-            0,
-            "the index never gets a vector its row lacks"
-        );
-        assert!(
-            be.load_embedding_fingerprint().await.unwrap().is_none(),
-            "no vector written, so no identity recorded"
-        );
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM embed_queue q JOIN facts f ON f.id = q.fact_id
-                  WHERE length(f.embedding) = 0"
-            ),
-            2,
-            "every row still waits for the drain"
-        );
     }
 }

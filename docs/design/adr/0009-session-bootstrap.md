@@ -3,6 +3,7 @@
 **Status:** Accepted; amended 2026-11-22 (dutiona/memory-engine#1089: the decay prune is renamed prune)
 **Date:** 2026-03-19
 **Phase:** 4a
+**Amended by:** dutiona/memory-engine#1172 (below: one import for the CLI and the route)
 **Amended for the backfill route by:** dutiona/memory-engine#1026 (an uploaded transcript imports under ADR-0020 §6, every event in the log and no keyword extraction or marker; memory files keep this ADR's rules)
 
 ## Context
@@ -86,3 +87,17 @@ The decay prune is now named `prune` (dutiona/memory-engine#1089); `forget` name
 | Then | Now |
 |---|---|
 | `forget()` (the decay prune) | `prune()` |
+
+## Amendment (2026-12-28, #1172)
+
+The bootstrap imports a transcript through the reader and the import of the backfill route (ADR-0020 §6), so one log gives
+one set of facts whichever importer reads it.
+
+- **D1** holds: each file is one transaction, which is now the import's.
+- **D2** holds.
+- **D3** is withdrawn. Nothing implemented `SessionExtractor` but the keyword extractor, which is gone with it, with the outcome
+  heuristics and the keyword filter.
+- **D4** is withdrawn. The log keeps every prompt, final message, compaction and tool call, as live capture does, each with a
+  receipt; a second run is recognised by those receipts. The markers of older releases are still read, and none is
+  written.
+- **D5** is withdrawn: `session_outcome` and `category` are no longer written. `session_id` is.

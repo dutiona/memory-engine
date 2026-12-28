@@ -118,16 +118,16 @@ async fn every_text_path_keeps_the_index_in_step() {
 
     let memories = dir.path().join("memories");
     std::fs::create_dir(&memories).unwrap();
-    std::fs::write(memories.join("heron.md"), "The heron stands still.\n").unwrap();
-    for (created, reinforced) in [(1, 0), (0, 1)] {
-        let report = engine
-            .bootstrap_memory_directory(&memories, embedder(), &BootstrapConfig::default(), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            (report.facts_created, report.facts_reinforced),
-            (created, reinforced)
-        );
+    let config = BootstrapConfig {
+        scope: Some("project:birds".into()),
+        ..BootstrapConfig::default()
+    };
+    // The second file holds the first one's text: it reinforces it.
+    for (name, made) in [("heron.md", (1, 0)), ("egret.md", (0, 1))] {
+        std::fs::write(memories.join(name), "The heron stands still.\n").unwrap();
+        let report = engine.bootstrap_memory_directory(&memories, &config).await;
+        let sums = report.unwrap().totals();
+        assert_eq!((sums.created, sums.reinforced), made, "{name}");
         in_step(&db, "import");
     }
 

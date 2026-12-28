@@ -1,40 +1,26 @@
-//! Native `.md` memory-file import (#551, Stream B Deliverable E).
+//! Native `.md` memory files (#551): one file, one memory.
 //!
-//! The Claude Code harness keeps durable memory as flat `.md` files: a
-//! `MEMORY.md` index plus one file per fact, each with shallow YAML frontmatter
-//! (`name`, `description`, `metadata.type`) and a Markdown body. This module
-//! parses the fact files into ME facts with **backdated** `t_created` (a
-//! frontmatter date when present, else a filename-encoded date, else the file
-//! mtime), redaction-gated and dedup-with-reinforced exactly like the JSONL
-//! session path; the `MEMORY.md` index, which carries pointers and no memory of
-//! its own (#1119), is skipped. Sources are opened read-only and never modified.
+//! Claude Code keeps durable memory as flat `.md` files: a `MEMORY.md` index plus one file per fact,
+//! each with shallow YAML frontmatter (`name`, `description`, `metadata.type`) and a Markdown body.
+//! [`read_memory_file`] makes one memory of a fact file, dated by its frontmatter, else by its name,
+//! else by its modification time. The index, which carries pointers and no memory of its own
+//! (#1119), is left out.
 //!
-//! The frontmatter scanner here is deliberately minimal — it understands only
-//! the handful of fields the native-memory schema uses, not arbitrary YAML — so
-//! the engine takes on no YAML dependency. Anything it cannot parse degrades to
-//! "no frontmatter, the whole file is the body."
-//!
-//! Crash semantics: facts are written one at a time in autocommit (no
-//! per-directory savepoint), trading a single all-or-nothing transaction for
-//! per-file resilience — one bad file does not abort the batch. A run
-//! interrupted partway leaves the facts written so far; a re-run is idempotent
-//! (dedup-with-reinforcement collapses them), so partial imports self-heal
-//! rather than duplicate. The one accepted side effect is that the
-//! already-committed prefix gets its `access_count` reinforced once on the
-//! recovery re-run — a benign frequency-signal drift; row count and `t_created`
-//! (via `min`) are unaffected.
+//! The frontmatter scanner here is deliberately minimal: it understands only the handful of fields
+//! the native-memory schema uses, not arbitrary YAML, so the engine takes on no YAML dependency.
+//! Anything it cannot parse degrades to "no frontmatter, the whole file is the body."
 
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
 
 use crate::types::Timestamp;
 
-use crate::error::{ConflictError, MemoryError, Result};
-use crate::traits::{EmbeddingProvider, PersistenceClassifier};
-use crate::types::lifecycle::MemoryItem;
-use crate::types::{ClassifierInput, FactType, NewFact};
+use crate::types::FactType;
+use crate::types::lifecycle::{ImportItem, ImportMemory, MemoryItem};
 
-use super::BootstrapConfig;
-use crate::redact;
+use super::records::Mapped;
 
 /// The index of pointers every Claude Code memory directory holds, one per
 /// directory: no memory of its own (#1119). Matched against a file name, never
@@ -249,33 +235,6 @@ fn filename_date(path: &Path) -> Option<Timestamp> {
     None
 }
 
-/// File modification time as a UTC instant, if the metadata is readable.
-fn file_mtime(path: &Path) -> Option<Timestamp> {
-    std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()
-        .map(Timestamp::from)
-}
-
-/// Recursively collect `*.md` files under `dir` into `out`.
-pub fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        // `file_type()` reads the dirent's own type (no extra `stat`) and does
-        // NOT follow symlinks, so a circular symlink cannot drive infinite
-        // recursion — a symlink is neither dir nor file here and is skipped.
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_md_files(&path, out)?;
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 /// The metadata names [`build_metadata`] writes: the importer's schema, which redaction never
 /// renames (ADR-0009 D5's queries read them).
 pub const METADATA_NAMES: &[&str] = &[
@@ -359,148 +318,79 @@ pub fn memory_item(name: &str, raw: &str, fallback: Timestamp) -> Option<MemoryI
     })
 }
 
-/// Read → parse → redact → **embed** one `.md` memory file.
+/// Read one memory file, named `name`, filed under the scope path `home`, with the copy's
+/// modification time `mtime` as its last date (#1026).
 ///
-/// Pure compute plus the consumer callbacks (`embed`/`should_pin`) — **no DB
-/// access**. Run inside `spawn_blocking` (a blocking `EmbeddingProvider` must not
-/// park the async executor). Returns `None` when the file is skipped — unreadable, the
-/// `MEMORY.md` index, or an empty body (best-effort, non-fatal, mirrors the old per-file
-/// loop) — else `Some((fact, redaction_count))`; the redactions fold into the report only on
-/// the *created* branch (caller-side). An embedding failure returns `Err` (aborts the
-/// run, matching the old `?`).
+/// `MEMORY.md` is skipped as `index`, and a file with an empty body (a frontmatter-only stub) as
+/// `empty`. Otherwise the file is one [`ImportMemory`], typed and dated by
+/// [`memory_item`]. Its event ID is `bf.m.` and the first 24 hex digits of the SHA-256 of its
+/// home, a zero byte, its name, a zero byte and its body, so the same file re-sent is one
+/// memory and the same body under two names or two projects is two; its digest is the
+/// body's SHA-256.
 ///
 /// # Errors
 ///
-/// Returns an embedding error (which aborts the run; a re-run resumes idempotently).
-pub fn prepare_memory_file(
-    path: &Path,
-    embedder: &dyn EmbeddingProvider,
-    config: &BootstrapConfig,
-    classifier: Option<&dyn PersistenceClassifier>,
-    scope_id: i64,
-) -> Result<Option<(NewFact, usize)>> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "skipping unreadable memory file");
-            return Ok(None);
-        }
-    };
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or_default();
-    // mtime is the last historical signal before falling back to now(), reached only when the
-    // metadata is unreadable (effectively never).
-    let fallback = file_mtime(path).unwrap_or_else(Timestamp::now);
-    // Files with an empty body (e.g. a frontmatter-only stub) carry no fact.
-    let Some(item) = memory_item(name, &raw, fallback) else {
-        return Ok(None);
-    };
-    match prepare_one_memory(embedder, config, classifier, scope_id, item) {
-        Ok(prepared) => Ok(Some(prepared)),
-        // A text that does not settle is skipped, as the session path skips one (#1024).
-        Err(MemoryError::Conflict(ConflictError::Redaction(_))) => {
-            tracing::warn!(path = %path.display(), "skipping a memory file whose redaction did not settle");
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Build one `NewFact` from a read `.md` memory file — redact, embed, pin.
+/// `"not UTF-8"` when the body is not UTF-8.
 ///
-/// The pure-compute half of the former `import_one_memory`; the DB insert
-/// (dedup-with-reinforce) and the report accounting moved to the caller (facade),
-/// which drives the autocommit-per-file loop through the storage port. Returns
-/// `(fact, redaction_count)`; the redactions are added to the report only on the
-/// *created* branch (idempotent audit counter), so they are carried out here rather
-/// than pre-summed.
-fn prepare_one_memory(
-    embedder: &dyn EmbeddingProvider,
-    config: &BootstrapConfig,
-    classifier: Option<&dyn PersistenceClassifier>,
-    scope_id: i64,
-    item: MemoryItem,
-) -> Result<(NewFact, usize)> {
-    let MemoryItem {
-        text,
-        fact_type,
-        importance,
-        time: timestamp,
-        mut metadata,
-    } = item;
-
-    // Redaction gate (#45/#51): scrub BEFORE embed/store. ME copy only — the
-    // source .md is never modified. The finding count is held in `redactions`
-    // and only added to the report on the *created* branch below, so the audit
-    // counter is idempotent (a reinforced re-run re-scrubs but does not re-count).
-    let mut redactions = 0usize;
-    let (content, found) = redact::scrub_with(&text, &config.denylist)?;
-    redactions += usize::try_from(found).unwrap_or(usize::MAX);
-
-    let embedding = embedder.embed(&content)?;
-
-    // Redact the metadata too: the frontmatter `name`/`description` are author
-    // free-text and can carry a secret (e.g. a memory quoting a leaked token).
-    // Scrub the whole metadata object so the stored row holds no unredacted
-    // secret anywhere, not just in the body content.
-    redactions += usize::try_from(redact::scrub_metadata(
-        &mut metadata,
-        &config.denylist,
-        METADATA_NAMES,
-    )?)
-    .unwrap_or(usize::MAX);
-
-    // Classifiers read only content/fact_type/base_importance/metadata — build the
-    // owned `ClassifierInput` view, not a 20-field synthetic `Fact` cloning the
-    // embedding (#118/#343/#388).
-    let is_pinned = classifier.is_some_and(|c| {
-        let input = ClassifierInput {
-            content: content.clone(),
-            fact_type,
-            base_importance: importance,
-            metadata: metadata.clone(),
-        };
-        c.should_pin(&input)
-    });
-
-    // Bi-temporal note (#521): t_created backdated to the file's date/mtime;
-    // t_valid deliberately None (a retro-observed memory carries no asserted
-    // valid-time interval — transaction-time is the temporal signal).
-    let new_fact = NewFact {
-        content,
-        content_hash: String::new(),
-        embedding,
-        fact_type,
-        t_created: timestamp,
-        t_expired: None,
-        t_valid: None,
-        t_invalid: None,
-        source_event_id: None,
-        base_importance: importance,
-        access_count: 0,
-        last_accessed: timestamp,
-        metadata,
-        scope_id,
-        is_pinned,
+/// # Examples
+///
+/// ```
+/// use memory_engine::types::Timestamp;
+/// use memory_engine::types::lifecycle::ImportItem;
+/// use memory_engine::bootstrap::read_memory_file;
+///
+/// let body = b"---\nname: tests-first\nmetadata:\n  type: feedback\n---\nWrite the test first.\n";
+/// let mapped = read_memory_file("feedback_tests.md", "user:alice/project:p", body, Timestamp::now())?;
+/// let ImportItem::Memory(memory) = &mapped.items[0] else { panic!("a memory") };
+/// assert!(memory.event_id.starts_with("bf.m."));
+/// assert_eq!(memory.item.text, "Write the test first.");
+/// assert!(read_memory_file("MEMORY.md", "user:alice/project:p", b"- [a](a.md)\n", Timestamp::now())?.items.is_empty());
+/// # Ok::<(), &'static str>(())
+/// ```
+pub fn read_memory_file(
+    name: &str,
+    home: &str,
+    body: &[u8],
+    mtime: Timestamp,
+) -> std::result::Result<Mapped, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| "not UTF-8")?;
+    let mut mapped = Mapped {
+        lines: text.lines().filter(|l| !l.trim().is_empty()).count(),
+        ..Mapped::default()
     };
-
-    Ok((new_fact, redactions))
+    let item = memory_item(name, text, mtime);
+    let Some(item) = item else {
+        let reason = if name == MEMORY_INDEX {
+            "index"
+        } else {
+            "empty"
+        };
+        mapped.skipped.insert(reason, 1);
+        return Ok(mapped);
+    };
+    let mut key = Sha256::new();
+    for part in [home.as_bytes(), b"\0", name.as_bytes(), b"\0", body] {
+        key.update(part);
+    }
+    let event_id = key.finalize()[..12]
+        .iter()
+        .fold(String::from("bf.m."), |mut id, b| {
+            let _ = write!(id, "{b:02x}");
+            id
+        });
+    mapped.items.push(ImportItem::Memory(ImportMemory {
+        event_id,
+        body_sha256: Sha256::digest(body).into(),
+        body_size: body.len() as u64,
+        item,
+    }));
+    Ok(mapped)
 }
-
-// The `--memory-dir` import loop (discover → per-file prepare+embed → autocommit
-// insert-or-reinforce) is driven engine-side by `MemoryEngine::bootstrap_memory_directory`
-// (see `engine/bootstrap.rs`): each file goes through [`prepare_memory_file`] on a
-// blocking thread, then the port's `ingest_bootstrap_batch_atomic` (marker-less,
-// one fact per call) — which routes the `insert_or_reinforce` below the seam while
-// keeping the `.md` path off the live HNSW index, matching the session path. The
-// meta-first identity stamp (#643) is a single `record_embedding_fingerprint_if_absent`
-// before the loop.
-// Discovery ([`collect_md_files`]) + per-file parsing ([`parse_memory_file`]) live here.
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -700,5 +590,90 @@ mod tests {
             (FactType::Semantic, true)
         );
         assert_eq!(classify_memory_type(None), (FactType::Semantic, false));
+    }
+
+    // --- read_memory_file (#1026) ---
+
+    const HOME: &str = "user:alice/project:p";
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../memory-engine-mcp/tests/fixtures/claude-code-memory");
+        std::fs::read(dir.join(name)).unwrap()
+    }
+
+    fn mtime() -> Timestamp {
+        Timestamp::from_ymd_hms(2026, 3, 20, 8, 0, 0).unwrap()
+    }
+
+    fn one(mapped: &Mapped) -> &ImportMemory {
+        match mapped.items.as_slice() {
+            [ImportItem::Memory(memory)] => memory,
+            other => panic!("one memory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_index_and_an_empty_memory_are_skipped() {
+        let index = read_memory_file("MEMORY.md", HOME, &fixture("MEMORY.md"), mtime()).unwrap();
+        assert_eq!(index.items.len(), 0);
+        assert_eq!(index.skipped.get("index"), Some(&1));
+        let name = "project_empty_stub.md";
+        let empty = read_memory_file(name, HOME, &fixture(name), mtime()).unwrap();
+        assert_eq!(empty.items.len(), 0);
+        assert_eq!(empty.skipped.get("empty"), Some(&1));
+    }
+
+    #[test]
+    fn a_memory_file_is_one_memory_with_its_type() {
+        let name = "feedback_tests_first.md";
+        let body = fixture(name);
+        let mapped = read_memory_file(name, HOME, &body, mtime()).unwrap();
+        let memory = one(&mapped);
+        assert_eq!(memory.item.fact_type, FactType::Procedural);
+        assert!(memory.item.text.starts_with("Write the failing test first"));
+        assert_eq!(memory.item.time, mtime(), "no other date: the copy's mtime");
+        assert_eq!(memory.item.metadata["memory_type"], "feedback");
+        assert_eq!(memory.body_sha256, <[u8; 32]>::from(Sha256::digest(&body)));
+        let id = &memory.event_id;
+        assert!(
+            id.starts_with("bf.m.")
+                && id.len() == 5 + 24
+                && id[5..].bytes().all(|b| b.is_ascii_hexdigit()),
+            "{id}"
+        );
+
+        let again = read_memory_file(name, HOME, &body, mtime()).unwrap();
+        assert_eq!(
+            &one(&again).event_id,
+            id,
+            "the same file re-sent is one memory"
+        );
+        let twin = "feedback_red_before_green.md";
+        let twin = read_memory_file(twin, HOME, &fixture(twin), mtime()).unwrap();
+        assert_eq!(one(&twin).item.text, memory.item.text, "one body");
+        assert_ne!(&one(&twin).event_id, id, "two names are two memories");
+        let elsewhere = read_memory_file(name, "user:alice/project:q", &body, mtime()).unwrap();
+        assert_ne!(
+            &one(&elsewhere).event_id,
+            id,
+            "two projects are two memories"
+        );
+
+        let dated = "project_release_2026_03_14.md";
+        let dated = read_memory_file(dated, HOME, &fixture(dated), mtime()).unwrap();
+        assert_eq!(
+            one(&dated).item.time,
+            Timestamp::from_ymd_hms(2026, 3, 14, 0, 0, 0).unwrap()
+        );
+        assert_eq!(one(&dated).item.fact_type, FactType::Episodic);
+    }
+
+    #[test]
+    fn a_memory_file_that_is_not_utf8_is_refused() {
+        assert_eq!(
+            read_memory_file("m.md", HOME, b"\xff\xfe", mtime()).unwrap_err(),
+            "not UTF-8"
+        );
     }
 }

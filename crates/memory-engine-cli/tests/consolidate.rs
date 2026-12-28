@@ -127,6 +127,78 @@ async fn a_store_the_service_has_written_is_refused_untouched() {
     }
 }
 
+/// One memory file imported as `machine` with a client of `client_version`, under a denylist that
+/// holds the bootstrap's own name.
+async fn import_as(db: &Path, machine: &str, client_version: String) {
+    use memory_engine::bootstrap::read_memory_file;
+    use memory_engine::types::Timestamp;
+    use memory_engine::types::lifecycle::{BatchMode, Upload};
+
+    let engine = memory_engine::MemoryEngine::builder(DIM)
+        .path(db.to_path_buf())
+        .build()
+        .unwrap();
+    let now = Timestamp::now();
+    let items = read_memory_file("note.md", "project:demo", b"Tabs, not spaces.\n", now)
+        .unwrap()
+        .items;
+    let upload = Upload {
+        machine: machine.into(),
+        harness: "claude-code".into(),
+        client_version,
+        kind: "memory-file".into(),
+        source: "note.md".into(),
+        received_at: now,
+        home: "project:demo".into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+        body_sha256: [7; 32],
+        census: Value::Null,
+        copy: false,
+    };
+    let denylist = ["bootstrap".to_owned()];
+    let dry = engine
+        .import_backfill(&upload, items.clone(), &denylist, BatchMode::DryRun)
+        .await
+        .unwrap();
+    let write = BatchMode::Write {
+        preview: dry.preview,
+    };
+    let written = engine
+        .import_backfill(&upload, items, &denylist, write)
+        .await
+        .unwrap();
+    assert!(written.committed);
+}
+
+/// The bootstrap writes through the capture path, receipts included, and its store is still an
+/// embedded one (#1172).
+#[tokio::test]
+async fn a_bootstrapped_store_still_consolidates() {
+    use memory_engine::bootstrap::{CLIENT, MACHINE};
+    let (_dir, db) = create_db().await;
+    import_as(&db, MACHINE, format!("{CLIENT}0.2.0")).await;
+    let res = run_consolidate(&db, &["--backend", "dream-cycle"]);
+    assert_eq!(res["outcome"], "ran", "{res}");
+}
+
+/// The mark is what the client says of itself, never the machine's name, which a server may know.
+#[tokio::test]
+async fn an_upload_of_a_machine_named_bootstrap_is_the_services() {
+    let (_dir, db) = create_db().await;
+    import_as(&db, memory_engine::bootstrap::MACHINE, "0.2.0".into()).await;
+    let out = Command::cargo_bin("memory-engine-cli")
+        .unwrap()
+        .args(["--db", db.to_str().unwrap(), "consolidate"])
+        .args(["--backend", "dream-cycle"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("the memory service"),
+        "{stderr}"
+    );
+}
+
 /// An embedded store may name its scopes as the service names Homes: labels are not the test.
 #[tokio::test]
 async fn an_embedded_store_with_user_scopes_still_runs() {

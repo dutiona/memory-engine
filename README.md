@@ -157,6 +157,21 @@ To run the MCP server as a container, see [Server image](docs/getting-started/in
 
 To capture Claude Code sessions into a memory-engine server, install the [Claude Code plugin](plugins/memory-engine/README.md): `/plugin install memory-engine --marketplace dutiona/memory-engine`.
 
+## Import Your Past Sessions
+
+Already using Claude Code? Its session logs can fill your store. First see what would be kept, with secrets redacted;
+nothing is written. Then import, with an embedding model of yours:
+
+```sh
+cargo install --git https://github.com/dutiona/memory-engine memory-engine-cli
+memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --dry-run
+memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --create --embed-dim 768 \
+  --embed-url http://localhost:11434/v1/embeddings --embed-model nomic-embed-text
+```
+
+[Importing your session logs](docs/usage/bootstrapping-sessions.md) says what to look at in the preview, how to
+search, update or take back the import, and what to do if you run a server.
+
 ## Workspace Crates
 
 | Crate               | Purpose                                          |

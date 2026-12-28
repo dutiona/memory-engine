@@ -229,6 +229,32 @@ async fn only_main_completed_stops_and_main_compacts_become_facts() {
     assert_eq!(s.captured().await.len(), 8, "every event is stored");
 }
 
+/// Only an import may leave its home out (#1172): a live capture with none is refused, and stores
+/// nothing.
+#[tokio::test]
+async fn a_live_capture_with_no_home_is_refused() {
+    let store = Store::new();
+    let nowhere = Delivery {
+        home: String::new(),
+        ..delivery("e1", 0)
+    };
+    let record = record("s", Actor::Main, prompt("Add a flag."));
+    let refused = store
+        .engine
+        .record_lifecycle_event(&nowhere, Ok(record), &[])
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(memory_engine::MemoryError::Conflict(
+                memory_engine::ConflictError::ScopeLabel(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(store.events().await.len(), 0);
+}
+
 #[tokio::test]
 async fn a_two_mib_prompt_and_final_message_are_kept_whole() {
     let s = Store::new();

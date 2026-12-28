@@ -611,7 +611,8 @@ pub struct Upload {
     pub source: String,
     /// When the server received it.
     pub received_at: Timestamp,
-    /// The scope path every item is filed under.
+    /// The scope path every item is filed under. Empty is the root, for an import into a store of
+    /// one's own: an upload to a server always has a home.
     pub home: String,
     /// The project facts as decoded, with the resolved key and the rules version.
     pub provenance: Value,
@@ -718,9 +719,11 @@ pub struct ItemSummary {
 }
 
 /// A memory an import made, or a commit would make.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FactPreview {
-    /// The event ID of the item it comes from.
+    /// The event ID of the item it comes from. An identifier, so never redacted: a serialized preview
+    /// leaves it out.
+    #[serde(skip)]
     pub event_id: String,
     /// What it was made of: `final_message`, `compaction_summary` or `memory`.
     pub capture: &'static str,
@@ -764,7 +767,8 @@ pub struct FactPreview {
 /// assert_eq!(format!("{prompt:?}"), "Prompt { line: 7, .. }");
 /// assert_eq!(format!("{call:?}"), "ToolUse { line: 8, .. }");
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackfillEventSample {
     /// One prompt event's stored text.
     Prompt {
