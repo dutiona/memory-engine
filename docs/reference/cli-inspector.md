@@ -131,9 +131,11 @@ nightly job: never ran
 - `paused`: `no`, or `since <time>: <error>` while the embedder rejects the key (401 or 403): the alarm.
 - `last embed success`, `last embed error`: their times (RFC 3339, UTC) and the last error, or `never`.
 - `prompts`: the [prompts kept](mcp-server.md#the-prompts-of-past-sessions) for `recall` (#1339), apart from the queue
-  above: how many are kept, how many have no vector yet, and how many the embedder refused. The drain embeds a prompt
-  only when no memory is due, so `waiting` can stay high while memories arrive. A vector that another model made counts
-  as present here, though the drain makes it again. Plain: `prompts.kept=`, `prompts.waiting=`, `prompts.failed=`.
+  above: how many are kept, how many the drain still has to embed, and how many the embedder refused. The drain embeds
+  a prompt only when no memory is due, so `waiting` can stay high while memories arrive. The counts are those of the
+  embedding identity the store records, the one a server starts with: after a change of model, the vectors the model
+  before made count as waiting. A store that records no identity yet counts a prompt as waiting while it has no vector.
+  Plain: `prompts.kept=`, `prompts.waiting=`, `prompts.failed=`.
 - `redaction`: the store-wide totals of secrets redacted on write and of activities stored as sensitive-path stubs
   (#1024, [what they count](redaction.md#counters)).
 - `lifecycle`: the lifecycle events whose body did not parse, held as metadata only (ADR-0020 §3, #1025).
@@ -462,7 +464,9 @@ its ID, which is negative: its event's row, negated. It deletes the prompt's row
 vector and any error kept on it, and leaves a tombstone that names nothing, so no `unforget` brings the text back and a
 later `index-prompts` skips it. **It does not delete the text.** The event keeps the prompt as it was captured, as a
 memory's source event stays under `erase --fact`: `dump events` still shows it. Only `erase --machine` removes the text
-from the log. Output: `erased: prompts=1`; a prompt that is not kept exits 1 with `prompt -9120 not found; purged`.
+from the log. Output: `erased: prompts=1`, then a line that says the text stays in its event (plain:
+`text_kept_in_event=true`; the JSON report holds the counts alone); a prompt that is not kept exits 1 with
+`prompt -9120 not found; purged`.
 `erase --machine` counts the prompts it takes with their events as `prompts=N`.
 
 On a store that holds events and no fact `erase --machine` deletes the machine's events and its `relane` records, and

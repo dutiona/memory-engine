@@ -718,9 +718,14 @@ async fn erase_prompt_takes_the_prompt_and_leaves_its_event() {
     assert_eq!(dry["deleted"], serde_json::json!({ "prompts": 1 }));
     assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 1);
 
-    let report = json_report(&db, &["--prompt", &id]);
-    assert_eq!(report["target"], serde_json::json!({ "prompt": event }));
-    assert_eq!(report["deleted"], serde_json::json!({ "prompts": 1 }));
+    cli(&db)
+        .args(["erase", "--prompt", &id])
+        .assert()
+        .success()
+        .stdout(
+            "erased: prompts=1\nthe prompt's text stays in its event: only `erase --machine` removes \
+             it from the log\n",
+        );
     assert_eq!(sql_i64(&db, "SELECT COUNT(*) FROM prompts"), 0);
     assert_eq!(
         sql_i64(

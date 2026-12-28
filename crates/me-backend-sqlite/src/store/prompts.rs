@@ -93,8 +93,10 @@ pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPro
     })
 }
 
-/// Write the vector `identity` made for prompt `event_id`, over any other; `false` when the
-/// prompt is gone.
+/// Write the vector `identity` made for prompt `event_id`, over any other.
+///
+/// `false` when the prompt is gone. A store that records neither an identity nor a dimension
+/// records the vector's width, as a memory stored before its vector does.
 ///
 /// # Errors
 ///
@@ -113,7 +115,8 @@ pub fn complete(
             actual: embedding.len(),
         });
     }
-    let written = conn
+    let tx = conn.unchecked_transaction().map_err(classify)?;
+    let written = tx
         .execute(
             "UPDATE prompts SET embedding = ?2, embedded_by = ?3, attempts = 0, last_error = NULL,
                                 failed_at = NULL
@@ -121,6 +124,12 @@ pub fn complete(
             params![event_id, serialize_embedding(embedding), identity],
         )
         .map_err(classify)?;
+    if written == 1 {
+        // The width, never the identity: a store whose only vectors are prompts' must still
+        // open for the commands that need its dimension, an export among them.
+        super::embedding_meta::record_dim_if_unknown(&tx, expected_dim)?;
+    }
+    tx.commit().map_err(classify)?;
     Ok(written == 1)
 }
 
@@ -158,20 +167,33 @@ pub fn record_failure(
     Ok(())
 }
 
-/// The prompts kept, those with no vector yet and those the embedder refused.
+/// The prompts kept, those the drain still has to embed and those the embedder refused.
 ///
-/// It names no identity, so `status` can read it with no provider: a vector that another model
-/// made counts as present, though the drain makes it again.
+/// `status` reads it with no provider, so it counts under the identity the store records: a
+/// server starts only with that one, so a vector another model made counts as waiting. A store
+/// that records none (no memory embedded yet) counts a prompt as waiting while it has no vector.
 ///
 /// # Errors
 ///
 /// `MemoryError::Storage` on a query failure.
 pub fn status(conn: &Connection) -> Result<PromptQueueStatus> {
+    let recorded = super::embedding_meta::load(conn)?.map(|identity| identity.digest());
+    let (waiting, failed) = if recorded.is_some() {
+        (
+            DUE.to_owned(),
+            "embedded_by IS ?1 AND failed_at IS NOT NULL",
+        )
+    } else {
+        (
+            "?1 IS NULL AND embedding IS NULL AND failed_at IS NULL".to_owned(),
+            "failed_at IS NOT NULL",
+        )
+    };
     conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(embedding IS NULL AND failed_at IS NULL), 0),
-                COALESCE(SUM(failed_at IS NOT NULL), 0)
-           FROM prompts",
-        [],
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM({waiting}), 0), COALESCE(SUM({failed}), 0) FROM prompts"
+        ),
+        [recorded],
         |r| {
             let count = |n: usize| r.get::<_, i64>(n).map(i64::unsigned_abs);
             Ok(PromptQueueStatus {
@@ -423,6 +445,48 @@ mod tests {
         assert_eq!(vectors, [(1, Some("b".to_owned()))]);
         // And the first identity, back, has both to do again.
         assert_eq!(due(&conn, "a"), Some(1));
+    }
+
+    /// A prompt's vector records the store's width and no identity; once the store records an
+    /// identity, `status` counts as waiting what that identity has not embedded.
+    #[test]
+    fn status_counts_under_the_identity_the_store_records() {
+        use me_types::types::{EmbeddingFingerprint, RecordedEmbedding};
+        let conn = store(&["why does the heron wade", "where does the kestrel nest"]);
+        let (old, new) = (
+            EmbeddingFingerprint::new("old", "provider", 4),
+            EmbeddingFingerprint::new("new", "provider", 4),
+        );
+        complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], &old.digest(), 4).unwrap();
+        assert_eq!(
+            crate::store::embedding_meta::load_recorded(&conn).unwrap(),
+            RecordedEmbedding::Dimension(4)
+        );
+        assert_eq!(status(&conn).unwrap().waiting, 1);
+
+        // The store now records the new model: the old model's vector is work to do again.
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::store::embedding_meta::store(&tx, &new).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(status(&conn).unwrap().waiting, 2);
+        complete(&conn, 1, &[0.0, 1.0, 0.0, 0.0], &new.digest(), 4).unwrap();
+        record_failure(
+            &conn,
+            2,
+            "too long",
+            EmbeddingFailure::Fail,
+            &new.digest(),
+            at(9),
+        )
+        .unwrap();
+        assert_eq!(
+            status(&conn).unwrap(),
+            PromptQueueStatus {
+                kept: 2,
+                waiting: 0,
+                failed: 1
+            }
+        );
     }
 
     #[test]

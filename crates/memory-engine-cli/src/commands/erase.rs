@@ -118,6 +118,9 @@ fn print_report(
     dry_run: bool,
     by_fact: bool,
 ) -> anyhow::Result<()> {
+    // A prompt's erasure leaves its text in its event (#1339): say so where it is done.
+    let text_kept = matches!(report.target, EraseTarget::Prompt(_))
+        && report.deleted.get("prompts").is_some_and(|n| *n > 0);
     match format {
         OutputFormat::Json => crate::output::print_json(&report)?,
         OutputFormat::Table => {
@@ -141,6 +144,9 @@ fn print_report(
             if !report.orphaned.is_empty() {
                 println!("orphaned (still expired): {:?}", report.orphaned);
             }
+            if text_kept {
+                println!("{TEXT_KEPT}");
+            }
         }
         OutputFormat::Plain => {
             if dry_run {
@@ -153,10 +159,17 @@ fn print_report(
                 println!("erased_facts={}", join(&report.erased_facts));
                 println!("copies={}", join(&report.copies));
             }
+            if text_kept {
+                println!("text_kept_in_event=true");
+            }
         }
     }
     Ok(())
 }
+
+/// What `erase --prompt` does not do, printed with what it did.
+const TEXT_KEPT: &str =
+    "the prompt's text stays in its event: only `erase --machine` removes it from the log";
 
 fn join(ids: &[i64]) -> String {
     ids.iter()
