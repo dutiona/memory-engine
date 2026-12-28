@@ -170,11 +170,30 @@ CREATE TABLE IF NOT EXISTS fact_tombstones (
     forgotten_at    TEXT    NOT NULL,
     record_event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
     prior_t_expired TEXT,
-    prior_t_invalid TEXT
+    prior_t_invalid TEXT,
+    prompt_event_id INTEGER REFERENCES prompts(event_id) ON DELETE SET NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_fact_tombstones_hash ON fact_tombstones(content_hash);
 CREATE INDEX IF NOT EXISTS idx_fact_tombstones_record ON fact_tombstones(record_event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fact_tombstones_prompt
+    ON fact_tombstones(prompt_event_id) WHERE prompt_event_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS prompts (
+    event_id        INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    scope_id        INTEGER NOT NULL REFERENCES scopes(id),
+    machine         TEXT    NOT NULL,
+    session_id      TEXT    NOT NULL,
+    at              TEXT    NOT NULL,
+    content         TEXT    NOT NULL,
+    content_hash    TEXT    NOT NULL,
+    embedding       BLOB,
+    embedded_by     TEXT,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT    NOT NULL,
+    last_error      TEXT,
+    failed_at       TEXT
+);
 
 CREATE TABLE IF NOT EXISTS embed_queue (
     fact_id         INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
@@ -290,6 +309,30 @@ CREATE TRIGGER IF NOT EXISTS facts_fts_au AFTER UPDATE OF id, content ON facts B
 END;
 ";
 
+/// The prompts' full-text index and its triggers (#1339). Apart from [`FTS5_DDL`] and
+/// [`TRIGGERS_DDL`], which older schemas are rebuilt from where no `prompts` table exists.
+pub(super) const PROMPTS_FTS_DDL: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
+    content,
+    content='prompts',
+    content_rowid='event_id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS prompts_fts_ai AFTER INSERT ON prompts BEGIN
+    INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompts_fts_ad AFTER DELETE ON prompts BEGIN
+    INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompts_fts_au AFTER UPDATE OF event_id, content ON prompts BEGIN
+    INSERT INTO prompts_fts(prompts_fts, rowid, content) VALUES ('delete', old.event_id, old.content);
+    INSERT INTO prompts_fts(rowid, content) VALUES (new.event_id, new.content);
+END;
+";
+
 pub(super) const INDEXES_DDL: &str = "
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
@@ -323,4 +366,5 @@ CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(ma
 CREATE INDEX IF NOT EXISTS idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"')) WHERE t_expired IS NULL;
 CREATE INDEX IF NOT EXISTS idx_nightly_units_home ON nightly_units(home, id);
 CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_type = 'OutcomeSignal';
+CREATE INDEX IF NOT EXISTS idx_prompts_home ON prompts(scope_id, at DESC);
 ";

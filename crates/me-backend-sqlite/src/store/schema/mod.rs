@@ -14,7 +14,7 @@ mod pragmas;
 #[cfg(test)]
 mod tests;
 
-use ddl::{FTS5_DDL, INDEXES_DDL, SCOPES_DDL, TABLES_DDL, TRIGGERS_DDL};
+use ddl::{FTS5_DDL, INDEXES_DDL, PROMPTS_FTS_DDL, SCOPES_DDL, TABLES_DDL, TRIGGERS_DDL};
 use pragmas::{check_foreign_keys, set_foreign_keys, set_pragmas, set_pragmas_read_only};
 
 // Re-export the public schema helpers so every `crate::store::schema::<item>`
@@ -36,7 +36,7 @@ pub(crate) use migrations::decode_v12_identity;
 /// The JSON snapshot is the same kind of artifact and likewise has its own version,
 /// `me_types::types::inspect::SNAPSHOT_SCHEMA_VERSION` (#977), pinned by
 /// `engine_snapshot_serde_shape_is_pinned`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 22;
+pub const CURRENT_SCHEMA_VERSION: u32 = 23;
 
 /// Storage epoch — coarse-grained compatibility gate.
 ///
@@ -120,7 +120,14 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         return Ok(()); // existing DB — let migrate() handle evolution
     }
     // Fresh DB: create full latest schema
-    for ddl in [TABLES_DDL, SCOPES_DDL, FTS5_DDL, TRIGGERS_DDL, INDEXES_DDL] {
+    for ddl in [
+        TABLES_DDL,
+        SCOPES_DDL,
+        FTS5_DDL,
+        TRIGGERS_DDL,
+        PROMPTS_FTS_DDL,
+        INDEXES_DDL,
+    ] {
         tx.execute_batch(ddl).map_err(StorageError::backend)?;
     }
     set_config(&tx, "schema_version", &CURRENT_SCHEMA_VERSION.to_string())?;
@@ -206,6 +213,7 @@ const MIGRATIONS: &[(MigrationFn, bool)] = &[
     (migrations::migrate_v19_to_v20, false),
     (migrations::migrate_v20_to_v21, false),
     (migrations::migrate_v21_to_v22, false),
+    (migrations::migrate_v22_to_v23, false),
 ];
 
 /// Run forward-only migrations from the current schema version to

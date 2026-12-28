@@ -229,19 +229,37 @@ and the rest is `IF NOT EXISTS`, because the way back leaves all of it in place.
 `the_way_back_refuses_a_schema_it_does_not_know`, the goldens and `all_nine_indexes_created` = **45**. Postgres does not
 mirror them. A v21 binary refuses a v22 store.
 
-Rolling an image back from 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
+**v22→v23** (#1339, [the prompts of past sessions](../reference/mcp-server.md#the-prompts-of-past-sessions)) adds one
+table with its full-text index, one column and two indexes, no data move: `prompts`, one row per kept prompt event,
+which goes with its event (`ON DELETE CASCADE`); `prompts_fts`, an external-content index kept by three triggers, the
+update one on `event_id` and `content` only; `idx_prompts_home` on `(scope_id, at DESC)`; and
+`fact_tombstones.prompt_event_id`, the name a forget gives its prompt as `fact_id` names a memory (`ON DELETE SET
+NULL`), with `idx_fact_tombstones_prompt`, unique where set. The prompts already stored are not moved by the step: a
+maintenance command adds them. The column is added only when `pragma_table_info` lacks it and the rest is `IF NOT
+EXISTS`, because the way back leaves all of it in place. The oracles are
+`migrate_v22_to_v23_adds_the_prompts_and_the_tombstone_name`, `fresh_vs_migrated_prompts_converge`,
+`a_prompt_goes_with_its_event_and_leaves_the_index_in_step`, `the_downgrade_gives_back_v19_and_migrates_again`, the
+goldens and `all_nine_indexes_created` = **47**. Postgres does not mirror them. A v22 binary refuses a v23 store.
+
+Rolling an image back from 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
 since. With the server stopped:
 
 ```bash
-sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v22_to_v19.sql
+sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v23_to_v19.sql
 ```
 
 The file says what its exit code means, why `-bail` stays (without it `sqlite3` goes on after a failed statement, and the
 refusal of an unknown schema does not hold), and why it also rebuilds the full-text index. It keeps what schema 22 added:
 a release at 19 or 21 names its columns and ignores the rest, and dropping the reports would lose the held proposals for
-good, since their memories stay marked.
+good, since their memories stay marked. It keeps what schema 23 added too. An older release that then erases a machine
+still empties that machine's prompts and their index entries, through the events' foreign key and the delete trigger,
+and its tombstones still block; going up again finds the table and the column and adds neither. What an older release
+does not carry is in its JSON export: no prompts, so no vectors and no retry state, and no name on a prompt's
+tombstone. After a restore from one, the prompts are built again from the events and embedded again, forgotten and
+erased texts stay hidden, and a prompt forgotten before can no longer be brought back. Whoever needs more stops the
+server and copies the store's files before going back.
 
-There is no direct way back from 22 to 21. A release at 21 is given the store at 19 and migrates it forward by itself at
+There is no direct way back from 23 to 22, nor from 22 to 21. A release at 21 is given the store at 19 and migrates it forward by itself at
 its start: its pre-migration copy, where a backup directory is set, then the index of step 20 over every fact. Its read-only commands refuse the store
 until it has. Nothing captured since the upgrade is lost.
 

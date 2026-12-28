@@ -141,6 +141,8 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
                 params![json_ids(wanted)?],
             )?,
         ),
+        // `erase` answers a prompt before any selection.
+        EraseTarget::Prompt(_) => (None, Vec::new(), Vec::new(), Vec::new()),
         EraseTarget::Machine(machine) => {
             let bucket = machine_bucket(machine);
             let subtree = ids(
@@ -199,9 +201,10 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
     Ok(Selection {
         machine: match target {
             EraseTarget::Machine(machine) => Some(machine.clone()),
-            EraseTarget::Fact(_) | EraseTarget::Facts(_) | EraseTarget::FactsWithReceipts(_) => {
-                None
-            }
+            EraseTarget::Fact(_)
+            | EraseTarget::Facts(_)
+            | EraseTarget::FactsWithReceipts(_)
+            | EraseTarget::Prompt(_) => None,
         },
         bucket,
         subtree,
@@ -209,6 +212,29 @@ fn select(conn: &Connection, target: &EraseTarget) -> Result<Selection> {
         imported,
         taken,
     })
+}
+
+/// Drop the deleted documents' tokens from the older segments of both full-text indexes.
+fn optimize_text_indexes(conn: &Connection) -> Result<()> {
+    exec(
+        conn,
+        "INSERT INTO facts_fts(facts_fts) VALUES ('optimize')",
+        [],
+    )?;
+    super::prompts::optimize(conn)
+}
+
+/// The prompts of `events` (#1339): the events' foreign key takes them with their events, so they
+/// are counted before.
+fn prompts_of(conn: &Connection, events: &[i64]) -> Result<usize> {
+    let prompts = conn
+        .query_row(
+            "SELECT COUNT(*) FROM prompts WHERE event_id IN (SELECT value FROM json_each(?1))",
+            params![json_ids(events)?],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(StorageError::backend)?;
+    Ok(usize::try_from(prompts).unwrap_or_default())
 }
 
 /// Delete what `sel` takes, children first, and count each kind.
@@ -289,17 +315,13 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
     };
     super::embed_queue::forget_errors_of(conn, &sel.taken)?;
     let facts = FactStore::new(conn, dim).hard_delete_ids(&sel.taken)?;
+    let prompts = prompts_of(conn, &sel.events)?;
     let events = exec(
         conn,
         "DELETE FROM events WHERE id IN (SELECT value FROM json_each(?1))",
         params![json_ids(&sel.events)?],
     )?;
-    // Drop the deleted documents' tokens from the older full-text segments.
-    exec(
-        conn,
-        "INSERT INTO facts_fts(facts_fts) VALUES ('optimize')",
-        [],
-    )?;
+    optimize_text_indexes(conn)?;
     Ok([
         ("activities", activities),
         ("checkpoints", checkpoints),
@@ -307,6 +329,7 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
         ("events", events),
         ("facts", facts),
         ("injections", injections),
+        ("prompts", prompts),
         ("quarantined", quarantined),
         ("receipts", receipts),
         ("segments", segments),
@@ -334,6 +357,9 @@ pub fn erase(
     now: Timestamp,
 ) -> Result<EraseReport> {
     validate(target)?;
+    if let EraseTarget::Prompt(event_id) = target {
+        return erase_prompt(conn, registry, *event_id, now);
+    }
     let sel = select(conn, target)?;
     let taken_json = json_ids(&sel.taken)?;
     // What the erasure leaves behind, read before any edge goes.
@@ -392,6 +418,36 @@ pub fn erase(
         erased_facts: sel.taken,
         orphaned,
         copies,
+        purged: false,
+        purge_error: None,
+    })
+}
+
+/// Erase one prompt (#1339): [`prompts::erase`](super::prompts::erase) and its maintenance
+/// record. A prompt that is not kept deletes nothing and records nothing.
+fn erase_prompt(
+    conn: &Connection,
+    registry: &UpcasterRegistry,
+    event_id: i64,
+    now: Timestamp,
+) -> Result<EraseReport> {
+    let target = EraseTarget::Prompt(event_id);
+    let erased = super::prompts::erase(conn, event_id, now)?;
+    let deleted: BTreeMap<String, usize> = [("prompts".to_owned(), usize::from(erased))].into();
+    if erased {
+        append_maintenance(
+            conn,
+            registry,
+            json!({ "op": "erase", "target": target, "deleted": deleted }),
+            now,
+        )?;
+    }
+    Ok(EraseReport {
+        target,
+        deleted,
+        erased_facts: Vec::new(),
+        orphaned: Vec::new(),
+        copies: Vec::new(),
         purged: false,
         purge_error: None,
     })

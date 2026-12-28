@@ -39,8 +39,8 @@
 //!   effects in one transaction, and the idle sweep.
 
 use crate::{
-    ConsolidationStore, EventLog, FactGraph, Lifecycle, Retraction, SchemaManager, SearchIndex,
-    SessionStore,
+    ConsolidationStore, EventLog, FactGraph, Lifecycle, PromptStore, Retraction, SchemaManager,
+    SearchIndex, SessionStore,
 };
 
 /// The single persistence handle the engine holds (`Arc<dyn StorageBackend>`).
@@ -63,6 +63,7 @@ pub trait StorageBackend:
     + SchemaManager
     + Retraction
     + Lifecycle
+    + PromptStore
 {
 }
 
@@ -78,6 +79,7 @@ impl<T> StorageBackend for T where
         + SchemaManager
         + Retraction
         + Lifecycle
+        + PromptStore
 {
 }
 

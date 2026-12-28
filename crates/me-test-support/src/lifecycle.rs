@@ -47,6 +47,7 @@ pub fn prompt(session: &str, key: OrderKey) -> CaptureWrite {
         fact: None,
         call: None,
         copy: false,
+        prompt: None,
     }
 }
 

@@ -53,6 +53,7 @@ mod convert;
 mod event_log;
 mod graph;
 mod lifecycle;
+mod prompts;
 #[cfg(test)]
 mod realization;
 mod retraction;

@@ -45,6 +45,7 @@ fact_vectors: []
 tombstones: []
 lifecycle_receipts: []
 lifecycle_segments: []
+prompts: []
 config: "{}"
 sequences:
   facts: 1

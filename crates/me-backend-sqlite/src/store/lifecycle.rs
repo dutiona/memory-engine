@@ -396,6 +396,18 @@ fn capture_event(
         payload.insert(LINKED_CALL_EVENT.to_owned(), call_event.into());
     }
     let event_row = EventStore::new(tx, registry).insert(&event)?;
+    if let Some(prompt) = &capture.prompt {
+        super::prompts::insert(
+            tx,
+            event_row,
+            leaf,
+            key.machine,
+            &capture.session_id,
+            capture.event.timestamp,
+            prompt,
+            key.received_at,
+        )?;
+    }
     if let Some((activity, window)) = &capture.activity {
         let mut activity = activity.clone();
         activity.scope_id = leaf;
@@ -1300,6 +1312,7 @@ mod tests {
                 fact: None,
                 call: None,
                 copy: false,
+                prompt: None,
             };
             tweak(&mut capture);
             let receipt = ReceiptKey {
@@ -1345,6 +1358,68 @@ mod tests {
             .map(std::result::Result::unwrap)
             .collect()
         }
+    }
+
+    /// #1339: a kept prompt commits with its event, once, whether its text is blocked or not.
+    #[test]
+    fn a_prompt_commits_with_its_event() {
+        let h = Harness::new();
+        let asked = "why does the heron wade";
+        let keep = |c: &mut CaptureWrite| c.prompt = Some(asked.to_owned());
+        let stored = h.deliver("a", "s", 10, Kind::Prompt, keep);
+        let Applied::Stored { event, .. } = stored else {
+            panic!("stored: {stored:?}");
+        };
+        let rows = || -> Vec<(i64, i64, String, String, String)> {
+            h.conn
+                .prepare("SELECT event_id, scope_id, machine, session_id, content FROM prompts")
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        };
+        let leaf: i64 = h
+            .conn
+            .query_row("SELECT scope_id FROM events WHERE id = ?1", [event], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let kept = vec![(
+            event,
+            leaf,
+            "laptop".to_owned(),
+            "s".to_owned(),
+            asked.to_owned(),
+        )];
+        assert_eq!(rows(), kept);
+
+        // A repeated delivery is a duplicate and adds none.
+        assert_eq!(
+            h.deliver("a", "s", 10, Kind::Prompt, keep),
+            Applied::Duplicate
+        );
+        assert_eq!(rows(), kept);
+        // A prompt with no searchable text keeps its event and no row.
+        h.deliver("b", "s", 20, Kind::Prompt, |_| {});
+        assert_eq!(rows(), kept);
+
+        // A blocked text still gets its row: every read filters.
+        h.conn
+            .execute(
+                "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+                 VALUES (?1, '2026-01-01T00:00:00Z')",
+                [crate::store::facts::content_hash(
+                    "a text that was forgotten",
+                )],
+            )
+            .unwrap();
+        h.deliver("c", "s", 30, Kind::Prompt, |c| {
+            c.prompt = Some("a text that was forgotten".to_owned());
+        });
+        assert_eq!(rows().len(), 2);
     }
 
     fn final_message(fact: &str) -> impl FnOnce(&mut CaptureWrite) {
@@ -1580,6 +1655,7 @@ mod tests {
                 fact: None,
                 call: Some(call.to_owned()),
                 copy: false,
+                prompt: None,
             };
             let receipt = ReceiptKey {
                 machine: "laptop",
@@ -1725,6 +1801,7 @@ mod tests {
                     fact: Some(vectorless("made")),
                     call: None,
                     copy: false,
+                    prompt: None,
                 })),
             },
             Keyed {
@@ -1798,6 +1875,7 @@ mod tests {
             fact: None,
             call: None,
             copy: false,
+            prompt: None,
         }
     }
 

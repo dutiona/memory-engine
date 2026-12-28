@@ -1017,6 +1017,37 @@ The queue is a table, so it survives a restart. Check it beside the running serv
 podman exec <container> memory-engine-cli --db <db> status
 ```
 
+### The prompts of past sessions
+
+The server keeps each prompt of a main agent that says something by itself in a table of its own, `prompts` (schema
+v23, #1339), one row per prompt event, with a full-text index and a vector. **Nothing reads the table yet:** `recall`
+and the session-start block answer as before. The row commits with its event, live or imported, and a repeated
+delivery adds none.
+
+One rule decides what is kept, on the text as stored, after redaction:
+
+| Prompt | Kept? |
+|---|---|
+| A subagent's; an empty one | No |
+| It opens with a markup tag (`<task-notification>`, `<command-name>`, `<local-command-stdout>`, `<agent-message>`, `<cross-session-message>`, …) or with an HTML comment (`<!--`) | No: a harness, another agent or a template wrote it |
+| It holds an editor block (`<ide_…>`) or a paste (`<pasted_content …>`) | Yes, with each block replaced by `[pasted text left out]`, up to its closing tag or, when it never closes, to the end |
+| Fewer than 4 distinct words of the user's own, a slash command's name and `[REDACTED:…]` not counted | No ("yes", "2. ok", `/compact`) |
+| Over 8,000 bytes | Yes, as its first and last 4,000 bytes, with a line between that says how much is missing; no character is split. The event keeps the whole |
+
+A kept prompt whose text a forget blocks still gets its row; reads will filter it.
+
+**Vectors.** The [drain](#embedding-queue) embeds a prompt only when no memory is due: a new memory never waits behind
+the history, and while memories keep coming due, during an import for instance, the prompts wait, with no bound.
+[`status`](cli-inspector.md) shows how many. The answers of the table above apply to a prompt as to a memory, with two
+differences. A vector and a refusal are stamped with the identity of the embedding provider the server runs with
+(ADR-0015, the served artifact included): the drain makes again every vector stamped otherwise and leaves alone a
+prompt refused under its own identity, so a change of model needs no step, and a prompt's vector neither sets nor
+needs the store's recorded identity. And a rejected key met on a prompt does not pause the queue: the pause stays the
+memories' own.
+
+**Erasing.** `erase --machine` takes a machine's prompts with their events. `erase --prompt` takes one prompt out of
+recall for good and leaves its text in the event log ([CLI reference](cli-inspector.md), under `erase`).
+
 ### The nightly job
 
 Once a night the server can go over the lifecycle segments that ended since its last run (ADR-0022,

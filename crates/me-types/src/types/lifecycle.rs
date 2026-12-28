@@ -551,6 +551,9 @@ pub struct CaptureWrite {
     pub fact: Option<NewFact>,
     /// The call ID the event's result names: linked to the call record of the same machine.
     pub call: Option<String>,
+    /// The searchable text of a main-agent prompt (#1339), kept in `prompts` beside the event,
+    /// whether a tombstone blocks it or not: every read filters. `None` writes no row.
+    pub prompt: Option<String>,
     /// Whether it is a plugin store's copy of the session (#1117): it yields to live capture
     /// from a minute before the session's first live event, and to any other import holding
     /// its actor and kind in the session.

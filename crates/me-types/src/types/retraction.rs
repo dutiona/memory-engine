@@ -50,9 +50,14 @@ pub struct Tombstone {
     pub prior_t_expired: Option<Timestamp>,
     /// The fact's `t_invalid` before the forget, which an unforget writes back.
     pub prior_t_invalid: Option<Timestamp>,
+    /// The forgotten prompt, by its event's row (#1339); `None` for a memory's tombstone, and
+    /// once the prompt was erased. Absent from a snapshot when `None`, so older snapshots and
+    /// older readers keep their shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_event_id: Option<i64>,
 }
 
-/// What an erasure deletes: facts by id, or everything a machine wrote.
+/// What an erasure deletes: facts by id, everything a machine wrote, or one prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EraseTarget {
@@ -67,6 +72,10 @@ pub enum EraseTarget {
     FactsWithReceipts(Vec<i64>),
     /// A machine, by name: the facts and events it wrote and what sits in its bucket.
     Machine(String),
+    /// One prompt, by its event's row (#1339): its row, index entry and vector go and its text
+    /// stays blocked for good. The event keeps the text; only [`Machine`](Self::Machine) removes
+    /// it from the log.
+    Prompt(i64),
 }
 
 /// What an erasure did.

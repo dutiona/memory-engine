@@ -176,6 +176,7 @@ impl MemoryEngine {
                 stubbed,
             } => (write, None, found, stubbed),
         };
+        let prompt = matches!(&write, DeliveryWrite::Capture(capture) if capture.prompt.is_some());
         let applied = self
             .storage
             .record_delivery(
@@ -194,7 +195,7 @@ impl MemoryEngine {
             (Applied::Quarantined, _) => Ok(Recorded::Quarantined),
             (Applied::Stored { fact, chain, .. }, _) => {
                 me_index::insert_scope_chain(&self.scope_tree, chain);
-                if fact.is_some() {
+                if fact.is_some() || prompt {
                     self.embed_work.notify_one();
                 }
                 self.tally(found, stubbed).await;
@@ -781,6 +782,11 @@ pub(super) fn prepare(
                 .build(),
         )
     });
+    // The keeping rule reads the text as stored, after redaction (#1339, decision 2).
+    let prompt = (main && kind == Kind::Prompt)
+        .then(|| payload.get("prompt")?.as_str())
+        .flatten()
+        .and_then(|text| super::prompts::searchable(text).ok());
     let event = NewEvent {
         timestamp: delivery.time,
         event_type: event_type(kind),
@@ -809,6 +815,7 @@ pub(super) fn prepare(
         fact,
         call: extras.call,
         copy: matches!(capture.origin, Origin::Copy(_)),
+        prompt,
     };
     Ok(Plan::Write {
         write: DeliveryWrite::Capture(Box::new(write)),
@@ -976,6 +983,47 @@ mod tests {
             Ok(Plan::Skip(reason)) => assert_eq!(reason, TASK_NOTIFICATION),
             _ => panic!("a denylisted marker is still a skip"),
         }
+    }
+
+    /// #1339, decision 2: a main-agent prompt is kept under the rule, read after redaction; a
+    /// subagent's, a short answer and a harness's own message keep their event and no prompt.
+    #[test]
+    fn a_main_prompt_is_kept_under_the_rule_after_redaction() {
+        let delivery = delivery();
+        let denylist = ["hunter2".to_owned()];
+        let capture = Capture {
+            denylist: &denylist,
+            origin: Origin::Backfill,
+        };
+        let kept = |actor: Actor, text: &str| {
+            let record = NeutralRecord {
+                actor,
+                content: Content::Prompt {
+                    text: Some(text.into()),
+                },
+                ..final_message(None)
+            };
+            captured(&delivery, record, &capture).prompt
+        };
+        assert_eq!(
+            kept(Actor::Main, "rotate the database password hunter2 today").as_deref(),
+            Some("rotate the database password [REDACTED:denylist] today")
+        );
+        // Redaction first: the secret is no word of the user's own.
+        assert_eq!(kept(Actor::Main, "the password is hunter2"), None);
+        assert_eq!(kept(Actor::Main, "2. ok"), None);
+        assert_eq!(
+            kept(
+                Actor::Main,
+                "<command-name>/clear</command-name> and four more words"
+            ),
+            None
+        );
+        let subagent = Actor::Subagent {
+            id: Some("a1".into()),
+            kind: None,
+        };
+        assert_eq!(kept(subagent, "rotate the database password today"), None);
     }
 
     /// The denylist reaches the prompt, never the identifiers.

@@ -1,0 +1,258 @@
+//! Which prompts of a session become searchable (#1339, decision 2): one rule for live capture,
+//! imports and the first pass over stored events.
+
+use std::collections::BTreeSet;
+
+/// Why a prompt is not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotKept {
+    /// Nothing but whitespace.
+    Empty,
+    /// It opens with an HTML comment (`<!--`): a template wrote it.
+    Comment,
+    /// It opens with a markup tag: a harness or another agent wrote it.
+    Markup,
+    /// Fewer than [`MIN_WORDS`] distinct words of the user's own.
+    TooShort,
+}
+
+impl NotKept {
+    /// A stable label for counts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Comment => "comment",
+            Self::Markup => "markup",
+            Self::TooShort => "too_short",
+        }
+    }
+}
+
+/// The distinct words below which a prompt says nothing alone ("yes", "2. ok"): the floor of a
+/// final message in the session-start block.
+pub const MIN_WORDS: usize = 4;
+/// The bytes above which a prompt is shortened to its two ends.
+pub const MAX_BYTES: usize = 8_000;
+/// What replaces a pasted or editor block.
+pub const LEFT_OUT: &str = "[pasted text left out]";
+
+const END_BYTES: usize = MAX_BYTES / 2;
+const PLACEHOLDER: &str = "[REDACTED:";
+
+/// The name of the tag that opens `text`: the run of ASCII alphanumerics, `_` and `-` after a `<`
+/// that an ASCII letter follows.
+fn tag_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('<')?;
+    rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        .then(|| {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+}
+
+/// Whether `name` opens a block the editor or a paste put around the user's words.
+fn is_block(name: &str) -> bool {
+    name.starts_with("ide_") || name == "pasted_content"
+}
+
+/// `text` with each editor or paste block replaced by [`LEFT_OUT`], up to its closing tag or, when
+/// it never closes, to the end.
+fn without_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        if let Some(name) = tag_name(from).filter(|name| is_block(name)) {
+            out.push_str(LEFT_OUT);
+            let close = format!("</{name}>");
+            rest = from
+                .find(&close)
+                .map_or("", |end| &from[end + close.len()..]);
+        } else {
+            out.push('<');
+            rest = &from[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The distinct words of the user's own in `text`, counted up to [`MIN_WORDS`]: not the markers
+/// of what was left out or redacted, nor a slash command's name.
+fn own_words(text: &str) -> usize {
+    let mut own = text.replace(LEFT_OUT, " ");
+    while let Some(start) = own.find(PLACEHOLDER) {
+        let end = own[start..].find(']').map_or(own.len(), |e| start + e + 1);
+        own.replace_range(start..end, " ");
+    }
+    let own = if own.starts_with('/') {
+        own.split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest)
+    } else {
+        own.as_str()
+    };
+    let lowered = own.to_lowercase();
+    let words: BTreeSet<&str> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.len()
+}
+
+/// `text` cut to its first and last [`END_BYTES`] when it is over [`MAX_BYTES`], with a line
+/// between that says how much is missing. No character is split.
+fn shortened(text: String) -> String {
+    if text.len() <= MAX_BYTES {
+        return text;
+    }
+    let mut head = END_BYTES;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - END_BYTES;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[… {} bytes left out …]\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}
+
+/// The searchable text of a main-agent prompt, from its redacted text, or why it is not kept.
+///
+/// ```
+/// use memory_engine::prompts::{NotKept, searchable};
+///
+/// assert_eq!(searchable("2. ok"), Err(NotKept::TooShort));
+/// assert_eq!(searchable("<task-notification>done</task-notification>"), Err(NotKept::Markup));
+/// let asked = "why does the login test fail on main?";
+/// assert_eq!(searchable(asked).as_deref(), Ok(asked));
+/// ```
+///
+/// # Errors
+///
+/// The [`NotKept`] reason.
+pub fn searchable(redacted: &str) -> Result<String, NotKept> {
+    let text = redacted.trim();
+    if text.is_empty() {
+        return Err(NotKept::Empty);
+    }
+    if text.starts_with("<!--") {
+        return Err(NotKept::Comment);
+    }
+    if tag_name(text).is_some_and(|name| !is_block(name)) {
+        return Err(NotKept::Markup);
+    }
+    let text = without_blocks(text).trim().to_owned();
+    if own_words(&text) < MIN_WORDS {
+        return Err(NotKept::TooShort);
+    }
+    Ok(shortened(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn which_prompts_are_kept() {
+        let same = |text: &'static str| (text, Ok(text));
+        let cases: &[(&str, Result<&str, NotKept>)] = &[
+            ("", Err(NotKept::Empty)),
+            ("  \n", Err(NotKept::Empty)),
+            (
+                "<!-- template -->\nplease fix the login bug now",
+                Err(NotKept::Comment),
+            ),
+            (
+                "<task-notification><task-id>1</task-id></task-notification>",
+                Err(NotKept::Markup),
+            ),
+            ("<command-name>/clear</command-name>", Err(NotKept::Markup)),
+            (
+                "<local-command-stdout>four words of output</local-command-stdout>",
+                Err(NotKept::Markup),
+            ),
+            (
+                "<agent-message from=\"x\">do the thing over there</agent-message>",
+                Err(NotKept::Markup),
+            ),
+            (
+                "<cross-session-message>read the plan and answer</cross-session-message>",
+                Err(NotKept::Markup),
+            ),
+            ("yes", Err(NotKept::TooShort)),
+            ("2. ok", Err(NotKept::TooShort)),
+            ("ok ok ok ok ok", Err(NotKept::TooShort)),
+            ("/compact", Err(NotKept::TooShort)),
+            ("/review the the the", Err(NotKept::TooShort)),
+            same("/review the login flow of the admin page"),
+            (
+                "key [REDACTED:denylist] [REDACTED:api-key] ok",
+                Err(NotKept::TooShort),
+            ),
+            same("please rotate the database key [REDACTED:denylist] today"),
+            same("a < b and b > c holds here"),
+            same("<3 this change, ship it today"),
+            (
+                "<ide_opened_file>The user opened foo.rs</ide_opened_file>why does this test fail on main?",
+                Ok("[pasted text left out]why does this test fail on main?"),
+            ),
+            (
+                "<pasted_content id=\"1\">many many pasted words here</pasted_content>",
+                Err(NotKept::TooShort),
+            ),
+            (
+                "look at this log and tell me why <pasted_content id=\"2\">never closed",
+                Ok("look at this log and tell me why [pasted text left out]"),
+            ),
+            (
+                "<ide_selection>x</ide_selection> explain these four words <ide_selection>y</ide_selection>",
+                Ok("[pasted text left out] explain these four words [pasted text left out]"),
+            ),
+            (
+                "an unclosed placeholder [REDACTED:den",
+                Err(NotKept::TooShort),
+            ),
+        ];
+        for (text, kept) in cases {
+            assert_eq!(
+                searchable(text).as_deref(),
+                kept.as_ref().copied(),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_prompt_keeps_its_two_ends() {
+        let words: Vec<String> = (0..2_000).map(|n| format!("w{n:04}")).collect();
+        let text = words.join(" ");
+        assert_eq!(text.len(), 11_999);
+        let kept = searchable(&text).unwrap();
+        assert!(kept.starts_with(&text[..4_000]));
+        assert!(kept.ends_with(&text[text.len() - 4_000..]));
+        assert!(kept.contains("\n[… 3999 bytes left out …]\n"));
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        // The two-byte characters start at an odd offset, so both cuts fall inside one.
+        let text = format!("five distinct plain words z{}", "é".repeat(6_000));
+        let kept = searchable(&text).unwrap();
+        let (head, rest) = kept.split_once("\n[… ").unwrap();
+        let (left_out, tail) = rest.split_once(" bytes left out …]\n").unwrap();
+        assert!(head.len() <= 4_000 && tail.len() <= 4_000);
+        assert_eq!(
+            head.len() + tail.len() + left_out.parse::<usize>().unwrap(),
+            text.len()
+        );
+    }
+}

@@ -17,7 +17,7 @@ pub struct EraseArgs {
     target: Target,
     /// Also drop the receipt the memory's import left, so sending its file again creates it again.
     /// Refused for a fact that no memory file or claude-mem upload created, and for a forgotten text
-    #[arg(long, conflicts_with = "machine")]
+    #[arg(long, conflicts_with_all = ["machine", "prompt"])]
     with_receipt: bool,
     /// List what would be deleted and write nothing: no row kept, no purge
     #[arg(long)]
@@ -33,17 +33,23 @@ struct Target {
     /// The machine whose facts and events to delete, by name
     #[arg(long)]
     machine: Option<String>,
+    /// A prompt to take out of recall for good, by the negative ID `recall` shows. Its text
+    /// stays in the event log: only `--machine` removes it from there
+    #[arg(long, allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(..0))]
+    prompt: Option<i64>,
 }
 
 pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::Result<()> {
     let mut wanted = args.target.fact.clone();
     wanted.sort_unstable();
     wanted.dedup();
-    let target = match (wanted.as_slice(), &args.target.machine) {
-        ([_, ..], _) if args.with_receipt => EraseTarget::FactsWithReceipts(wanted.clone()),
-        ([id], _) => EraseTarget::Fact(*id),
-        ([], Some(machine)) => EraseTarget::Machine(machine.clone()),
-        ([], None) => unreachable!("clap requires exactly one target"),
+    let target = match (wanted.as_slice(), &args.target.machine, args.target.prompt) {
+        ([_, ..], _, _) if args.with_receipt => EraseTarget::FactsWithReceipts(wanted.clone()),
+        ([id], _, _) => EraseTarget::Fact(*id),
+        ([], Some(machine), _) => EraseTarget::Machine(machine.clone()),
+        // A prompt's ID is its event's row, negated (#1339).
+        ([], None, Some(id)) => EraseTarget::Prompt(id.saturating_neg()),
+        ([], None, None) => unreachable!("clap requires exactly one target"),
         _ => EraseTarget::Facts(wanted.clone()),
     };
     // Opening writable migrates a store from an older schema, and a dry run writes nothing. A store
@@ -73,8 +79,12 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
         .copied()
         .filter(|id| !report.erased_facts.contains(id))
         .collect();
+    let no_prompt = args
+        .target
+        .prompt
+        .filter(|_| report.deleted.get("prompts").is_none_or(|n| *n == 0));
     let not_found = match missing.as_slice() {
-        [] => None,
+        [] => no_prompt.map(|id| format!("prompt {id} not found")),
         [id] => Some(format!("fact {id} not found")),
         ids => Some(format!("facts {} not found", join(ids).replace(',', ", "))),
     };

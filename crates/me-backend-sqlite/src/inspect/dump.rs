@@ -173,6 +173,7 @@ fn stream_snapshot<W: Write>(conn: &Connection, embed_dim: usize, writer: &mut W
     // So are the id high-water marks (#1131): one row per AUTOINCREMENT table.
     let sequences = list_sequences(conn)?;
     let tombstones = crate::store::tombstones::list_all(conn)?;
+    let prompts = crate::store::prompts::list_all(conn, embed_dim)?;
 
     // Serialize the whole snapshot object through serde's `SerializeMap` rather
     // than hand-assembling JSON braces and field names. Each `serialize_entry`
@@ -290,6 +291,7 @@ fn stream_snapshot<W: Write>(conn: &Connection, embed_dim: usize, writer: &mut W
             }),
         )?;
 
+        map.serialize_entry("prompts", &prompts)?;
         map.serialize_entry("config", &config)?;
         map.serialize_entry("sequences", &sequences)?;
 
@@ -1324,6 +1326,7 @@ mod tests {
             fact: None,
             call: None,
             copy: false,
+            prompt: None,
         };
         let key = ReceiptKey {
             machine: "laptop",

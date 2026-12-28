@@ -20,8 +20,9 @@ fact_vectors: []
 tombstones: []
 lifecycle_receipts: []
 lifecycle_segments: []
+prompts: []
 config:
-  schema_version: "22"
+  schema_version: "23"
   storage_epoch: "1"
 sequences:
   scopes: 1

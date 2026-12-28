@@ -38,7 +38,7 @@ pub fn blocks(conn: &Connection, content: &str) -> Result<bool> {
 pub fn get(conn: &Connection, fact_id: i64) -> Result<Option<Tombstone>> {
     conn.query_row(
         "SELECT fact_id, content_hash, reason, forgotten_at, record_event_id, prior_t_expired,
-                prior_t_invalid
+                prior_t_invalid, prompt_event_id
          FROM fact_tombstones WHERE fact_id = ?1",
         params![fact_id],
         row_to_tombstone,
@@ -56,7 +56,7 @@ pub fn list_all(conn: &Connection) -> Result<Vec<Tombstone>> {
     let mut stmt = conn
         .prepare(
             "SELECT fact_id, content_hash, reason, forgotten_at, record_event_id, prior_t_expired,
-                    prior_t_invalid
+                    prior_t_invalid, prompt_event_id
              FROM fact_tombstones ORDER BY id",
         )
         .map_err(StorageError::backend)?;
@@ -78,6 +78,7 @@ fn row_to_tombstone(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tombstone> {
         record_event_id: row.get(4)?,
         prior_t_expired: parse_optional_timestamp(prior_t_expired.as_deref())?,
         prior_t_invalid: parse_optional_timestamp(prior_t_invalid.as_deref())?,
+        prompt_event_id: row.get(7)?,
     })
 }
 

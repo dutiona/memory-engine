@@ -425,7 +425,11 @@ impl MemoryEngine {
             for chain in chains {
                 me_index::insert_scope_chain(&self.scope_tree, chain);
             }
-            if queued {
+            // A kept prompt waits for its vector too (#1339).
+            let prompts = keyed
+                .iter()
+                .any(|item| matches!(&item.write, DeliveryWrite::Capture(c) if c.prompt.is_some()));
+            if queued || prompts {
                 self.embed_work.notify_one();
             }
             self.tally(found, stubbed).await;

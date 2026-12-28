@@ -119,6 +119,7 @@ embedding queue: 3 waiting, oldest 2h; 1 failed
 paused: no
 last embed success: 2026-11-17T09:12:03+00:00
 last embed error: 2026-11-17T09:10:41+00:00: embedder: embedding endpoint returned 503 Service Unavailable: …
+prompts: 2559 kept; 40 waiting for a vector; 0 failed
 redaction: 12 redacted, 3 stubbed
 lifecycle: 0 quarantined
 nightly job: never ran
@@ -129,6 +130,10 @@ nightly job: never ran
 - `failed`: items the embedder refused for good (400, 413 or 422); each stays found by full-text search.
 - `paused`: `no`, or `since <time>: <error>` while the embedder rejects the key (401 or 403): the alarm.
 - `last embed success`, `last embed error`: their times (RFC 3339, UTC) and the last error, or `never`.
+- `prompts`: the [prompts kept](mcp-server.md#the-prompts-of-past-sessions) for `recall` (#1339), apart from the queue
+  above: how many are kept, how many have no vector yet, and how many the embedder refused. The drain embeds a prompt
+  only when no memory is due, so `waiting` can stay high while memories arrive. A vector that another model made counts
+  as present here, though the drain makes it again. Plain: `prompts.kept=`, `prompts.waiting=`, `prompts.failed=`.
 - `redaction`: the store-wide totals of secrets redacted on write and of activities stored as sensitive-path stubs
   (#1024, [what they count](redaction.md#counters)).
 - `lifecycle`: the lifecycle events whose body did not parse, held as metadata only (ADR-0020 §3, #1025).
@@ -392,13 +397,14 @@ for duplicates again at the next `consolidate`. It writes the store, so it takes
 To find what to unforget: `dump events` lists the forget call records (`"tool":"forget"`), `explain <id>` shows a
 fact's forget and its reason, then `unforget <id>`.
 
-#### `erase --fact <id>… [--with-receipt] | --machine <name> [--dry-run]` — Delete for Good
+#### `erase --fact <id>… [--with-receipt] | --machine <name> | --prompt <id> [--dry-run]` — Delete for Good
 
 ```bash
 memory-engine-cli erase --fact 412
 memory-engine-cli erase --dry-run --fact 412 --fact 413 --fact 420
 memory-engine-cli erase --fact 412 --with-receipt
 memory-engine-cli --format json erase --machine smoke
+memory-engine-cli erase --prompt -9120
 ```
 
 The one operation that deletes (ADR-0020 §8, #1023). Exactly one kind of target:
@@ -438,7 +444,7 @@ transaction rolls back, no purge runs and the store file is left byte for byte a
 snapshot sidecar is not rewritten; the open itself is any writable command's, so a store missing its pre-epoch
 `storage_epoch` row, or not in WAL mode, gets that one fix). It still takes the store lock and writes
 through the store's write connection, so the server must be stopped; what it saves is the purge. An id that names
-no fact makes it exit 1 (`fact 99 not found; dry run, nothing written`), so run it before the real one. Output: `erased: activities=0 checkpoints=0 edges=2 events=0 facts=1 injections=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0`
+no fact makes it exit 1 (`fact 99 not found; dry run, nothing written`), so run it before the real one. Output: `erased: activities=0 checkpoints=0 edges=2 events=0 facts=1 injections=0 prompts=0 quarantined=0 receipts=0 segments=0 summaries=0 uptake=0`
 (every kind, so a new table needs no CLI change) and the copies and orphans when there are any; the JSON report; or one
 `kind=N` per line (`dry_run=true` first under `--dry-run`), followed for `--fact` by `erased_facts=1,2` and `copies=4`.
 
@@ -450,6 +456,14 @@ purge does not complete (a full disk, a reader holding the WAL), the rows are go
 `erased, not purged: <cause>` and the exact command to run again: an erasure whose target is already gone deletes
 nothing, records nothing and still purges. An `erase --fact` that finds nothing exits 1 with `fact N not found; purged`.
 An erasure whose record would exceed the event limit is refused whole; erase fewer facts, or by fact, then.
+
+`--prompt <id>` takes one [kept prompt](mcp-server.md#the-prompts-of-past-sessions) out of recall for good (#1339), by
+its ID, which is negative: its event's row, negated. It deletes the prompt's row, with its full-text index entry, its
+vector and any error kept on it, and leaves a tombstone that names nothing, so no `unforget` brings the text back and a
+later `index-prompts` skips it. **It does not delete the text.** The event keeps the prompt as it was captured, as a
+memory's source event stays under `erase --fact`: `dump events` still shows it. Only `erase --machine` removes the text
+from the log. Output: `erased: prompts=1`; a prompt that is not kept exits 1 with `prompt -9120 not found; purged`.
+`erase --machine` counts the prompts it takes with their events as `prompts=N`.
 
 On a store that holds events and no fact `erase --machine` deletes the machine's events and its `relane` records, and
 `erase --fact` answers `fact N not found`; the store stays without a recorded dimension.

@@ -48,6 +48,7 @@ pub(crate) mod lifecycle;
 mod lineage;
 pub(crate) mod nightly;
 mod outcome;
+pub mod prompts;
 mod pruning;
 mod query;
 mod reconstruct;

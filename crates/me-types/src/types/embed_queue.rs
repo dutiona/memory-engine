@@ -25,6 +25,39 @@ pub enum NextEmbedding {
     Idle,
 }
 
+/// A prompt waiting for its vector (#1339), as the drain takes it once no memory is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    /// The prompt, by its event's row.
+    pub event_id: i64,
+    /// Its searchable text, the embedder's input.
+    pub content: String,
+    /// How many attempts already ended in a retry.
+    pub attempts: u32,
+}
+
+/// What the prompts hold next for the drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextPrompt {
+    /// This prompt is due now.
+    Due(PendingPrompt),
+    /// Prompts wait, and the earliest is due at this time.
+    NotBefore(Timestamp),
+    /// No prompt waits under this identity.
+    Idle,
+}
+
+/// The prompts' vectors as `status` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PromptQueueStatus {
+    /// Prompts kept.
+    pub kept: u64,
+    /// Prompts with no vector yet.
+    pub waiting: u64,
+    /// Prompts the embedder refused.
+    pub failed: u64,
+}
+
 /// How a failed embedding attempt changes the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingFailure {
