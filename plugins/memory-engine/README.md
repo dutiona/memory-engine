@@ -141,8 +141,8 @@ A flush sends the oldest event first and reacts to each answer as ADR-0020 §3 s
 
 An event that gets no answer (none at all, a 408, a 502 or a 504) must not hold the later ones for good. Before it is sent again, the
 flush asks the server for a sign of life, with an empty request that stores nothing. No sign is an outage: the queue waits, in
-order. With one, the event is sent again, at most once a minute, and after five such tries it moves to `rejected/`. The next session
-start counts it: `outbox 0 queued, 1 parked`.
+order. With one, the event is sent again, the second of these tries and later ones a minute apart at least, and after five it moves to
+`rejected/`. The next session start counts it: `outbox 0 queued, 1 parked`.
 
 To replay a parked event after a server fix, move it back: `mv ~/.local/state/memory-engine/outbox/rejected/<id> ~/.local/state/memory-engine/outbox/`.
 

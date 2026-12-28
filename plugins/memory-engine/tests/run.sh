@@ -1036,32 +1036,41 @@ t_unanswered_parked() {
 }
 
 t_unanswered_two() {
-	unanswered_case A B D
-	plan 000 12 204 1
-	flushes 11
-	eq "$(count) $(count "$O/rejected") $(calls)" "0 2 13" "two such events in a row"
-	eq "$(sent 13)" D "the event behind them"
+	for code in 000 504; do
+		unanswered_case A B D
+		mkdir -p "$C/before.$code"
+		cp -R "$O"/[0-9]* "$C/before.$code/"
+		plan "$code" 12 204 1
+		flushes 11
+		eq "$(count) $(count "$O/rejected") $(calls)" "0 2 13" "two such events in a row ($code)"
+		eq "$(sent 13)" D "the event behind them ($code)"
+		for id in $(events "$O/rejected"); do
+			cmp "$O/rejected/$id/body" "$C/before.$code/$id/body" && cmp "$O/rejected/$id/headers" "$C/before.$code/$id/headers" || fail "a parked event changed ($code)"
+		done
+	done
 }
 
 t_unanswered_server_dies() {
-	unanswered_case A B
-	plan 000 6 204 1
-	i=0
-	while [ "$i" -lt 5 ]; do
-		printf '000\n400\n'
-		i=$((i + 1))
-	done >"$FAKE_CURL_DIR/probe.plan"
-	flush_fg
-	i=1
-	while [ "$i" -lt 6 ]; do
-		later 60
+	for code in 000 502 504; do
+		unanswered_case A B
+		plan "$code" 6 204 1
+		i=0
+		while [ "$i" -lt 5 ]; do
+			printf '%s\n400\n' "$code"
+			i=$((i + 1))
+		done >"$FAKE_CURL_DIR/probe.plan"
 		flush_fg
-		eq "$(calls)" "$i" "nothing is sent while the server is down"
-		later 10
-		flush_fg
-		i=$((i + 1))
+		i=1
+		while [ "$i" -lt 6 ]; do
+			later 60
+			flush_fg
+			eq "$(calls)" "$i" "nothing is sent while the server is down ($code)"
+			later 10
+			flush_fg
+			i=$((i + 1))
+		done
+		eq "$(count) $(count "$O/rejected") $(calls)" "0 1 7" "an event the server dies on ($code)"
 	done
-	eq "$(count) $(count "$O/rejected") $(calls)" "0 1 7" "an event the server dies on"
 }
 
 t_unanswered_outage() {
@@ -1084,6 +1093,11 @@ t_unanswered_store_refuses() {
 		case $(cat "$O/head") in *" 0 "*) ;; *) fail "$code counted: $(cat "$O/head")" ;; esac
 		flushes 1
 		eq "$(count) $(count "$O/rejected")" "0 0" "after $code"
+		unanswered_case A B
+		plan "$code" 20 204 1
+		flushes 20
+		eq "$(count) $(count "$O/rejected") $(calls) $(probes)" "2 0 20 0" "a server that answers $code from the start"
+		[ ! -e "$O/head" ] || fail "$code was written down"
 	done
 }
 
@@ -1188,14 +1202,31 @@ t_unanswered_killed() {
 }
 
 t_unanswered_displaced() {
-	unanswered_case A
-	plan 000 1
-	flush_fg
-	cp "$O/head" "$C/head.before"
-	printf 'printf "1 1\\n" >"%s/lock/owner"\n' "$O" >"$FAKE_CURL_DIR/oncall.2"
-	flushes 1
-	eq "$(calls)" 2 "tries"
-	cmp "$C/head.before" "$O/head" || fail "a flusher that lost its lock wrote the count"
+	for tries in 1 5; do
+		unanswered_case A
+		plan 000 1
+		flushes "$tries"
+		cp "$O/head" "$C/head.before"
+		printf 'printf "1 1\\n" >"%s/lock/owner"\n' "$O" >"$FAKE_CURL_DIR/oncall.$((tries + 1))"
+		flushes 1
+		eq "$(calls) $(count) $(count "$O/rejected")" "$((tries + 1)) 1 0" "after the lock was lost at try $((tries + 1))"
+		cmp "$C/head.before" "$O/head" || fail "a flusher that lost its lock wrote the count"
+	done
+}
+
+t_unanswered_line_stays() {
+	for last in 000 204 422; do
+		unanswered_case A
+		plan 000 5 "$last" 1
+		flushes 5
+		wrap rm 'case "$2" in */outbox/head) exit 1 ;; esac'
+		flushes 1
+		eq "$(count) $(count "$O/rejected")" "1 0" "an event whose line cannot be deleted stays ($last)"
+		unwrap rm
+		flushes 1
+		eq "$(count)" 0 "it leaves with its line ($last)"
+		[ ! -e "$O/head" ] || fail "the line outlived its event"
+	done
 }
 
 t_unanswered_probe_request() {
@@ -2550,7 +2581,7 @@ newline dev_root no_git facts_unborn facts_layouts facts_physical facts_physical
 status_classes curl_exit queue_while_failing no_token token_channel token_forms endpoint_update_fail
 endpoint_changed_mid_flush parked_kept park_heals detached real_curl redirect proxy_bypassed no_curl
 unanswered_parked unanswered_two unanswered_server_dies unanswered_outage unanswered_store_refuses unanswered_once_a_minute
-unanswered_then_answered unanswered_holds unanswered_replayed unanswered_bad_line unanswered_killed unanswered_displaced
+unanswered_then_answered unanswered_holds unanswered_replayed unanswered_bad_line unanswered_killed unanswered_displaced unanswered_line_stays
 unanswered_probe_request
 lock_live lock_dead lock_age lock_unreadable lock_stamp lock_killed lock_broken_stops lock_steal renew_race
 release_race second_look no_second_look simultaneous prune

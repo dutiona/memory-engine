@@ -601,18 +601,20 @@ read_head() {
 # unanswered ID: write down that event ID got no answer once more; succeeds at the fifth time the server was up.
 unanswered() {
 	N=$((${N:--1} + 1))
+	lock_check || return 1
 	[ "$N" -lt 5 ] || return 0
-	now && lock_check && printf '%s %s %s\n' "$1" "$N" "$NOW" >"$O/tmp/$$.head" && mv "$O/tmp/$$.head" "$O/head"
+	now && printf '%s %s %s\n' "$1" "$N" "$NOW" >"$O/tmp/$$.head" && mv "$O/tmp/$$.head" "$O/head"
 	return 1
 }
 
-# leave: forget the head's line before its event leaves the queue, so that one sent again by hand starts from nothing.
+# leave: forget the head's line before its event leaves the queue, so that one sent again by hand starts from nothing. An event
+# whose line cannot be deleted stays.
 leave() {
 	[ -z "$N" ] || rm -f "$O/head"
 }
 
 park() {
-	leave
+	leave || return 1
 	mv "$1" "$O/rejected/${1##*/}" || { heal && mv "$1" "$O/rejected/${1##*/}"; }
 }
 
@@ -632,7 +634,7 @@ drain() {
 		post -H "@$_ev/headers" --data-binary "@$_ev/body"
 		case $CODE in
 		204)
-			leave
+			leave || return 1
 			rm -rf "$_ev"
 			;;
 		400 | 409 | 413 | 422) park "$_ev" || return 1 ;;
