@@ -126,7 +126,8 @@ command that first shows its counts. It is built now (settled 2026-12-28). Wheth
     `recall` both hold it already, and the drain passes it to the queue's selection, which takes it as an argument. The drain stamps it in `embedded_by` on each vector it writes and on each refusal; it takes again every row
     stamped otherwise, and leaves alone a row refused under this identity. A search reads only the vectors stamped with the identity that
     embedded its query. The table never reads or writes `embedding_spaces`: each row says what made its vector, so a prompt's vector neither sets
-    nor needs the store's recorded identity, whose check of the provider at start is unchanged. So a
+    nor needs the store's recorded identity, whose check of the provider at start is unchanged. That identity guards the memories' vectors,
+    which carry no name; a restart with another provider on a store that holds only prompts' vectors makes them again and mixes nothing. So a
     fresh store, a change of model, one made by an older release or under the same space name need no clearing step and no order of events.
 12. **The way back deletes nothing.** Schema 22 to 23 only adds the table, its index and triggers, and the column of decision 9, each only where it
     is absent. The downgrade script lowers the version and leaves them in place, as it does for schema 22's objects; going up again finds them. An older release's `erase --machine` still empties the rows
@@ -190,6 +191,8 @@ Slices 1 and 2 ship in one release; 3 runs after it is stable.
    - **Drop** if the prompts help on fewer than 4, or if on more than 10 their list is mostly program-written or repeated text: revert slice 2 and
      drop the table and the tombstones' column; events and tombstones stay. The count for the five more memories is recorded beside it and is not part of the rule.
    - It is a stop rule, not a proof: 4 of 30 is anywhere from 4 % to 31 %. No tool was tuned on these queries.
+   - It has no date: #1344's count says whether sessions come to search. Until the 100 exist the feature costs its disk and its place in the
+     drain, and stays unjudged.
    - If the plugin comes to search on each prompt (#1344's next remedy), decisions 4 and 7 are read again first: the query is then the prompt itself.
 
 ## Left out
@@ -201,12 +204,7 @@ follow-up if rollout step 3 shows many of them.
 
 ## Open decisions
 
-- **D. Does a prompt's vector set the store's recorded embedding identity?** Codex, round 5: on a fresh store whose only vectors are prompts', a
-  restart with another provider meets no recorded identity to refuse it. *Recommended:* no. Each prompt row names what made its vector, a search
-  compares only vectors of the query's own identity, and the rows of another one are made again: that restart costs time and mixes nothing. The
-  recorded identity guards the memories' vectors, which carry no name. agy read the separation as settling its own finding.
-- **E. Rollout step 3 has no end if sessions do not come to search.** *Recommended:* no date. #1344's count says whether they do; until 100 searches
-  exist the feature costs its disk and its place in the drain, and it stays unjudged.
+None. Settled on 2026-12-28: a prompt's vector does not set the store's recorded identity (decision 11), and rollout step 3 has no date.
 
 ## Documentation
 
@@ -227,8 +225,8 @@ script with the `sqlite3` shell. Skipped: the image build, unless `Cargo.lock` c
 
 Reviewers: agy (`gemini-4-hydrogen-medium`) and Codex (`gpt-6.1-terra`, medium). Rounds 1 and 2 on the whole plan; in both Codex said that it had
 not read the whole call graph. Round 3 on decisions 5, 6, 9, 11 and 12. Rounds 4 and 5, on 2026-12-28 with new sessions, on decisions 9, 11 and 12
-as rewritten after round 3. agy's round 5 is LGTM. Codex's round 5 findings are answered below with the fix it named; nobody read those last
-fixes afterwards, and one finding is open decision D.
+as rewritten after round 3. agy's round 5 is LGTM. Codex's round 5 findings are answered below; one is not taken, and Codex read the fixes of the
+others in a sixth, narrow pass: LGTM.
 
 | Finding | By | Outcome |
 |---|---|---|
@@ -260,4 +258,4 @@ fixes afterwards, and one finding is open decision D.
 | 5. Going up again fails on the column left in place | Codex | Taken: added only where absent, with its test (12, slice 1) |
 | 5. A prompt captured while its text was blocked stays absent after the memory's `unforget` | Codex | Taken: live capture always writes the row (9) |
 | 5. The queue's selection lacks the identity; a file copied under WAL; the snapshot's field and the order of restore | Codex | Taken (11, 12, slice 1) |
-| 5. A prompt's vector does not set the store's recorded identity | Codex | Not taken: open decision D |
+| 5. A prompt's vector does not set the store's recorded identity | Codex | Not taken: each row names what made its vector and a search compares one identity only, so nothing can mix (11) |
