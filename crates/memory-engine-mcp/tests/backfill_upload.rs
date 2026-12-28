@@ -2358,3 +2358,28 @@ async fn chrono_era_backfill_replay() {
     assert_eq!(imported_events(&server), events);
     assert_eq!(table_counts(&server), before);
 }
+
+/// A memory file's date that cannot be read is logged by its field alone: the log holds no text of
+/// a file, which no rule has judged there.
+#[test]
+fn an_unreadable_date_is_logged_without_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("denylist");
+    std::fs::write(&list, "").unwrap();
+    let mut server = ServerProcess::spawn(
+        dir.path(),
+        &[],
+        &[
+            (DENYLIST_VARIABLE, list.to_str().unwrap()),
+            ("RUST_LOG", "memory_engine_mcp=info,memory_engine=warn"),
+        ],
+    );
+    server.wait_ready().unwrap();
+    let upload = Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z")
+        .body("---\nname: note\ndate: the-day-of-orion\n---\nTabs, not spaces.\n");
+    write_to(&server, "laptop", &upload);
+    assert!(server.terminate().success());
+    let log = server.stderr();
+    assert!(log.contains("unparseable frontmatter date"), "{log}");
+    assert!(!log.contains("the-day-of-orion"), "{log}");
+}

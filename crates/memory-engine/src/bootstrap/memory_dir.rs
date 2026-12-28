@@ -90,10 +90,10 @@ pub fn parse_memory_file(raw: &str) -> ParsedMemory {
                 if parsed.frontmatter_date.is_none() && !value.is_empty() && value != "null" {
                     // A present-but-unparseable date is a likely authoring
                     // mistake; warn so the silent fall-through to filename/mtime
-                    // is observable rather than mysterious.
+                    // is observable rather than mysterious. The value is the file's text,
+                    // which the log never holds.
                     tracing::warn!(
                         key,
-                        value,
                         "unparseable frontmatter date; falling back to filename/mtime"
                     );
                 }
