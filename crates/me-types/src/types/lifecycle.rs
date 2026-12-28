@@ -611,7 +611,8 @@ pub struct Upload {
     pub source: String,
     /// When the server received it.
     pub received_at: Timestamp,
-    /// The scope path every item is filed under.
+    /// The scope path every item is filed under. Empty is the root, for an import into a store of
+    /// one's own: an upload to a server always has a home.
     pub home: String,
     /// The project facts as decoded, with the resolved key and the rules version.
     pub provenance: Value,

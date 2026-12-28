@@ -402,6 +402,53 @@ async fn an_erase_of_the_import_leaves_a_memory_it_reinforced() {
     assert_eq!(left, "Tabs, not spaces.");
 }
 
+/// The guide's own commands, in its order, with the test's paths, dimension and embedder: a preview, the
+/// import, a search, a second run, and the import taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guides_commands_run_as_printed() {
+    let setup = Setup::new();
+    let (_server, url) = embedder(None).await;
+    let guide = include_str!("../../../docs/usage/bootstrapping-sessions.md");
+    let run = |starts: &str| {
+        let command: String = guide
+            .split("```sh\n")
+            .skip(1)
+            .flat_map(|block| {
+                let block = block.split("\n```").next().unwrap().replace("\\\n", " ");
+                block.lines().map(str::to_owned).collect::<Vec<_>>()
+            })
+            .find(|line| line.starts_with(starts))
+            .unwrap_or_else(|| panic!("the guide has no {starts:?}"));
+        let command = command
+            .replace("memory-engine-cli", "$CLI")
+            .replace("memory.db", setup.db.to_str().unwrap())
+            .replace("~/.claude/projects", setup.logs.to_str().unwrap())
+            .replace("--embed-dim 768", "--embed-dim 4")
+            .replace("http://localhost:11434/v1/embeddings", &url)
+            .replace("why did we drop the cache", "kestrel");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("CLI", assert_cmd::cargo::cargo_bin("memory-engine-cli"))
+            .env("ME_REDACT_DENYLIST_FILE", setup.dir.path().join("denylist"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}\n{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let preview =
+        run("memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --dry-run");
+    assert!(preview.contains("memories: 3 created"), "{preview}");
+    assert!(!setup.db.exists());
+    let import =
+        run("memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --create");
+    assert!(import.contains("memories: 3 created"), "{import}");
+    let found = run("memory-engine-cli --db memory.db query");
+    assert!(found.contains("The kestrel nests."), "{found}");
+    let would = run("memory-engine-cli --db memory.db erase --machine bootstrap --dry-run");
+    assert!(would.contains("facts=3"), "{would}");
+    assert_eq!(setup.count("SELECT COUNT(*) FROM facts"), 3);
+}
+
 /// Neither output of a preview or of an import shows what redaction took out.
 #[tokio::test(flavor = "multi_thread")]
 async fn planted_secrets_reach_no_output() {

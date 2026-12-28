@@ -10,7 +10,7 @@ use std::path::Path;
 use memory_engine::bootstrap::{BootstrapReport, FileOutcome, FileReport, MACHINE};
 use memory_engine::inspect_types::ReplayFilter;
 use memory_engine::types::{EventType, Fact, FactType, NewEvent, Timestamp};
-use memory_engine::{BootstrapConfig, MemoryEngine};
+use memory_engine::{BootstrapConfig, MemoryEngine, ResumeConfig};
 use serde_json::{Value, json};
 
 fn engine() -> MemoryEngine {
@@ -115,6 +115,21 @@ async fn a_turns_final_message_is_one_episodic_memory_of_its_date() {
         engine.resolve_scope_path("project:demo"),
         "filed under the scope given"
     );
+}
+
+/// Where the library files whatever names no scope, and where a session start without one looks.
+#[tokio::test]
+async fn without_a_scope_the_memories_are_at_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 1));
+    let engine = engine();
+    import(&engine, dir.path(), &BootstrapConfig::default()).await;
+    let start = engine
+        .resume_context(&ResumeConfig::default())
+        .await
+        .unwrap();
+    // A memory with a date from which it is valid has come due.
+    assert_eq!(start.due[0].content, "answer 0");
 }
 
 /// The old importer cut every fact to its first 2,000 bytes.
