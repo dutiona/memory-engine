@@ -42,6 +42,17 @@ pub use parse::{
 pub use records::{Keyer, Mapped, Raw, each_json_object, is_event_id};
 pub use tool_call::{result_text, tool_content};
 
+/// The machine name an import into a store file is filed under (#1172): an erasure of that machine
+/// takes the import back.
+pub const MACHINE: &str = "bootstrap";
+
+/// What the `client_version` of every event such an import stores starts with, before the version of
+/// this crate.
+///
+/// It tells a store that was only bootstrapped from one the memory service writes: no request to a
+/// server can carry a `/` there.
+pub const CLIENT: &str = "bootstrap/";
+
 /// Parsed-but-not-yet-embedded session data — the cheap output of the parse phase.
 ///
 /// Produced on a blocking thread (file I/O + JSON parsing), then the engine makes

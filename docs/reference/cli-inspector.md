@@ -555,7 +555,7 @@ retirements included. On the memory service's store that would mix the memories 
 projects, so a store the service has written is refused, before a migration or a model call (#1277).
 The sign is an event of source `mcp` or a row in `lifecycle_receipts`, not the scope labels; a program
 that writes through the library's capture API (`record_lifecycle_event`, `import_backfill`) counts as
-the service.
+the service. A store that `bootstrap` filled does not: each event it stores names it as its client.
 
 Opens the database **writable**, runs the chosen consolidation backend through the
 #209 caller-write guard (`run_dream_cycle_guarded`), applies the resulting report, and
