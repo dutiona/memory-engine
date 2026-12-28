@@ -100,6 +100,7 @@ pub struct MemoryEngineBuilder<B: sealed::Backing = InMemory> {
     reranker: Option<Box<dyn Reranker>>,
     upcaster_registry: UpcasterRegistry,
     machines: Vec<String>,
+    denylist: Option<Vec<String>>,
     // BACKING — in-memory marker or file payload:
     backing: B,
 }
@@ -118,6 +119,7 @@ impl MemoryEngine {
             reranker: None,
             upcaster_registry: UpcasterRegistry::new(),
             machines: Vec::new(),
+            denylist: None,
             backing: InMemory(()),
         }
     }
@@ -171,6 +173,26 @@ impl<B: sealed::Backing> MemoryEngineBuilder<B> {
         self.machines = names.into_iter().collect();
         self
     }
+
+    /// The author's own words to hide (#1356): every text a write stores loses each of these
+    /// literals of 4 bytes or more, as `[REDACTED:denylist]`, beside the built-in rules. It never
+    /// touches an identifier: a [declared machine](Self::machines), a session or event ID, a scope
+    /// path. An empty list is an explicit "none"; [`denylist`](MemoryEngine::denylist) tells it from
+    /// no list.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use memory_engine::MemoryEngine;
+    ///
+    /// let engine = MemoryEngine::builder(4).denylist(vec!["a-host-name".to_owned()]).build()?;
+    /// assert_eq!(engine.denylist().unwrap(), ["a-host-name"]);
+    /// # Ok::<(), memory_engine::MemoryError>(())
+    /// ```
+    pub fn denylist(mut self, literals: Vec<String>) -> Self {
+        self.denylist = Some(literals);
+        self
+    }
 }
 
 /// The declared machine names, refused unless each is a lowercase DNS label.
@@ -201,6 +223,7 @@ impl MemoryEngineBuilder<InMemory> {
             reranker: self.reranker,
             upcaster_registry: self.upcaster_registry,
             machines: self.machines,
+            denylist: self.denylist,
             backing: File {
                 path: path.into(),
                 read_only: false,
@@ -220,6 +243,7 @@ impl MemoryEngineBuilder<InMemory> {
     /// is not a lowercase DNS label, before anything opens.
     pub fn build(self) -> Result<MemoryEngine> {
         let machines = declared(self.machines)?;
+        let denylist = self.denylist.map(Vec::into_boxed_slice);
         let pool = ConnectionPool::open_memory(self.embed_dim)?;
         let mut engine = MemoryEngine::init_from_pool(
             pool,
@@ -229,6 +253,7 @@ impl MemoryEngineBuilder<InMemory> {
             self.reranker.map(Arc::from),
         )?;
         engine.machines = machines;
+        engine.denylist = denylist;
         Ok(engine)
     }
 }
@@ -288,8 +313,8 @@ impl MemoryEngineBuilder<File> {
 
     /// Assemble the [`EngineConfig`] this builder describes, *without* opening.
     ///
-    /// Note: the reranker and the [declared machines](Self::machines) are **not** part of
-    /// `EngineConfig`, so `into_config` drops them. Use [`build`](Self::build) to open with the
+    /// Note: the reranker, the [declared machines](Self::machines) and the
+    /// [denylist](Self::denylist) are **not** part of `EngineConfig`, so `into_config` drops them. Use [`build`](Self::build) to open with the
     /// reranker attached.
     #[must_use]
     pub fn into_config(self) -> EngineConfig {
@@ -326,8 +351,10 @@ impl MemoryEngineBuilder<File> {
     pub fn build(self) -> Result<MemoryEngine> {
         let config = self.to_config();
         let machines = declared(self.machines)?;
+        let denylist = self.denylist.map(Vec::into_boxed_slice);
         let mut engine = MemoryEngine::open_from_config(&config, self.reranker.map(Arc::from))?;
         engine.machines = machines;
+        engine.denylist = denylist;
         Ok(engine)
     }
 }

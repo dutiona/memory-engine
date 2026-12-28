@@ -190,7 +190,7 @@ impl MemoryEngine {
         // be clean; the metadata, which is not embedded, is scrubbed.
         let (scrubbed, found) = self.scrubbed_request(req)?;
         if scrubbed.content != req.content {
-            crate::redact::require_clean(&req.content)?;
+            crate::redact::require_clean(&req.content, &self.literals(&[]))?;
         }
         let id = me_ingest::add_fact_precomputed(
             self.mem_ctx(),

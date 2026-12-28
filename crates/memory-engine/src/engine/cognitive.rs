@@ -412,7 +412,7 @@ impl MemoryEngine {
         let method_version = if check_str_size(label, "cycle method version").is_err() {
             marker(label)
         } else {
-            let (method, n) = crate::redact::scrub_with(label, &[])?;
+            let (method, n) = crate::redact::scrub_with(label, &self.literals(&[]))?;
             found += n;
             method
         };
@@ -477,11 +477,12 @@ impl MemoryEngine {
     ) -> Result<Option<crate::cognitive::CycleDelta>> {
         use crate::cognitive::CycleDelta;
         use crate::limits::{check_json_size, check_str_size};
+        let denylist = &self.literals(&[]);
         Ok(Some(match delta {
             CycleDelta::AddFact(fact) | CycleDelta::Synthesize { new_fact: fact, .. } => {
                 if check_str_size(&fact.content, "fact content").is_err()
                     || check_json_size(&fact.metadata, "fact metadata").is_err()
-                    || crate::redact::require_clean(&fact.content).is_err()
+                    || crate::redact::require_clean(&fact.content, denylist).is_err()
                 {
                     return Ok(None);
                 }
@@ -489,7 +490,7 @@ impl MemoryEngine {
                 if let CycleDelta::AddFact(fact) | CycleDelta::Synthesize { new_fact: fact, .. } =
                     &mut delta
                 {
-                    let n = crate::redact::scrub_json(&mut fact.metadata, &[])?;
+                    let n = crate::redact::scrub_json(&mut fact.metadata, denylist)?;
                     // Placeholders can grow the metadata past the limit, and the store would then
                     // refuse the whole report: such a delta is skipped instead (#641).
                     if check_json_size(&fact.metadata, "fact metadata").is_err() {
@@ -507,7 +508,7 @@ impl MemoryEngine {
                 let (mut reason, n) = if check_str_size(reason, "quarantine reason").is_err() {
                     (marker(reason), 0)
                 } else {
-                    crate::redact::scrub_with(reason, &[])?
+                    crate::redact::scrub_with(reason, denylist)?
                 };
                 // The reason is merged into the fact's metadata, as the store merges it; one that
                 // would overflow it is stored as a marker. A quarantine always applies: the
@@ -552,7 +553,7 @@ impl MemoryEngine {
                     return Ok(None);
                 }
                 let mut provenance = provenance.clone();
-                let (method, n) = crate::redact::scrub_with(&provenance.method_version, &[])?;
+                let (method, n) = crate::redact::scrub_with(&provenance.method_version, denylist)?;
                 provenance.method_version = method;
                 // A promotion copies its source row with the provenance merged into its
                 // metadata: one that would overflow it is skipped as blocked. One whose text
@@ -598,11 +599,12 @@ impl MemoryEngine {
         crate::limits::check_str_size(&req.content, "fact content")?;
         crate::limits::check_json_size(&req.metadata, "fact metadata")?;
         crate::limits::check_str_size(&req.provenance.method_version, "promotion provenance")?;
-        crate::redact::require_clean(&req.content)?;
+        let denylist = &self.literals(&[]);
+        crate::redact::require_clean(&req.content, denylist)?;
         let mut found = 0;
         let mut req = req.clone();
-        found += crate::redact::scrub_json(&mut req.metadata, &[])?;
-        let (method, n) = crate::redact::scrub_with(&req.provenance.method_version, &[])?;
+        found += crate::redact::scrub_json(&mut req.metadata, denylist)?;
+        let (method, n) = crate::redact::scrub_with(&req.provenance.method_version, denylist)?;
         req.provenance.method_version = method;
         found += n;
         let req = &req;
@@ -1212,7 +1214,11 @@ mod tests {
     /// metadata and provenance are scrubbed, and a clean promotion still goes through.
     #[tokio::test]
     async fn promote_refuses_unredacted_text() {
-        let engine = MemoryEngine::builder(4).build().unwrap();
+        let name = "orion-internal-codename";
+        let engine = MemoryEngine::builder(4)
+            .denylist(vec![name.to_owned()])
+            .build()
+            .unwrap();
         let source_ids = add_source_facts(&engine, &[1, 2]).await;
         let aws = format!("AKIA{}", "IOSFODNN7EXAMPLE");
         let request = |content: String| PromoteRequest {
@@ -1221,25 +1227,27 @@ mod tests {
             embedding: vec![0.1, 0.2, 0.3, 0.4],
             embedding_fingerprint: crate::types::EmbeddingFingerprint::new("mock", "test", 4),
             importance: 0.9,
-            metadata: serde_json::json!({ "note": format!("key {aws}") }),
+            metadata: serde_json::json!({ "note": format!("key {aws} {name}") }),
             scope: None,
             source_fact_ids: source_ids.clone(),
             provenance: PromotionProvenance {
-                method_version: format!("v1 {aws}"),
+                method_version: format!("v1 {aws} {name}"),
                 ..stub_provenance()
             },
         };
-        let err = engine
-            .promote_with_lineage(&request(format!("wisdom {aws}")))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                MemoryError::Conflict(crate::error::ConflictError::Redaction(_))
-            ),
-            "{err:?}"
-        );
+        for hidden in [aws.as_str(), name] {
+            let err = engine
+                .promote_with_lineage(&request(format!("wisdom {hidden}")))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MemoryError::Conflict(crate::error::ConflictError::Redaction(_))
+                ),
+                "{err:?}"
+            );
+        }
         // Raw bounds come before the scan: an oversized metadata or provenance is refused as
         // too large, never scanned.
         let mut oversized = request("plain wisdom".into());
@@ -1264,10 +1272,13 @@ mod tests {
             .unwrap();
         let fact = engine.get_fact(result.fact_id).await.unwrap();
         assert_eq!(fact.content, "plain wisdom");
-        assert_eq!(fact.metadata["note"], "key [REDACTED:aws-access-key]");
+        assert_eq!(
+            fact.metadata["note"],
+            "key [REDACTED:aws-access-key] [REDACTED:denylist]"
+        );
         assert_eq!(
             fact.metadata["promotion_provenance"]["method_version"],
-            "v1 [REDACTED:aws-access-key]"
+            "v1 [REDACTED:aws-access-key] [REDACTED:denylist]"
         );
     }
 

@@ -159,6 +159,12 @@ const EXEMPT: &[(&str, &str)] = &[
     ("fail_unit", "an error class, a static name"),
     ("failed_unit", "builds a record: writes nothing"),
     ("keep_nightly_run", "times, a count and a trigger: no text"),
+    (
+        "record_denylist_state",
+        "counts, a fixed word and a time: no text",
+    ),
+    ("read_denylist_state", "read"),
+    ("of", "counts a list: stores nothing"),
     ("pending_segments", "read"),
     ("segment_work", "read"),
     ("nightly_backlog", "read"),
@@ -269,6 +275,10 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "declared_identity",
         "construction: an identity is an identifier, compared, never stored",
+    ),
+    (
+        "denylist",
+        "construction, and its accessor: the author's words to hide, compared, never stored (#1356)",
     ),
     (
         "machines",
@@ -521,7 +531,12 @@ struct Canaries {
     hex: String,
     /// Known only by its name: `password: …`, `--password …`, `{"password": …}`.
     assigned: String,
+    /// A word of the author's denylist, which the store's engine was built with (#1356).
+    name: String,
 }
+
+/// 12 bytes or more: the store's files are searched for pieces of 12.
+const HIDDEN_NAME: &str = "orion-internal-codename";
 
 impl Canaries {
     fn new() -> Self {
@@ -531,14 +546,20 @@ impl Canaries {
             password: format!("s3cr3t{}", "PassW0rdq"),
             hex: "a3f1b2c4d5e6f7a8".repeat(2),
             assigned: format!("tr0ub4{}", "dorHorse"),
+            name: HIDDEN_NAME.to_owned(),
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "note {} and {} via postgres://svc:{}@db.internal/x and api_key={} end",
-            self.aws, self.machine_token, self.password, self.hex
+            "note {} and {} via postgres://svc:{}@db.internal/x and api_key={} for {} end",
+            self.aws, self.machine_token, self.password, self.hex, self.name
         )
+    }
+
+    /// A key and the denylisted name.
+    fn short(&self) -> String {
+        format!("{} {}", self.aws, self.name)
     }
 
     /// A prompt and a tool input that give `assigned` in each form, and what is stored of them.
@@ -550,20 +571,23 @@ impl Canaries {
         )
     }
 
-    fn secrets(&self) -> [&str; 5] {
+    fn secrets(&self) -> [&str; 6] {
         [
             &self.aws,
             &self.machine_token,
             &self.password,
             &self.hex,
             &self.assigned,
+            &self.name,
         ]
     }
 }
 
 const SCRUBBED: &str = "note [REDACTED:aws-access-key] and [REDACTED:machine-token] via \
      postgres://svc:[REDACTED:connection-string-password]@db.internal/x and \
-     api_key=[REDACTED:hex-secret] end";
+     api_key=[REDACTED:hex-secret] for [REDACTED:denylist] end";
+
+const SHORT: &str = "[REDACTED:aws-access-key] [REDACTED:denylist]";
 
 fn assert_no_canary_in(text: &str, c: &Canaries) {
     for s in c.secrets() {
@@ -630,7 +654,11 @@ impl Store {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("memory.db");
-        let engine = MemoryEngine::builder(DIM).path(&db).build().unwrap();
+        let engine = MemoryEngine::builder(DIM)
+            .denylist(vec![HIDDEN_NAME.to_owned()])
+            .path(&db)
+            .build()
+            .unwrap();
         Self { dir, db, engine }
     }
 
@@ -707,7 +735,7 @@ async fn add_fact_redacts_before_classifier_embedder_and_store() {
         assert_no_canary_in(s, &c);
     }
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 9);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 11);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -719,12 +747,12 @@ async fn a_long_fact_comes_back_whole() {
     let prose = "word ".repeat(820);
     let id = store
         .engine
-        .add_fact_deferred(&request(format!("{prose}{}", c.aws), json!({})))
+        .add_fact_deferred(&request(format!("{prose}{}", c.short()), json!({})))
         .await
         .unwrap();
     assert_eq!(
         store.engine.get_fact(id).await.unwrap().content,
-        format!("{prose}[REDACTED:aws-access-key]")
+        format!("{prose}{SHORT}")
     );
 }
 
@@ -742,7 +770,7 @@ async fn a_deferred_fact_queues_its_redacted_text() {
     };
     assert_eq!(item.content, SCRUBBED);
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 5);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -757,7 +785,7 @@ async fn batches_redact_every_entry() {
         .add_facts_batch(
             &[
                 request(c.text(), json!({})),
-                request(format!("b {}", c.aws), json!({})),
+                request(format!("b {}", c.short()), json!({})),
             ],
             embedder(),
             None,
@@ -766,7 +794,7 @@ async fn batches_redact_every_entry() {
         .unwrap();
     assert_eq!(
         store.engine.get_fact(ids[1]).await.unwrap().content,
-        "b [REDACTED:aws-access-key]"
+        format!("b {SHORT}")
     );
     let oversized = "x".repeat(me_types::limits::MAX_PAYLOAD_BYTES + 1);
     let results = store
@@ -774,7 +802,7 @@ async fn batches_redact_every_entry() {
         .add_facts_batch_partial(
             &[
                 request(oversized, json!({})),
-                request(format!("c {}", c.machine_token), json!({})),
+                request(format!("c {} {}", c.machine_token, c.name), json!({})),
             ],
             embedder(),
             None,
@@ -785,13 +813,13 @@ async fn batches_redact_every_entry() {
     let id = *results[1].as_ref().unwrap();
     assert_eq!(
         store.engine.get_fact(id).await.unwrap().content,
-        "c [REDACTED:machine-token]"
+        "c [REDACTED:machine-token] [REDACTED:denylist]"
     );
     for s in &recorder.seen() {
         assert_no_canary_in(s, &c);
     }
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4 + 1 + 1);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 5 + 2 + 2);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -837,7 +865,7 @@ async fn event_payloads_redact_all_but_genuine_provenance() {
     );
     assert_eq!(payloads[1]["project"]["key"], "[REDACTED:machine-token]");
     assert_eq!(payloads[2]["project"]["note"], SCRUBBED);
-    let long = format!("{} {}", "word ".repeat(820), c.aws);
+    let long = format!("{} {}", "word ".repeat(820), c.short());
     store
         .engine
         .ingest(&event(json!({ "text": long })))
@@ -849,13 +877,13 @@ async fn event_payloads_redact_all_but_genuine_provenance() {
         .to_owned();
     assert_eq!(
         kept,
-        format!("{} [REDACTED:aws-access-key]", "word ".repeat(820)),
+        format!("{} {SHORT}", "word ".repeat(820)),
         "a 4 KiB leaf is kept whole"
     );
     let (_dir, db) = store.close().await;
     assert_eq!(
         read_redaction_counts(&db).unwrap().redacted,
-        1 + 4 + 2 + 4 + 1
+        1 + 5 + 2 + 5 + 2
     );
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
@@ -915,7 +943,7 @@ async fn relane_redacts_its_reason_and_refuses_a_secret_actor() {
     assert_eq!(record["reason"], SCRUBBED);
     assert_eq!(record["actor"], "operator");
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 5);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -952,7 +980,7 @@ async fn forget_and_move_records_redact() {
         .forget_fact(
             9_999,
             &homes,
-            &format!("because {}", c.aws),
+            &format!("because {}", c.short()),
             "unscoped:laptop",
             &record,
         )
@@ -964,7 +992,7 @@ async fn forget_and_move_records_redact() {
         .forget_fact(
             id,
             &homes,
-            &format!("because {}", c.aws),
+            &format!("because {}", c.short()),
             "unscoped:laptop",
             &record,
         )
@@ -973,7 +1001,7 @@ async fn forget_and_move_records_redact() {
     assert_eq!(outcome, ForgetOutcome::Forgotten);
     let explained = format!("{:?}", store.engine.explain_fact(id).await.unwrap());
     assert!(
-        explained.contains("because [REDACTED:aws-access-key]"),
+        explained.contains(&format!("because {SHORT}")),
         "{explained}"
     );
     assert!(
@@ -983,9 +1011,9 @@ async fn forget_and_move_records_redact() {
             .all(|p| p["why"] == SCRUBBED || p.get("why").is_none())
     );
     let (_dir, db) = store.close().await;
-    // Three records of 4 secrets each (a move, a forget that found nothing, a forget), and one
-    // stored reason.
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4 + 4 + 4 + 1);
+    // Three records of 5 secrets each (a move, a forget that found nothing, a forget), and one
+    // stored reason of 2.
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 5 + 5 + 5 + 2);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -1021,7 +1049,7 @@ async fn checkpoints_redact_and_stay_whole() {
     );
     assert_eq!(checkpoint.metadata["note"], SCRUBBED);
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 8);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 10);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -1037,7 +1065,10 @@ async fn a_recorded_embedder_error_is_redacted() {
     let NextEmbedding::Due(item) = store.engine.next_embedding().await.unwrap() else {
         panic!("queued")
     };
-    let error = MemoryError::from(EmbedderError::Failed(format!("upstream said {}", c.aws)));
+    let error = MemoryError::from(EmbedderError::Failed(format!(
+        "upstream said {}",
+        c.short()
+    )));
     let fingerprint = EmbeddingFingerprint::new("test", "test", DIM);
     store
         .engine
@@ -1046,7 +1077,7 @@ async fn a_recorded_embedder_error_is_redacted() {
         .unwrap();
     let (_dir, db) = store.close().await;
     let last = read_embed_queue_status(&db).unwrap().last_error.unwrap();
-    assert!(last.contains("[REDACTED:aws-access-key]"), "{last}");
+    assert!(last.contains(SHORT), "{last}");
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -1096,7 +1127,10 @@ async fn a_kept_prompt_and_its_embedder_error_are_redacted() {
         panic!("the prompt is kept and waits for its vector")
     };
     assert!(item.content.contains(SCRUBBED), "{}", item.content);
-    let error = MemoryError::from(EmbedderError::Failed(format!("upstream said {}", c.aws)));
+    let error = MemoryError::from(EmbedderError::Failed(format!(
+        "upstream said {}",
+        c.short()
+    )));
     store
         .engine
         .settle_prompt_embedding(&item, Err(error), &fingerprint, Backoff::DEFAULT)
@@ -1107,7 +1141,7 @@ async fn a_kept_prompt_and_its_embedder_error_are_redacted() {
     let last: String = conn
         .query_row("SELECT last_error FROM prompts", [], |r| r.get(0))
         .unwrap();
-    assert!(last.contains("[REDACTED:aws-access-key]"), "{last}");
+    assert!(last.contains(SHORT), "{last}");
     drop(conn);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
@@ -1280,7 +1314,7 @@ async fn a_caller_vector_beside_unredacted_text_is_refused() {
     let err = store
         .engine
         .add_fact_precomputed(
-            &request(c.text(), json!({})),
+            &request(format!("at {}", c.name), json!({})),
             vector.clone(),
             &fingerprint,
             None,
@@ -1305,7 +1339,7 @@ async fn a_caller_vector_beside_unredacted_text_is_refused() {
         (fact.content.as_str(), &fact.metadata["note"]),
         ("plain wisdom", &json!(SCRUBBED))
     );
-    let candidate = NewFact::builder(c.text(), vector, FactType::Semantic).build();
+    let candidate = NewFact::builder(c.name.clone(), vector, FactType::Semantic).build();
     let err = store
         .engine
         .resolve_conflict(&Adds, id, &candidate)
@@ -1318,7 +1352,7 @@ async fn a_caller_vector_beside_unredacted_text_is_refused() {
         "nothing else was stored"
     );
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 5);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -1377,7 +1411,7 @@ async fn a_unit_report_goes_through_the_cycle_gate() {
             .unwrap();
     }
     let raw = LlmDreamCycle::new(
-        Arc::new(Merges(c.text())),
+        Arc::new(Merges(c.name.clone())),
         Arc::new(RecordingEmbedder(Arc::clone(&recorder))),
     );
     let id = |path| store.engine.resolve_scope_path(path).unwrap();
@@ -1402,17 +1436,17 @@ async fn cycle_deltas_with_unredacted_text_are_skipped_and_counted() {
     // store it, counts it as blocked like a tombstone-blocked delta, and the window is still
     // dream-marked, so the deterministic proposer cannot livelock on it (#641).
     let raw = LlmDreamCycle::new(
-        Arc::new(Merges(c.text())),
+        Arc::new(Merges(c.name.clone())),
         Arc::new(RecordingEmbedder(Arc::clone(&recorder))),
     );
     let mut report = store.engine.run_dream_cycle(&raw).await.unwrap();
     let target = store.engine.list_active_facts(None).await.unwrap()[0].id;
     report.deltas.push(CycleDelta::AddFact(
-        NewFact::builder(c.text(), vec![0.5; DIM], FactType::Semantic).build(),
+        NewFact::builder(c.name.clone(), vec![0.5; DIM], FactType::Semantic).build(),
     ));
     report.deltas.push(CycleDelta::Quarantine {
         fact_id: target,
-        reason: format!("because {}", c.aws),
+        reason: format!("because {}", c.short()),
     });
     let applied = store.engine.apply_cycle_report(&report).await.unwrap();
     assert_eq!(
@@ -1427,7 +1461,7 @@ async fn cycle_deltas_with_unredacted_text_are_skipped_and_counted() {
     let quarantined = store.engine.get_fact(target).await.unwrap();
     assert_eq!(
         quarantined.metadata["quarantine"]["reason"],
-        "because [REDACTED:aws-access-key]"
+        format!("because {SHORT}")
     );
     let again = store.engine.run_dream_cycle(&raw).await.unwrap();
     assert!(
@@ -1438,7 +1472,7 @@ async fn cycle_deltas_with_unredacted_text_are_skipped_and_counted() {
         "the marked window proposes nothing"
     );
     let (_dir, db) = store.close().await;
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 1);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 2);
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
 
@@ -1603,7 +1637,8 @@ async fn cycle_history_and_oversized_deltas() {
     let store = Store::new();
     let recorder = Arc::new(Recorder::default());
     two_facts(&store, &recorder).await;
-    let kept = store.engine.list_active_facts(None).await.unwrap()[0].id;
+    let facts = store.engine.list_active_facts(None).await.unwrap();
+    let (kept, promoted) = (facts[0].id, facts[1].id);
     // The same text in two Homes; a forget in one keeps the other active, but its text is
     // tombstoned, so a promotion of the other is blocked (#1023).
     let embedder =
@@ -1648,8 +1683,20 @@ async fn cycle_history_and_oversized_deltas() {
         Arc::new(RecordingEmbedder(Arc::clone(&recorder))),
     );
     let mut report = store.engine.run_dream_cycle(&raw).await.unwrap();
-    report.metadata.method_version = format!("v1 {}", c.aws);
+    report.metadata.method_version = format!("v1 {}", c.short());
     let now = memory_engine::types::Timestamp::now();
+    let promote = |fact_id| CycleDelta::Promote {
+        fact_id,
+        provenance: memory_engine::types::PromotionProvenance {
+            source_count: 1,
+            session_count: 1,
+            date_range_start: now,
+            date_range_end: now,
+            confidence: 0.9,
+            method_version: format!("v1 {}", c.short()),
+            representative_ids: vec![fact_id],
+        },
+    };
     report.deltas = vec![
         CycleDelta::Quarantine {
             fact_id: kept,
@@ -1659,22 +1706,20 @@ async fn cycle_history_and_oversized_deltas() {
             fact_id: heavy,
             reason: "r".repeat(half),
         },
-        CycleDelta::Promote {
-            fact_id: gone,
-            provenance: memory_engine::types::PromotionProvenance {
-                source_count: 1,
-                session_count: 1,
-                date_range_start: now,
-                date_range_end: now,
-                confidence: 0.9,
-                method_version: format!("v1 {}", c.aws),
-                representative_ids: vec![gone],
-            },
-        },
+        promote(gone),
+        promote(promoted),
     ];
     let applied = store.engine.apply_cycle_report(&report).await.unwrap();
-    // Both quarantines apply, each with a marker for a reason; the promotion is blocked.
+    // Both quarantines apply, each with a marker for a reason; one promotion is blocked, the other
+    // keeps its provenance without the secrets.
     assert_eq!((applied.blocked, applied.quarantined), (1, 2));
+    let wisdom = store.engine.list_active_facts(None).await.unwrap();
+    let provenance: Vec<_> = wisdom
+        .iter()
+        .filter_map(|f| f.metadata.get("promotion_provenance"))
+        .map(|p| p["method_version"].clone())
+        .collect();
+    assert_eq!(provenance, [json!(format!("v1 {SHORT}"))]);
     for (id, len) in [
         (kept, me_types::limits::MAX_PAYLOAD_BYTES + 1),
         (heavy, half),
@@ -1691,15 +1736,12 @@ async fn cycle_history_and_oversized_deltas() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        history.contains("v1 [REDACTED:aws-access-key]"),
-        "{history}"
-    );
+    assert!(history.contains(&format!("v1 {SHORT}")), "{history}");
     let (_dir, db) = store.close().await;
     assert_eq!(
         read_redaction_counts(&db).unwrap().redacted,
-        1,
-        "the history's key only"
+        2 + 2,
+        "the history's label and the applied promotion's"
     );
     assert_store_files_clean(db.parent().unwrap(), &c);
 }
@@ -1711,7 +1753,10 @@ async fn a_scrubbing_proposer_hands_the_cycle_redacted_summaries() {
     let recorder = Arc::new(Recorder::default());
     two_facts(&store, &recorder).await;
     let cycle = LlmDreamCycle::new(
-        Arc::new(ScrubbingProposer(Arc::new(Merges(c.text())))),
+        Arc::new(ScrubbingProposer(
+            Arc::new(Merges(c.text())),
+            vec![c.name.clone()],
+        )),
         Arc::new(RecordingEmbedder(Arc::clone(&recorder))),
     );
     let report = store.engine.run_dream_cycle(&cycle).await.unwrap();
@@ -1728,7 +1773,7 @@ async fn a_scrubbing_proposer_hands_the_cycle_redacted_summaries() {
     }
     // A summary over the write limit could never be stored: the wrapper drops its group.
     let oversized = "x".repeat(me_types::limits::MAX_PAYLOAD_BYTES + 1);
-    let proposal = ScrubbingProposer(Arc::new(Merges(oversized)))
+    let proposal = ScrubbingProposer(Arc::new(Merges(oversized)), Vec::new())
         .propose(&[], &[])
         .unwrap();
     assert_eq!(proposal.merges.len(), 0);
@@ -1902,9 +1947,9 @@ async fn a_captured_event_redacts_its_texts() {
     assert!(args.contains(SCRUBBED), "{args}");
     assert_eq!(result, SCRUBBED);
     drop(conn);
-    // Four secrets in each of four texts, the command, the result, the message and the summary,
+    // Five secrets in each of four texts, the command, the result, the message and the summary,
     // and one in the prompt and in each of the input's two other members.
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4 * 4 + 3);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 4 * 5 + 3);
     assert_store_files_clean(dir.path(), &c);
 }
 
@@ -1982,9 +2027,9 @@ async fn an_injection_redacts_every_free_value() {
         );
     }
     drop(conn);
-    // Four secrets in each of the seven values: source, key, status, two settings leaves, one
+    // Four secrets and the engine's hidden name in each of the seven values: source, key, status, two settings leaves, one
     // candidate leaf and one item leaf.
-    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 28);
+    assert_eq!(read_redaction_counts(&db).unwrap().redacted, 7 * 5);
     assert_store_files_clean(dir.path(), &c);
 }
 
@@ -2203,12 +2248,12 @@ async fn an_import_redacts_with_the_denylist() {
     assert_eq!(texts, [&scrubbed, &scrubbed, &remembered]);
     assert_eq!(memories[2].metadata["description"], scrubbed);
     let (dir, db) = store.close().await;
-    // Four secrets and the literal in each of four event texts, in the memory and in its
+    // Four secrets, the engine's hidden name and the call's literal in each of four event texts, in the memory and in its
     // description; an assigned password in the prompt and in two members of the input; a canary and the literal in each of the four cwds and in the source the
     // memory's event stores (a transcript's events do not store it).
     assert_eq!(
         read_redaction_counts(&db).unwrap().redacted,
-        4 * 5 + 2 * 5 + 3 + 4 * 2 + 2
+        4 * 6 + 2 * 6 + 3 + 4 * 2 + 2
     );
     assert_store_files_clean(dir.path(), &c);
     for entry in std::fs::read_dir(dir.path()).unwrap() {

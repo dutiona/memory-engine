@@ -209,6 +209,13 @@ async fn record(
         .map_err(|e| format!("cannot record this call: {e}"))
 }
 
+/// ADR-0020 §6's excerpt of a text a call gave: redacted with the built-in rules and the author
+/// denylist, then cut.
+pub(crate) fn excerpt(ctx: &CallContext<'_>, text: &str) -> memory_engine::error::Result<String> {
+    let denylist = ctx.engine.denylist().unwrap_or_default();
+    memory_engine::redact::excerpt_with(text, denylist)
+}
+
 /// Record a call that failed before anything was stored, then answer its failure. Beside `detail`,
 /// the record keeps ADR-0020 §6's excerpt of the message, without the userinfo of any URL it quotes from
 /// a tool argument; a message that does not settle redaction records the refusal's own text.
@@ -219,8 +226,8 @@ async fn refuse(
     mut detail: Map<String, Value>,
     message: String,
 ) -> Result<String, String> {
-    let recorded = memory_engine::redact::excerpt(&crate::project::redact_userinfo(&message))
-        .unwrap_or_else(|e| e.to_string());
+    let recorded =
+        excerpt(ctx, &crate::project::redact_userinfo(&message)).unwrap_or_else(|e| e.to_string());
     detail.insert("error".to_owned(), recorded.into());
     match record(ctx, call, tool, detail, &ctx.bucket()).await {
         Ok(_) => Err(message),

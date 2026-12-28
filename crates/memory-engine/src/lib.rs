@@ -192,6 +192,7 @@ pub use archive::{ArchiveManifestEntry, ArchivePolicy, ArchiveStats, ArchiveVeri
 pub use bootstrap::{BootstrapConfig, BootstrapReport};
 pub use engine::activity_filter::{ActivityFilterConfig, ActivityFilterDecision, PromoteAction};
 pub use engine::builder::{File, InMemory, MemoryEngineBuilder};
+pub use engine::denylist_state::{DenylistAtStart, DenylistState, read_denylist_state};
 pub use engine::embed_queue::{
     Backoff, Settled, read_embed_queue_status, read_prompt_queue_status,
 };

@@ -25,7 +25,8 @@ use memory_engine_embed::{HttpDeltaProposer, ProposerStats};
 
 use crate::commands::embedding_args::EmbeddingArgs;
 use crate::db::{
-    ensure_store_exists, lock_store, open_locked, open_locked_with_embedder, written_by_the_service,
+    ensure_store_exists, load_denylist, lock_store, open_locked, open_locked_with_embedder,
+    written_by_the_service,
 };
 use crate::output::OutputFormat;
 
@@ -103,6 +104,7 @@ async fn run_llm(
     engine: &MemoryEngine,
     args: &ConsolidateArgs,
     embedder: memory_engine_embed::HttpEmbeddingProvider,
+    denylist: Vec<String>,
 ) -> anyhow::Result<(anyhow::Result<CycleOutcome>, ProposerStats)> {
     let llm_url = require(args.llm_url.as_ref(), "--llm-url")?.to_owned();
     let llm_model = require(args.llm_model.as_ref(), "--llm-model")?.to_owned();
@@ -124,7 +126,10 @@ async fn run_llm(
     );
     // #1024: the cycle embeds its proposer's summaries, so they are scrubbed first.
     let cycle = LlmDreamCycle::new(
-        std::sync::Arc::new(ScrubbingProposer(std::sync::Arc::clone(&proposer) as _)),
+        std::sync::Arc::new(ScrubbingProposer(
+            std::sync::Arc::clone(&proposer) as _,
+            denylist,
+        )),
         std::sync::Arc::clone(&embedder) as std::sync::Arc<dyn memory_engine::EmbeddingProvider>,
     );
     let result = run_with_drain(engine, &cycle).await;
@@ -141,6 +146,7 @@ async fn run_llm(
 
 pub async fn run(db: &Path, args: &ConsolidateArgs, format: OutputFormat) -> anyhow::Result<()> {
     ensure_store_exists(db)?;
+    let denylist = load_denylist()?;
     let lock = lock_store(db)?;
     // ADR-0022 §3 and §4.
     anyhow::ensure!(
@@ -154,11 +160,13 @@ pub async fn run(db: &Path, args: &ConsolidateArgs, format: OutputFormat) -> any
     // another identity is refused read-only, before it migrates and before the LLM is called
     // (#1132). A store with no identity yet accepts it and is refused by the apply (#613).
     let (mut engine, embedder) = match args.backend {
-        BackendArg::DreamCycle => (open_locked(db, lock)?, None),
+        BackendArg::DreamCycle => (open_locked(db, lock, Some(denylist.clone()))?, None),
         BackendArg::Llm => {
             require(args.llm_url.as_ref(), "--llm-url")?;
             require(args.llm_model.as_ref(), "--llm-model")?;
-            let (engine, embedder) = open_locked_with_embedder(db, lock, None, &args.embed).await?;
+            let (engine, embedder) =
+                open_locked_with_embedder(db, lock, None, &args.embed, Some(denylist.clone()))
+                    .await?;
             (engine, Some(embedder))
         }
     };
@@ -177,7 +185,7 @@ pub async fn run(db: &Path, args: &ConsolidateArgs, format: OutputFormat) -> any
             (run_with_drain(&engine, &cycle).await, None)
         }
         Some(embedder) => {
-            let (result, stats) = run_llm(&engine, args, embedder).await?;
+            let (result, stats) = run_llm(&engine, args, embedder, denylist).await?;
             (result, Some(stats))
         }
     };

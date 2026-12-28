@@ -63,6 +63,7 @@ impl MemoryEngine {
         }
 
         // Step 2: the capture contract.
+        let denylist = &self.literals(&[]);
         let capture = crate::redact::capture_tool_use(
             &req.tool_name,
             &req.args,
@@ -71,16 +72,14 @@ impl MemoryEngine {
             req.outcome_class.clone().unwrap_or_default(),
             &req.touched_paths,
             req.cwd.as_deref(),
-            &[],
+            denylist,
         )?;
         let partly_scanned_result = req.result.is_some() && capture.full_result.is_none();
         if let ActivityFilterDecision::Promote(action) = &mut decision {
             // Scrubbed again after its own 200-byte cut, which can expose a match the result did
             // not hold: the tombstone check below must read the text `add_fact` stores.
-            action.fact_content = crate::redact::scrub(&format_promote_content(
-                &req.tool_name,
-                capture.full_result.as_deref(),
-            ))?;
+            let content = format_promote_content(&req.tool_name, capture.full_result.as_deref());
+            (action.fact_content, _) = crate::redact::scrub_with(&content, denylist)?;
         }
         let input_found = capture.input_found;
 
@@ -209,11 +208,12 @@ impl MemoryEngine {
     ) -> Result<()> {
         self.ensure_writable()?; // #972: fail fast before the activity read + the checkpoint write
         // #1024: redact what is kept in full, after the raw size checks and before the write.
+        let denylist = &self.literals(&[]);
         let mut found = 0;
         let summary = match summary {
             Some(text) => {
                 check_str_size(text, "checkpoint summary")?;
-                let (clean, n) = crate::redact::scrub_with(text, &[])?;
+                let (clean, n) = crate::redact::scrub_with(text, denylist)?;
                 check_str_size(&clean, "checkpoint summary")?;
                 found += n;
                 Some(clean)
@@ -222,7 +222,7 @@ impl MemoryEngine {
         };
         let mut metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
         check_json_size(&metadata, "checkpoint metadata")?;
-        found += crate::redact::scrub_json(&mut metadata, &[])?;
+        found += crate::redact::scrub_json(&mut metadata, denylist)?;
         check_json_size(&metadata, "checkpoint metadata")?;
         // Find last activity_id for this session. `list_activities_by_session`
         // orders by `last_seen DESC`, so the first row of a 1-row page is the

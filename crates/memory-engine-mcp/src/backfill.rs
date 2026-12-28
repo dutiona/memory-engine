@@ -254,7 +254,7 @@ pub(crate) async fn uploads(
             "an unknown harness or kind",
         );
     }
-    if server.denylist.is_none() {
+    if server.engine.denylist().is_none() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, NO_DENYLIST);
     }
     let declared = parts
@@ -378,7 +378,7 @@ impl MemoryMcpServer {
         body: Bytes,
     ) -> (StatusCode, Value, &'static str) {
         let received_at = Timestamp::now();
-        let Some(denylist) = self.denylist.clone() else {
+        let Some(literals) = self.engine.denylist().map(<[String]>::len) else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 error(NO_DENYLIST),
@@ -417,7 +417,7 @@ impl MemoryMcpServer {
         };
         let imported = self
             .engine
-            .import_backfill_from(&upload, source, &denylist, envelope.mode)
+            .import_backfill_from(&upload, source, &[], envelope.mode)
             .await;
         let (imported, sample) = match imported {
             Ok(Ok(imported)) => imported,
@@ -443,7 +443,7 @@ impl MemoryMcpServer {
             envelope,
             upload: &upload,
             bytes,
-            denylist: denylist.len(),
+            denylist: literals,
             facts: &facts,
             key: key.as_ref().map(crate::project::ProjectKey::as_str),
             imported: &imported,

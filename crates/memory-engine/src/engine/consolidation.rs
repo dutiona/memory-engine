@@ -63,6 +63,7 @@ impl MemoryEngine {
     ) -> Result<ConsolidationStats> {
         let scrubbing = Arc::new(ScrubbingSummaries {
             inner: generator,
+            denylist: self.literals(&[]).into_owned(),
             found: AtomicU64::new(0),
         });
         let stats = me_consolidate::consolidate(
@@ -166,12 +167,14 @@ impl MemoryEngine {
 /// them (#1024): a generator may be an LLM, and nothing it writes is trusted.
 struct ScrubbingSummaries {
     inner: Arc<dyn SummaryGenerator>,
+    denylist: Vec<String>,
     found: AtomicU64,
 }
 
 impl SummaryGenerator for ScrubbingSummaries {
     fn summarize(&self, items: &[SummarizableContent<'_>]) -> Result<String> {
-        let (clean, found) = crate::redact::scrub_with(&self.inner.summarize(items)?, &[])?;
+        let (clean, found) =
+            crate::redact::scrub_with(&self.inner.summarize(items)?, &self.denylist)?;
         self.found.fetch_add(found, Ordering::Relaxed);
         Ok(clean)
     }

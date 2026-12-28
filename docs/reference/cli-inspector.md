@@ -121,6 +121,7 @@ last embed success: 2026-11-17T09:12:03+00:00
 last embed error: 2026-11-17T09:10:41+00:00: embedder: embedding endpoint returned 503 Service Unavailable: …
 prompts: 2559 kept; 40 waiting for a vector; 0 failed
 redaction: 12 redacted, 3 stubbed
+hidden names: 4 (server start 2026-12-28T18:00:00+00:00)
 lifecycle: 0 quarantined
 nightly job: never ran
 ```
@@ -138,6 +139,12 @@ nightly job: never ran
   Plain: `prompts.kept=`, `prompts.waiting=`, `prompts.failed=`.
 - `redaction`: the store-wide totals of secrets redacted on write and of activities stored as sensitive-path stubs
   (#1024, [what they count](redaction.md#counters)).
+- `hidden names`: what became of the [author denylist](redaction.md#the-denylists-reach) at the last start of a server that
+  could record it (#1356), and when: how many names are in effect, with `, 1 ignored (shorter than 4 bytes)` after it when
+  some are too short; `none` for an empty list or no list; `the list could not be read, built-in rules only`. Never a
+  name. No line before the first such start. JSON: `hidden_names`, `{"state","in_effect","ignored","started_at"}` with the
+  state `names`, `empty`, `not_set` or `unreadable` and the two counts for `names` only, or `null`; plain:
+  `hidden_names.state=`, `.in_effect=`, `.ignored=` and `.started_at=`.
 - `lifecycle`: the lifecycle events whose body did not parse, held as metadata only (ADR-0020 §3, #1025).
 - `skipped`: appended to the `lifecycle:` line, one `; skipped: <reason> <n>` per reason of a delivery the capture
   contract did not keep (ADR-0020 §6, #1171), and nothing when nothing was skipped; store-wide, it survives `erase --machine` as the redaction totals do, and it counts skipped
@@ -146,7 +153,7 @@ nightly job: never ran
   `nightly` (below) prints a report, or `never ran`. A run with no end reads
   `did not finish`: it was stopped or failed, or is still going. `status` shows the last run only.
 
-`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","redacted","stubbed","quarantined","skipped","nightly"}`,
+`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","redacted","stubbed","quarantined","skipped","hidden_names","nightly"}`,
 `skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each), `nightly` the last run's report or
 `null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
 run), each absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
@@ -354,7 +361,9 @@ Bulk-ingests facts from a JSONL file (or stdin with `--file -`). Each line is a 
 | `--embed-dim`     | —                                          | Required with `--create`             |
 | `--scope`         | —                                          | Default scope for all facts          |
 
-**Input first:** the input (`--file`, or `bootstrap`'s directories and denylist) is checked before the store lock, so a run refused for its input leaves an older store unmigrated and creates no store; a bad input against a held store reports the input, not the lock.
+**Hidden names:** `add-fact`, `batch-ingest`, `bootstrap`, `consolidate` and `relane` redact what they store with the names of `ME_REDACT_DENYLIST_FILE` ([redaction](redaction.md#the-denylists-reach)), and say on stderr how many are in effect. Name the server's own file, or a name it hides is stored by these. Without the variable there is no list; a file that cannot be read refuses the run. No other command reads it.
+
+**Input first:** the input (`--file`, or `bootstrap`'s directories; the denylist for each command above) is checked before the store lock, so a run refused for its input leaves an older store unmigrated and creates no store; a bad input against a held store reports the input, not the lock.
 
 **Embedding identity:** on an existing store the embedder is built under the store lock and its identity checked read-only before the store opens: one that differs from the identity the store records exits 1 with `embedding identity check failed`, and an older store stays unmigrated (#1132). `bootstrap` does the same.
 

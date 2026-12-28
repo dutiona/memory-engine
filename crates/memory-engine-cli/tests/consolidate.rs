@@ -67,6 +67,7 @@ fn run_consolidate(db: &Path, extra: &[&str]) -> Value {
     args.extend_from_slice(extra);
     let out = Command::cargo_bin("memory-engine-cli")
         .unwrap()
+        .env_remove("ME_REDACT_DENYLIST_FILE")
         .args(&args)
         .output()
         .unwrap();
@@ -113,6 +114,7 @@ async fn a_store_the_service_has_written_is_refused_untouched() {
         for backend in ["dream-cycle", "llm"] {
             let out = Command::cargo_bin("memory-engine-cli")
                 .unwrap()
+                .env_remove("ME_REDACT_DENYLIST_FILE")
                 .args(["--db", db.to_str().unwrap(), "consolidate"])
                 .args(["--backend", backend])
                 .args(["--llm-url", "http://127.0.0.1:9/", "--llm-model", "m"])
@@ -188,6 +190,7 @@ async fn an_upload_of_a_machine_named_bootstrap_is_the_services() {
     import_as(&db, memory_engine::bootstrap::MACHINE, "0.2.0".into()).await;
     let out = Command::cargo_bin("memory-engine-cli")
         .unwrap()
+        .env_remove("ME_REDACT_DENYLIST_FILE")
         .args(["--db", db.to_str().unwrap(), "consolidate"])
         .args(["--backend", "dream-cycle"])
         .output()
@@ -220,6 +223,7 @@ async fn llm_backend_requires_its_urls() {
     let (_dir, db) = create_db().await;
     let out = Command::cargo_bin("memory-engine-cli")
         .unwrap()
+        .env_remove("ME_REDACT_DENYLIST_FILE")
         .args([
             "--db",
             db.to_str().unwrap(),
@@ -333,6 +337,7 @@ async fn llm_backend_refuses_a_summary_embedder_of_another_identity() {
     let out = tokio::task::spawn_blocking(move || {
         Command::cargo_bin("memory-engine-cli")
             .unwrap()
+            .env_remove("ME_REDACT_DENYLIST_FILE")
             .args([
                 "--db",
                 &db_str,
@@ -409,6 +414,7 @@ async fn consolidate_failure_emits_json_and_exits_nonzero() {
     let out = tokio::task::spawn_blocking(move || {
         Command::cargo_bin("memory-engine-cli")
             .unwrap()
+            .env_remove("ME_REDACT_DENYLIST_FILE")
             .args([
                 "--db",
                 &db_str,

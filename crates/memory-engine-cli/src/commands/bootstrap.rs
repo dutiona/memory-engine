@@ -12,16 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use memory_engine::bootstrap::{
-    BootstrapConfig, BootstrapReport, FileOutcome, load_secret_denylist,
-};
+use memory_engine::bootstrap::{BootstrapConfig, BootstrapReport, FileOutcome};
 use memory_engine::traits::EmbeddingProvider;
 use memory_engine::{Backoff, MemoryEngine, NextEmbedding, Settled};
 
 use crate::commands::embedding_args::EmbeddingArgs;
 use crate::commands::status::escape_controls;
 use crate::db::{
-    create_engine, ensure_store_absent, ensure_store_exists, lock_store,
+    create_engine, ensure_store_absent, ensure_store_exists, load_denylist, lock_store,
     open_engine_writable_or_event_log, open_locked_with_embedder, written_by_the_service,
 };
 use crate::output::{OutputFormat, print_json, shell_command};
@@ -157,17 +155,10 @@ pub async fn run(db: &Path, args: &BootstrapArgs, format: OutputFormat) -> anyho
     // The input first, before the store lock: a run refused for its input must not have
     // migrated an older store or created a new one.
     ensure_sources(args.jsonl_dir.as_deref(), args.memory_dir.as_deref())?;
-    // Loud about how many literals loaded, so an unset variable is never mistaken for an active
-    // denylist (#51).
-    let denylist = load_secret_denylist()
-        .map_err(|e| anyhow::anyhow!("failed to load secret denylist: {e}"))?;
-    eprintln!(
-        "redaction: signatures + {} author-seeded denylist literal(s)",
-        denylist.len()
-    );
+    let denylist = load_denylist()?;
     let config = BootstrapConfig {
         scope: args.scope.clone(),
-        denylist,
+        denylist: denylist.clone(),
         reprocess: args.reprocess,
         dry_run: args.dry_run,
     };
@@ -187,12 +178,12 @@ pub async fn run(db: &Path, args: &BootstrapArgs, format: OutputFormat) -> anyho
             .embed_dim
             .context("--embed-dim is required when using --create")?;
         let embedder = args.embed.build_required_blocking(embed_dim).await?;
-        (create_engine(db, embed_dim)?, embedder)
+        (create_engine(db, embed_dim, Some(denylist))?, embedder)
     } else {
         ensure_store_exists(db)?;
         let lock = lock_store(db)?;
         ensure_embedded(db)?;
-        open_locked_with_embedder(db, lock, args.embed_dim, &args.embed).await?
+        open_locked_with_embedder(db, lock, args.embed_dim, &args.embed, Some(denylist)).await?
     };
     let report = import(&engine, args, &config).await?;
     let waiting = engine.embed_queue_status().await?.waiting;
@@ -293,7 +284,7 @@ async fn preview(
     let report = if db.exists() {
         ensure_store_exists(db)?;
         // Not closed: closing rewrites the snapshot sidecar, and nothing changed.
-        let (engine, _) = open_engine_writable_or_event_log(db, false)?;
+        let (engine, _) = open_engine_writable_or_event_log(db, false, None)?;
         // Under the lock the open took: no server writes the store from here on.
         ensure_embedded(db)?;
         import(&engine, args, config).await?

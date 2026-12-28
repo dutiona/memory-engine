@@ -106,7 +106,7 @@ struct Setup {
     /// The store's read connections; the engine's default when `None`.
     read_pool_size: Option<usize>,
     restore_snapshot: Option<PathBuf>,
-    /// The author denylist the backfill route redacts with; `None` refuses every upload.
+    /// The author denylist the engine redacts with; `None` refuses every upload.
     denylist: Option<Vec<String>>,
     /// Whether the nightly job is on, its operator listener on an ephemeral loopback port.
     nightly: bool,
@@ -456,6 +456,21 @@ impl Posted {
     }
 }
 
+/// The engine as `main` opens it: the token file's machines and the author denylist, `None` when no
+/// list is given.
+fn open(db: PathBuf, denylist: Option<Vec<String>>, read_pool_size: Option<usize>) -> MemoryEngine {
+    let mut builder = MemoryEngine::builder(DIM)
+        .machines(MACHINES.map(str::to_owned))
+        .path(db);
+    if let Some(literals) = denylist {
+        builder = builder.denylist(literals);
+    }
+    if let Some(size) = read_pool_size {
+        builder = builder.read_pool_size(size);
+    }
+    builder.build().unwrap()
+}
+
 /// The in-process server, on an ephemeral loopback port.
 pub struct TestServer {
     pub url: String,
@@ -656,6 +671,7 @@ impl TestServer {
             nightly,
             ..
         } = setup;
+        let listed = denylist.clone();
         // The blocking reqwest client inside the provider must not be built on the runtime.
         let (engine, provider) = tokio::task::spawn_blocking(move || {
             let provider = (!without_embedder).then(|| {
@@ -693,19 +709,11 @@ impl TestServer {
                 }
                 Arc::new(provider)
             });
-            let engine = if let Some(snapshot) = restore_snapshot {
-                MemoryEngine::restore_json(
-                    &snapshot,
-                    &memory_engine::engine::EngineConfig::new(db, DIM),
-                )
-            } else {
-                let mut builder = MemoryEngine::builder(DIM).path(db);
-                if let Some(size) = read_pool_size {
-                    builder = builder.read_pool_size(size);
-                }
-                builder.build()
+            if let Some(snapshot) = restore_snapshot {
+                let config = memory_engine::engine::EngineConfig::new(db.clone(), DIM);
+                drop(MemoryEngine::restore_json(&snapshot, &config).unwrap());
             }
-            .unwrap();
+            let engine = open(db, listed, read_pool_size);
             (Arc::new(engine), provider)
         })
         .await
@@ -734,15 +742,12 @@ impl TestServer {
     /// Run `http::serve` over the engine on a fresh loopback port.
     async fn serve(&mut self) {
         let tokens = TokenTable::load(&write_token_file(self.dir.path(), &MACHINES)).unwrap();
-        let mut server = MemoryMcpServer::new(
+        let server = MemoryMcpServer::new(
             Arc::clone(&self.engine),
             self.provider.clone(),
             User::parse("alice").unwrap(),
         )
         .with_embed_backoff(BACKOFF);
-        if let Some(denylist) = &self.denylist {
-            server = server.with_denylist(denylist.clone());
-        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}", listener.local_addr().unwrap());
         self.served = Some(server.clone());
@@ -778,12 +783,10 @@ impl TestServer {
     /// Stop the server, then serve the same store again from a fresh engine.
     pub async fn restart(&mut self) {
         self.stop().await;
-        let db = self.db();
-        let engine =
-            tokio::task::spawn_blocking(move || MemoryEngine::builder(DIM).path(db).build())
-                .await
-                .unwrap()
-                .unwrap();
+        let (db, denylist) = (self.db(), self.denylist.clone());
+        let engine = tokio::task::spawn_blocking(move || open(db, denylist, None))
+            .await
+            .unwrap();
         self.engine = Arc::new(engine);
         self.serve().await;
     }
@@ -1458,6 +1461,7 @@ impl ServerProcess {
                 command.env_remove(key);
             }
         }
+        command.env_remove("ME_REDACT_DENYLIST_FILE");
         if with_user {
             command.env("MEMORY_MCP_USER", "alice");
         }

@@ -79,7 +79,9 @@ async fn create_test_db() -> (TempDir, PathBuf) {
 }
 
 fn cli() -> Command {
-    Command::cargo_bin("memory-engine-cli").unwrap()
+    let mut cmd = Command::cargo_bin("memory-engine-cli").unwrap();
+    cmd.env_remove("ME_REDACT_DENYLIST_FILE");
+    cmd
 }
 
 // --- stats ---

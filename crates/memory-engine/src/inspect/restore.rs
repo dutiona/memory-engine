@@ -43,6 +43,7 @@ const MANAGED_CONFIG_KEYS: &[&str] = &[
     crate::store::facts::DEDUP_WATERMARK,
     crate::store::facts::CONSOLIDATION_GENERATION,
     crate::engine::nightly::LAST_RUN_KEY,
+    crate::engine::denylist_state::DENYLIST_KEY,
 ];
 
 // ---------------------------------------------------------------------------

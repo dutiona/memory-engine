@@ -1,4 +1,4 @@
-//! The author-seeded secret denylist (#51): bootstrap's input to the redaction engine.
+//! The author's denylist (#51): the names that the engine redacts from every write (#1356).
 
 /// Environment variable naming a file of author-known secret literals, one per line.
 ///
@@ -22,14 +22,13 @@ fn parse_denylist(contents: &str) -> Vec<String> {
 
 /// Load the author-seeded secret denylist from the file named by [`DENYLIST_ENV_VAR`].
 ///
-/// Returns an empty list (→ signatures-only mode) when the variable is unset. The
+/// Returns an empty list (the built-in rules apply alone) when the variable is unset. The
 /// referenced file is the only place real secrets live and must be kept out of version
 /// control (caller's responsibility; `.secrets-denylist` is a pre-`.gitignore`d default).
-/// Feed the result to the bootstrap pipeline's `BootstrapConfig::denylist`.
+/// Feed the result to [`MemoryEngineBuilder::denylist`](crate::MemoryEngineBuilder::denylist).
 ///
-/// Note: an unset variable degrading to signatures-only is silent by design here; the #53
-/// backfill caller should log how many literals loaded so "denylist active" vs "silently
-/// empty" is never inferred from a missing var.
+/// An unset variable is silent here: a caller tells it from an empty file itself, and says how
+/// many literals are in effect ([`DenylistState::of`](crate::DenylistState::of)).
 ///
 /// # Errors
 /// Returns an error only when the variable is set but its file cannot be read.

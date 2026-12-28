@@ -11,7 +11,7 @@ A detected secret is replaced by `[REDACTED:<rule>]`. Private keys go first, eac
 
 | Priority | Rule | Matches |
 |---|---|---|
-| 0 | `denylist` | A literal of 4 bytes or more from the author's denylist file (`ME_REDACT_DENYLIST_FILE`). Bootstrap, the server's backfill uploads, its live capture (#1121) and its session-start reads (the recall-log row and each injected item); every other server write applies signatures only. |
+| 0 | `denylist` | A literal of 4 bytes or more from the author's denylist file (`ME_REDACT_DENYLIST_FILE`). Every write path takes it (#1356), and the session-start reads; [its reach](#the-denylists-reach) names what it leaves alone. |
 | 1 | `machine-token` | `me_` and exactly 32 base62 characters, with no `[0-9A-Za-z_]` on either side (ADR-0020 §4). `me_types::Fact` is untouched. |
 | 2 | provider prefixes | A prefix below at a token boundary, 20 bytes or more in all. |
 | 3 | `connection-string-password` | The password of a `user:pass@` URL authority. |
@@ -70,8 +70,8 @@ an item as refused and goes on. Each scan is one pass plus binary searches, so i
 Two memories that differ only by a redacted secret become the same text, so a forget's tombstone of one also keeps the
 other out.
 
-**JSON.** In metadata, tool inputs and event payloads, every string and every object key takes the same rules (the
-denylist included where the path applies it): a key is content too. Keys that redact to one text keep every member,
+**JSON.** In metadata, tool inputs and event payloads, every string and every object key takes the same rules, the
+denylist included: a key is content too. Keys that redact to one text keep every member,
 the later ones in key order renamed `~1`, `~2`, …. A key the core writes itself is the record's schema and is never
 rewritten, only its value: an event payload's own member names (they take every rule but the denylist), a stub's
 `sensitive_path`, and a memory file's metadata names at its top level (`source`, `file`, `name`, `description`,
@@ -194,11 +194,28 @@ assignment, since the same text now redacts to another one.
 
 ## The denylist's reach
 
-The author denylist governs what is stored, answered and injected: bootstrap, live capture and backfill uploads store
-content without its literals, and a session-start read scrubs its recall-log row and each injected item's header and
-content before the block is measured and rendered. Embedding inputs are exempt (owner decision, 2026-12-10): the
-session-start retrieval seed and `recall`'s query reach the configured embedder without a denylist pass, while a
-`recall` query still takes the signature rules, since it searches for the placeholders the store holds.
+The author denylist governs what is stored, answered and injected. The engine holds it
+(`MemoryEngineBuilder::denylist`), so every write path below stores its content without the listed names, whichever
+tool, route or command brought it (#1356); the methods that also take a list add it to the engine's. A session-start read scrubs its recall-log row and
+each injected item's header and content before the block is measured and rendered, so a memory stored before its name
+was listed is injected without it.
+
+No list, or an empty one, is a normal state: the built-in rules apply alone. The server reads `ME_REDACT_DENYLIST_FILE` once, at start. A file that
+is named and cannot be read is a mistake: the server warns, starts, and applies the built-in rules alone to every
+write, and refuses uploads. `memory-engine-cli status` [shows](cli-inspector.md) what became of the list at the server's last start.
+
+It leaves alone:
+
+- **Queries.** Embedding inputs are exempt (owner decision, 2026-12-10): the session-start retrieval seed and
+  `recall`'s query reach the configured embedder without a denylist pass, and the search runs on the words as typed. The
+  query that the log keeps loses the listed names.
+- **Identifiers**: those of a [captured event](#captured-events), the name of a machine the engine declares, session
+  and event IDs, scope paths, and the actor of a lane correction. The list holds host names, which are machine names, and a redacted machine
+  would hide a row from `erase --machine`.
+- **The `project` block** of an event, with the shape the server writes, and beside it the members of a tool call's
+  record that code reads back: `call`, `tool`, `level`, `scope`, `project_arg`, `from` and `to`. They take the
+  built-in rules. So **a listed name that is part of a project's path stays in that path**, there and in the project's scope. In any other
+  payload these members are content.
 
 ## Write paths
 
@@ -220,7 +237,7 @@ Exempt, by reason:
 
 **Vectors the caller computed.** A write that brings its own vector is refused with `ConflictError::Redaction` when
 redaction would change the text the vector was computed from: `add_fact_precomputed`, `resolve_conflict`'s candidate
-and `DreamCtx::promote`. A clean write still succeeds, so the precomputed-vector API stays open; its metadata and
+and `DreamCtx::promote`. A listed name refuses it as a secret does. A clean write still succeeds, so the precomputed-vector API stays open; its metadata and
 provenance, which are not embedded, are scrubbed.
 
 **Cycle deltas.** `apply_cycle_report`, and `apply_unit_report` through the same gate, skips an `AddFact` or `Synthesize` delta whose text is not clean and counts it
@@ -231,7 +248,7 @@ oversized delta is skipped as blocked, while an oversized quarantine reason or r
 marker, so the action still applies. The 1 MiB bound admits caller text: the engine's own annotations (a quarantine's
 envelope, the cycle's `dream_cycle` stamp) may take a fact already at the limit a few dozen bytes past it.
 Consolidation scrubs its `SummaryGenerator`'s output before embedding it. `LlmDreamCycle` embeds its proposer's
-summaries below the facade, so `redact::ScrubbingProposer` wraps a proposer and scrubs each summary (dropping a group
+summaries below the facade, so `redact::ScrubbingProposer` wraps a proposer with the denylist and scrubs each summary (dropping a group
 whose summary exceeds the write limit or does not settle); `memory-engine-cli consolidate --backend llm` uses it. A
 library caller that builds its own `LlmDreamCycle` without the wrapper embeds raw summaries, though the core still
 refuses to store them.
@@ -309,11 +326,10 @@ client's own session.
   `harness_version`, `kind`, `actor`, `agent_id`, `agent_type`) get the machine-token rule only; every other member
   gets every rule, `cwd` included. A directory name that looks high-entropy may therefore be over-redacted in the
   payload, which no key is derived from.
-- **The author denylist.** When the server has loaded `ME_REDACT_DENYLIST_FILE`, every content member of a captured
-  event loses its literals, as an upload's does ([Backfill uploads](#backfill-uploads)): the prompt, the final message
+- **The author denylist.** Every content member of a captured event loses the names of the engine's
+  [list](#the-denylists-reach), as an upload's does ([Backfill uploads](#backfill-uploads)): the prompt, the final message
   and its memory, the summary, the tool name, input and result (before the cut), `cwd` and a stub's path. Identifiers
-  and the provenance block never do. Without the file, capture applies signatures only (the upload route refuses
-  instead). A capture stored before the file was loaded or changed is not rewritten, and a redelivery of the same body
+  and the provenance block never do. A capture stored before the file was loaded or changed is not rewritten, and a redelivery of the same body
   is a duplicate.
 - **Identifiers.** The event ID, the session ID and the agent ID are stored as sent, in columns and in the payload,
   never redacted; one the machine-token rule would change is refused with a 422, so no key and no column holds a token. The server's log names
@@ -329,8 +345,8 @@ client's own session.
 `POST /backfill/uploads` ([MCP server](mcp-server.md#backfill-uploads)) imports a machine's copied history through
 `MemoryEngine::import_backfill_from`, gated like `record_lifecycle_event`. Its events take exactly the
 [captured events](#captured-events) rules, through the same code, the **author denylist** included, with one
-difference: the server reads `ME_REDACT_DENYLIST_FILE` once at start and refuses every upload, dry runs included, when
-it is unset or unreadable, so no dry run is reviewed under weaker redaction than its write would get. The `claude-mem` and
+difference: the server refuses every upload, dry runs included, when `ME_REDACT_DENYLIST_FILE` was unset or unreadable
+at its start, so no dry run is reviewed under weaker redaction than its write would get. The `claude-mem` and
 `claude-memory` plugin-store kinds take the same path: every row redacted with every rule and the denylist, a memory's
 text and metadata with `scrub_metadata`, and their session IDs identifiers.
 
@@ -358,7 +374,8 @@ blocked.
 The MCP `recall` tool scrubs its query before building its search terms and before embedding it, so a query quoting a
 token searches for its placeholder, which is what a stored fact holds. `memory-engine-cli query` scrubs only the text
 it embeds and keeps its FTS5 expression as typed (an unquoted placeholder is an FTS5 syntax error, and that text is
-neither stored nor sent). No embedder receives a known token format from a query.
+neither stored nor sent). No embedder receives a known token format from a query. The author denylist applies to the query
+the recall log keeps, not to what is searched or embedded.
 
 Upstream error bodies are quoted the same way: the embedder and proposer clients redact a body of at most 8 KiB whole,
 then cut it to 1,000 bytes; a longer one is named by its status and size only.
@@ -391,8 +408,13 @@ them.
 
 ## Residuals
 
-- Rows stored before this release are not rewritten; today they are smoke data only.
-- A caller can write the capture-context shape itself; its strings then get the machine-token rule only.
+- Rows stored before this release, or before a name was listed, are not rewritten. `memory-engine-cli query '"<name>"'` finds
+  the memories that hold a name, and `erase --fact <id>` deletes them. A name in an old event goes only with its machine.
+- A redacted text can be longer than the text that was given, so it can pass the 1 MiB write limit, which is checked first.
+- A caller can write the capture-context shape itself; its strings then get the machine-token rule only, and the members
+  of a call record beside it (`call`, `tool`, …) the built-in rules only.
+- The server's own log of a `recall` whose query could not be embedded can quote the embedder's answer, which can quote the
+  query: it takes the built-in rules, not the denylist. Nothing of it is stored.
 - Rows stored before #1136 keep a `machine` that a rule rewrote: `erase --machine` does not find them by machine
   (`erase --fact` does).
 - A provider token typed into a project path or branch is stored, as one in a link is.

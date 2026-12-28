@@ -112,12 +112,12 @@ fn drive(envelope: &UploadEnvelope, headers: &http::HeaderMap, body: &[u8]) {
             *slot = Some(rt);
         }
         let rt = slot.as_ref().expect("runtime initialized above");
-        let Ok(engine) = MemoryEngine::builder(DIM).build() else {
+        let denylist = vec!["fixture".to_owned(), "fuzz".to_owned()];
+        let Ok(engine) = MemoryEngine::builder(DIM).denylist(denylist).build() else {
             return;
         };
         let user = User::parse("fuzz").expect("a valid user");
-        let server = MemoryMcpServer::new(Arc::new(engine), None, user)
-            .with_denylist(vec!["fixture".to_owned(), "fuzz".to_owned()]);
+        let server = MemoryMcpServer::new(Arc::new(engine), None, user);
         let write = matches!(envelope.mode, BatchMode::Write { .. });
         let raw = body; // the upload bytes, kept for the replay
         let (status, body) = rt.block_on(server.import_upload(machine(), envelope, headers, raw));

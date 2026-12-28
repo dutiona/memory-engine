@@ -9,7 +9,7 @@
 //! Private keys go first, each as one block (`private-key`, #1319): a match of another rule inside
 //! a key's body must not save the rest. Then the detectors, in priority order (an earlier one
 //! wins an overlap):
-//! 0. the author's denylist (the inputs of bootstrap and of the backfill route, #1026);
+//! 0. the author's denylist (#1026), which the engine holds for every write (#1356);
 //! 1. `machine-token`: `me_` and 32 base62 characters, with no `[0-9A-Za-z_]` on either side
 //!    (ADR-0020 §4);
 //! 2. provider prefixes: a known token prefix at a token boundary, 20 bytes or more in all
@@ -139,7 +139,7 @@ const HIGH_ENTROPY_MIN_LEN: usize = 20;
 const HIGH_ENTROPY_BITS: f64 = 4.3;
 /// A denylist literal shorter than this many bytes is ignored: a stray short line in the
 /// author's file must not redact the whole corpus.
-const DENYLIST_MIN_LEN: usize = 4;
+pub(crate) const DENYLIST_MIN_LEN: usize = 4;
 const MAX_SCRUB_PASSES: usize = 8;
 
 const UNSETTLED: &str = "redaction did not settle; nothing was stored";
@@ -148,8 +148,8 @@ const CALLER_VECTOR: &str =
 
 /// Refuse a caller-supplied vector computed from text that redaction would change (plan decision
 /// 7 of #1024): a vector of a secret must never be stored. Clean text passes unchanged.
-pub(crate) fn require_clean(text: &str) -> Result<()> {
-    if scrub(text)? == text {
+pub(crate) fn require_clean(text: &str, denylist: &[String]) -> Result<()> {
+    if scrub_with(text, denylist)?.0 == text {
         Ok(())
     } else {
         Err(MemoryError::Conflict(ConflictError::Redaction(
@@ -1006,11 +1006,25 @@ const IDENTIFIER_MEMBERS: &[&str] = &[
     "agent_type",
 ];
 
+/// The members of a tool call's record that code reads back (#1356): its ID and its tool link and
+/// select it, and re-filing replays its scope paths. A denylisted name, which can be a project's
+/// or four hex digits, must not change them; the built-in rules apply.
+const CALL_MEMBERS: &[&str] = &[
+    "call",
+    "tool",
+    "level",
+    "scope",
+    "project_arg",
+    "from",
+    "to",
+];
+
 /// Scrub an event payload: its genuine capture context (`PROVENANCE_KEY`, in MC-9's exact
 /// shape) gets the machine-token rule only, everything else every rule, the keys of nested
-/// objects included. Its member names are the payload's schema and get every rule too.
-pub(crate) fn scrub_payload(payload: &mut Value) -> Result<u64> {
-    scrub_event_payload(payload, &[], &[], Keys::Scrub)
+/// objects included. Its member names are the payload's schema and get every rule but the
+/// `denylist`. Beside a genuine capture context, the members of [`CALL_MEMBERS`] too.
+pub(crate) fn scrub_payload(payload: &mut Value, denylist: &[String]) -> Result<u64> {
+    scrub_event_payload(payload, &[], denylist, Keys::Scrub)
 }
 
 /// Scrub a captured event's payload, live or imported (#1025, #1026): as [`scrub_payload`], but
@@ -1032,10 +1046,13 @@ fn scrub_event_payload(
     let Value::Object(map) = payload else {
         return scrub_tree(payload, denylist, nested);
     };
+    let call = map.get(PROVENANCE_KEY).is_some_and(is_provenance);
     scrub_members(map, &[], &[], |k, v| {
         Ok(
             if (k == PROVENANCE_KEY && is_provenance(v)) || identifiers.contains(&k) {
                 scrub_provenance_value(v)
+            } else if call && nested == Keys::Scrub && CALL_MEMBERS.contains(&k) {
+                scrub_member(k, v, &[], nested)?
             } else {
                 scrub_member(k, v, denylist, nested)?
             },
@@ -1112,7 +1129,26 @@ pub(crate) fn cut_json(value: Value, compact: &str) -> Result<Value> {
 /// # Ok::<(), memory_engine::MemoryError>(())
 /// ```
 pub fn excerpt(text: &str) -> Result<String> {
-    settled_cut(&scrub(text)?)
+    excerpt_with(text, &[])
+}
+
+/// [`excerpt`] with the author's `denylist`, applied before the cut, which could split a name.
+///
+/// # Errors
+///
+/// As [`excerpt`].
+///
+/// # Examples
+///
+/// ```
+/// use memory_engine::redact::excerpt_with;
+///
+/// let text = format!("{} a-host-name", "x".repeat(505));
+/// assert!(!excerpt_with(&text, &["a-host-name".to_owned()])?.contains("a-host"));
+/// # Ok::<(), memory_engine::MemoryError>(())
+/// ```
+pub fn excerpt_with(text: &str, denylist: &[String]) -> Result<String> {
+    settled_cut(&scrub_with(text, denylist)?.0)
 }
 
 // ── Tool calls (ADR-0020 §6) ─────────────────────────────────────────────────
@@ -1261,11 +1297,14 @@ fn capture_text(text: &str, denylist: &[String]) -> Result<(String, u64)> {
 ///     }
 /// }
 ///
-/// let proposal = ScrubbingProposer(Arc::new(One)).propose(&[], &[])?;
+/// let proposal = ScrubbingProposer(Arc::new(One), Vec::new()).propose(&[], &[])?;
 /// assert_eq!(proposal.merges[0].summary, "merged, key [REDACTED:aws-access-key]");
 /// # Ok::<(), memory_engine::MemoryError>(())
 /// ```
-pub struct ScrubbingProposer(pub std::sync::Arc<dyn me_traits::DeltaProposer>);
+pub struct ScrubbingProposer(
+    pub std::sync::Arc<dyn me_traits::DeltaProposer>,
+    pub Vec<String>,
+);
 
 impl me_traits::DeltaProposer for ScrubbingProposer {
     fn propose(
@@ -1278,8 +1317,8 @@ impl me_traits::DeltaProposer for ScrubbingProposer {
             if group.summary.len() > crate::limits::MAX_PAYLOAD_BYTES {
                 return false;
             }
-            scrub(&group.summary)
-                .map(|clean| group.summary = clean)
+            scrub_with(&group.summary, &self.1)
+                .map(|(clean, _)| group.summary = clean)
                 .is_ok()
         });
         Ok(proposal)

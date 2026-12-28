@@ -856,8 +856,7 @@ impl Read {
                 ..row
             };
         }
-        let denylist = self.server.denylist.as_deref().unwrap_or_default();
-        match engine.record_injection(&row, denylist).await {
+        match engine.record_injection(&row, &[]).await {
             Ok(true) => {}
             Ok(false) => tracing::warn!("a context read was already logged; its first row stays"),
             Err(error) => log_refused(&error),
@@ -938,7 +937,7 @@ impl Read {
             }
             Served::Seed(facts) => select::select_seed(facts),
         });
-        let denylist = self.server.denylist.as_deref().unwrap_or_default();
+        let denylist = engine.denylist().unwrap_or_default();
         let (own_id, user_id) = (
             engine.resolve_scope_path(&own_path),
             engine.resolve_scope_path(&user_path),

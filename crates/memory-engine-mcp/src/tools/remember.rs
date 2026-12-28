@@ -21,7 +21,7 @@ pub fn definition() -> Tool {
         "remember",
         "Store one memory for later sessions: in this session's project (outside a project, this \
          machine's), or at the user level when `level` is `user`. Answers with its id, where it was stored \
-         and who sees it.",
+         and who sees it. Secrets and the names its owner hides are replaced before it is stored.",
         json!({
             "type": "object",
             "properties": {
@@ -69,13 +69,21 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
         .add_fact_deferred(&request)
         .await
         .map_err(|e| e.to_string())?;
-    let receipt = placement::receipt(id, &target);
-    Ok(
-        match placement::hint(&request.content, id, &target, &ctx.own_home()) {
-            Some(hint) => format!("{receipt}\n{hint}"),
-            None => receipt,
-        },
-    )
+    let mut answer = placement::receipt(id, &target);
+    // The engine scrubbed and counted the same text; it gives the ID alone. A text it took settles.
+    let denylist = ctx.engine.denylist().unwrap_or_default();
+    let found =
+        memory_engine::redact::scrub_with(&request.content, denylist).map_or(0, |(_, found)| found);
+    if found > 0 {
+        answer.push_str(&format!(
+            "\nredacted: {found} (secrets or hidden names replaced in the stored text)"
+        ));
+    }
+    if let Some(hint) = placement::hint(&request.content, id, &target, &ctx.own_home()) {
+        answer.push('\n');
+        answer.push_str(&hint);
+    }
+    Ok(answer)
 }
 
 fn validate(args: Value) -> Result<(String, Level), String> {

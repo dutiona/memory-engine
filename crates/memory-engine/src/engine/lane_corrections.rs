@@ -387,7 +387,8 @@ impl MemoryEngine {
     ) -> Result<Relaned> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let (lane, reason, found) = checked(machine, event_ids, lane, reason, actor)?;
+        let (lane, reason, found) =
+            checked(machine, event_ids, lane, reason, actor, &self.literals(&[]))?;
         let targets = self.capture_rows(machine, event_ids).await?;
         let corrections = self.corrections(machine).await?;
         if targets.iter().all(|t| corrections.fold(t) == lane) {
@@ -505,6 +506,7 @@ fn checked(
     lane: Option<&str>,
     reason: &str,
     actor: &str,
+    denylist: &[String],
 ) -> Result<(Option<Lane>, String, u64)> {
     if !is_dns_label(machine.as_bytes()) || holds_a_token(machine) {
         return Err(refused("the machine is not a lowercase DNS label".into()));
@@ -537,7 +539,7 @@ fn checked(
             "the actor holds a secret: redaction would change it".into(),
         ));
     }
-    let (reason, found) = redact::scrub_with(reason, &[])?;
+    let (reason, found) = redact::scrub_with(reason, denylist)?;
     Ok((lane, reason, found))
 }
 

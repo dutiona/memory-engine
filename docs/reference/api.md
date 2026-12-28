@@ -24,6 +24,8 @@ This page summarizes the public API surface of the `memory-engine` crate.
 | --------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `builder`             | `(embed_dim: usize) -> MemoryEngineBuilder<InMemory>`      | Start building an engine: `.build()` opens it in memory; `.path(p)` makes it file-backed, created or opened at `p`, whose recorded dimension must equal `embed_dim`. |
 | `MemoryEngineBuilder::declared_identity` | `(self, identity: EmbeddingFingerprint) -> Self` (file builder) | Open only a store whose recorded embedding identity equals `identity`, checked read-only before any migration (#1065). |
+| `MemoryEngineBuilder::denylist` | `(self, literals: Vec<String>) -> Self` (any builder) | The author's names to hide, which every write then redacts ([reach](redaction.md#the-denylists-reach)); a method's own `denylist` parameter adds to them. An empty list is an explicit "none". Not part of `EngineConfig`: the `restore_*` functions and `into_config` drop it. |
+| `denylist` | `(&self) -> Option<&[String]>` | The list the engine was built with, `None` when none was given. |
 | `MemoryEngineBuilder::machines` | `(self, names: impl IntoIterator<Item = String>) -> Self` (any builder) | The deployment's machine names: a top-level `machine` equal to one, in an event payload or fact metadata, is stored as written, where `erase --machine` looks (#1136). `build` refuses a name that is not a lowercase DNS label. |
 | `read_recorded_embedding` | `(db: &Path) -> Result<RecordedEmbedding>` (free function) | What a store records of its embedding (identity, bare dimension, or nothing), read at any schema version without migrating. |
 | `restore_json`        | `(snapshot_path: &Path, config: &EngineConfig) -> Result<Self>` | Restore from a JSON snapshot into a new file-backed engine. Auto-detects gzip/zstd compression. Config path must not exist.    |
@@ -169,6 +171,8 @@ The record types are in `types::nightly` (namespaced, never flat).
 | `nightly_backlog` | `async (&self) -> Result<Vec<i64>>` | The Homes whose latest kept unit was full or failed. |
 | `keep_nightly_run` | `async (&self, run: &NightlyRun) -> Result<()>` | Keep `run` as the job's last run, in place of the one before. |
 | `nightly_names` | `async (&self, units: &[RunUnit]) -> Result<RunNames>` | The names a report gives what `units` point at: each Home's scope path and the session of each segment without a summary. |
+| `record_denylist_state` | `async (&self, record: &DenylistAtStart) -> Result<()>` | Keep what became of the author denylist at a server's start, in place of the start before (#1356): counts and a time, never a name. |
+| `read_denylist_state` | `(db: &Path) -> Result<Option<DenylistAtStart>>` (free function) | That record, `None` before a first one, through one read-only SQLite connection, as `read_last_nightly`. |
 | `read_last_nightly` | `(db: &Path) -> Result<Option<RunReport>>` (free function) | The last run with its units and the names of their Homes and segments, `None` before a first run, through one read-only SQLite connection: builds no engine, takes no lock, never migrates. |
 
 ### Pruning
@@ -334,7 +338,7 @@ stores only what is new. See [Importing your session logs](../usage/bootstrappin
 `BootstrapConfig` fields:
 
 - `scope: Option<String>` -- the scope path every memory is filed under. `None` = the root.
-- `denylist: Vec<String>` -- the author's literals, redacted beside the built-in rules, which always run.
+- `denylist: Vec<String>` -- the author's literals, added to the engine's own list and to the built-in rules, which always run.
 - `reprocess: bool` -- import the transcripts that a release before 0.2.0-rc.18 bootstrapped too.
 - `dry_run: bool` -- report, and store nothing.
 
@@ -360,6 +364,7 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Embedding queue** (#1021): `Backoff`, `Settled`, `read_embed_queue_status`, and the queue types `PendingEmbedding`, `NextEmbedding`, `EmbedQueueStatus`; `EmbedderError` beside `MemoryError`
 - **Prompts** (#1339): `prompts::searchable` (the one rule for which prompts are kept: the searchable text of a main-agent prompt from its redacted text, or a `prompts::NotKept` reason), `read_prompt_queue_status`, and the types `PendingPrompt`, `NextPrompt`, `PromptQueueStatus`; the port is the bounded trait `me_storage::PromptStore`, which Postgres does not implement
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
+- **Author denylist** (#1356): `DenylistState`, `DenylistAtStart`, `read_denylist_state`; `redact::excerpt_with` is `redact::excerpt` with a list
 - **Nightly job** (#1289): `PreparedUnit` and `read_last_nightly`; the record types are `memory_engine::types::nightly`
 - **Backfill** (#1026): `BACKFILL_BODY_BYTES` and `BACKFILL_TRANSCRIPT_BYTES`; the import types are `memory_engine::types::lifecycle`, and
   the readers are in `memory_engine::bootstrap`

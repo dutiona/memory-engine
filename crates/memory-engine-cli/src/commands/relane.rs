@@ -8,7 +8,7 @@ use std::path::Path;
 
 use memory_engine::Relaned;
 
-use crate::db::open_engine_writable_or_event_log;
+use crate::db::{load_denylist, open_engine_writable_or_event_log};
 use crate::output::OutputFormat;
 
 #[derive(clap::Args)]
@@ -42,7 +42,8 @@ struct Lane {
 }
 
 pub async fn run(db: &Path, args: &RelaneArgs, format: OutputFormat) -> anyhow::Result<()> {
-    let (mut engine, event_only) = open_engine_writable_or_event_log(db, false)?;
+    let denylist = load_denylist()?;
+    let (mut engine, event_only) = open_engine_writable_or_event_log(db, false, Some(denylist))?;
     let outcome = engine
         .relane(
             &args.machine,
