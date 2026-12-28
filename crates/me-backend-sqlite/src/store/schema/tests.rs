@@ -743,8 +743,8 @@ fn all_nine_indexes_created() {
             |r| r.get(0),
         )
         .unwrap();
-    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20) + 2 nightly (v22: reports by Home, outcome events) + 3 prompts (v23: by Home, the backlog, the tombstone's name)
-    assert_eq!(count, 48);
+    // 9 original + 2 scopes indexes + 4 scope_id indexes + 4 v3 indexes + 1 archive_manifest + 1 lineage + 5 activities/checkpoints + 1 t_created (v11) + 1 embedding_spaces one-active (v13) + 1 fact_vectors space (v14) + 4 tombstone/erasure child keys (v16) + 1 embed_queue due (v17) + 7 lifecycle (v18: activities machine, receipts event/call/quarantine, segments open/final fact, events mcp call) + 1 recall injections session (v19) + 1 facts home (v20) + 2 nightly (v22: reports by Home, outcome events) + 4 prompts (v23: by Home, the backlog, by stamp, the tombstone's name)
+    assert_eq!(count, 49);
 }
 
 // --- Migration framework tests ---
@@ -1688,6 +1688,9 @@ CREATE INDEX idx_nightly_units_home ON nightly_units(home, id);
 
 -- index: idx_prompts_home
 CREATE INDEX idx_prompts_home ON prompts(scope_id, at DESC);
+
+-- index: idx_prompts_stamped
+CREATE INDEX idx_prompts_stamped ON prompts(embedded_by, next_attempt_at, event_id) WHERE embedding IS NOT NULL OR failed_at IS NOT NULL;
 
 -- index: idx_prompts_waiting
 CREATE INDEX idx_prompts_waiting ON prompts(next_attempt_at, event_id) WHERE embedding IS NULL AND failed_at IS NULL;
@@ -3647,7 +3650,7 @@ fn the_outcome_count_reads_its_index() {
 // --- v22 → v23 (the prompts of past sessions, #1339) ---
 
 /// What schema 23 adds beside the `fact_tombstones.prompt_event_id` column.
-const PROMPT_OBJECTS: [&str; 8] = [
+const PROMPT_OBJECTS: [&str; 9] = [
     "prompts",
     "prompts_fts",
     "prompts_fts_ai",
@@ -3655,6 +3658,7 @@ const PROMPT_OBJECTS: [&str; 8] = [
     "prompts_fts_au",
     "idx_prompts_home",
     "idx_prompts_waiting",
+    "idx_prompts_stamped",
     "idx_fact_tombstones_prompt",
 ];
 

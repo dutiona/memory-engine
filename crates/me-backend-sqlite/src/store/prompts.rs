@@ -24,6 +24,16 @@ const DUE: &str = "NOT (embedded_by IS ?1 AND (embedding IS NOT NULL OR failed_a
 /// The backlog, whoever asks: no vector and no refusal. The predicate of `idx_prompts_waiting`.
 const WAITING: &str = "embedding IS NULL AND failed_at IS NULL";
 
+/// What another identity than `?1` embedded or refused, the rest of [`DUE`], as three ranges of
+/// `idx_prompts_stamped`, whose predicate opens each: the stamps below `?1`, those above, and
+/// none. Each is one seek, read in the index's own order, so a store where every stamp is
+/// `?1`'s answers without reading a row.
+const STALE: [&str; 3] = [
+    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by < ?1",
+    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by > ?1",
+    "(embedding IS NOT NULL OR failed_at IS NOT NULL) AND embedded_by IS NULL AND ?1 IS NOT NULL",
+];
+
 /// Keep the prompt of event `event_id`, due for its vector at `now`; `false` when the event
 /// already has its row.
 ///
@@ -62,21 +72,26 @@ pub(crate) fn insert(
     Ok(added == 1)
 }
 
-/// The prompt the drain embeds next under `identity`: the smallest `(next_attempt_at,
-/// event_id)` among the rows this identity has neither embedded nor refused.
+/// The prompt the drain embeds next under `identity`, among the rows this identity has neither
+/// embedded nor refused.
+///
+/// The backlog goes first: the prompt with no vector and no refusal that has the smallest
+/// `(next_attempt_at, event_id)`, when it is due. Only when none of those is due does a prompt
+/// that another identity embedded or refused go, by the same order: new prompts are found by
+/// their vectors before the old ones are made again.
 ///
 /// # Errors
 ///
 /// `MemoryError::Storage` on a query failure or an unparseable timestamp.
 pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPrompt> {
-    // The backlog first, through its index (`idx_prompts_waiting`): the prompts with no vector
-    // and no refusal, whoever asks. Only when none is left does the scan for what another
-    // identity embedded or refused run, once per call: a change of model, not the daily path.
-    let read = |filter: &str, identity: Option<&str>| {
+    // The backlog first (`idx_prompts_waiting`), then what another identity stamped
+    // (`idx_prompts_stamped`): indexed reads in their index's order, so a step of the drain
+    // reads no row but the one it takes, however many prompts are kept.
+    let read = |filter: &str, order: &str, identity: Option<&str>| {
         conn.query_row(
             &format!(
                 "SELECT event_id, content, attempts, next_attempt_at FROM prompts
-                  WHERE {filter} ORDER BY next_attempt_at, event_id LIMIT 1"
+                  WHERE {filter} ORDER BY {order} LIMIT 1"
             ),
             rusqlite::params_from_iter(identity),
             |r| {
@@ -93,20 +108,26 @@ pub fn next(conn: &Connection, now: Timestamp, identity: &str) -> Result<NextPro
         .optional()
         .map_err(StorageError::backend)
     };
-    let waiting = read(WAITING, None)?;
-    let row = match waiting {
-        Some((_, at)) if at <= now => waiting,
-        // None is due in the backlog: another identity's may be, and the earlier of the two
-        // is the answer.
-        _ => match (waiting, read(DUE, Some(identity))?) {
-            (Some(a), Some(b)) => Some(if (b.1, b.0.event_id) < (a.1, a.0.event_id) {
-                b
-            } else {
-                a
-            }),
-            (a, b) => a.or(b),
-        },
-    };
+    let mut row = read(WAITING, "next_attempt_at, event_id", None)?;
+    if row.as_ref().is_none_or(|(_, at)| *at > now) {
+        // None is due in the backlog: another identity's may be. Each range gives the earliest
+        // prompt of its first stamp, and the earliest of all the candidates is the answer.
+        for range in STALE {
+            let stale = read(
+                range,
+                "embedded_by, next_attempt_at, event_id",
+                Some(identity),
+            )?;
+            row = match (row, stale) {
+                (Some(a), Some(b)) => Some(if (b.1, b.0.event_id) < (a.1, a.0.event_id) {
+                    b
+                } else {
+                    a
+                }),
+                (a, b) => a.or(b),
+            };
+        }
+    }
     Ok(match row {
         None => NextPrompt::Idle,
         Some((item, at)) if at <= now => NextPrompt::Due(item),
@@ -272,8 +293,8 @@ pub(crate) fn optimize(conn: &Connection) -> Result<()> {
 ///
 /// # Errors
 ///
-/// `MemoryError::Storage` on a query failure or a vector whose bytes are no whole `f32`s; the
-/// error of `f`, which stops the read.
+/// `MemoryError::Storage` on a query failure or a vector whose bytes are no whole number of
+/// `f32`; the error of `f`, which stops the read.
 pub fn for_each(conn: &Connection, f: &mut dyn FnMut(PromptSnapshot) -> Result<()>) -> Result<()> {
     let mut stmt = conn
         .prepare(
@@ -297,7 +318,16 @@ pub fn for_each(conn: &Connection, f: &mut dyn FnMut(PromptSnapshot) -> Result<(
             at: parse_timestamp(&at).map_err(classify)?,
             content: r.get(5).map_err(classify)?,
             content_hash: r.get(6).map_err(classify)?,
-            embedding: deserialize_embedding(&blob, blob.len() / 4)?,
+            embedding: if blob.len().is_multiple_of(4) {
+                deserialize_embedding(&blob, blob.len() / 4)?
+            } else {
+                return Err(StorageError::backend(format!(
+                    "prompt {}: a vector of {} bytes is no whole number of f32",
+                    r.get::<_, i64>(0).map_err(classify)?,
+                    blob.len()
+                ))
+                .into());
+            },
             embedded_by: r.get(8).map_err(classify)?,
             attempts: u32::try_from(r.get::<_, i64>(9).map_err(classify)?).unwrap_or(u32::MAX),
             next_attempt_at: parse_timestamp(&next_attempt_at).map_err(classify)?,
@@ -503,6 +533,18 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_that_is_no_whole_number_of_floats_is_a_storage_error() {
+        let conn = store(&["why does the heron wade"]);
+        conn.execute(
+            "UPDATE prompts SET embedding = x'0102030405', embedded_by = 'a'",
+            [],
+        )
+        .unwrap();
+        let error = for_each(&conn, &mut |_| Ok(())).unwrap_err();
+        assert!(matches!(error, MemoryError::Storage(_)), "{error}");
+    }
+
+    #[test]
     fn a_retry_waits_for_its_time_and_a_hold_changes_nothing() {
         let conn = store(&["why does the heron wade"]);
         let hold = EmbeddingFailure::Hold { paused: true };
@@ -643,6 +685,25 @@ mod tests {
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"
         );
+        // What another identity stamped is found by a seek in its own index, in the index's
+        // order: with every stamp the asker's, a step of the drain reads no row.
+        for range in STALE {
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT event_id FROM prompts WHERE {range}
+                     ORDER BY embedded_by, next_attempt_at, event_id LIMIT 1"
+                ))
+                .unwrap()
+                .query_map(["new"], |r| r.get(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect();
+            assert!(
+                plan.iter()
+                    .all(|step| step.starts_with("SEARCH prompts USING INDEX idx_prompts_stamped")),
+                "{range}: {plan:?}"
+            );
+        }
 
         // A prompt of the backlog that backs off does not hide what another identity left due.
         complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "old", 4).unwrap();

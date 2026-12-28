@@ -230,17 +230,18 @@ and the rest is `IF NOT EXISTS`, because the way back leaves all of it in place.
 mirror them. A v21 binary refuses a v22 store.
 
 **v22→v23** (#1339, [the prompts of past sessions](../reference/mcp-server.md#the-prompts-of-past-sessions)) adds one
-table with its full-text index, one column and three indexes, no data move: `prompts`, one row per kept prompt event,
+table with its full-text index, one column and four indexes, no data move: `prompts`, one row per kept prompt event,
 which goes with its event (`ON DELETE CASCADE`); `prompts_fts`, an external-content index kept by three triggers, the
 update one on `event_id` and `content` only; `idx_prompts_home` on `(scope_id, at DESC)`; `idx_prompts_waiting`, the
-prompts with no vector and no refusal by `(next_attempt_at, event_id)`, which the drain reads; and
+prompts with no vector and no refusal by `(next_attempt_at, event_id)`, and `idx_prompts_stamped`, the others by
+`(embedded_by, next_attempt_at, event_id)`, the two the drain reads; and
 `fact_tombstones.prompt_event_id`, the name a forget gives its prompt as `fact_id` names a memory (`ON DELETE SET
 NULL`), with `idx_fact_tombstones_prompt`, unique where set. The prompts already stored are not moved by the step: a
 maintenance command adds them. The column is added only when `pragma_table_info` lacks it and the rest is `IF NOT
 EXISTS`, because the way back leaves all of it in place. The oracles are
 `migrate_v22_to_v23_adds_the_prompts_and_the_tombstone_name`, `fresh_vs_migrated_prompts_converge`,
 `a_prompt_goes_with_its_event_and_leaves_the_index_in_step`, `the_downgrade_gives_back_v19_and_migrates_again`, the
-goldens and `all_nine_indexes_created` = **48**. Postgres does not mirror them. A v22 binary refuses a v23 store.
+goldens and `all_nine_indexes_created` = **49**. Postgres does not mirror them. A v22 binary refuses a v23 store.
 
 Rolling an image back from 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
 since. With the server stopped:

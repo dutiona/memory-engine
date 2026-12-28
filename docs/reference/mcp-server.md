@@ -1045,9 +1045,10 @@ or clears. Two more differences. A vector and a refusal are stamped with the ide
 (ADR-0015, the served artifact included): the drain makes again every vector stamped otherwise and leaves alone a
 prompt refused under its own identity, so a change of model needs no step, and a prompt's vector neither sets nor
 needs the store's recorded identity; a kept prompt records the store's dimension where none is recorded, as a memory
-stored before its vector does, so that a store whose only rows are prompts still exports. And the drain reads the
-backlog, the prompts with no vector, through an index; the prompts that another identity embedded or refused are found
-by a scan of the table, once per step, which a change of model pays and a day's work does not.
+stored before its vector does, so that a store whose only rows are prompts still exports. And the backlog goes first:
+a prompt with no vector yet is embedded before one whose vector another identity made, so after a change of model the
+new prompts are found by their vectors while the old ones wait their turn. Both are read through an index: a step of
+the drain reads no row but the one it takes, however many prompts are kept.
 
 **Erasing.** `erase --machine` takes a machine's prompts with their events. `erase --prompt` takes one prompt out of
 recall for good and leaves its text in the event log ([CLI reference](cli-inspector.md), under `erase`).
