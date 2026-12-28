@@ -127,7 +127,7 @@ pub struct AddFactOptions {
     pub t_valid: Option<Timestamp>,
     pub t_invalid: Option<Timestamp>,
     pub pinned: Option<bool>,
-    // Set by bootstrap, to backdate historical facts:
+    // To backdate historical facts:
     pub t_created: Option<Timestamp>,
     pub last_accessed: Option<Timestamp>,
 }

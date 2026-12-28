@@ -64,8 +64,8 @@ Never redacted:
 
 **The fixpoint.** One pass can leave a remainder the next one catches, so write paths call `scrub`, which repeats
 passes until one changes nothing, at most 8. A text that does not settle is refused with
-`ConflictError::Redaction("redaction did not settle; nothing was stored")` and nothing is written; bootstrap skips such a
-fact with a warning instead. Each scan is one pass plus binary searches, so its cost is bounded by the 1 MiB write limit.
+`ConflictError::Redaction("redaction did not settle; nothing was stored")` and nothing is written; an import counts such
+an item as refused and goes on. Each scan is one pass plus binary searches, so its cost is bounded by the 1 MiB write limit.
 
 Two memories that differ only by a redacted secret become the same text, so a forget's tombstone of one also keeps the
 other out.
@@ -205,7 +205,7 @@ session-start retrieval seed and `recall`'s query reach the configured embedder 
 Every `MemoryEngine` write method checks its raw size, then (after its open and writable checks, so `ReadOnly` still
 wins, #972) scrubs its content fields and stores the scrubbed copy: fact content and metadata, event payloads, forget
 and move records, forget reasons, checkpoint summaries and metadata, recorded embedder errors, tool activities,
-bootstrap's turns and facts, cycle deltas, consolidation summaries, captured lifecycle events and backfill uploads. `tests/redaction_write_paths.rs` reads every
+cycle deltas, consolidation summaries, captured lifecycle events, backfill uploads and what `bootstrap` imports. `tests/redaction_write_paths.rs` reads every
 public method of `crates/memory-engine/src/engine/` and fails until each is listed as gated, with its test, or exempt,
 with its reason. A new write method must scrub its content and join the gated list.
 
@@ -370,8 +370,7 @@ The store keeps two totals in its `config` table, shown by `memory-engine-cli st
 
 - `redact_count`: secrets redacted in text that was written. A forget's reason counts only when the fact was
   forgotten; a partial batch counts its stored records; a deduplicated activity counts the result it rewrote (its input
-  only matched the row); an activity's input counts its findings past the 512-byte cut too. A bootstrap run adds its
-  reported `secrets_redacted`, which also counts turns scrubbed before extraction.
+  only matched the row); an activity's input counts its findings past the 512-byte cut too.
 - `stub_count`: activities stored as sensitive-path stubs, not counting their duplicates.
 
 Uncounted: text scrubbed before the engine sees it (the MCP server's refusal errors and forget reasons,

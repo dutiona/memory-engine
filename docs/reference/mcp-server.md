@@ -433,7 +433,7 @@ until a server with an embedder starts.
 **`forget`.** Retracts one memory, by its id, so it does not come up again (#1023). It never deletes: the row and every
 event stay. The memory and every active memory with the same content in the same Homes (the session's own Home and
 `user:<user>`) end their validity (`t_expired`, `t_invalid`) and leave recall, and each gets a tombstone that keeps
-that exact content out of every later import (both `bootstrap` paths, `batch-ingest`) and promotion, in any scope. A
+that exact content out of every later import (`bootstrap`, `batch-ingest`) and promotion, in any scope. A
 fresh `remember` of the same content is a new assertion and is stored. The answer is `forgotten`, `already forgotten` or
 `not found`; a memory of another project (even one `recall` returned through `project`), of another bucket or of the
 root, and a missing id all answer `not found`, which reveals nothing. The reason is kept in the tombstone, not in the

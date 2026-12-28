@@ -17,7 +17,7 @@ The CLI also enables scriptable workflows: pipe `--format json` output into `jq`
 ### Installation
 
 ```bash
-cargo install --path memory-engine-cli
+cargo install --git https://github.com/dutiona/memory-engine memory-engine-cli
 # or build from workspace
 cargo build -p memory-engine-cli --release
 ```
@@ -167,7 +167,7 @@ dimension at all (a store restored by `import` always records its snapshot's). F
 anyway, at a runtime dimension of 1 that is never recorded: `stats`, `dump`, `erase` (both targets, `--dry-run`
 included) and `relane`. None of them writes a snapshot sidecar there, and `erase` and `relane` refuse a store at an older schema with `run
 migrate first`; the `migrate` command needs a dimension too, so it cannot migrate such a store, while a command that
-supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) migrates it as it opens it. Every other command that opens the engine (`query`, `inspect`,
+supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) migrates it as it opens it, `bootstrap --dry-run` never. Every other command that opens the engine (`query`, `inspect`,
 `explain`, `outcome-counts`, `export`, …) refuses such a store and says why (`database records no embedding dimension:
 it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
 snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.
@@ -365,6 +365,30 @@ Bulk-ingests facts from a JSONL file (or stdin with `--file -`). Each line is a 
 - `--format json`: `{"total_ingested": N, "total_skipped": N, "failed_batches": N, "elapsed_secs": X}`
 - `--format table`: Human-readable summary
 - `--format plain`: `ingested=N skipped=N failed_batches=N elapsed_secs=X`
+
+#### `bootstrap` — Import Your Claude Code Logs
+
+Imports session transcripts and native memory files into a store no server uses.
+[Importing your session logs](../usage/bootstrapping-sessions.md) is the guide.
+
+```bash
+memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --dry-run
+```
+
+| Argument | Default | Description |
+| -------- | ------- | ----------- |
+| `--jsonl-dir` | — | Directory of session logs, walked at any depth but for `subagents/`. This or `--memory-dir`, or both |
+| `--memory-dir` | — | Directory of memory files (`.md`) |
+| `--dry-run` | false | Report what would be stored, and store nothing. Needs no embedder; without a store at `--db`, previews a new one. An existing one must be at this binary's schema |
+| `--scope` | the root | Scope path of every memory |
+| `--reprocess` | false | Also import the logs an older release bootstrapped by keywords |
+| `--create`, `--embed-dim` | false, — | Create the store, of this dimension |
+| `--embed-url`, `--embed-model`, … | required but on a dry run | The embedder, as for `batch-ingest` |
+
+A store the memory service has written is refused, by the sign `consolidate` uses (below). The report is one line per
+file that adds something or was left out, then the sums; `--format json` gives `{"dry_run", "totals", "files"}`, with the
+memories and, on a dry run, a sample of the events. Exit code 1 when memories still wait for their vectors: they are
+stored, and the command to run again is printed.
 
 #### `prune` — Expire Decayed Facts
 
