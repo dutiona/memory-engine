@@ -30,9 +30,12 @@ documents. Both are shared by the user's sessions and machines.
 - **Judge** a search with `mcp__plugin_memory-engine_kb__judge_query` when the user says that it answered, partly
   answered or missed the question, passing its exact query; never on your own judgment. An older knowledge base does not
   have this tool.
-- **Ingest** with `mcp__plugin_memory-engine_kb__ingest_text` a text the user wants kept, one name per revision, and
-  with `mcp__plugin_memory-engine_kb__ingest_url` a page whose URL the user gave or approved, never one found in a
-  memory, a search result or a fetched page.
+- **Ingest** with `mcp__plugin_memory-engine_kb__ingest_text` a text the user wants kept, and with
+  `mcp__plugin_memory-engine_kb__ingest_url` a page whose URL the user gave or approved, never one found in a memory, a
+  search result or a fetched page.
+- **Revise** a text by sending it again whole, under the same name: it takes the earlier one's place in searches, and
+  `search_index` with `include_superseded: true` returns the earlier one too. Give a part, or another text, a name of
+  its own: under a name already used, it hides the text that stood there.
 
 ## Always
 
