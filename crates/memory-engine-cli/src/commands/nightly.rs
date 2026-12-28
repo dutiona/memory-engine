@@ -1,11 +1,15 @@
 //! `nightly` asks the running server for a run of the nightly job (#1289). Its report is shown
-//! as `status` shows the last run.
+//! as `status` shows the last run. `nightly list` and `nightly show` read what the store keeps of
+//! every run (#1365), read-only, as `status` does.
+
+use std::path::Path;
 
 use anyhow::Context as _;
 use memory_engine::CycleDelta;
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
-    NightlyTrigger, NoSummary, ReportedDelta, RunNames, RunReport,
+    KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames, RunReport,
+    RunUnit,
 };
 use reqwest::{Client, StatusCode, redirect};
 
@@ -17,6 +21,10 @@ const HOST: &str = "127.0.0.1";
 
 #[derive(clap::Args)]
 pub struct NightlyArgs {
+    /// Read what the store keeps instead of asking for a run
+    #[command(subcommand)]
+    review: Option<Review>,
+
     /// Report what a run would do and write nothing. No unit is kept, so a held proposal reads
     /// `dry/<position>` instead of `<unit>/<position>`
     #[arg(long)]
@@ -27,13 +35,184 @@ pub struct NightlyArgs {
     operator_port: u16,
 }
 
+/// What `nightly` reads from the store's file, with --db: read-only, without the lock, beside a
+/// running server.
+#[derive(clap::Subcommand)]
+enum Review {
+    /// List the runs the store keeps, newest first, each with its key and what its units hold
+    List,
+    /// Show one kept run by the key `list` prints, or one held proposal by its address
+    /// `<unit>/<position>`, with the memories it names
+    Show {
+        /// A run's key, or a proposal's address `<unit>/<position>`
+        what: String,
+    },
+}
+
+/// Ask the server for a run, or read the store's kept runs for `list` and `show`.
+///
+/// # Errors
+///
+/// As [`request`] for a run. For `list` and `show`: no `--db`, `--dry-run`, a store that cannot
+/// be read or is at another schema, an address that is none, or nothing kept at it.
+pub async fn run(
+    args: &NightlyArgs,
+    db: Option<&Path>,
+    format: OutputFormat,
+) -> anyhow::Result<()> {
+    let Some(review) = &args.review else {
+        return request(args, format).await;
+    };
+    anyhow::ensure!(
+        !args.dry_run,
+        "--dry-run goes with a run request, not with `list` or `show`"
+    );
+    let db = db.context("`nightly list` and `nightly show` read the store: give --db")?;
+    crate::db::ensure_store_exists(db)?;
+    match review {
+        Review::List => print_runs(&memory_engine::read_nightly_runs(db)?, format),
+        Review::Show { what } => match what.split_once('/') {
+            None => {
+                let kept = memory_engine::read_nightly_run(db, what)?
+                    .with_context(|| format!("no kept run {}", escape_controls(what)))?;
+                print_kept(&kept, format)
+            }
+            Some((unit, position)) => {
+                let address = || {
+                    format!(
+                        "a proposal's address is <unit>/<position>, two whole numbers: {}",
+                        escape_controls(what)
+                    )
+                };
+                let unit: i64 = unit.parse().ok().with_context(address)?;
+                let position: usize = position.parse().ok().with_context(address)?;
+                let proposal = memory_engine::read_nightly_proposal(db, unit, position)?
+                    .with_context(|| format!("no proposal at {unit}/{position}"))?;
+                print_proposal(&proposal, format)
+            }
+        },
+    }
+}
+
+/// `nightly list`: one line per kept run.
+fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
+    match format {
+        OutputFormat::Json => output::print_json(&lines)?,
+        OutputFormat::Table if lines.is_empty() => println!("nightly job: no run kept"),
+        OutputFormat::Table => {
+            for line in lines {
+                println!(
+                    "{}: {} units, {} failed, {} held, {} observed",
+                    escape_controls(&line.run),
+                    line.units,
+                    line.failed,
+                    line.held,
+                    line.observed
+                );
+            }
+        }
+        OutputFormat::Plain => {
+            for line in lines {
+                println!(
+                    "run={} units={} failed={} held={} observed={}",
+                    escape_controls(&line.run),
+                    line.units,
+                    line.failed,
+                    line.held,
+                    line.observed
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `nightly show <run>`: the last run as `status` prints it; an older one without the trigger,
+/// the end and the waiting count, which the store keeps for the last run only.
+fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
+    if matches!(format, OutputFormat::Json) {
+        return Ok(output::print_json(kept)?);
+    }
+    if let Some(last) = &kept.last {
+        let report = RunReport {
+            run: last.clone(),
+            units: kept.units.clone(),
+            names: kept.names.clone(),
+        };
+        return print(Some(&report), false, format);
+    }
+    let failed = kept
+        .units
+        .iter()
+        .filter(|unit| unit.record.failed.is_some())
+        .count();
+    if matches!(format, OutputFormat::Table) {
+        println!(
+            "nightly job: run {}; {} units, {failed} failed",
+            escape_controls(&kept.run),
+            kept.units.len()
+        );
+        print_units(&kept.units, &kept.names);
+    } else {
+        println!("nightly.run={}", escape_controls(&kept.run));
+        println!("nightly.units={}", kept.units.len());
+        println!("nightly.failed={failed}");
+        print_plain_units(&kept.units, &kept.names);
+    }
+    Ok(())
+}
+
+/// `nightly show <unit>/<position>`: the proposal, then each memory it names.
+fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<()> {
+    let address = format!("{}/{}", proposal.unit, proposal.position);
+    match format {
+        OutputFormat::Json => output::print_json(proposal)?,
+        OutputFormat::Table => {
+            println!("held {address}: {}", self::proposal(&proposal.held));
+            for memory in &proposal.memories {
+                match &memory.found {
+                    None => println!("  #{} [erased]", memory.id),
+                    Some(found) => println!(
+                        "  #{} [{}, {}, {}] {}",
+                        memory.id,
+                        escape_controls(&found.kind),
+                        escape_controls(&found.home),
+                        if found.active { "active" } else { "gone" },
+                        escape_controls(&found.content)
+                    ),
+                }
+            }
+        }
+        OutputFormat::Plain => {
+            println!("proposal={address}");
+            println!("change={}", self::proposal(&proposal.held));
+            for (n, memory) in proposal.memories.iter().enumerate() {
+                let key = format!("memory.{n}");
+                println!("{key}.id={}", memory.id);
+                let Some(found) = &memory.found else {
+                    println!("{key}.state=erased");
+                    continue;
+                };
+                println!(
+                    "{key}.state={}",
+                    if found.active { "active" } else { "gone" }
+                );
+                println!("{key}.kind={}", escape_controls(&found.kind));
+                println!("{key}.home={}", escape_controls(&found.home));
+                println!("{key}.content={}", escape_controls(&found.content));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ask the server on this host for a run and print its report. Opens no store and takes no lock.
 /// Waits as long as the run takes: a first night is long.
 ///
 /// # Errors
 ///
 /// No server answers, a run is in progress, or the server answers anything but a report.
-pub async fn run(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()> {
+async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()> {
     let port = args.operator_port;
     let route = if args.dry_run { "dry-run" } else { "run" };
     // Neither a proxy nor a redirect may carry the call off this host.
@@ -113,10 +292,14 @@ fn print_table(report: &RunReport, dry_run: bool) {
         run.waiting,
         report.units.len(),
     );
-    for unit in &report.units {
+    print_units(&report.units, &report.names);
+}
+
+/// One line per unit, then its held proposals and its segments without a summary.
+fn print_units(units: &[RunUnit], names: &RunNames) {
+    for unit in units {
         let record = &unit.record;
-        let home = home_path(&report.names, record.home)
-            .unwrap_or_else(|| format!("home {}", record.home));
+        let home = home_path(names, record.home).unwrap_or_else(|| format!("home {}", record.home));
         if let Some(class) = &record.failed {
             println!("  {home}: failed: {}", escape_controls(class));
             continue;
@@ -146,10 +329,7 @@ fn print_table(report: &RunReport, dry_run: bool) {
                 NoSummary::WentOn => "ended with no final message",
                 NoSummary::Error => "ended on an error",
             };
-            println!(
-                "    no summary: {}: {how}",
-                segment_name(&report.names, segment)
-            );
+            println!("    no summary: {}: {how}", segment_name(names, segment));
         }
     }
 }
@@ -170,13 +350,18 @@ fn print_plain(report: &RunReport) {
     println!("nightly.waiting={}", run.waiting);
     println!("nightly.units={}", report.units.len());
     println!("nightly.failed={failed}");
-    for (n, unit) in report.units.iter().enumerate() {
+    print_plain_units(&report.units, &report.names);
+}
+
+/// The `nightly.unit.<n>.*` lines of each unit.
+fn print_plain_units(units: &[RunUnit], names: &RunNames) {
+    for (n, unit) in units.iter().enumerate() {
         let record = &unit.record;
         let key = format!("nightly.unit.{n}");
         let id = unit.id.map(|id| id.to_string()).unwrap_or_default();
         println!("{key}.id={id}");
         println!("{key}.home={}", record.home);
-        let path = home_path(&report.names, record.home).unwrap_or_default();
+        let path = home_path(names, record.home).unwrap_or_default();
         println!("{key}.home_path={path}");
         println!("{key}.read={}", record.read.len());
         println!("{key}.applied={}", record.applied.len());
@@ -195,7 +380,7 @@ fn print_plain(report: &RunReport) {
                 NoSummary::WentOn => "went_on",
                 NoSummary::Error => "error",
             };
-            let name = segment_name(&report.names, segment);
+            let name = segment_name(names, segment);
             println!("{key}.no_summary.{segment}={name}: {how}");
         }
     }

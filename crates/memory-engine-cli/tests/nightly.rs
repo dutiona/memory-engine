@@ -317,3 +317,344 @@ async fn a_busy_and_an_absent_server_are_told_apart() {
         "error: the server answered 500 Internal Server Error: storage\n".into(),
     );
 }
+
+// --- `nightly list` and `nightly show` (#1365): what the store keeps, read from its file ---
+
+const OLDER: &str = "2026-12-25T01:15:00.000000Z";
+const LAST: &str = "2026-12-26T01:15:00.000000Z";
+
+/// What a store of two runs holds.
+struct Kept {
+    _dir: TempDir,
+    db: std::path::PathBuf,
+    /// The unit of the older run, which holds one retirement.
+    unit: i64,
+    /// The copy the proposal retires, a text with a control character in it.
+    copy: i64,
+    /// The memory it is retired for.
+    original: i64,
+}
+
+/// A store whose job ran twice. The older run kept one unit, which proposes to retire a captured
+/// copy for a remembered memory; the last run kept one failed unit.
+async fn kept() -> Kept {
+    use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut engine = MemoryEngine::builder(4).path(db.clone()).build().unwrap();
+    let user = engine.ensure_scope_path("user:alice").await.unwrap();
+    let project = engine
+        .ensure_scope_path("user:alice/project:p")
+        .await
+        .unwrap();
+    let mut ids = [0; 2];
+    let texts = ["the port is 8080", "The  port is\t\n8080"];
+    for (id, (content, capture)) in ids.iter_mut().zip(texts.into_iter().zip([false, true])) {
+        let request = AddFactRequest {
+            content: content.into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some("user:alice/project:p".into()),
+            opts: Some(AddFactOptions {
+                metadata: capture.then(|| serde_json::json!({ "capture": "final_message" })),
+                ..AddFactOptions::default()
+            }),
+        };
+        let declared = memory_engine::EmbeddingFingerprint::new("mock", "test", 4);
+        *id = engine
+            .add_fact_precomputed(&request, vec![0.0, 1.0, 0.0, 0.0], &declared, None)
+            .await
+            .unwrap();
+    }
+    let [original, copy] = ids;
+
+    let older = Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap();
+    let class = engine.visibility_class(project, user).await.unwrap();
+    let prepared = engine.prepare_unit(class, older).await.unwrap();
+    let unit = engine.commit_unit(&prepared, &[]).await.unwrap();
+    assert_eq!(unit.record.held.len(), 1, "{:?}", unit.record.held);
+
+    let last = NightlyRun {
+        run: at(1, 15, 0),
+        trigger: NightlyTrigger::Request,
+        ended_at: Some(at(1, 16, 40)),
+        waiting: 0,
+    };
+    engine.keep_nightly_run(&last).await.unwrap();
+    engine
+        .fail_unit(project, last.run, "storage")
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    Kept {
+        _dir: dir,
+        db,
+        unit: unit.id.unwrap(),
+        copy,
+        original,
+    }
+}
+
+fn read(db: &std::path::Path, format: &str, args: &[&str]) -> String {
+    let out = cli()
+        .arg("--db")
+        .arg(db)
+        .args(["--format", format, "nightly"])
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test]
+async fn list_prints_every_kept_run() {
+    let kept = kept().await;
+    assert_eq!(
+        read(&kept.db, "table", &["list"]),
+        format!(
+            "{LAST}: 1 units, 1 failed, 0 held, 0 observed\n\
+             {OLDER}: 1 units, 0 failed, 1 held, 0 observed\n"
+        )
+    );
+    assert_eq!(
+        read(&kept.db, "plain", &["list"]),
+        format!(
+            "run={LAST} units=1 failed=1 held=0 observed=0\n\
+             run={OLDER} units=1 failed=0 held=1 observed=0\n"
+        )
+    );
+    let lines: serde_json::Value =
+        serde_json::from_str(&read(&kept.db, "json", &["list"])).unwrap();
+    assert_eq!(
+        lines,
+        serde_json::json!([
+            { "run": LAST, "units": 1, "failed": 1, "held": 0, "observed": 0 },
+            { "run": OLDER, "units": 1, "failed": 0, "held": 1, "observed": 0 },
+        ])
+    );
+
+    // A store that kept no run says so.
+    let dir = TempDir::new().unwrap();
+    let empty = dir.path().join("memory.db");
+    drop(
+        MemoryEngine::builder(4)
+            .path(empty.clone())
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(
+        read(&empty, "table", &["list"]),
+        "nightly job: no run kept\n"
+    );
+    assert_eq!(read(&empty, "plain", &["list"]), "");
+}
+
+#[tokio::test]
+async fn show_prints_a_run_as_status_prints_the_last() {
+    let kept = kept().await;
+    let Kept {
+        unit,
+        copy,
+        original,
+        ..
+    } = kept;
+    // The last run, with its own record, as `status` prints it.
+    let status = cli()
+        .arg("--db")
+        .arg(&kept.db)
+        .arg("status")
+        .assert()
+        .success();
+    let status = String::from_utf8(status.get_output().stdout.clone()).unwrap();
+    let last = read(&kept.db, "table", &["show", LAST]);
+    assert_eq!(
+        last,
+        "nightly job: last run 2026-12-26T01:15:00Z (request), ended 01:16:40Z; 0 segments \
+         marked, 0 waiting; 1 units, 1 failed\n  user:alice/project:p: failed: storage\n"
+    );
+    assert!(status.ends_with(&last), "{status}");
+
+    // An older run has no trigger, end or waiting count left.
+    assert_eq!(
+        read(&kept.db, "table", &["show", OLDER]),
+        format!(
+            "nightly job: run {OLDER}; 1 units, 0 failed\n  \
+             user:alice/project:p: 2 read, 0 applied, 1 held, 0 refused, 0 observed\n    \
+             held {unit}/0: retire memory {copy} for memory {original}: identical text\n"
+        )
+    );
+    let plain = read(&kept.db, "plain", &["show", OLDER]);
+    assert!(
+        plain.starts_with(&format!(
+            "nightly.run={OLDER}\nnightly.units=1\nnightly.failed=0\nnightly.unit.0.id={unit}\n"
+        )),
+        "{plain}"
+    );
+    assert!(!plain.contains("nightly.trigger=") && !plain.contains("nightly.waiting="));
+    let json: serde_json::Value =
+        serde_json::from_str(&read(&kept.db, "json", &["show", OLDER])).unwrap();
+    assert_eq!(json["run"], OLDER);
+    assert_eq!(json["last"], serde_json::Value::Null);
+    assert_eq!(json["units"][0]["id"], unit);
+    let json: serde_json::Value =
+        serde_json::from_str(&read(&kept.db, "json", &["show", LAST])).unwrap();
+    assert_eq!(json["last"]["trigger"], "request");
+}
+
+#[tokio::test]
+async fn show_prints_a_proposal_with_its_memories() {
+    let kept = kept().await;
+    let Kept {
+        unit,
+        copy,
+        original,
+        ..
+    } = kept;
+    let address = format!("{unit}/0");
+    // The copy to retire, then the memory it is retired for; a control character is escaped.
+    assert_eq!(
+        read(&kept.db, "table", &["show", &address]),
+        format!(
+            "held {address}: retire memory {copy} for memory {original}: identical text\n  \
+             #{copy} [final message, user:alice/project:p, active] The  port is\\t\\n8080\n  \
+             #{original} [remembered, user:alice/project:p, active] the port is 8080\n"
+        )
+    );
+    assert_eq!(
+        read(&kept.db, "plain", &["show", &address]),
+        format!(
+            "proposal={address}\n\
+             change=retire memory {copy} for memory {original}: identical text\n\
+             memory.0.id={copy}\nmemory.0.state=active\nmemory.0.kind=final message\n\
+             memory.0.home=user:alice/project:p\nmemory.0.content=The  port is\\t\\n8080\n\
+             memory.1.id={original}\nmemory.1.state=active\nmemory.1.kind=remembered\n\
+             memory.1.home=user:alice/project:p\nmemory.1.content=the port is 8080\n"
+        )
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&read(&kept.db, "json", &["show", &address])).unwrap();
+    assert_eq!(json["unit"], unit);
+    assert_eq!(
+        json["memories"][0]["found"]["content"],
+        "The  port is\t\n8080"
+    );
+
+    // An erased memory is named and marked.
+    cli()
+        .arg("--db")
+        .arg(&kept.db)
+        .args(["erase", "--fact", &copy.to_string()])
+        .assert()
+        .success();
+    let erased = read(&kept.db, "table", &["show", &address]);
+    assert!(
+        erased.contains(&format!("  #{copy} [erased]\n")),
+        "{erased}"
+    );
+    let plain = read(&kept.db, "plain", &["show", &address]);
+    assert!(
+        plain.contains("memory.0.state=erased\nmemory.1.id="),
+        "{plain}"
+    );
+}
+
+#[tokio::test]
+async fn show_refuses_what_it_cannot_find() {
+    let kept = kept().await;
+    let refused = |what: &str, sentence: String| {
+        cli()
+            .arg("--db")
+            .arg(&kept.db)
+            .args(["nightly", "show", what])
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(sentence));
+    };
+    refused(
+        "2026-12-27T01:15:00.000000Z",
+        "no kept run 2026-12-27T01:15:00.000000Z".into(),
+    );
+    refused(
+        &format!("{}/1", kept.unit),
+        format!("no proposal at {}/1", kept.unit),
+    );
+    refused("999/0", "no proposal at 999/0".into());
+    refused("x/0", "a proposal's address is <unit>/<position>".into());
+    refused(
+        &format!("{}/-1", kept.unit),
+        "a proposal's address is".into(),
+    );
+}
+
+#[tokio::test]
+async fn list_and_show_run_beside_a_writer_and_never_migrate() {
+    let kept = kept().await;
+    let held = StoreLock::acquire(&kept.db).unwrap();
+    assert!(read(&kept.db, "table", &["list"]).starts_with(LAST));
+    assert!(read(&kept.db, "table", &["show", OLDER]).starts_with("nightly job: run"));
+    drop(held);
+
+    // A store at an older schema is refused by both and left as it was.
+    let conn = rusqlite::Connection::open(&kept.db).unwrap();
+    conn.execute(
+        "UPDATE config SET value = '21' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    for args in [&["list"][..], &["show", OLDER]] {
+        cli()
+            .arg("--db")
+            .arg(&kept.db)
+            .arg("nightly")
+            .args(args)
+            .assert()
+            .failure()
+            .stdout("");
+    }
+    let conn = rusqlite::Connection::open(&kept.db).unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM config WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "21");
+}
+
+#[tokio::test]
+async fn a_run_request_still_needs_no_db_and_list_needs_one() {
+    let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
+    let answer = ResponseTemplate::new(200).set_body_json(&report);
+    let server = listener("/nightly/run", answer).await;
+    let port = server.address().port().to_string();
+    cli()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .success()
+        .stdout(SAMPLE);
+
+    cli()
+        .args(["nightly", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("give --db"));
+    let kept = kept().await;
+    cli()
+        .arg("--db")
+        .arg(&kept.db)
+        .args(["nightly", "--dry-run", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--dry-run goes with a run request",
+        ));
+    // No request was made for a read.
+    assert_eq!(asked(&server).await, ["/nightly/run"]);
+}

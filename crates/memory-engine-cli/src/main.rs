@@ -93,7 +93,8 @@ enum Commands {
     /// nightly job's last run. Read-only, without the engine: safe beside a running server
     Status,
     /// Ask the running server for a nightly run and print its report, each held proposal as
-    /// `<unit>/<position>`. Opens no store, takes no lock and needs no --db
+    /// `<unit>/<position>`: opens no store, takes no lock and needs no --db. With `list` or
+    /// `show`, read the runs the store keeps instead: read-only, with --db
     Nightly(commands::nightly::NightlyArgs),
 }
 
@@ -183,7 +184,7 @@ async fn main() -> ExitCode {
         Commands::Status => {
             commands::status::run(store(db), cli.format).map(|()| ExitCode::SUCCESS)
         }
-        Commands::Nightly(ref args) => commands::nightly::run(args, cli.format)
+        Commands::Nightly(ref args) => commands::nightly::run(args, db, cli.format)
             .await
             .map(|()| ExitCode::SUCCESS),
     };
