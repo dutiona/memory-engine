@@ -28,7 +28,8 @@ and it needs the store lock the running server holds.
 2. **The host's token line.** The machine an upload is filed under is the one its token names, so each source host
    uploads with its own token: a host that still runs keeps its own, and a retired host gets a line for its run, removed
    after it. Mint the line as [Transport and authentication](reference/mcp-server.md#transport-and-authentication)
-   shows, and restart the server, which reads the token file at start only.
+   shows, and restart the server, which reads the token file at start only. When a computer is renamed, keep its token: the
+   machine's name belongs to the token and not to the computer. A new name starts a new machine, without the old one's history.
 3. **The author denylist.** Set `ME_REDACT_DENYLIST_FILE` in the server's unit to a mounted file of literals, one per
    line (the names, hosts and paths the history may hold), and restart. Without it every upload answers 503. Check the
    first dry run's `denylist_literals`: it is the number of literals the server loaded. From that restart on, live
