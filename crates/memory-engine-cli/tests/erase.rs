@@ -454,17 +454,6 @@ async fn erase_machine_keeps_every_other_machine() {
     );
 }
 
-/// The store's embedding identity, for the importer.
-struct Fixed;
-impl memory_engine::EmbeddingProvider for Fixed {
-    fn embed(&self, _: &str) -> memory_engine::Result<Vec<f32>> {
-        Ok(vec![0.1, 0.2, 0.3, 0.4])
-    }
-    fn fingerprint(&self) -> memory_engine::EmbeddingFingerprint {
-        memory_engine::EmbeddingFingerprint::new("mock", "test", 4)
-    }
-}
-
 #[tokio::test]
 async fn erase_keeps_a_forgotten_facts_tombstone() {
     let (dir, db) = store().await;
@@ -486,13 +475,14 @@ async fn erase_keeps_a_forgotten_facts_tombstone() {
     let report = engine
         .bootstrap_memory_directory(
             &memories,
-            std::sync::Arc::new(Fixed),
-            &memory_engine::BootstrapConfig::default(),
-            None,
+            &memory_engine::BootstrapConfig {
+                scope: Some("project:demo".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
-    assert_eq!(report.facts_blocked, 1, "the block survives the erasure");
+    assert_eq!(report.totals().blocked, 1, "the block survives the erasure");
 }
 
 #[tokio::test]

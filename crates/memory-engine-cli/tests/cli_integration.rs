@@ -1121,26 +1121,6 @@ async fn unreachable_embedder_batch_ingest_fails_cleanly() {
 }
 
 #[tokio::test]
-async fn unreachable_embedder_bootstrap_fails_cleanly() {
-    let (dir, db_path) = create_test_db().await;
-    let memory = dir.path().join("memory");
-    std::fs::create_dir(&memory).unwrap();
-    std::fs::write(
-        memory.join("note.md"),
-        "# A note\n\nSome remembered text.\n",
-    )
-    .unwrap();
-    let output = cli()
-        .args(["--db", db_path.to_str().unwrap(), "bootstrap"])
-        .args(["--memory-dir", memory.to_str().unwrap()])
-        .args(["--embed-url", UNREACHABLE_EMBEDDER, "--embed-model", "mock"])
-        .args(["--embed-provider", "test"])
-        .output()
-        .unwrap();
-    assert_clean_failure(&output, "embedding HTTP request failed");
-}
-
-#[tokio::test]
 async fn query_refuses_an_embedder_whose_identity_differs() {
     // The store is stamped mock/test/4; a vector query through another model would
     // silently retrieve against a foreign vector space.

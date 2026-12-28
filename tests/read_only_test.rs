@@ -187,10 +187,8 @@ async fn read_only_engine_rejects_empty_batch() {
 }
 
 /// #972: `reconstruct` and the `bootstrap_*` family are public write APIs that do
-/// substantial work (fingerprint validation; file parsing + consumer extraction) before
-/// the write. They now fail fast at entry with `ReadOnly`. In particular this locks the
-/// `bootstrap_directory` fix: it used to catch the per-session `ReadOnly`, log it, and
-/// return `Ok(aggregate)` — silently swallowing the error it documents.
+/// substantial work (fingerprint validation; reading files) before the write. They fail
+/// fast at entry with `ReadOnly`.
 #[tokio::test]
 async fn read_only_engine_rejects_reconstruct_and_bootstrap() {
     use std::sync::Arc;
@@ -221,23 +219,18 @@ async fn read_only_engine_rejects_reconstruct_and_bootstrap() {
         "reconstruct on a read-only engine must be ReadOnly, got {err:?}"
     );
 
-    // bootstrap_directory: fails fast at entry rather than swallowing per-session ReadOnly
-    // and returning Ok. Empty session dir → the ReadOnly must still surface.
+    // Both imports fail at entry: an empty directory answers `ReadOnly` too.
     let sessions = tempdir().unwrap();
-    let err = engine
-        .bootstrap_directory(
-            sessions.path(),
-            embedder,
-            Arc::new(memory_engine::KeywordExtractor),
-            &memory_engine::BootstrapConfig::default(),
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, MemoryError::ReadOnly),
-        "bootstrap_directory on a read-only engine must be ReadOnly (not a swallowed Ok), got {err:?}"
-    );
+    let config = memory_engine::BootstrapConfig::default();
+    for import in [
+        engine.bootstrap_directory(sessions.path(), &config).await,
+        engine
+            .bootstrap_memory_directory(sessions.path(), &config)
+            .await,
+    ] {
+        let err = import.unwrap_err();
+        assert!(matches!(err, MemoryError::ReadOnly), "{err:?}");
+    }
 }
 
 #[tokio::test]

@@ -808,12 +808,6 @@ async fn the_extensibility_guide_runs() -> Result<(), memory_engine::MemoryError
 
     // Check active reranker
     assert_eq!(engine.reranker_name(), Some("cross_encoder"));
-    use memory_engine::bootstrap::KeywordExtractor;
-
-    let extractor = KeywordExtractor;
-    // Bug + Success → Procedural fact at importance 0.7
-    // Convention + any → Procedural fact at importance 0.8
-    // Decision + any → Semantic fact at importance 0.6
     let policy = PrunePolicy {
         half_life_days: 90.0,
         min_importance: 0.2,
@@ -931,87 +925,45 @@ fn the_builder_guide_runs() -> Result<(), memory_engine::MemoryError> {
     Ok(())
 }
 
-#[allow(dead_code)] // compiled only: its body is the reader's
-mod bootstrapping {
-    use super::reqwest;
-
-    use memory_engine::bootstrap::{
-        CandidateEpisode, ExtractedFact, SessionExtractor, SessionOutcome,
-    };
-    use memory_engine::error::Result;
-
-    struct LlmExtractor {
-        client: reqwest::blocking::Client,
-        api_key: String,
-    }
-
-    impl SessionExtractor for LlmExtractor {
-        fn extract(
-            &self,
-            episode: &CandidateEpisode,
-            outcome: &SessionOutcome,
-        ) -> Result<Vec<ExtractedFact>> {
-            // Build a prompt from episode.turns, episode.category,
-            // and the session outcome, then call your LLM API.
-            // Return one or more ExtractedFact with content, fact_type,
-            // importance, category, and metadata.
-            todo!("call LLM")
-        }
-    }
-}
-
 #[tokio::test]
 async fn the_bootstrapping_guide_runs() -> Result<(), memory_engine::MemoryError> {
-    use quickstart::DummyEmbedder as MyEmbedder;
+    let embedder = quickstart::DummyEmbedder;
 
     in_a_scratch_directory();
-    std::fs::write("session.jsonl", "")?;
-    std::fs::create_dir_all("sessions")?;
-    use std::io::Cursor;
-    use std::sync::Arc;
-
-    use memory_engine::bootstrap::{BootstrapConfig, KeywordExtractor};
-    use memory_engine::{EmbeddingProvider, MemoryEngine};
-
-    let engine = MemoryEngine::builder(384).build()?;
-    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(MyEmbedder); // your model
-    let config = BootstrapConfig::default();
-
-    // Bootstrap a single session log, such as a copy of ~/.claude/projects/<project>/<session>.jsonl
-    let jsonl_data = std::fs::read("session.jsonl")?;
-    let report = engine
-        .bootstrap_session(
-            Cursor::new(jsonl_data),
-            Arc::clone(&embedder),
-            Arc::new(KeywordExtractor),
-            &config,
-            None, // no auto-pin classifier
-        )
-        .await?;
-
-    println!(
-        "Processed {} sessions, created {} facts",
-        report.sessions_processed, report.facts_created
-    );
+    std::fs::create_dir_all("logs")?;
     use std::path::Path;
 
-    let report = engine
-        .bootstrap_directory(
-            Path::new("sessions"),
-            Arc::clone(&embedder),
-            Arc::new(KeywordExtractor),
-            &config,
-            None,
-        )
-        .await?;
-    {
-        use memory_engine::bootstrap::BootstrapConfig;
+    use memory_engine::{BootstrapConfig, MemoryEngine};
 
-        let config = BootstrapConfig {
-            scope: Some("project:my-app".into()),
-            max_turns: 100,
-            ..Default::default()
-        };
+    let engine = MemoryEngine::builder(384).path("memory.db").build()?;
+    let mut config = BootstrapConfig {
+        scope: Some("project:my-app".into()),
+        dry_run: true,
+        ..BootstrapConfig::default()
+    };
+    let preview = engine
+        .bootstrap_directory(Path::new("logs"), &config)
+        .await?;
+    for file in &preview.files {
+        println!("{}: {} memories", file.file, file.memories.len());
+    }
+
+    config.dry_run = false;
+    let report = engine
+        .bootstrap_directory(Path::new("logs"), &config)
+        .await?;
+    println!("{} memories created", report.totals().created);
+    use memory_engine::{Backoff, EmbeddingProvider, NextEmbedding, Settled};
+
+    while let NextEmbedding::Due(item) = engine.next_embedding().await? {
+        let vector = embedder.embed(&item.content);
+        let model = embedder.fingerprint();
+        let settled = engine
+            .settle_embedding(&item, vector, &model, Backoff::DEFAULT)
+            .await?;
+        if settled != Settled::Embedded {
+            break; // see `Settled` for what each answer asks of you
+        }
     }
     Ok(())
 }

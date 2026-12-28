@@ -718,7 +718,7 @@ pub struct ItemSummary {
 }
 
 /// A memory an import made, or a commit would make.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FactPreview {
     /// The event ID of the item it comes from.
     pub event_id: String,
@@ -764,7 +764,8 @@ pub struct FactPreview {
 /// assert_eq!(format!("{prompt:?}"), "Prompt { line: 7, .. }");
 /// assert_eq!(format!("{call:?}"), "ToolUse { line: 8, .. }");
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackfillEventSample {
     /// One prompt event's stored text.
     Prompt {

@@ -1,477 +1,310 @@
+//! The import of a person's own Claude Code files into an embedded store (#1172): each file through
+//! the reader and the import the backfill route uses, so one file gives one set of facts.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
 use crate::bootstrap::{
-    BootstrapConfig, BootstrapReport, ParsedSession, PrepareCtx, PreparedSession, SessionExtractor,
+    BootstrapConfig, BootstrapReport, CLIENT, FileOutcome, FileReport, MACHINE, collect_files,
+    first_session, read_memory_file, transcript,
 };
-use crate::error::Result;
-use crate::storage::{BootstrapIngestOutcome, ImportOutcome};
-use crate::traits::{EmbeddingProvider, PersistenceClassifier};
-use crate::types::{EventFilter, FactType};
+use crate::error::{ConflictError, MemoryError, Result};
+use crate::limits::{BACKFILL_BODY_BYTES, BACKFILL_TRANSCRIPT_BYTES};
+use crate::redact;
+use crate::types::lifecycle::{
+    BackfillEventSample, BatchMode, ImportItem, ImportOutcome, Imported, Upload,
+};
+use crate::types::{EventFilter, Timestamp};
 
 use super::{MemoryEngine, spawn_join_err};
 
+/// Redaction does not settle on a file's path, which is stored with its events.
+const UNSETTLED_PATH: &str = "its path does not settle under redaction";
+
+/// The two kinds of file, named as the backfill route names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Transcript,
+    MemoryFile,
+}
+
+impl Kind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Transcript => "transcript",
+            Self::MemoryFile => "memory-file",
+        }
+    }
+
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Transcript => "jsonl",
+            Self::MemoryFile => "md",
+        }
+    }
+
+    /// The route's limit, and why a larger file is refused.
+    const fn limit(self) -> (usize, &'static str) {
+        match self {
+            Self::Transcript => (BACKFILL_TRANSCRIPT_BYTES, "over 512 MiB"),
+            Self::MemoryFile => (BACKFILL_BODY_BYTES, "over 256 MiB"),
+        }
+    }
+}
+
+/// A file, read once: the import walks it more than once, and a log can grow meanwhile.
+struct Body {
+    bytes: Vec<u8>,
+    modified: Timestamp,
+}
+
+/// Read at most `limit` bytes of `path` and one more, which says that there are more.
+fn read_file(path: &Path, limit: usize) -> std::io::Result<Body> {
+    let file = std::fs::File::open(path)?;
+    let modified = file.metadata()?.modified()?.into();
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Body { bytes, modified })
+}
+
 impl MemoryEngine {
-    // --- Internal helpers ---
-
-    /// Resolve (or create) the scope for a bootstrap config, returning its ID.
+    /// Import every Claude Code session log under `dir`, such as `~/.claude/projects`: the `*.jsonl`
+    /// files at any depth, but for `subagents/` folders.
     ///
-    /// When `scope` is `Some(path)`, ensures the path exists in the DB (port write)
-    /// and mirrors the chain into the in-memory scope tree cache. When `None`,
-    /// returns 1 (root scope). The scope is resolved up front — autocommit-separate
-    /// from the import savepoints below the seam, matching the prior behavior.
+    /// Each file goes through [`transcript::read_each`] and
+    /// [`import_backfill_from`](Self::import_backfill_from), as an upload to the backfill route does,
+    /// in one transaction of its own. A completed turn's final message and a compaction summary are
+    /// each one memory, whole; every prompt and tool call goes to the event log, a tool's texts cut to
+    /// 512 bytes. All of it is redacted first, with the built-in rules and `config.denylist`.
     ///
-    /// # Errors
+    /// The memories are queued for their vectors: full-text search finds them at once, and
+    /// [`next_embedding`](Self::next_embedding) hands them out. A second run stores only what is new.
+    /// Everything is filed under the machine name [`MACHINE`], so an erasure of that machine takes the
+    /// whole import back.
     ///
-    /// Returns errors from `ensure_scope_path` or the scope cache walk.
-    async fn resolve_bootstrap_scope(&self, scope: Option<&str>) -> Result<i64> {
-        match scope {
-            Some(path) => {
-                let id = self.storage.ensure_scope_path(path).await?;
-                self.cache_scope_chain(id).await?;
-                Ok(id)
-            }
-            None => Ok(1), // root scope
-        }
-    }
-
-    /// The idempotency filter for a bootstrap session marker (`session_id` +
-    /// `source = "bootstrap"`) — the same predicate the marker event is written with.
-    fn bootstrap_marker_filter(session_id: &str) -> EventFilter {
-        EventFilter {
-            session_id: Some(session_id.to_string()),
-            source: Some("bootstrap".into()),
-            ..EventFilter::default()
-        }
-    }
-
-    /// Drive one parsed session to completion: idempotency check → prepare (embed,
-    /// off the async executor) → one atomic marked-batch ingest → report assembly.
-    ///
-    /// Shared by [`bootstrap_session`](Self::bootstrap_session) and the per-file loop
-    /// of [`bootstrap_directory`](Self::bootstrap_directory). The consumer callbacks
-    /// (`extract`/`embed`/`should_pin`) run inside [`spawn_blocking`](tokio::task::spawn_blocking)
-    /// (a blocking `EmbeddingProvider`/`SessionExtractor` must not park the runtime);
-    /// the only DB touch is the single `ingest_bootstrap_batch_atomic` call, so the write
-    /// lock is held only for the durable write, never across embedding.
+    /// With `config.dry_run` nothing is stored, and the report says what would be.
     ///
     /// # Errors
     ///
-    /// Returns errors from embedding, extraction, or the atomic ingest.
-    async fn bootstrap_one_session(
-        &self,
-        parsed: ParsedSession,
-        embedder: Arc<dyn EmbeddingProvider>,
-        extractor: Arc<dyn SessionExtractor>,
-        config: &BootstrapConfig,
-        classifier: Option<Arc<dyn PersistenceClassifier>>,
-        scope_id: i64,
-    ) -> Result<BootstrapReport> {
-        let mut report = BootstrapReport {
-            entries_parsed: parsed.entries.len(),
-            entries_malformed: parsed.malformed,
-            ..BootstrapReport::default()
-        };
-
-        // No session_id — nothing to bootstrap (but entries parsed fine).
-        if parsed.session_id.is_empty() {
-            return Ok(report);
-        }
-
-        // The bootstrap-marker idempotency filter (only when `skip_existing`). Built here,
-        // before `parsed` is moved into the prepare closure, so it can be reused for BOTH
-        // the cheap read-pool early-out below AND the authoritative under-lock guard
-        // passed to `ingest_bootstrap_batch_atomic` (#816 B1).
-        let skip_filter = config
-            .skip_existing
-            .then(|| Self::bootstrap_marker_filter(&parsed.session_id));
-
-        // --- Cheap early-out, BEFORE the expensive embed: skip a session already
-        //     bootstrapped. Optimization only — it runs on the read pool and races the
-        //     write, so it is NOT authoritative; the guard inside the atomic ingest below
-        //     is what makes concurrent same-session bootstraps non-duplicating. ---
-        if let Some(filter) = &skip_filter
-            && self.storage.count_events(filter).await? > 0
-        {
-            report.sessions_skipped = 1;
-            return Ok(report);
-        }
-
-        // --- Prepare (reconstruct → classify → prefilter → extract → embed) off the
-        //     async executor — the consumer callbacks may block. ---
-        let fingerprint = embedder.fingerprint();
-        let config_owned = config.clone();
-        let prepared: PreparedSession = tokio::task::spawn_blocking(move || {
-            let ctx = PrepareCtx {
-                embedder: &*embedder,
-                extractor: &*extractor,
-                config: &config_owned,
-                classifier: classifier.as_deref(),
-                scope_id,
-            };
-            crate::bootstrap::prepare_session(&ctx, &parsed)
-        })
-        .await
-        .map_err(spawn_join_err)??;
-
-        let PreparedSession {
-            marker,
-            facts,
-            report: prepared_report,
-        } = prepared;
-        // Split the accounting metadata off before the facts are moved into the port
-        // (which consumes them to stamp `source_event_id`).
-        let mut metas = Vec::with_capacity(facts.len());
-        let mut new_facts = Vec::with_capacity(facts.len());
-        for (fact, redactions) in facts {
-            metas.push((fact.fact_type, fact.base_importance, redactions));
-            new_facts.push(fact);
-        }
-
-        // --- Atomic ingest: under-lock idempotency guard + marker + batch,
-        //     dedup-with-reinforce, identity stamp. ---
-        let flags = match self
-            .storage
-            .ingest_bootstrap_batch_atomic(
-                Some(&marker),
-                skip_filter.as_ref(),
-                new_facts,
-                &fingerprint,
-                self.embed_dim,
-            )
-            .await?
-        {
-            // Lost the race with a concurrent same-session bootstrap that committed its
-            // marker between our early-out and this write. Report a clean skip (matching
-            // the pre-embed early-out) and discard the prepared work — do NOT merge the
-            // prepare-time tallies, so a raced-skip looks exactly like an early skip.
-            BootstrapIngestOutcome::Skipped => {
-                report.sessions_skipped = 1;
-                return Ok(report);
-            }
-            BootstrapIngestOutcome::Ingested(flags) => flags,
-        };
-
-        // Fold the prepare-time tallies (turns / candidates / outcome / category /
-        // turn-level redactions / events) into the entries-seeded report — only on the
-        // ingested path (a raced-skip returned above with just entries + sessions_skipped).
-        report.merge(&prepared_report);
-
-        // --- Report accounting from the per-fact created/reinforced flags. ---
-        // The port returns exactly one flag per input fact, in order (its documented
-        // contract), so `metas` (one per fact) and `flags` align 1:1. Guard that now-
-        // cross-crate invariant: a mismatch would let `zip` silently truncate into an
-        // under-counted report, so surface it as a typed error rather than drop rows (#725).
-        if metas.len() != flags.len() {
-            return Err(crate::error::MemoryError::Internal(format!(
-                "bootstrap ingest returned {} flags for {} facts (port contract violation)",
-                flags.len(),
-                metas.len()
-            )));
-        }
-        let mut importance_sum = 0.0;
-        for ((fact_type, base_importance, redactions), outcome) in metas.into_iter().zip(flags) {
-            // A reinforcement or a forget's block adds no new row: no prewarm / importance /
-            // redaction count (the audit counter stays idempotent across re-runs).
-            if matches!(outcome, ImportOutcome::Reinforced(_)) {
-                report.facts_reinforced += 1;
-            } else if outcome == ImportOutcome::Blocked {
-                report.facts_blocked += 1;
-            } else {
-                report.facts_created += 1;
-                report.secrets_redacted += redactions;
-                match fact_type {
-                    FactType::Episodic => report.prewarm_metrics.episodic_count += 1,
-                    FactType::Semantic => report.prewarm_metrics.semantic_count += 1,
-                    FactType::Procedural => report.prewarm_metrics.procedural_count += 1,
-                }
-                importance_sum += base_importance;
-            }
-        }
-        let total = report.prewarm_metrics.total_count();
-        if total > 0 {
-            // Episode tally is tiny (<< 2^52): the usize -> f64 cast cannot lose
-            // precision, so the direct cast is clearest.
-            #[allow(clippy::cast_precision_loss)]
-            {
-                report.prewarm_metrics.avg_importance = importance_sum / total as f64;
-            }
-        }
-        report.sessions_processed = 1;
-        // #1024 (decision 6): the store total takes bootstrap's audited count, which also
-        // holds turns scrubbed before extraction.
-        self.tally(
-            u64::try_from(report.secrets_redacted).unwrap_or(u64::MAX),
-            0,
-        )
-        .await;
-        Ok(report)
-    }
-
-    // --- Public API: Bootstrap ---
-
-    /// Bootstrap a single JSONL session log into historical memory.
+    /// `MemoryError::ReadOnly` on a read-only engine, a dry run included; `MemoryError::Io` when the
+    /// directory cannot be walked; a store error, which ends the run: the files before it stay
+    /// imported. A file that cannot be imported is no error: its report says why.
     ///
-    /// Parses the session log, extracts noteworthy episodes via keyword pre-filter,
-    /// classifies session outcome, embeds the extracted facts, and ingests them in a
-    /// single `SQLite` savepoint below the seam (all-or-nothing per session). Parsing
-    /// and the (possibly blocking) embedder/extractor calls run on a blocking thread;
-    /// only the atomic ingest touches the DB.
+    /// # Examples
     ///
-    /// For LLM-powered extraction, provide a custom [`SessionExtractor`].
-    /// The default [`KeywordExtractor`](crate::bootstrap::KeywordExtractor) requires no LLM.
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::{BootstrapConfig, MemoryEngine};
     ///
-    /// Redaction (#1024): every turn is scrubbed (with the configured denylist) before extraction,
-    /// and every fact again before it is embedded or stored; the run's `secrets_redacted` is added
-    /// to the store's redaction total.
+    /// let logs = tempfile::tempdir()?;
+    /// let log = r#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-03-19T10:00:00Z","message":{"content":"Add a flag."}}
+    /// {"type":"assistant","uuid":"a1","sessionId":"s1","timestamp":"2026-03-19T10:00:09Z","message":{"id":"m1","stop_reason":"end_turn","content":[{"type":"text","text":"Added --verbose."}]}}
+    /// "#;
+    /// std::fs::write(logs.path().join("s1.jsonl"), log)?;
+    /// let engine = MemoryEngine::builder(4).build()?;
     ///
-    /// # Errors
+    /// let mut config = BootstrapConfig { scope: Some("history".into()), dry_run: true, ..Default::default() };
+    /// let preview = engine.bootstrap_directory(logs.path(), &config).await?;
+    /// assert_eq!(preview.files[0].memories[0].preview, "Added --verbose.");
+    /// assert!(engine.list_active_facts(None).await?.is_empty());
     ///
-    /// Returns `MemoryError::ReadOnly` if the engine was opened read-only.
-    /// Returns errors from embedding, DB insertion, or scope resolution.
-    pub async fn bootstrap_session(
-        &self,
-        reader: impl std::io::BufRead + Send + 'static,
-        embedder: Arc<dyn EmbeddingProvider>,
-        extractor: Arc<dyn crate::bootstrap::SessionExtractor>,
-        config: &crate::bootstrap::BootstrapConfig,
-        classifier: Option<Arc<dyn PersistenceClassifier>>,
-    ) -> Result<crate::bootstrap::BootstrapReport> {
-        self.ensure_open()?;
-        self.ensure_writable()?; // #972: fail fast before parsing/extraction + the per-session ingests
-        let scope_id = self
-            .resolve_bootstrap_scope(config.scope.as_deref())
-            .await?;
-        // Parse on a blocking thread (file I/O), then drive the shared pipeline.
-        let cfg = config.clone();
-        let parsed =
-            tokio::task::spawn_blocking(move || crate::bootstrap::parse_session(reader, &cfg))
-                .await
-                .map_err(spawn_join_err)?;
-        self.bootstrap_one_session(parsed, embedder, extractor, config, classifier, scope_id)
-            .await
-    }
-
-    /// Bootstrap all JSONL session logs in a directory.
-    ///
-    /// Discovers `*.jsonl` files at any depth, skipping `subagents/` subdirectories.
-    /// Each session is processed independently within its own savepoint; an
-    /// unreadable file or a per-session failure is logged and skipped (not fatal),
-    /// and reports are aggregated.
-    ///
-    /// Redaction (#1024): as [`bootstrap_session`](Self::bootstrap_session), per session file.
-    ///
-    /// # Errors
-    ///
-    /// Returns `MemoryError::ReadOnly` if the engine was opened read-only.
-    /// Returns `MemoryError::Io` for directory traversal failures.
+    /// config.dry_run = false;
+    /// let report = engine.bootstrap_directory(logs.path(), &config).await?;
+    /// assert_eq!((report.totals().events, report.totals().created), (2, 1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # }).unwrap();
+    /// ```
     pub async fn bootstrap_directory(
         &self,
-        dir: &std::path::Path,
-        embedder: Arc<dyn EmbeddingProvider>,
-        extractor: Arc<dyn crate::bootstrap::SessionExtractor>,
-        config: &crate::bootstrap::BootstrapConfig,
-        classifier: Option<Arc<dyn PersistenceClassifier>>,
-    ) -> Result<crate::bootstrap::BootstrapReport> {
-        self.ensure_open()?;
-        self.ensure_writable()?; // #972: fail fast before parsing/extraction + the per-session ingests
-        let scope_id = self
-            .resolve_bootstrap_scope(config.scope.as_deref())
-            .await?;
-
-        // Discover the session files on a blocking thread (recursive dir I/O).
-        let dir = dir.to_path_buf();
-        let files = tokio::task::spawn_blocking(move || {
-            let mut files = Vec::new();
-            crate::bootstrap::collect_jsonl_files(&dir, &mut files)?;
-            files.sort();
-            Ok::<_, std::io::Error>(files)
-        })
-        .await
-        .map_err(spawn_join_err)??;
-
-        let mut aggregate = crate::bootstrap::BootstrapReport::default();
-        for path in files {
-            let cfg = config.clone();
-            let path_for_log = path.clone();
-            // Open + parse this file on a blocking thread; a read failure is skipped.
-            let opened = tokio::task::spawn_blocking(move || {
-                std::fs::File::open(&path).map(|file| {
-                    crate::bootstrap::parse_session(std::io::BufReader::new(file), &cfg)
-                })
-            })
-            .await
-            .map_err(spawn_join_err)?;
-            let parsed = match opened {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    tracing::warn!(path = %path_for_log.display(), error = %e, "skipping unreadable session file");
-                    continue;
-                }
-            };
-            match self
-                .bootstrap_one_session(
-                    parsed,
-                    embedder.clone(),
-                    extractor.clone(),
-                    config,
-                    classifier.clone(),
-                    scope_id,
-                )
-                .await
-            {
-                Ok(report) => aggregate.merge(&report),
-                Err(e) => {
-                    tracing::warn!(path = %path_for_log.display(), error = %e, "skipping session file");
-                }
-            }
-        }
-        Ok(aggregate)
+        dir: &Path,
+        config: &BootstrapConfig,
+    ) -> Result<BootstrapReport> {
+        self.bootstrap_files(dir, config, Kind::Transcript).await
     }
 
-    /// Import native `.md` memory files (recursive) from a directory.
+    /// Import every native memory file under `dir`: the `*.md` files at any depth, each `MEMORY.md`
+    /// index and empty stub left out.
     ///
-    /// Each file becomes one fact with a **backdated** `t_created` (frontmatter
-    /// date, else a filename-encoded date, else file mtime), type-routed from its
-    /// frontmatter `type:`, redaction-gated, and dedup-with-reinforced. Unlike
-    /// [`Self::bootstrap_directory`] this path has no session/turn structure and no
-    /// LLM extractor — the file body is the fact. Sources are read-only.
-    ///
-    /// Facts are written one at a time in **autocommit** (no wrapping savepoint):
-    /// one bad file does not abort the batch, and a re-run is idempotent
-    /// (dedup-with-reinforcement). Per-file parsing + embedding run on a blocking
-    /// thread; the write is a single marker-less `ingest_bootstrap_batch_atomic` port call.
-    ///
-    /// The embedding identity is stamped meta-first (#643) before the first file,
-    /// because this path is autocommit-per-file (no wrapping savepoint to defer under).
+    /// As [`bootstrap_directory`](Self::bootstrap_directory), with one memory per file: its body, typed
+    /// by its frontmatter and dated by it, else by its name, else by its modification time. A memory
+    /// whose text its scope holds already reinforces that one.
     ///
     /// # Errors
     ///
-    /// Returns `MemoryError::ReadOnly` if the engine was opened read-only.
-    /// Returns `MemoryError::Io` for directory traversal failures, or an
-    /// embedding/DB error (which aborts; a re-run resumes idempotently).
+    /// As [`bootstrap_directory`](Self::bootstrap_directory).
     pub async fn bootstrap_memory_directory(
         &self,
-        dir: &std::path::Path,
-        embedder: Arc<dyn EmbeddingProvider>,
-        config: &crate::bootstrap::BootstrapConfig,
-        classifier: Option<Arc<dyn PersistenceClassifier>>,
-    ) -> Result<crate::bootstrap::BootstrapReport> {
+        dir: &Path,
+        config: &BootstrapConfig,
+    ) -> Result<BootstrapReport> {
+        self.bootstrap_files(dir, config, Kind::MemoryFile).await
+    }
+
+    async fn bootstrap_files(
+        &self,
+        dir: &Path,
+        config: &BootstrapConfig,
+        kind: Kind,
+    ) -> Result<BootstrapReport> {
         self.ensure_open()?;
-        self.ensure_writable()?; // #972: fail fast before parsing/extraction + the per-session ingests
-        let scope_id = self
-            .resolve_bootstrap_scope(config.scope.as_deref())
-            .await?;
-
-        // Meta-first identity stamp (#643): record before the first file, because this
-        // path is autocommit-per-file (no wrapping savepoint to defer the stamp under).
-        let fingerprint = embedder.fingerprint();
-        self.storage
-            .record_embedding_fingerprint_if_absent(&fingerprint, self.embed_dim)
-            .await?;
-
-        // Discover the `.md` files on a blocking thread (recursive dir I/O).
-        let dir = dir.to_path_buf();
-        let files = tokio::task::spawn_blocking(move || {
-            let mut files = Vec::new();
-            crate::bootstrap::memory_dir::collect_md_files(&dir, &mut files)?;
-            files.sort();
-            Ok::<_, std::io::Error>(files)
-        })
-        .await
-        .map_err(spawn_join_err)??;
-
-        let mut report = crate::bootstrap::BootstrapReport::default();
-        let mut importance_sum = 0.0;
-        for path in files {
-            let embedder = Arc::clone(&embedder);
-            let cfg = config.clone();
-            let classifier = classifier.clone();
-            // Read + parse + embed one file on a blocking thread.
-            let outcome = tokio::task::spawn_blocking(move || {
-                crate::bootstrap::memory_dir::prepare_memory_file(
-                    &path,
-                    &*embedder,
-                    &cfg,
-                    classifier.as_deref(),
-                    scope_id,
-                )
-            })
+        self.ensure_writable()?;
+        let root = dir.to_path_buf();
+        let files = tokio::task::spawn_blocking(move || collect_files(&root, kind.extension()))
             .await
             .map_err(spawn_join_err)??;
-
-            match outcome {
-                None => report.memory_files_skipped += 1,
-                Some((fact, redactions)) => {
-                    report.memory_files_parsed += 1;
-                    let fact_type = fact.fact_type;
-                    let base_importance = fact.base_importance;
-                    // Autocommit-per-file semantics preserved: each file is its own
-                    // one-fact, marker-less bootstrap batch (own savepoint). Routing
-                    // through the bootstrap primitive keeps the `.md` path from
-                    // populating the live HNSW index, matching the session path and the
-                    // pre-#816 behavior.
-                    // No idempotency filter: the `.md` path dedups on content, so it
-                    // never skips → always `Ingested` with exactly one flag (one fact in).
-                    // Enforce that storage-port contract with a typed error, mirroring the
-                    // session path's length guard above (#725): an out-of-contract backend
-                    // must fail loudly, not silently miscount facts_created/reinforced/
-                    // secrets_redacted in release (a `debug_assert` would compile out there).
-                    let outcome = match self
-                        .storage
-                        .ingest_bootstrap_batch_atomic(
-                            None,
-                            None,
-                            vec![fact],
-                            &fingerprint,
-                            self.embed_dim,
-                        )
-                        .await?
-                    {
-                        BootstrapIngestOutcome::Ingested(flags) => match flags.as_slice() {
-                            [outcome] => *outcome,
-                            other => {
-                                return Err(crate::error::MemoryError::Internal(format!(
-                                    "memory-dir bootstrap ingest returned {} flags for 1 fact (port contract violation)",
-                                    other.len()
-                                )));
-                            }
-                        },
-                        BootstrapIngestOutcome::Skipped => {
-                            return Err(crate::error::MemoryError::Internal(
-                                "memory-dir bootstrap passed no skip filter but storage returned Skipped (port contract violation)"
-                                    .to_string(),
-                            ));
-                        }
-                    };
-                    if matches!(outcome, ImportOutcome::Reinforced(_)) {
-                        report.facts_reinforced += 1;
-                    } else if outcome == ImportOutcome::Blocked {
-                        report.facts_blocked += 1;
-                    } else {
-                        report.facts_created += 1;
-                        report.secrets_redacted += redactions;
-                        // Each file commits on its own, so it counts now: a later file's
-                        // failure must not drop it (#1024, decision 6).
-                        self.tally(u64::try_from(redactions).unwrap_or(u64::MAX), 0)
-                            .await;
-                        match fact_type {
-                            FactType::Episodic => report.prewarm_metrics.episodic_count += 1,
-                            FactType::Semantic => report.prewarm_metrics.semantic_count += 1,
-                            FactType::Procedural => report.prewarm_metrics.procedural_count += 1,
-                        }
-                        importance_sum += base_importance;
-                    }
-                }
-            }
-        }
-        let total = report.prewarm_metrics.total_count();
-        if total > 0 {
-            // Tiny tally (<< 2^52): the usize -> f64 cast cannot lose precision.
-            #[allow(clippy::cast_precision_loss)]
-            {
-                report.prewarm_metrics.avg_importance = importance_sum / total as f64;
-            }
+        // Only a store an older release bootstrapped holds a marker to look for.
+        let marked = kind == Kind::Transcript
+            && !config.reprocess
+            && self.storage.count_events(&marker(None)).await? > 0;
+        let mut report = BootstrapReport::default();
+        for path in files {
+            let source = source_of(dir, &path);
+            report.files.push(
+                self.bootstrap_file(path, source, config, kind, marked)
+                    .await?,
+            );
         }
         Ok(report)
+    }
+
+    /// Import one file, or say why not. Only a store error is an error.
+    async fn bootstrap_file(
+        &self,
+        path: PathBuf,
+        source: String,
+        config: &BootstrapConfig,
+        kind: Kind,
+        marked: bool,
+    ) -> Result<FileReport> {
+        let Ok((shown, _)) = redact::scrub_with(&source, &config.denylist) else {
+            let outcome = FileOutcome::Refused(UNSETTLED_PATH);
+            return Ok(FileReport::untouched("[not shown]".to_owned(), outcome));
+        };
+        let refused = |why| {
+            Ok(FileReport::untouched(
+                shown.clone(),
+                FileOutcome::Refused(why),
+            ))
+        };
+        let (limit, over) = kind.limit();
+        let body = tokio::task::spawn_blocking(move || read_file(&path, limit))
+            .await
+            .map_err(spawn_join_err)?;
+        let Ok(body) = body else {
+            return refused("unreadable");
+        };
+        if body.bytes.len() > limit {
+            return refused(over);
+        }
+        if marked
+            && let Some(session) = first_session(&body.bytes)
+            && self.storage.count_events(&marker(Some(session))).await? > 0
+        {
+            return Ok(FileReport::untouched(shown, FileOutcome::OlderImport));
+        }
+
+        let upload = Upload {
+            machine: MACHINE.to_owned(),
+            harness: "claude-code".to_owned(),
+            client_version: format!("{CLIENT}{}", env!("CARGO_PKG_VERSION")),
+            kind: kind.name().to_owned(),
+            source,
+            received_at: Timestamp::now(),
+            home: config.scope.clone().unwrap_or_default(),
+            provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+            body_sha256: Sha256::digest(&body.bytes).into(),
+            census: Value::Null,
+            copy: false,
+        };
+        let body = Arc::new(body);
+        let import = |mode| {
+            let (body, home) = (Arc::clone(&body), upload.home.clone());
+            let name = upload
+                .source
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let reader = move |sink: &mut dyn FnMut(ImportItem)| {
+                let read = match kind {
+                    Kind::Transcript => transcript::read_each(&body.bytes, sink),
+                    Kind::MemoryFile => read_memory_file(&name, &home, &body.bytes, body.modified)
+                        .map(|mut read| {
+                            std::mem::take(&mut read.items).into_iter().for_each(sink);
+                            read
+                        }),
+                };
+                read.map(|read| read.census())
+            };
+            self.import_backfill_from(&upload, reader, &config.denylist, mode)
+        };
+        let previewed = match import(BatchMode::DryRun).await {
+            Ok(Ok(previewed)) => previewed,
+            Ok(Err(why)) => return refused(why),
+            Err(MemoryError::Conflict(ConflictError::Redaction(_))) => {
+                return refused(UNSETTLED_PATH);
+            }
+            Err(e) => return Err(e),
+        };
+        if collided(&previewed.0) {
+            return refused("an entry changed since it was imported");
+        }
+        if config.dry_run {
+            return Ok(reported(shown, previewed));
+        }
+        let preview = previewed.0.preview;
+        match import(BatchMode::Write { preview }).await? {
+            Ok(written) if written.0.committed => Ok(reported(shown, written)),
+            Ok(_) => refused("the store changed during its import"),
+            Err(why) => refused(why),
+        }
+    }
+}
+
+/// The marker events of the releases that bootstrapped by keywords: of `session`, or of any.
+fn marker(session: Option<String>) -> EventFilter {
+    EventFilter {
+        session_id: session,
+        source: Some("bootstrap".into()),
+        ..EventFilter::default()
+    }
+}
+
+/// The path of a file under the directory given, with `/` between its parts.
+fn source_of(dir: &Path, path: &Path) -> String {
+    let parts: Vec<_> = path
+        .strip_prefix(dir)
+        .unwrap_or(path)
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
+fn collided(imported: &Imported) -> bool {
+    imported
+        .items
+        .iter()
+        .any(|(outcome, _)| *outcome == ImportOutcome::Collision)
+}
+
+fn reported(file: String, (imported, sample): (Imported, Vec<BackfillEventSample>)) -> FileReport {
+    let count = |wanted: fn(&ImportOutcome) -> bool| {
+        imported.items.iter().filter(|(o, _)| wanted(o)).count()
+    };
+    FileReport {
+        file,
+        outcome: FileOutcome::Imported,
+        events: count(|o| *o == ImportOutcome::Stored),
+        known: count(|o| *o == ImportOutcome::Duplicate),
+        refused: count(|o| matches!(o, ImportOutcome::Refused(_))),
+        redacted: imported.found,
+        census: imported.census,
+        memories: imported.facts,
+        sample,
     }
 }

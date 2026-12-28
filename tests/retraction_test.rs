@@ -185,7 +185,7 @@ async fn a_read_only_engine_refuses_forget_and_unforget() {
     );
 }
 
-/// Constant-vector embedder (dim 4) — the import paths embed every candidate.
+/// Constant-vector embedder (dim 4).
 struct FixedEmbedder;
 impl memory_engine::EmbeddingProvider for FixedEmbedder {
     fn embed(&self, _text: &str) -> Result<Vec<f32>, memory_engine::MemoryError> {
@@ -200,14 +200,7 @@ fn embedder() -> std::sync::Arc<dyn memory_engine::EmbeddingProvider> {
     std::sync::Arc::new(FixedEmbedder)
 }
 
-fn config(scope: &str) -> memory_engine::BootstrapConfig {
-    memory_engine::BootstrapConfig {
-        scope: Some(scope.into()),
-        ..Default::default()
-    }
-}
-
-/// The one active fact holding `content`, if any.
+/// The active facts holding `content`.
 async fn active_with(engine: &MemoryEngine, content: &str) -> Vec<i64> {
     let all = engine.list_active_facts(None).await.unwrap();
     all.iter()
@@ -225,66 +218,28 @@ async fn re_importing_a_memory_dir_leaves_a_forgotten_fact_out() {
     )
     .unwrap();
     let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let run = |scope: &'static str| {
-        let engine = &engine;
-        let dir = dir.path().to_owned();
-        async move {
-            engine
-                .bootstrap_memory_directory(&dir, embedder(), &config(scope), None)
-                .await
-                .unwrap()
-        }
+    let run = async |scope: &str| {
+        let config = memory_engine::BootstrapConfig {
+            scope: Some(scope.into()),
+            ..Default::default()
+        };
+        let report = engine.bootstrap_memory_directory(dir.path(), &config).await;
+        let sums = report.unwrap().totals();
+        (sums.created, sums.blocked, sums.unchanged)
     };
-    assert_eq!(run("user:alice").await.facts_created, 1);
+    assert_eq!(run("user:alice").await, (1, 0, 0));
     let id = active_with(&engine, "Kestrels").await[0];
     assert_eq!(
         forget(&engine, id, &homes()).await,
         ForgetOutcome::Forgotten
     );
-    for scope in ["user:alice", "unscoped:laptop"] {
-        let report = run(scope).await;
-        assert_eq!(
-            (report.facts_created, report.facts_blocked),
-            (0, 1),
-            "{scope}"
-        );
-    }
+    // The file is known in its scope, and its text is blocked in any other.
+    assert_eq!(run("user:alice").await, (0, 0, 1));
+    assert_eq!(run("unscoped:laptop").await, (0, 1, 0));
     assert_eq!(active_with(&engine, "Kestrels").await, Vec::<i64>::new());
     engine.unforget_fact(id).await.unwrap();
-    assert_eq!(run("user:alice").await.facts_reinforced, 1);
-}
-
-#[tokio::test]
-async fn re_bootstrapping_a_session_leaves_a_forgotten_fact_out() {
-    let session = include_str!("fixtures/success_session.jsonl");
-    let engine = MemoryEngine::builder(DIM).build().unwrap();
-    let mut cfg = config("user:alice");
-    cfg.skip_existing = false;
-    let run = || {
-        engine.bootstrap_session(
-            std::io::Cursor::new(session),
-            embedder(),
-            std::sync::Arc::new(memory_engine::KeywordExtractor),
-            &cfg,
-            None,
-        )
-    };
-    let first = run().await.unwrap();
-    assert!(first.facts_created > 0);
-    let ids: Vec<i64> = engine
-        .list_active_facts(None)
-        .await
-        .unwrap()
-        .iter()
-        .map(|f| f.id)
-        .collect();
-    for &id in &ids {
-        forget(&engine, id, &homes()).await;
-    }
-    let again = run().await.unwrap();
-    assert_eq!(again.facts_created, 0);
-    assert_eq!(again.facts_blocked, first.facts_created);
-    assert_eq!(engine.list_active_facts(None).await.unwrap().len(), 0);
+    assert_eq!(run("user:alice").await, (0, 0, 1));
+    assert_eq!(active_with(&engine, "Kestrels").await, [id]);
 }
 
 #[tokio::test]
