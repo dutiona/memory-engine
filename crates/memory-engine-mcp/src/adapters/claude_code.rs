@@ -1,12 +1,10 @@
 //! The Claude Code adapter (ADR-0020 §11): one hook input in, one neutral record out.
 //!
-//! Field names are the ones Claude Code's hooks carry, checked in as fixtures. The adapter also
-//! owns what ADR-0020 §11 leaves to it: the activity filter (the ignore list and the 300 s
-//! duplicate window), the paths a tool call touches, and the ME call line of a result. Its
-//! backfill readers (#1026), [`transcript`] and [`memory`], share those rules, and so do the
-//! plugin stores' (#1117), [`claude_mem`] and [`claude_memory`].
+//! Field names are the ones Claude Code's hooks carry, checked in as fixtures. What ADR-0020 §11 leaves to the
+//! adapter, how a tool call becomes neutral content, is [`tool_content`]'s, which the [`transcript`]
+//! reader shares. The plugin stores' readers (#1117) are [`claude_mem`] and [`claude_memory`].
 
-use memory_engine::bootstrap::INTERRUPTED;
+use memory_engine::bootstrap::{INTERRUPTED, result_text, tool_content};
 use memory_engine::types::lifecycle::{
     Actor, BodyFault, Content, NeutralRecord, ParseClass, ParseFailure, StopOutcome, ToolOutcome,
 };
@@ -14,18 +12,7 @@ use serde_json::{Map, Value, json};
 
 pub mod claude_mem;
 pub mod claude_memory;
-pub mod memory;
-pub mod transcript;
-
-/// Tools whose calls are formatting or lint fixes: stored as events, kept out of the activity
-/// stream. A case-insensitive substring of the tool name.
-const IGNORED: [&str; 4] = ["prettier", "eslint_fix", "ruff_format", "clang_format"];
-
-/// The window in which a repeated call is one activity.
-const DEDUP_WINDOW_SECS: i64 = 300;
-
-/// No file path is longer than this, so a longer string is not one.
-const PATH_MAX: usize = 4096;
+pub use memory_engine::bootstrap::transcript;
 
 /// Parse `body` as a Claude Code hook input and map it to a neutral record.
 ///
@@ -209,123 +196,6 @@ fn tool_use(object: &Map<String, Value>, outcome: ToolOutcome) -> Result<Content
         owned(object, "error")
     };
     Ok(tool_content(tool, input, result, outcome))
-}
-
-/// A finished tool call as neutral content, from a hook or a transcript alike: the paths it
-/// touches, the call line its result opens with (read before any cut), and the activity window
-/// of a tool that is not ignored.
-fn tool_content(
-    tool: String,
-    input: Value,
-    result: Option<String>,
-    outcome: ToolOutcome,
-) -> Content {
-    let lowered = tool.to_lowercase();
-    let ignored = IGNORED.iter().any(|name| lowered.contains(name));
-    Content::ToolUse {
-        paths: touched_paths(&tool, &input),
-        call: result.as_deref().and_then(call_line),
-        dedup_window_secs: (!ignored).then_some(DEDUP_WINDOW_SECS),
-        tool,
-        input,
-        result,
-        outcome,
-    }
-}
-
-/// A tool response as text: a string as it is, the text blocks of an MCP result joined by line
-/// breaks, any other value as compact JSON.
-fn result_text(response: &Value) -> Option<String> {
-    match response {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Array(blocks) => {
-            let texts: Vec<&str> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect();
-            (!texts.is_empty()).then(|| texts.join("\n"))
-        }
-        other => Some(other.to_string()),
-    }
-}
-
-/// The call ID of ADR-0020 §8: the first line of the text is `call ` and 16 lowercase hex
-/// digits, exactly. Read before any redaction or cut, which would lose it.
-fn call_line(result: &str) -> Option<String> {
-    let line = result.split('\n').next()?;
-    let id = line.strip_prefix("call ")?;
-    (id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .then(|| id.to_owned())
-}
-
-/// The path tokens a call touches, as it spelled them; the core decides which are sensitive.
-/// Every string of the input, whole (a path may hold a space), and every word of a shell
-/// command. A bare name relative to the call's working directory holds no `/` and no leading
-/// dot, so no shape narrows the candidates. The rule errs wide: over-stubbing loses one
-/// excerpt, a missed path leaks one.
-fn touched_paths(tool: &str, input: &Value) -> Vec<String> {
-    let mut paths = Vec::new();
-    collect(tool == "Bash", input, &mut paths);
-    paths
-}
-
-fn collect(shell: bool, value: &Value, paths: &mut Vec<String>) {
-    match value {
-        Value::String(s) => {
-            if s.len() <= PATH_MAX {
-                paths.push(s.clone());
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|v| collect(shell, v, paths)),
-        Value::Object(members) => {
-            for (name, v) in members {
-                match v {
-                    Value::String(command) if shell && name == "command" => {
-                        paths.extend(words(command));
-                    }
-                    _ => collect(shell, v, paths),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The words of a shell command, split the shell's way: whitespace and `;|&<>()` outside quotes
-/// end a word, `'…'` and `"…"` group, a backslash escapes. An unquoted `=` also ends a word, so
-/// `X=.env` and `--file=/etc/x` yield their value.
-fn words(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = command.chars();
-    let mut flush = |word: &mut String| {
-        if !word.is_empty() && word.len() <= PATH_MAX {
-            words.push(std::mem::take(word));
-        }
-        word.clear();
-    };
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (None, '\\') => word.extend(chars.next()),
-            (Some('"'), '\\') => match chars.next() {
-                Some(next @ ('"' | '\\' | '$' | '`')) => word.push(next),
-                Some(next) => {
-                    word.push('\\');
-                    word.push(next);
-                }
-                None => word.push('\\'),
-            },
-            (Some(q), _) if c == q => quote = None,
-            (None, '\'' | '"') => quote = Some(c),
-            (None, _) if c.is_whitespace() || ";|&<>()=".contains(c) => flush(&mut word),
-            _ => word.push(c),
-        }
-    }
-    flush(&mut word);
-    words
 }
 
 #[cfg(test)]
@@ -658,7 +528,7 @@ mod tests {
             &json!({ "command": "cat /x/y", "description": "d" }),
         );
         assert_eq!(paths, ["cat", "/x/y", "d"]);
-        let long = format!("/{}", "a".repeat(PATH_MAX));
+        let long = format!("/{}", "a".repeat(4096));
         assert!(
             paths_of("Write", &json!({ "content": long })).is_empty(),
             "no path is that long"

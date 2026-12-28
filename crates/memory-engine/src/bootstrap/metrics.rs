@@ -34,7 +34,7 @@ pub struct BootstrapConfig {
     /// parsing stops with a truncation `warn` (#293). Bounds the in-memory
     /// entry `Vec` — and every downstream linear pass — against an entry-count
     /// flood. `0` = no entry-count limit. Defaults to
-    /// `DEFAULT_MAX_ENTRIES` (1,000,000).
+    /// `MAX_ENTRIES` (1,000,000).
     pub max_entries: usize,
 }
 
@@ -46,7 +46,7 @@ impl Default for BootstrapConfig {
             skip_existing: true,
             denylist: Vec::new(),
             max_session_bytes: super::parse::DEFAULT_MAX_SESSION_BYTES,
-            max_entries: super::parse::DEFAULT_MAX_ENTRIES,
+            max_entries: super::parse::MAX_ENTRIES,
         }
     }
 }

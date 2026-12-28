@@ -2163,7 +2163,7 @@ fn every_reader_mints_stable_event_ids_for_the_sample_ranking() {
     for (kind, body) in bodies {
         let read = || match kind {
             "transcript" => memory_engine_mcp::adapters::claude_code::transcript::read(&body),
-            "memory-file" => memory_engine_mcp::adapters::claude_code::memory::read(
+            "memory-file" => memory_engine::bootstrap::read_memory_file(
                 "feedback_tests_first.md",
                 "user:alice/project:p",
                 &body,

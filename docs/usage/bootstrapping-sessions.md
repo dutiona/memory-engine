@@ -106,7 +106,7 @@ let config = BootstrapConfig {
 | `skip_existing`     | `bool`           | `true`                                    | Skip sessions that have already been bootstrapped (idempotency). Set to `false` to allow duplicate imports. |
 | `denylist`          | `Vec<String>`    | `Vec::new()`                              | Author-seeded known-secret literals (see `load_secret_denylist`); augments the signature detectors.         |
 | `max_session_bytes` | `u64`            | `DEFAULT_MAX_SESSION_BYTES` (256 MiB)     | Maximum bytes read from a single session stream before parsing stops. `0` means no limit.                   |
-| `max_entries`       | `usize`          | `DEFAULT_MAX_ENTRIES` (1,000,000)         | Maximum parsed entries retained from a single session before parsing stops. `0` means no limit.            |
+| `max_entries`       | `usize`          | `MAX_ENTRIES` (1,000,000)                 | Maximum parsed entries retained from a single session before parsing stops. `0` means no limit.            |
 
 ## Reading reports
 

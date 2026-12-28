@@ -159,7 +159,7 @@ pub(crate) fn read_each(
     body: &[u8],
     sink: &mut dyn FnMut(ImportItem),
 ) -> Result<Mapped, &'static str> {
-    let max_entries = memory_engine::bootstrap::BootstrapConfig::default().max_entries;
+    let max_entries = memory_engine::bootstrap::MAX_ENTRIES;
     let mut keyer = Keyer::default();
     let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut known = false;

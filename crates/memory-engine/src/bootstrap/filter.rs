@@ -167,7 +167,7 @@ fn is_prompt(entry: &SessionEntry) -> bool {
 /// Each `tool_result` block answers the call whose `tool_use` `id` its `tool_use_id` names, in
 /// file order: a later call with the same id replaces the earlier one, and a result naming no
 /// pending call answers nothing. This is the backfill reader's rule
-/// (`memory-engine-mcp` `adapters::claude_code::transcript`, #1159); the two readers differ in
+/// ([`super::transcript`], #1159); the two readers differ in
 /// payload, not pairing: for a result without `toolUseResult` the backfill's result text falls
 /// back to the block's text, while the bootstrap's `stdout` stays `None`. The rule is written
 /// twice rather than shared, because the readers walk different types (`SessionEntry` here, a

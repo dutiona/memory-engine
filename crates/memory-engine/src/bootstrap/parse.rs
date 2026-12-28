@@ -236,7 +236,7 @@ pub const DEFAULT_MAX_SESSION_BYTES: u64 = crate::limits::BACKFILL_BODY_BYTES as
 /// 1,000,000 entries is far beyond any genuine session while bounding the
 /// working set to a constant. Surfaced as
 /// [`crate::bootstrap::BootstrapConfig::max_entries`].
-pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
+pub const MAX_ENTRIES: usize = 1_000_000;
 
 /// Outcome of reading one logical line under a byte cap.
 enum BoundedLine {
@@ -309,7 +309,7 @@ fn read_bounded_line(
 ///    stays bounded. `0` = no entry-count limit.
 ///
 /// Both `0`-sentinels follow the `max_turns` convention (`0` = unbounded); the
-/// real defaults live in [`DEFAULT_MAX_SESSION_BYTES`] / [`DEFAULT_MAX_ENTRIES`].
+/// real defaults live in [`DEFAULT_MAX_SESSION_BYTES`] / [`MAX_ENTRIES`].
 ///
 /// Malformed lines are skipped with a `tracing::warn`; this function never
 /// fails so callers always get a best-effort result.

@@ -478,7 +478,7 @@ fn read_upload(
         ("claude-code", "transcript") => return claude_code::transcript::read_each(body, sink),
         ("claude-code", "memory-file") => {
             let name = envelope.source.rsplit('/').next().unwrap_or_default();
-            claude_code::memory::read(name, home, body, mtime)
+            memory_engine::bootstrap::read_memory_file(name, home, body, mtime)
         }
         ("claude-code", "claude-mem") => return claude_code::claude_mem::read_each(body, sink),
         ("claude-code", "claude-memory") => claude_code::claude_memory::read(body),

@@ -181,7 +181,7 @@ fn message(line: usize, object: &Map<String, Value>) -> Option<Message<'_>> {
 /// # Ok::<(), &'static str>(())
 /// ```
 pub fn read(body: &[u8]) -> Result<Mapped, &'static str> {
-    let max_entries = memory_engine::bootstrap::BootstrapConfig::default().max_entries;
+    let max_entries = memory_engine::bootstrap::MAX_ENTRIES;
     let (objects, malformed) = json_objects(body, max_entries, OVER_THE_LIMIT)?;
     if !objects
         .iter()

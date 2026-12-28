@@ -14,6 +14,9 @@ pub(crate) mod memory_dir;
 pub(crate) mod metrics;
 pub(crate) mod outcome;
 pub(crate) mod parse;
+pub(crate) mod records;
+pub(crate) mod tool_call;
+pub mod transcript;
 
 use std::io::BufRead;
 use std::path::Path;
@@ -27,12 +30,17 @@ use crate::types::{ClassifierInput, EventType, NewEvent, NewFact};
 pub use denylist::{DENYLIST_ENV_VAR, load_secret_denylist};
 pub use extract::{ExtractedFact, KeywordExtractor, SessionExtractor};
 pub use filter::{CandidateEpisode, ConversationTurn, EpisodeCategory, ToolCallRecord};
-pub use memory_dir::{MEMORY_INDEX, ParsedMemory, memory_item, parse_memory_file};
+pub use memory_dir::{
+    MEMORY_INDEX, ParsedMemory, memory_item, parse_memory_file, read_memory_file,
+};
 pub use metrics::{BootstrapConfig, BootstrapReport, PrewarmMetrics};
 pub use outcome::{OutcomeSignals, SessionOutcome};
 pub use parse::{
-    INTERRUPTED, each_json_line, parse_timestamp, read_json_lines, records_an_interrupt,
+    INTERRUPTED, MAX_ENTRIES, each_json_line, parse_timestamp, read_json_lines,
+    records_an_interrupt,
 };
+pub use records::{Keyer, Mapped, Raw, each_json_object, is_event_id};
+pub use tool_call::{result_text, tool_content};
 
 /// Parsed-but-not-yet-embedded session data — the cheap output of the parse phase.
 ///
