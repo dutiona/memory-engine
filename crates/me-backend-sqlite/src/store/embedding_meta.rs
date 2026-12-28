@@ -12,12 +12,8 @@
 //! §2): [`record_if_absent`] is called by every embed-then-persist path *as a vector
 //! is written*, so the store's identity is never older than — and never recorded
 //! without — its first vector. The transactional paths (`add_fact`, `add_facts_batch`,
-//! `consolidate`, the bootstrap-session savepoint) record inside the same
-//! transaction, gated on a vector actually being committed (#643), so a no-op run
-//! leaves the store unstamped. The autocommit-per-file `bootstrap_memory_directory`
-//! path is the deliberate exception: it records meta-first (before the first file)
-//! because, lacking a wrapping transaction, deferral would expose an orphan-vector
-//! crash window — it trades a harmless no-op stamp for crash safety.
+//! `consolidate`, the embedding queue) record inside the same transaction, gated on a
+//! vector actually being committed (#643), so a no-op run leaves the store unstamped.
 //! Mismatch *enforcement* (rejecting a differing model) is **#614**: the
 //! [`record_if_absent`] present-branch compares `candidate == stored` and returns
 //! [`MemoryError::EmbeddingModelMismatch`] on any difference; [`check_compatible`] is
@@ -219,7 +215,7 @@ pub fn check_compatible(conn: &Connection, candidate: &EmbeddingFingerprint) -> 
 /// record; declaring a model for a pre-computed vector is #615), so committing it
 /// against an un-stamped store would leave a vector with no `embedding_meta` — the
 /// #614 silent-corruption landmine. Reject it instead; the store must first be
-/// stamped by a real embedding write (`add_fact`/bootstrap/consolidate).
+/// stamped by a real embedding write (`add_fact`/the embedding queue/consolidate).
 ///
 /// # Errors
 ///

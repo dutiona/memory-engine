@@ -20,8 +20,8 @@ use me_types::error::Result;
 use me_types::types::EmbedQueueStatus;
 use me_types::types::EmbeddingFingerprint;
 use me_types::types::{
-    Edge, EmbeddingFailure, EventFilter, Fact, FactScoringRow, FactType, NewEdge, NewEvent,
-    NewFact, NextEmbedding, ScopeNode, SessionFact,
+    Edge, EmbeddingFailure, Fact, FactScoringRow, FactType, NewEdge, NewEvent, NewFact,
+    NextEmbedding, ScopeNode, SessionFact,
 };
 
 /// What [`FactGraph::select_archive_candidates`] reads, in one read transaction.
@@ -35,32 +35,6 @@ pub struct ArchiveCandidates {
     /// the candidates' vectors were made under, read with them so a reconstruction cannot
     /// fall between the two reads (#1061).
     pub embedding_identity: Option<EmbeddingFingerprint>,
-}
-
-/// Outcome of [`FactGraph::ingest_bootstrap_batch_atomic`].
-///
-/// Distinguishes a batch that committed from one the under-lock idempotency guard
-/// short-circuited, so the caller can report `sessions_skipped` faithfully without a
-/// sentinel (an empty flag `Vec` is ambiguous — it also means "an empty batch was
-/// ingested"). See the method's `skip_if_present` contract.
-#[derive(Debug)]
-pub enum BootstrapIngestOutcome {
-    /// The `skip_if_present` filter matched an existing event **under the write lock**,
-    /// so nothing was written and the savepoint was released empty.
-    Skipped,
-    /// The batch committed. One [`ImportOutcome`] per input fact, in `facts` order.
-    Ingested(Vec<ImportOutcome>),
-}
-
-/// What an idempotent import did with one fact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportOutcome {
-    /// A new row, with this id.
-    Created(i64),
-    /// An active fact with the same content in the same scope, reinforced.
-    Reinforced(i64),
-    /// A forget's tombstone blocks the content and no active twin exists: nothing written.
-    Blocked,
 }
 
 /// What a write that names scope paths returns.
@@ -533,73 +507,6 @@ pub trait FactGraph: Send + Sync {
         to_expire: &[i64],
         now: Timestamp,
     ) -> Result<(me_types::types::pruning::PruneStats, Vec<i64>)>;
-
-    // -------------------------------------------------------------------------
-    // Bootstrap batch ingest — the transactional envelope behind BOTH bootstrap
-    // import pipelines (#816 E.4b trim). The engine parses / extracts / **embeds**
-    // facade-side (consumer callbacks run on a blocking thread there) and hands this
-    // port an optional marker event + a pre-embedded batch; the atomic work below the
-    // seam is driver-only — no consumer trait and no facade vocab
-    // (`SessionExtractor`/`BootstrapConfig`/`BootstrapReport`) crosses the seam.
-    // -------------------------------------------------------------------------
-
-    /// Atomically ingest an optional idempotency-**marker** event plus a batch of
-    /// pre-embedded `facts` in a single savepoint.
-    ///
-    /// When `skip_if_present` is `Some`, it is counted **first, inside the savepoint
-    /// (under the write lock)**: a non-zero count releases the savepoint empty and
-    /// returns [`BootstrapIngestOutcome::Skipped`] without writing anything. This is the
-    /// authoritative idempotency guard — the session path passes its bootstrap-marker
-    /// filter here so the check and the marker insert share one write connection, exactly
-    /// as they did before the #816 seam trim. (A caller MAY *also* run the same filter
-    /// through [`EventLog::count_events`](crate::EventLog) beforehand as a cheap
-    /// read-pool early-out to skip embedding a known-bootstrapped session, but that outer
-    /// check races the write and is only an optimization; this under-lock check is what
-    /// makes concurrent same-key bootstraps non-duplicating.) The `--memory-dir` path
-    /// passes `None` (content-dedup handles its idempotency; it never skips).
-    ///
-    /// When `marker` is `Some`, it is inserted first and its assigned id becomes
-    /// **every** fact's `source_event_id` (the session path's provenance anchor — any
-    /// value the caller set on [`NewFact::source_event_id`](me_types::types::NewFact) is
-    /// overwritten). When `None` (the `--memory-dir` path — one file per call, no
-    /// event), each fact keeps its own `source_event_id`. Each fact is then
-    /// dedup-with-reinforced (same content in the same scope reinforces the existing
-    /// active fact). If **any** fact is newly created, the embedding identity
-    /// `fingerprint` is recorded-if-absent at the tail of the savepoint (#643: the
-    /// identity commits atomically with the vectors it describes; a batch that only
-    /// reinforces writes no new vector and leaves the store unstamped, so a later real
-    /// first write can still establish the true identity).
-    ///
-    /// With `skip_if_present == None` the caller owns the idempotency decision and a
-    /// `Some` marker is unconditionally inserted; with `skip_if_present == Some` the port
-    /// owns it under the lock (above) and inserts the marker only if the guard passes.
-    /// Either way the caller builds its report from the returned per-fact flags. `facts`
-    /// is taken by value so the impl can stamp `source_event_id` in place without cloning
-    /// the (embedding-bearing) `NewFact`s.
-    ///
-    /// # Contract
-    ///
-    /// `Ok(Ingested) ⟹ all sub-ops committed; Ok(Skipped) ⟹ nothing written (savepoint
-    /// released empty); Err ⟹ store byte-identical (savepoint rolled back)`. Bootstrap
-    /// deliberately does **not** touch the HNSW sidecar (the vector
-    /// index is rebuilt from the DB at open), so no post-commit index
-    /// notification fires, and the `IndexInconsistent` post-commit exception the
-    /// other atomic methods carry does not apply here. This keeps both bootstrap paths
-    /// consistent (neither populates the live index mid-run).
-    ///
-    /// # Returns
-    ///
-    /// [`BootstrapIngestOutcome::Ingested`] with `(fact_id, reinforced)` per fact in
-    /// `facts` order (`reinforced == false` ⟹ a new row was created), or
-    /// [`BootstrapIngestOutcome::Skipped`] when `skip_if_present` matched under the lock.
-    async fn ingest_bootstrap_batch_atomic(
-        &self,
-        marker: Option<&NewEvent>,
-        skip_if_present: Option<&EventFilter>,
-        facts: Vec<NewFact>,
-        fingerprint: &me_types::types::EmbeddingFingerprint,
-        expected_dim: usize,
-    ) -> Result<BootstrapIngestOutcome>;
 
     /// Atomically file fact `id` under the scope path `to` and append `record` under the
     /// scope path `record_at`, creating both paths, when the fact is live at `now` (not

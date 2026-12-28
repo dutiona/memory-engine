@@ -45,9 +45,9 @@ pub use me_storage::{
 #[cfg(feature = "archive")]
 pub use me_storage::ColdStorage;
 pub use me_storage::{
-    BackendCapabilities, BootstrapIngestOutcome, ConsolidationStore, EventLog, FactFilter,
-    FactGraph, ImportOutcome, LexicalRanker, Lifecycle, MemoryCtx, MetadataPredicate, Retraction,
-    SchemaManager, SearchIndex, SessionStore, StorageBackend, TemporalFilter,
+    BackendCapabilities, ConsolidationStore, EventLog, FactFilter, FactGraph, LexicalRanker,
+    Lifecycle, MemoryCtx, MetadataPredicate, Retraction, SchemaManager, SearchIndex, SessionStore,
+    StorageBackend, TemporalFilter,
 };
 
 // --- The concrete backend impls. ---
