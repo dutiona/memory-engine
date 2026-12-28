@@ -116,7 +116,7 @@ Every `.md` file under the folder is taken for a memory, but each `MEMORY.md` in
 | --- | --- |
 | The final message of each completed turn | One memory, whole, dated by the message |
 | A compaction summary | One memory, whole |
-| Your prompts | The event log |
+| Your prompts | The event log, and a [table of their own](../reference/mcp-server.md#the-prompts-of-past-sessions) for those that say something by themselves |
 | Tool calls and their results | The event log, each text cut to 512 bytes; a call that touches a sensitive path keeps no text |
 | Thinking, meta entries, task notifications, interrupted turns | Nothing |
 | A memory file | One memory, typed by its frontmatter and dated by it, else by its name, else by its modification time |
@@ -124,7 +124,8 @@ Every `.md` file under the folder is taken for a memory, but each `MEMORY.md` in
 A memory from a log is episodic, with an importance of 0.5. `--scope project:my-app` files a run under a scope of its own,
 which `query --scope` can then search alone; without it, everything is at the root.
 
-The event log makes the store larger than its memories alone: it holds every prompt and tool call.
+The event log makes the store larger than its memories alone: it holds every prompt and tool call. The import embeds the memories only. The prompts of
+that table stay without a vector, and `status` counts them as waiting: nothing searches them yet.
 
 ## Limits
 
