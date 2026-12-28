@@ -16,7 +16,7 @@ impl MemoryEngine {
     /// Returns four tiers of facts (mutually exclusive):
     /// 1. **Pinned** — all pinned facts (cross-scope)
     /// 2. **High-importance** — top-N by materialized `importance_score`
-    /// 3. **Due** — facts with `t_valid` <= now
+    /// 3. **Due** — the reminders [`list_due`](Self::list_due) lists, those never surfaced first
     /// 4. **Recent** — most recent, from scope ancestors
     ///
     /// # Errors
@@ -84,9 +84,7 @@ impl MemoryEngine {
         // Tier 3: Due facts (future memory now surfacing). The exclude(seen) set
         // and the cap are pushed to SQL (#396) — the DB no longer materializes (and
         // decodes the embedding BLOB of) every due fact only to drop the already-seen
-        // ones and truncate to `due_cap` in Rust. json_each exclusion is
-        // order-independent, and `ORDER BY t_valid ASC LIMIT` yields the identical
-        // set the old `.filter(!seen).take(due_cap)` produced.
+        // ones and truncate to `due_cap` in Rust.
         let exclude: Vec<i64> = seen.iter().copied().collect();
         let due = self
             .storage
@@ -108,7 +106,7 @@ impl MemoryEngine {
         };
 
         // Step 3: Stamp surfaced_at on ALL due facts across ALL tiers (#93).
-        // A fact is "due" if t_valid <= now AND not bi-temporally invalidated,
+        // A fact is "due" if t_created < t_valid <= now AND not bi-temporally invalidated,
         // regardless of which tier claimed it. The valid-time test is the shared
         // `Fact::is_temporally_due` predicate (#477) — the single source of truth
         // the SQL `list_due` and `explain`'s FactState::Due both mirror, so they

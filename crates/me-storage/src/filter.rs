@@ -121,9 +121,9 @@ pub enum TemporalFilter {
     /// Mirrors the store's `list_active_at` — soft-deleted rows never surface here
     /// (only [`IncludeExpired`](Self::IncludeExpired) does).
     AsOf(Timestamp),
-    /// Active *and* "due now": `t_expired IS NULL AND t_valid IS NOT NULL AND
-    /// t_valid <= now AND (t_invalid IS NULL OR t_invalid > now)`. Mirrors the
-    /// store's `list_due`.
+    /// Active *and* "due now", a reminder whose date has come: `t_expired IS NULL AND
+    /// t_valid IS NOT NULL AND t_valid <= now AND t_valid > t_created AND (t_invalid IS NULL OR
+    /// t_invalid > now)`. Mirrors the store's `list_due`.
     ValidDue(Timestamp),
     /// Active *and* valid at some instant of the half-open period `[start, end)`:
     /// `t_expired IS NULL AND (t_valid IS NULL OR t_valid < end) AND (t_invalid IS

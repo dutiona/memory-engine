@@ -212,7 +212,7 @@ Session bootstrapping uses 4-tier retrieval to populate the agent's context wind
 | ------------------- | --------------- | ---------------------------------------------------------------------------- |
 | **Pinned**          | Cross-scope     | Facts never pruned (`is_pinned = true`), sorted by `importance_score` desc. |
 | **High-importance** | Scope ancestors | Facts with materialized `importance_score` above a configurable threshold.   |
-| **Due**             | Scope ancestors | Future-memory facts whose `t_valid` has arrived (`t_valid <= now`).          |
+| **Due**             | Scope ancestors | Future-memory facts whose `t_valid` has arrived (`t_created < t_valid <= now`), those never surfaced first. |
 | **Recent**          | Scope ancestors | Most recently created facts. Current working context.                        |
 
 The four tiers are mutually exclusive (a fact appears in at most one tier). The consumer controls tier sizes and thresholds via `ResumeConfig`.
@@ -222,7 +222,7 @@ The four tiers are mutually exclusive (a fact appears in at most one tier). The 
 The Memory layer supports two complementary sub-modes:
 
 - **Retrospective memory** — what happened. Bi-temporal facts with Ebbinghaus decay, the consolidation pipeline, and the conflict arbiter. This is the path most of the engine surface area exercises.
-- **Prospective memory** — what should happen _when_. Time-anchored intentions whose "due" status is a function of `t_valid` versus the current clock plus the active scope filter.
+- **Prospective memory** — what should happen _when_. Time-anchored intentions whose "due" status is a function of `t_valid` versus the current clock plus the active scope filter. An intention is recorded before its date: a fact whose `t_valid` was not ahead when it was recorded is retrospective.
 
 This split is shipped, not aspirational. The cognitive-science basis is the prospective-memory literature (McDaniel & Einstein 2007, _Prospective Memory: An Overview and Synthesis of an Emerging Field_) and the framing is consistent with DeepMind's cognitive taxonomy §7.5.4 "Prospective memory" sub-faculty (Burnell et al. 2026).
 
@@ -230,8 +230,8 @@ This split is shipped, not aspirational. The cognitive-science basis is the pros
 
 | Method                               | Source                                                          | Behavior                                                                                                                                                              |
 | ------------------------------------ | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MemoryEngine::list_due(now, scope)` | [`crates/memory-engine/src/engine/scheduling.rs`](../../crates/memory-engine/src/engine/scheduling.rs) | Returns active facts where `t_valid IS NOT NULL ∧ t_valid <= now` and `(t_invalid IS NULL ∨ t_invalid > now)`, scoped via `ScopeQuery::Subtree` semantics on `scope`. |
-| `MemoryEngine::next_due_time(scope)` | [`crates/memory-engine/src/engine/scheduling.rs`](../../crates/memory-engine/src/engine/scheduling.rs) | Returns the earliest `t_valid` strictly in the future as a polling-interval hint. `None` if no future-dated facts in scope.                                           |
+| `MemoryEngine::list_due(now, scope)` | [`crates/memory-engine/src/engine/scheduling.rs`](../../crates/memory-engine/src/engine/scheduling.rs) | Returns active facts where `t_created < t_valid <= now` and `(t_invalid IS NULL ∨ t_invalid > now)`, scoped via `ScopeQuery::Subtree` semantics on `scope`. |
+| `MemoryEngine::next_due_time(scope)` | [`crates/memory-engine/src/engine/scheduling.rs`](../../crates/memory-engine/src/engine/scheduling.rs) | Returns the earliest `t_valid` strictly in the future, among facts recorded before it, as a polling-interval hint. `None` if there is none in scope.                                           |
 | `Fact::surfaced_at`                  | [`crates/me-types/src/types/facts.rs`](../../crates/me-types/src/types/facts.rs)                        | First-fire timestamp. `None` until the fact is returned by `list_due`; subsequent calls observe the persisted value. The DB-authoritative value always wins on read.  |
 
 The store-level primitives `list_due`, `next_due_time` and `stamp_surfaced` live in [`crates/me-backend-sqlite/src/store/facts.rs`](../../crates/me-backend-sqlite/src/store/facts.rs). Two unit tests guard the round-trip behavior: `list_due_surfaces_facts_with_past_t_valid` and `next_due_time_returns_earliest_future_t_valid`.

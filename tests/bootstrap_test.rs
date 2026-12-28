@@ -9,7 +9,9 @@ use std::path::Path;
 
 use memory_engine::bootstrap::{BootstrapReport, FileOutcome, FileReport, MACHINE};
 use memory_engine::inspect_types::ReplayFilter;
-use memory_engine::types::{EventType, Fact, FactType, NewEvent, Timestamp};
+use memory_engine::types::{
+    AddFactOptions, AddFactRequest, Duration, EventType, Fact, FactType, NewEvent, Timestamp,
+};
 use memory_engine::{BootstrapConfig, MemoryEngine, ResumeConfig};
 use serde_json::{Value, json};
 
@@ -128,8 +130,47 @@ async fn without_a_scope_the_memories_are_at_the_root() {
         .resume_context(&ResumeConfig::default())
         .await
         .unwrap();
-    // A memory with a date from which it is valid has come due.
-    assert_eq!(start.due[0].content, "answer 0");
+    assert_eq!(start.recent[0].content, "answer 0");
+}
+
+/// #1359: imported memories have the date of their message. They took the ten places of the
+/// reminders, the oldest first, at every session.
+#[tokio::test]
+async fn imported_memories_leave_the_reminders_their_place() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "s1.jsonl", &log("s1", 14));
+    let engine = engine();
+    let now = Timestamp::now();
+    for (text, days) in [("renew the certificate", 2), ("water the plants", 1)] {
+        let request = AddFactRequest {
+            content: text.into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: None,
+            opts: Some(AddFactOptions {
+                t_created: Some(now - Duration::days(30)),
+                t_valid: Some(now - Duration::days(days)),
+                ..AddFactOptions::default()
+            }),
+        };
+        engine.add_fact_deferred(&request).await.unwrap();
+    }
+    import(&engine, dir.path(), &BootstrapConfig::default()).await;
+    let texts =
+        |facts: &[Fact]| -> Vec<String> { facts.iter().map(|f| f.content.clone()).collect() };
+    let newest: Vec<String> = (4..14).rev().map(|n| format!("answer {n}")).collect();
+    for shown_before in [false, true, true] {
+        let start = engine
+            .resume_context(&ResumeConfig::default())
+            .await
+            .unwrap();
+        let mut due = texts(&start.due);
+        if shown_before {
+            due.reverse(); // among those already shown, the latest is first
+        }
+        assert_eq!(due, ["renew the certificate", "water the plants"]);
+        assert_eq!(texts(&start.recent), newest);
+    }
 }
 
 /// The old importer cut every fact to its first 2,000 bytes.

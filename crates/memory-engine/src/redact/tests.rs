@@ -221,7 +221,8 @@ fn a_colliding_key_takes_the_first_free_suffix() {
     );
 }
 
-/// #1362: eight times the keys take about eight times as long, not sixty-four.
+/// #1362: eight times the keys take about eight times as long, not sixty-four. A busy machine can slow
+/// one measure and not the other, so the best times of up to five rounds are compared.
 #[test]
 fn colliding_keys_take_linear_time() {
     let time = |keys: usize| {
@@ -240,11 +241,13 @@ fn colliding_keys_take_linear_time() {
             .min()
             .unwrap()
     };
-    let (small, large) = (time(1_000), time(8_000));
-    assert!(
-        large < small * 24,
-        "{small:?} for 1,000 keys, {large:?} for 8,000"
-    );
+    let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    let linear = (0..5).any(|_| {
+        small = small.min(time(1_000));
+        large = large.min(time(8_000));
+        large < small * 24
+    });
+    assert!(linear, "{small:?} for 1,000 keys, {large:?} for 8,000");
 }
 
 #[test]

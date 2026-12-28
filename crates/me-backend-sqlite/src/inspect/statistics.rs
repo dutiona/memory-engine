@@ -28,7 +28,7 @@ pub fn compute_statistics(conn: &Connection, db_path: Option<&Path>) -> Result<E
             COALESCE(SUM(t_expired IS NULL), 0), \
             COALESCE(SUM(t_expired IS NOT NULL), 0), \
             COALESCE(SUM(is_pinned = 1 AND t_expired IS NULL), 0), \
-            COALESCE(SUM(t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ?1 AND (t_invalid IS NULL OR t_invalid > ?1)), 0) \
+            COALESCE(SUM(t_expired IS NULL AND t_valid IS NOT NULL AND t_valid <= ?1 AND t_valid > t_created AND (t_invalid IS NULL OR t_invalid > ?1)), 0) \
          FROM facts",
         [&now_str],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -378,7 +378,7 @@ mod tests {
             &conn,
             "due now",
             None,
-            Some("2000-01-01T00:00:00+00:00"),
+            Some("2021-01-01T00:00:00+00:00"),
             None,
         );
         // Due (2): active, t_valid in the past, t_invalid in the future (still in
@@ -388,7 +388,7 @@ mod tests {
             &conn,
             "due, closes later",
             None,
-            Some("2000-01-01T00:00:00+00:00"),
+            Some("2021-01-01T00:00:00+00:00"),
             Some("2999-01-01T00:00:00+00:00"),
         );
         // Not due: t_valid in the far future (window not yet open).
@@ -404,14 +404,22 @@ mod tests {
             &conn,
             "invalidated",
             None,
-            Some("2000-01-01T00:00:00+00:00"),
-            Some("2001-01-01T00:00:00+00:00"),
+            Some("2021-01-01T00:00:00+00:00"),
+            Some("2022-01-01T00:00:00+00:00"),
         );
         // Not due: in-window by time but expired (soft-deleted facts never due).
         insert_raw_fact(
             &conn,
             "expired but in window",
-            Some("2010-01-01T00:00:00+00:00"),
+            Some("2023-01-01T00:00:00+00:00"),
+            Some("2021-01-01T00:00:00+00:00"),
+            None,
+        );
+        // Not due: valid already when it was recorded, in 2020 (#1359).
+        insert_raw_fact(
+            &conn,
+            "dated before its record",
+            None,
             Some("2000-01-01T00:00:00+00:00"),
             None,
         );
@@ -420,7 +428,7 @@ mod tests {
 
         let stats = super::compute_statistics(&conn, None).unwrap();
 
-        assert_eq!(stats.facts.total, 6);
+        assert_eq!(stats.facts.total, 7);
         assert_eq!(
             stats.facts.due, 2,
             "exactly the two active, past-t_valid, non-invalidated facts are due"

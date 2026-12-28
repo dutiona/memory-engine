@@ -367,6 +367,23 @@ async fn a_text_at_the_body_limit_is_kept_whole_after_expansion() {
 }
 
 #[tokio::test]
+async fn a_captured_memory_is_never_a_reminder() {
+    let store = Store::new();
+    // A client's clock behind the server's, equal to it, and ahead of it.
+    for (id, secs) in [("late", -60), ("same", 0), ("ahead", 60)] {
+        let said = stop(StopOutcome::Completed, &format!("said {id}"));
+        store.send(id, secs, said).await;
+    }
+    assert_eq!(store.facts().await.len(), 3);
+    let due = store
+        .engine
+        .list_due(Timestamp::now(), Some("user:u/project:p"))
+        .await
+        .unwrap();
+    assert!(due.is_empty(), "{due:?}");
+}
+
+#[tokio::test]
 async fn a_fact_is_valid_from_the_earlier_of_client_time_and_receipt() {
     let s = Store::new();
     let ahead = s

@@ -173,6 +173,7 @@ mod tests {
     fn determine_state_future_t_invalid_is_not_invalidated() {
         let now = Timestamp::now();
         let mut fact = baseline_fact(now);
+        fact.t_created = now - Duration::hours(2);
         fact.t_valid = Some(now - Duration::hours(1));
         fact.t_invalid = Some(now + Duration::hours(1));
 
@@ -247,6 +248,7 @@ mod tests {
         let now = Timestamp::now();
         let mut fact = baseline_fact(now);
         fact.is_pinned = true;
+        fact.t_created = now - Duration::hours(2);
         fact.t_valid = Some(now - Duration::hours(1));
 
         let state = determine_state(&fact, now);
@@ -572,6 +574,7 @@ mod tests {
     async fn explain_due_fact() {
         let engine = MemoryEngine::builder(DIM).build().unwrap();
         let opts = AddFactOptions {
+            t_created: Some(Timestamp::now() - Duration::hours(2)),
             t_valid: Some(Timestamp::now() - Duration::hours(1)),
             ..Default::default()
         };

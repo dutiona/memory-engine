@@ -257,9 +257,10 @@ async fn resume_context_4_tier_integration() {
         .await
         .unwrap();
 
-    // Tier 3: Due fact (t_valid in the past)
+    // Tier 3: Due fact (recorded before its t_valid, which has come)
     let past = now - memory_engine::types::Duration::hours(1);
     let opts_due = AddFactOptions {
+        t_created: Some(past - memory_engine::types::Duration::hours(1)),
         t_valid: Some(past),
         ..Default::default()
     };
