@@ -206,6 +206,22 @@ seed, so the search started from one text
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
 
+### The #1363 amendment
+
+Accepted by Michaël on 2026-12-28. §3 lets the server alone say that an event is at fault, by its answer. An event that gets no
+answer was therefore sent again for good, and held every later event of its machine: one the server needs more than 60 s for, or one
+it dies on. #1362 was the first case.
+
+- **The client may now set such an event aside itself**, in `outbox/rejected/`, when a server that is up gave it no answer five
+  times after a first failure. No answer is a connection error, a 408, a 502 or a 504. A 429 and every other 5xx are answers about the
+  server, and hold the queue as before.
+- **"Up" is shown by an empty request**: a `POST` to the event route with the token and no envelope, which the server answers with a
+  400 before it reads or stores anything. Without that 400 it is an outage: nothing is sent, counted or moved, and the order stays.
+- **At most one try a minute** once it has counted, because a flush starts at every tool call and a server that dies on the event
+  must not be sent it each time.
+- **Accepted:** a store that hangs for about ten minutes while the server is up sets a good event aside. It is kept whole, the next
+  session start counts it as parked, and it can be sent again.
+
 ## Decision
 
 ### 1. Layers
@@ -312,11 +328,11 @@ A harness can also give the model its tools over MCP. Requests to memory-engine 
 | 5xx | A fault that does not depend on the event: storage unavailable or busy, shutting down | retries |
 | anything else | Never sent by these routes: a wrong URL, an older server, an intermediary. That covers 404, 405, any other 4xx, any 3xx and any other 2xx | holds everything and reports it |
 
-- **The table is total.** 204 removes; 400, 409, 413 and 422 park; 408, 429, 5xx and a connection error retry; everything else holds. To park is to move the event to `outbox/rejected/`, where it is kept, never deleted.
+- **The table is total.** 204 removes; 400, 409, 413 and 422 park; 408, 429, 5xx and a connection error retry; everything else holds. To park is to move the event to `outbox/rejected/`, where it is kept, never deleted. An event that a server which is up leaves without an answer five times is parked too (the #1363 amendment).
 - **Why a wrong endpoint holds.** A 404 means the request never reached the lifecycle API, so nothing was judged about the event. Parking on it would empty the queue into `outbox/rejected/` one event at a time and need a manual replay; holding delivers by itself once the cause is fixed. A 422 is the API's judgement on one event, so that event parks and the queue goes on.
 - **Why only a 204 removes.** A 200 from something that is not this server must not delete an event.
 - **16 MiB** is well above the largest hook input expected (a tool call that writes a large file) and bounds what one request holds in memory.
-- **No event-specific fault ever gets a 5xx.** A retry stops the queue (§12), so an event that fails every time must not hold every later one. An error the server cannot classify while it applies one event is answered 422, never left to become a 500. A 5xx always means "the same request will work later".
+- **No event-specific fault ever gets a 5xx.** A retry stops the queue (§12), so an event that fails every time must not hold every later one. An error the server cannot classify while it applies one event is answered 422, never left to become a 500. A 5xx from the server always means "the same request will work later". A crash, a request that takes too long and an intermediary's 502 or 504 are outside this rule: the #1363 amendment covers them.
 - **409** turns an event-ID collision into a parked event. Without it, a reused ID would be acknowledged as a duplicate and deleted.
 - **Order of the checks, on the event route.** The server checks the envelope (400), then the size (413), then that it knows the harness (422), then the key (a duplicate, or 409), then parses the body (quarantine), then maps it (422) and applies it, answering `skipped` when §6 does not keep it. A second upload of a quarantined body is therefore a `duplicate`, and a reused ID with a body that does not parse is a 409, never a quarantine. The context route runs the envelope, size and harness checks, then answers 200 or 422; it never answers `duplicate` and never quarantines.
 - **To hold** is to stop the flush and leave every event queued. The user learns of it at the next session start, from the status line (§10); a capture hook itself prints nothing.
@@ -687,12 +703,12 @@ The outcome records which hook fired. When the user interrupts a running tool, t
 Only what both sides rely on. The rest belongs to #1019.
 
 - **Utilities.** POSIX `sh`, `mkdir`, `mv`, `rm`, `cat`, `date`, `git` and `curl`, plus the shell's own builtins. The client never parses JSON.
-- **Outbox.** `~/.local/state/memory-engine/outbox/`, with directories at mode 0700 and files at 0600: queued bodies are not redacted, and `outbox/rejected/` is kept. An event is the hook input as its body and a header file, published by rename. It leaves the outbox only after a 204.
+- **Outbox.** `~/.local/state/memory-engine/outbox/`, with directories at mode 0700 and files at 0600: queued bodies are not redacted, and `outbox/rejected/` is kept. An event is the hook input as its body and a header file, published by rename. It leaves the outbox only after a 204. `outbox/rejected/` holds what the server refused and what it never answered; `outbox/head` holds the count of the latter (the #1363 amendment).
 - **The token** is read from its file at send time. It is never in a queued or parked file, so a rotated token needs no requeue. It never reaches a command line either: `curl` reads the `Authorization` header from its standard input. It is never in the plugin's configuration.
 - **Seq and event ID.** With the body already on disk, the client takes the time, then reserves `<outbox>/seq/<epoch>.<n>` by an exclusive create from n = 0 upward: the first success is the seq. The loop is bounded. Not `mkdir`: uutils `mkdir`, the default on Ubuntu 26.04, reported success to two concurrent callers 9 times in 180 reservations, against 0 for the shell's noclobber create. Reservations are pruned after an hour, which is where the exception to an event ID's uniqueness (§3) comes from: a re-minted ID is parked on a 409 when its body differs, and acknowledged as a `duplicate` when it does not. The event ID is `<epoch>-<seq as 6 digits>-<pid>`, so file names sort in order-key order under a plain glob. One `date` call gives the epoch and the header time, so the two cannot straddle a second.
 - **A capture hook never blocks the session.** Every captured hook is synchronous and only writes to the outbox, then starts a detached flush. An asynchronous hook would be killed when a non-interactive run ends, before its write lands. A capture hook prints nothing and, on any failure, exits 0. The session-start hook is the one exception: after it has queued its event it also makes the context read below and prints its result. Every capture hook's registration carries a 5 s timeout; SessionEnd keeps Claude Code's 1.5 s budget, which the timeout of a plugin-provided hook does not raise.
 - **One flusher.** A flush runs under the outbox's lock, a directory published whole with its record by one rename, and a second flush that finds it held exits. The lock records the flusher's PID and a time stamp the flusher renews before each request. It is broken only when that process is gone, when the stamp is older than one hour, or when neither can be read. With these utilities that test is best effort, which §5 makes safe.
-- **Flush order.** Oldest first by order key, one request at a time, with the reactions of §3. A park moves the event to `outbox/rejected/` and the flush goes on. A retry or a hold ends the flush at once; the next flush, started by the next hook or by the watcher, begins again from that event.
+- **Flush order.** Oldest first by order key, one request at a time, with the reactions of §3. A park moves the event to `outbox/rejected/` and the flush goes on. A retry or a hold ends the flush at once; the next flush, started by the next hook or by the watcher, begins again from that event. Once an event got no answer, a flush sends the empty request before it, and sends the event only after a 400 (the #1363 amendment).
 - **No lost wakeup.** A hook publishes its event before it tries the lock. A flush that ends because the queue is empty releases the lock, then looks once more, and starts again if an event is there. A flush that ended on a retry or a hold does not look again.
 - **Transfer limits.** A flush bounds stalls, not total time (`--connect-timeout`, `--speed-limit`, `--speed-time`), so a 16 MiB event on a slow link still gets through; the speed limit is set so that it does within the lock's hour. The detached flush redirects its input and output; otherwise Claude Code waits up to 10 s for the hook.
 - **The watcher** is a per-machine timer that runs the flush with no session open (dutiona/my-dotfiles#1911), so an offline machine's events arrive later without another session.
