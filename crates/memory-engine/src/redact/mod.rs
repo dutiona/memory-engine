@@ -30,6 +30,8 @@
 //! A new write method must scrub its content and join the gated list of
 //! `tests/redaction_write_paths.rs`, whose tripwire fails until it does.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 
 use crate::error::{ConflictError, MemoryError, Result};
@@ -911,6 +913,8 @@ fn scrub_members(
 ) -> Result<u64> {
     let mut found = 0;
     let mut scrubbed = Map::new();
+    // The next suffix to try for each text: a search from 1 for every key would be quadratic (#1362).
+    let mut next: HashMap<String, usize> = HashMap::new();
     for (key, mut value) in std::mem::take(map) {
         found += member(&key, &mut value)?;
         let (clean, n) = if kept.contains(&key.as_str()) {
@@ -920,11 +924,14 @@ fn scrub_members(
         };
         found += n;
         let clean = if scrubbed.contains_key(&clean) {
-            // The map holds fewer members than this range has suffixes, so one is free.
-            (1..=scrubbed.len() + 1)
-                .map(|i| format!("{clean}~{i}"))
-                .find(|k| !scrubbed.contains_key(k))
-                .expect("one of len + 1 suffixes is free")
+            let suffix = next.entry(clean.clone()).or_insert(0);
+            loop {
+                *suffix += 1;
+                let renamed = format!("{clean}~{suffix}");
+                if !scrubbed.contains_key(&renamed) {
+                    break renamed;
+                }
+            }
         } else {
             clean
         };
