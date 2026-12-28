@@ -744,7 +744,7 @@ backdate() {
 }
 
 t_status_classes() {
-	for code in 204 400 409 413 422 408 429 500 503 000 401 403 200 201 202 302 307 404 405 410 418; do
+	for code in 204 400 409 413 422 408 429 500 502 503 504 000 401 403 200 201 202 302 307 404 405 410 418; do
 		reset_outbox
 		queue A B
 		token
@@ -950,6 +950,309 @@ t_no_curl() {
 	hook capture <"$C/in"
 	settle
 	eq "$(count)" 1 "events without curl"
+}
+
+# ---------------------------------------------------------------- an event the server never answers (#1363)
+
+probes() {
+	_n=0
+	for _c in "$FAKE_CURL_DIR"/probes/*; do
+		[ -d "$_c" ] && _n=$((_n + 1))
+	done
+	printf '%s\n' "$_n"
+}
+
+# unwrap NAME...: undo wrap.
+unwrap() {
+	for _u; do ln -sf "$(command -v "$_u")" "$RB/$_u"; done
+}
+
+# clock_stub: from here on `date +%s` prints NOW_S; later SECONDS moves it.
+clock_stub() {
+	NOW_S=$(date +%s)
+	printf '%s\n' "$NOW_S" >"$C/clock"
+	wrap date 'case "$*" in +%s) exec /bin/cat "'"$C"'/clock" ;; esac'
+}
+
+later() {
+	NOW_S=$((NOW_S + $1))
+	printf '%s\n' "$NOW_S" >"$C/clock"
+}
+
+# flushes N: N flushes, each a minute after the last.
+flushes() {
+	_f=0
+	while [ "$_f" -lt "$1" ]; do
+		later 60
+		flush_fg
+		_f=$((_f + 1))
+	done
+}
+
+# plan CODE N [CODE N ...]: the answers to the events sent, in order; the last repeats.
+plan() {
+	while [ $# -gt 0 ]; do
+		_i=0
+		while [ "$_i" -lt "$2" ]; do
+			printf '%s\n' "$1"
+			_i=$((_i + 1))
+		done
+		shift 2
+	done >"$FAKE_CURL_DIR/plan"
+}
+
+sent() {
+	cat "$FAKE_CURL_DIR/calls/$1/body"
+}
+
+# unanswered_case BODY...: a fresh queue, a token and a clock.
+unanswered_case() {
+	unwrap date mv rm
+	reset_outbox
+	queue "$@"
+	token
+	clock_stub
+}
+
+t_unanswered_parked() {
+	for code in 000 408 502 504; do
+		unanswered_case A B D
+		cp -R "$O/$(events | head -n 1)" "$C/first.$code"
+		plan "$code" 6 204 1
+		flushes 5
+		eq "$(count) $(count "$O/rejected") $(calls) $(probes)" "3 0 5 4" "after five failures ($code)"
+		flushes 1
+		eq "$(count) $(count "$O/rejected") $(calls) $(probes)" "0 1 8 5" "after the sixth ($code)"
+		eq "$(sent 1)$(sent 6) $(sent 7)$(sent 8)" "AA BD" "delivery order ($code)"
+		id=$(events "$O/rejected")
+		cmp "$O/rejected/$id/body" "$C/first.$code/body" && cmp "$O/rejected/$id/headers" "$C/first.$code/headers" || fail "the parked event changed"
+		eq "$(ls "$O/rejected/$id" | tr '\n' ' ')" "body headers " "the parked event's files"
+		[ ! -e "$O/head" ] || fail "the line outlived its event"
+	done
+	unwrap date
+	hook session-start <"$C/in"
+	settle
+	grep -qx 'ME-Outbox-Parked: 1' "$FAKE_CURL_DIR/ctx/1/headers" || fail "the next session start does not count it"
+}
+
+t_unanswered_two() {
+	for code in 000 504; do
+		unanswered_case A B D
+		mkdir -p "$C/before.$code"
+		cp -R "$O"/[0-9]* "$C/before.$code/"
+		plan "$code" 12 204 1
+		flushes 11
+		eq "$(count) $(count "$O/rejected") $(calls)" "0 2 13" "two such events in a row ($code)"
+		eq "$(sent 13)" D "the event behind them ($code)"
+		for id in $(events "$O/rejected"); do
+			cmp "$O/rejected/$id/body" "$C/before.$code/$id/body" && cmp "$O/rejected/$id/headers" "$C/before.$code/$id/headers" || fail "a parked event changed ($code)"
+		done
+	done
+}
+
+t_unanswered_server_dies() {
+	for code in 000 502 504; do
+		unanswered_case A B
+		plan "$code" 6 204 1
+		i=0
+		while [ "$i" -lt 5 ]; do
+			printf '%s\n400\n' "$code"
+			i=$((i + 1))
+		done >"$FAKE_CURL_DIR/probe.plan"
+		flush_fg
+		i=1
+		while [ "$i" -lt 6 ]; do
+			later 60
+			flush_fg
+			eq "$(calls)" "$i" "nothing is sent while the server is down ($code)"
+			later 10
+			flush_fg
+			i=$((i + 1))
+		done
+		eq "$(count) $(count "$O/rejected") $(calls)" "0 1 7" "an event the server dies on ($code)"
+	done
+}
+
+t_unanswered_outage() {
+	unanswered_case A B D
+	plan 000 1 204 1
+	printf '000\n' >"$FAKE_CURL_DIR/probe.plan"
+	flushes 20
+	eq "$(count) $(count "$O/rejected") $(calls) $(probes)" "3 0 1 19" "in an outage"
+	printf '400\n' >"$FAKE_CURL_DIR/probe.plan"
+	flushes 1
+	eq "$(count) $(count "$O/rejected") $(sent 2)$(sent 3)$(sent 4)" "0 0 ABD" "after it, in order"
+}
+
+t_unanswered_store_refuses() {
+	for code in 503 500 429; do
+		unanswered_case A B
+		plan 000 1 "$code" 20 204 1
+		flushes 21
+		eq "$(count) $(count "$O/rejected") $(calls)" "2 0 21" "a server that answers $code"
+		case $(cat "$O/head") in *" 0 "*) ;; *) fail "$code counted: $(cat "$O/head")" ;; esac
+		flushes 1
+		eq "$(count) $(count "$O/rejected")" "0 0" "after $code"
+		unanswered_case A B
+		plan "$code" 20 204 1
+		flushes 20
+		eq "$(count) $(count "$O/rejected") $(calls) $(probes)" "2 0 20 0" "a server that answers $code from the start"
+		[ ! -e "$O/head" ] || fail "$code was written down"
+	done
+}
+
+t_unanswered_once_a_minute() {
+	unanswered_case A B
+	plan 000 6 204 1
+	flush_fg
+	flush_fg
+	eq "$(calls) $(probes)" "2 1" "the second try does not wait"
+	i=0
+	while [ "$i" -lt 30 ]; do
+		later 1
+		flush_fg
+		i=$((i + 1))
+	done
+	eq "$(calls) $(probes)" "2 1" "thirty flushes within a minute"
+	later -1000
+	flush_fg
+	eq "$(calls)" 3 "after the clock was set back"
+	case $(cat "$O/head") in *" 2 $NOW_S") ;; *) fail "want a count of 2 at $NOW_S, got $(cat "$O/head")" ;; esac
+	later 100000
+	flush_fg
+	eq "$(calls)" 4 "after the clock jumped forward"
+	case $(cat "$O/head") in *" 3 $NOW_S") ;; *) fail "want a count of 3 at $NOW_S, got $(cat "$O/head")" ;; esac
+}
+
+t_unanswered_then_answered() {
+	for tries in 1 2 5; do
+		unanswered_case A B
+		plan 000 "$tries" 204 1
+		flushes $((tries + 1))
+		eq "$(count) $(count "$O/rejected")" "0 0" "answered after $tries failures"
+		[ ! -e "$O/head" ] || fail "the line outlived its event"
+	done
+	unanswered_case A
+	plan 000 1 422 1
+	flushes 2
+	eq "$(count) $(count "$O/rejected")" "0 1" "refused after a failure"
+	[ ! -e "$O/head" ] || fail "the line outlived a refused event"
+}
+
+t_unanswered_holds() {
+	for code in 401 404; do
+		unanswered_case A B
+		plan 000 1
+		flush_fg
+		cp "$O/head" "$C/head.before"
+		printf '%s\n' "$code" >"$FAKE_CURL_DIR/probe.plan"
+		flushes 5
+		eq "$(count) $(calls)" "2 1" "the empty request got $code"
+		printf '400\n' >"$FAKE_CURL_DIR/probe.plan"
+		plan 000 1 "$code" 1
+		flushes 5
+		eq "$(count) $(count "$O/rejected") $(calls)" "2 0 6" "the event got $code"
+		cmp "$C/head.before" "$O/head" || fail "$code changed the count"
+	done
+}
+
+t_unanswered_replayed() {
+	unanswered_case A B
+	plan 000 6 204 1 000 1
+	flushes 6
+	id=$(events "$O/rejected")
+	mv "$O/rejected/$id" "$O/$id"
+	flushes 1
+	eq "$(count) $(cat "$O/head")" "1 $id 0 $NOW_S" "an event moved back starts from nothing"
+}
+
+t_unanswered_bad_line() {
+	unanswered_case A
+	id=$(events)
+	plan 000 1
+	n=0
+	for line in "" "$id" "$id 5 1" "$id 1" "$id 1 08" "$id 1 x" "$id 1 2 3" "$id  1 2" "1-000000-1 4 1" "$id 1 99999999999999999999"; do
+		n=$((n + 1))
+		printf '%s\n' "$line" >"$O/head"
+		flush_fg
+		eq "$(calls) $(probes)" "$n 0" "[$line] names no failed event"
+		eq "$(cat "$O/head")" "$id 0 $NOW_S" "after [$line]"
+	done
+}
+
+# A kill around each write of the line, and between its deletion and the event's departure.
+t_unanswered_killed() {
+	for at in "before 1" "before 2" "after 1" "after 2" "deleted 6"; do
+		tries=${at#* }
+		unanswered_case A B
+		plan 000 6 204 1
+		flushes $((tries - 1))
+		case $at in
+		before*) wrap mv 'case "$1" in */tmp/*.head) kill -9 "$PPID"; exit 1 ;; esac' ;;
+		after*) wrap mv 'case "$1" in */tmp/*.head) /bin/mv "$@"; kill -9 "$PPID"; exit 1 ;; esac' ;;
+		deleted*) wrap rm 'case "$2" in */outbox/head) /bin/rm -f "${2:?}"; kill -9 "$PPID"; exit 1 ;; esac' ;;
+		esac
+		flushes 1
+		eq "$(count) $(count "$O/rejected") $(calls)" "2 0 $tries" "a flush killed at its line ($at)"
+		unwrap mv rm
+		flushes 8
+		eq "$(count)" 0 "the next flushes ($at)"
+		eq "$(count "$O/rejected")" "$([ "$at" = "after 1" ] || [ "$at" = "after 2" ] && echo 1 || echo 0)" "parked ($at)"
+	done
+}
+
+t_unanswered_displaced() {
+	for tries in 1 5; do
+		unanswered_case A
+		plan 000 1
+		flushes "$tries"
+		cp "$O/head" "$C/head.before"
+		printf 'printf "1 1\\n" >"%s/lock/owner"\n' "$O" >"$FAKE_CURL_DIR/oncall.$((tries + 1))"
+		flushes 1
+		eq "$(calls) $(count) $(count "$O/rejected")" "$((tries + 1)) 1 0" "after the lock was lost at try $((tries + 1))"
+		cmp "$C/head.before" "$O/head" || fail "a flusher that lost its lock wrote the count"
+	done
+}
+
+t_unanswered_line_stays() {
+	for last in 000 204 422; do
+		unanswered_case A
+		plan 000 5 "$last" 1
+		flushes 5
+		wrap rm 'case "$2" in */outbox/head) exit 1 ;; esac'
+		flushes 1
+		eq "$(count) $(count "$O/rejected")" "1 0" "an event whose line cannot be deleted stays ($last)"
+		unwrap rm
+		flushes 1
+		eq "$(count)" 0 "it leaves with its line ($last)"
+		[ ! -e "$O/head" ] || fail "the line outlived its event"
+	done
+}
+
+t_unanswered_probe_request() {
+	queue A
+	token
+	plan 000 1
+	flush_fg
+	flush_fg
+	p=$FAKE_CURL_DIR/probes/1
+	printf 'Authorization: Bearer %s\n' "$TOKV" >"$C/want-auth"
+	cmp "$C/want-auth" "$p/stdin" || fail "curl stdin is not the Authorization line"
+	! grep -rq "$TOKV" "$FAKE_CURL_DIR"/probes/*/argv "$S" || fail "the token reached an argv or the state root"
+	eq "$(sed -n 1p "$p/argv")" -q "curl's first argument"
+	eq "$(tail -n 1 "$p/argv")" "$URL/lifecycle/events" "url"
+	for want in --noproxy --connect-timeout 5 --speed-limit 8192 --speed-time 60; do
+		grep -qx -e "$want" "$p/argv" || fail "argv lacks $want"
+	done
+	unwrap curl
+	port=$(stub_start stub)
+	printf 'http://127.0.0.1:%s\n' "$port" >"$O/endpoint"
+	: >"$O/head"
+	printf 504 >"$C/stub/status"
+	flush_fg
+	printf 204 >"$C/stub/status"
+	flush_fg
+	eq "$(count) $(stub_lines stub) $(cat "$C/stub/probes")" "0 2 0" "queue, events, and the empty request's bytes, with the real curl"
 }
 
 # ---------------------------------------------------------------- item 6: one flusher, stale locks, pruning
@@ -2277,6 +2580,9 @@ facts_repo facts_worktree facts_subdir facts_detached facts_non_git facts_cwd fa
 newline dev_root no_git facts_unborn facts_layouts facts_physical facts_physical_newline facts_relative
 status_classes curl_exit queue_while_failing no_token token_channel token_forms endpoint_update_fail
 endpoint_changed_mid_flush parked_kept park_heals detached real_curl redirect proxy_bypassed no_curl
+unanswered_parked unanswered_two unanswered_server_dies unanswered_outage unanswered_store_refuses unanswered_once_a_minute
+unanswered_then_answered unanswered_holds unanswered_replayed unanswered_bad_line unanswered_killed unanswered_displaced unanswered_line_stays
+unanswered_probe_request
 lock_live lock_dead lock_age lock_unreadable lock_stamp lock_killed lock_broken_stops lock_steal renew_race
 release_race second_look no_second_look simultaneous prune
 stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_root

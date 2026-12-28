@@ -126,7 +126,8 @@ Everything lives under `~/.local/state/memory-engine/`, directories 0700 and fil
 |---|---|
 | `bin/me-hook` | A copy of the helper, refreshed by every hook. The watcher runs it. |
 | `outbox/<id>/body`, `outbox/<id>/headers` | One queued event: the hook input byte for byte, and the curl header file holding its envelope |
-| `outbox/rejected/<id>/` | An event the server refused, kept for ever |
+| `outbox/rejected/<id>/` | An event the server refused, or never answered, kept for ever |
+| `outbox/head` | The oldest event, when it got no answer: its ID, how often that happened with the server up, and when |
 | `outbox/endpoint` | The server URL the hooks recorded |
 | `outbox/seq/`, `outbox/tmp/`, `outbox/lock/` | Seq reservations, files being written, the flusher's lock |
 | `blocks/<hash>` | One project's kept block: a line with its time, the server and the project facts, then the memories. The name is git's hash of the project root |
@@ -136,8 +137,14 @@ Everything lives under `~/.local/state/memory-engine/`, directories 0700 and fil
 redacts): they stay on the machine, like Claude Code's own transcripts.
 
 A flush sends the oldest event first and reacts to each answer as ADR-0020 §3 says: a 204 removes the event; 400, 409,
-413 and 422 move it to `rejected/` and the flush goes on; anything else ends the flush and keeps the queue. To replay a
-parked event after a server fix, move it back: `mv ~/.local/state/memory-engine/outbox/rejected/<id> ~/.local/state/memory-engine/outbox/`.
+413 and 422 move it to `rejected/` and the flush goes on; anything else ends the flush and keeps the queue.
+
+An event that gets no answer (none at all, a 408, a 502 or a 504) must not hold the later ones for good. Before it is sent again, the
+flush asks the server for a sign of life, with an empty request that stores nothing. No sign is an outage: the queue waits, in
+order. With one, the event is sent again, the second of these tries and later ones a minute apart at least, and after five it moves to
+`rejected/`. The next session start counts it: `outbox 0 queued, 1 parked`.
+
+To replay a parked event after a server fix, move it back: `mv ~/.local/state/memory-engine/outbox/rejected/<id> ~/.local/state/memory-engine/outbox/`.
 
 Every hook starts a flush in the background. That flush may or may not outlive a `claude -p` run (both were observed);
 whatever it does not deliver stays queued and goes with the next hook or with the watcher. Requests go straight to the server, never through a proxy, so

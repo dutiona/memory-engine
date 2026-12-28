@@ -6,6 +6,8 @@
 #   NNN/E   prints NNN, exits E        block  waits up to 30 s for $FAKE_CURL_DIR/release, then answers 204
 # $FAKE_CURL_DIR/oncall.<k>, when present, runs with sh before the answer; $FAKE_CURL_DIR/overlap appears when a call
 # starts while another one runs.
+# A request without a header file is a flush's empty request (#1363). It is recorded under $D/probes/<k>/ (argv, stdin), never
+# under calls/, and answered from line k of $D/probe.plan: NNN or 000 as above, the last repeating, 400 without a plan.
 PATH=/usr/bin:/bin
 D=${FAKE_CURL_DIR:?}
 # A call whose URL ends /lifecycle/context is a session start's context read (#1030). It is recorded under
@@ -58,6 +60,20 @@ case $last in
 	exit "$rc"
 	;;
 esac
+event=
+for a; do case $a in @*/headers) event=1 ;; esac; done
+if [ -z "$event" ]; then
+	k=1
+	while [ -d "$D/probes/$k" ]; do k=$((k + 1)); done
+	mkdir -p "$D/probes/$k"
+	for a; do printf '%s\n' "$a"; done >"$D/probes/$k/argv"
+	cat >"$D/probes/$k/stdin"
+	line=$(sed -n "${k}p" "$D/probe.plan" 2>/dev/null)
+	[ -n "$line" ] || line=$(tail -n 1 "$D/probe.plan" 2>/dev/null)
+	printf '%s' "${line:-400}"
+	[ "$line" != 000 ] || exit 7
+	exit 0
+fi
 # Numbering and the overlap marker use exclusive creates (noclobber): uutils mkdir is not exclusive under concurrency.
 mkdir -p "$D/calls"
 k=1
