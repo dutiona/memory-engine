@@ -9,7 +9,7 @@ use std::path::Path;
 use memory_engine::types::{EraseReport, EraseTarget};
 
 use crate::db::open_engine_writable_or_event_log;
-use crate::output::OutputFormat;
+use crate::output::{OutputFormat, shell_command};
 
 #[derive(clap::Args)]
 pub struct EraseArgs {
@@ -176,42 +176,4 @@ fn join(ids: &[i64]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// The arguments as a POSIX shell command line that pastes back as the same arguments.
-fn shell_command(args: impl Iterator<Item = String>) -> String {
-    args.map(|arg| {
-        if !arg.is_empty()
-            && arg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b))
-        {
-            arg
-        } else {
-            format!("'{}'", arg.replace('\'', r"'\''"))
-        }
-    })
-    .collect::<Vec<_>>()
-    .join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shell_command;
-
-    #[test]
-    fn the_retry_command_quotes_what_the_shell_would_split() {
-        let args = [
-            "--db",
-            "/data/my store.db",
-            "erase",
-            "--machine",
-            "it's",
-            "",
-        ];
-        assert_eq!(
-            shell_command(args.into_iter().map(String::from)),
-            r"--db '/data/my store.db' erase --machine 'it'\''s' ''"
-        );
-    }
 }

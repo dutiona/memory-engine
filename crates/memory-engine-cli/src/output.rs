@@ -73,6 +73,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_retry_command_quotes_what_the_shell_would_split() {
+        let args = [
+            "--db",
+            "/data/my store.db",
+            "erase",
+            "--machine",
+            "it's",
+            "",
+        ];
+        assert_eq!(
+            shell_command(args.into_iter().map(String::from)),
+            r"--db '/data/my store.db' erase --machine 'it'\''s' ''"
+        );
+    }
+
+    #[test]
     fn truncate_str_no_truncation_when_short() {
         assert_eq!(truncate_str("hello", 10), "hello");
         assert_eq!(truncate_str("hello", 5), "hello");
