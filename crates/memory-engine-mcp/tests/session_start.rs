@@ -181,11 +181,47 @@ async fn a_session_is_not_shown_its_own_messages() {
 
     let rows = injections(&server, 4).await;
     let own = rows[0].candidates[0]["id"].as_i64().unwrap();
+    assert_eq!(candidate(&rows[0], own)["left_out"], "own session");
     for row in &rows[..3] {
-        assert_eq!(candidate(row, own)["left_out"], "own session");
         let seed = row.settings["seed"]["facts"].as_array().unwrap();
         assert!(seed.contains(&json!(own)), "it still seeds the search");
     }
+}
+
+/// More messages of its own than the general search reads: they do not hide another session's.
+#[tokio::test]
+async fn a_long_session_still_sees_the_others() {
+    let server = TestServer::start().await;
+    let resumed = fixture("session-start-resume");
+    let said = |session: &Value| {
+        let mut metadata = captured("final_message");
+        metadata["session_id"] = session.clone();
+        metadata
+    };
+    let own = said(&resumed.json_value()["session_id"]);
+    for i in 0..70 {
+        let text = format!("the kestrel nests on the north cliff, note {i}");
+        let (kind, at) = (FactType::Episodic, Some(ago(i)));
+        server
+            .seed_as(Some(PROJECT_HOME), &text, own.clone(), kind, at)
+            .await;
+    }
+    let other = "the kestrel left once";
+    server
+        .seed_as(
+            Some(PROJECT_HOME),
+            other,
+            said(&json!("another-session")),
+            FactType::Episodic,
+            Some(ago(1_000)),
+        )
+        .await;
+
+    let answer = server.read_context("laptop", &resumed, None).await;
+    let block = answer.block().unwrap();
+    assert_eq!(answer.status_line(), "memory: OK");
+    assert_eq!(block.matches("- memory ").count(), 1, "{block}");
+    assert!(block.contains(other), "{block}");
 }
 
 #[tokio::test]

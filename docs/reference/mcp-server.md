@@ -644,8 +644,8 @@ available within 2,000 ms (an absolute deadline that ends every HTTP attempt and
 the same embedding. At
 most one query embed call is outstanding on the server: a read or a `recall` that finds it taken answers
 `embedder slow` at once and sends nothing. A start whose seed text and embedding space match its Home's last ones
-reuses that vector (`settings.embed` `cached`). Concurrent starts of one Home share one retrieval; each writes its own
-row (a joiner's says `coalesced: true`). Each search's full-text channel runs
+reuses that vector (`settings.embed` `cached`). Concurrent starts of new sessions in one Home share one retrieval; each
+writes its own row (a joiner's says `coalesced: true`). Each search's full-text channel runs
 while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both searches.
 With neither text terms nor a vector, both list by importance. The combined candidates start with the durable results,
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
@@ -655,10 +655,10 @@ floor (0.50, policy 1, provisional), or a full-text match for a memory whose emb
 read it (not one the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
 
-A session is not shown what it said itself: a captured message of the asking session, on the same machine, is logged as
-`own session` and takes no place, though it may seed the search (#1382). So a block after a compaction or a resume holds
-what other sessions found, and says `nothing relevant` when they found nothing close. A remembered memory is shown whoever
-stored it.
+A session is not shown what it said itself (#1382), though its messages may seed the search. After a compaction or a
+resume, the general search leaves the session's captured messages out before it ranks, so the block holds what other
+sessions found, and says `nothing relevant` when they found nothing close. One that still reaches the choice, as the seed
+does at the deadline, takes no place and is logged as `own session`. A remembered memory is shown whoever stored it.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured

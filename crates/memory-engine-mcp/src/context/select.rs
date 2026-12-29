@@ -13,7 +13,8 @@
 //! evidence. The seed's own memories and a listing are exempt.
 //!
 //! A message the asking session said itself is not shown to it (#1382), though it may seed the
-//! search: after a compaction or a resume, the session's context already holds it.
+//! search: after a compaction or a resume, the session's context already holds it. The general search
+//! of such a start leaves those messages out before it ranks; this rule takes what still comes.
 //!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.

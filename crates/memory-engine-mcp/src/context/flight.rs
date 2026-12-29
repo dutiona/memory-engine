@@ -1,9 +1,9 @@
 //! What session-start reads share across requests (#1237): the claims on the events being read,
 //! each own Home's last query vector, and the retrieval each Home has in flight.
 //!
-//! Starts of one Home coalesce: the first boards a flight that runs the seed, the embed and both
-//! searches once, under its own deadline and its own fence, writing nothing; every read of that
-//! Home waits on the flight's progress under its own deadline, holds its own claim, and writes
+//! Starts of new sessions in one Home coalesce: the first boards a flight that runs the seed, the embed and both
+//! searches once, under its own deadline and its own fence, writing nothing; every other such read
+//! waits on the flight's progress under its own deadline, holds its own claim, and writes
 //! its own row through the commit-time check. A finished flight is never boarded again.
 
 use std::collections::{HashMap, HashSet};
@@ -25,8 +25,18 @@ pub struct Shared {
     /// One slot per own Home: the vector of its last seed. Replacement is the eviction, so the
     /// Home count bounds it; it lives in memory only.
     vectors: Mutex<HashMap<String, Vector>>,
-    /// The flight of each `(own Home, user level)` while it runs.
-    flights: Mutex<HashMap<(String, String), Arc<Flight>>>,
+    /// The flight of each route while it runs.
+    flights: Mutex<HashMap<Route, Arc<Flight>>>,
+}
+
+/// What a flight searches. Starts with the same one share it: those of new sessions in one Home,
+/// which said nothing yet.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct Route {
+    pub own: String,
+    pub user: String,
+    /// The session that goes on after a compaction or a resume: its own messages are not searched.
+    pub going_on: Option<String>,
 }
 
 /// A retrieval in flight: whom a joining read waits on.
@@ -66,30 +76,30 @@ impl Shared {
         self.starts.receiver_count()
     }
 
-    /// Join the flight of `homes`, or lead a new one.
+    /// Join the flight of `route`, or lead a new one.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the lookup and the insert hold one lock, so two reads never both lead"
     )]
-    pub(super) fn board(&self, homes: (String, String)) -> Boarded {
+    pub(super) fn board(&self, route: Route) -> Boarded {
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
         // A flight whose sender is gone (its task panicked before landing) is replaced.
-        if let Some(flight) = flights.get(&homes)
+        if let Some(flight) = flights.get(&route)
             && flight.progress.has_changed().is_ok()
         {
             return Boarded::Joined(flight.progress.clone());
         }
         let (tx, rx) = watch::channel(Progress::default());
         let flight = Arc::new(Flight { progress: rx });
-        flights.insert(homes, Arc::clone(&flight));
+        flights.insert(route, Arc::clone(&flight));
         Boarded::Leads(flight, tx)
     }
 
     /// Take `flight` off the board, unless another took its place.
-    pub(super) fn land(&self, homes: &(String, String), flight: &Arc<Flight>) {
+    pub(super) fn land(&self, route: &Route, flight: &Arc<Flight>) {
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if flights.get(homes).is_some_and(|f| Arc::ptr_eq(f, flight)) {
-            flights.remove(homes);
+        if flights.get(route).is_some_and(|f| Arc::ptr_eq(f, flight)) {
+            flights.remove(route);
         }
     }
 
@@ -162,21 +172,44 @@ mod tests {
     #[test]
     fn a_flight_whose_task_died_is_led_again() {
         let shared = Shared::default();
-        let homes = ("home".to_owned(), "user".to_owned());
-        let Boarded::Leads(flight, tx) = shared.board(homes.clone()) else {
+        let route = Route {
+            own: "home".to_owned(),
+            user: "user".to_owned(),
+            going_on: None,
+        };
+        let Boarded::Leads(flight, tx) = shared.board(route.clone()) else {
             panic!("the first read leads")
         };
-        assert!(matches!(shared.board(homes.clone()), Boarded::Joined(_)));
+        assert!(matches!(shared.board(route.clone()), Boarded::Joined(_)));
         // A task that panics drops its sender without landing.
         drop(tx);
-        let Boarded::Leads(next, _tx) = shared.board(homes.clone()) else {
+        let Boarded::Leads(next, _tx) = shared.board(route.clone()) else {
             panic!("a dead flight is never joined")
         };
         assert!(!Arc::ptr_eq(&flight, &next));
-        shared.land(&homes, &flight);
+        shared.land(&route, &flight);
         assert!(
-            matches!(shared.board(homes), Boarded::Joined(_)),
+            matches!(shared.board(route), Boarded::Joined(_)),
             "the dead flight's landing leaves its successor"
         );
+    }
+
+    #[test]
+    fn a_session_that_goes_on_never_shares_the_search_of_new_ones() {
+        let shared = Shared::default();
+        let route = |session: Option<&str>| Route {
+            own: "home".to_owned(),
+            user: "user".to_owned(),
+            going_on: session.map(str::to_owned),
+        };
+        let sessions = [None, Some("a"), Some("b")];
+        let led = sessions.map(|session| match shared.board(route(session)) {
+            Boarded::Leads(flight, tx) => (flight, tx),
+            Boarded::Joined(_) => panic!("{session:?} joined another's search"),
+        });
+        for session in sessions {
+            assert!(matches!(shared.board(route(session)), Boarded::Joined(_)));
+        }
+        drop(led);
     }
 }
