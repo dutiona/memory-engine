@@ -244,6 +244,16 @@ it dies on. #1362 was the first case.
 - **Accepted:** a store that hangs for about ten minutes while the server is up sets a good event aside. It is kept whole, the next
   session start counts it as parked, and it can be sent again.
 
+### The #1382 amendment
+
+A session that compacts or resumes gets the block again, and in a session at work the Home's newest memories are mostly
+its own last messages. In the starts counted, half of what they were shown was their own words, which their context
+already held.
+
+- **§10: a session is not shown what it said itself.** A captured message whose session and machine are the asking
+  session's is not offered to it, and is logged as `own session`. It still seeds the search, since it says best what the
+  session is working on. A remembered memory is offered whoever stored it, and `recall` is unchanged.
+
 ## Decision
 
 ### 1. Layers
@@ -651,6 +661,9 @@ A retrieved memory is offered only on evidence of relevance to the seed (the #12
 vector search, the evidence is a cosine at or above the vector floor, or a full-text match for a memory whose embedding
 was still to come when the search read it; one the embedder refused for good has no such exception. In a read without a
 vector, a full-text match is the evidence. The seed's own memories and a listing are exempt.
+
+A captured message of the asking session itself is never offered to it, though it may seed the search (the #1382
+amendment).
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.

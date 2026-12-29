@@ -655,6 +655,11 @@ floor (0.50, policy 1, provisional), or a full-text match for a memory whose emb
 read it (not one the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
 
+A session is not shown what it said itself: a captured message of the asking session, on the same machine, is logged as
+`own session` and takes no place, though it may seed the search (#1382). So a block after a compaction or a resume holds
+what other sessions found, and says `nothing relevant` when they found nothing close. A remembered memory is shown whoever
+stored it.
+
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
 one, then the one with the newest date. The others stay stored and are logged as `same text`. A text both Homes hold is
@@ -736,9 +741,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   `words`, `evidence`, `left_out` and, for a copy left out as `same text`, `same_as`: the ID of the candidate that stands
   for it, which is itself in `items` only when the slots and the block had room for it. The evidence is `seed`,
   `listing`, `vector`, `pending`, `full text` or null; the exclusion reason is `compaction summary`, `below floor`,
-  `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds the injected
-  `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an empty
-  candidate array.
+  `own session`, `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds the
+  injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an
+  empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.

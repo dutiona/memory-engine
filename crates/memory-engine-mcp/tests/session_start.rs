@@ -23,8 +23,13 @@ const CONTEXT_EMBED_MS: u64 = 2_000;
 const BUILD_MS: u64 = 2_500;
 const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
+/// The start of a session that has said nothing: the captures' fixtures are of another one.
 fn start() -> common::Fixture {
-    fixture("session-start-resume")
+    in_session(fixture("session-start-resume"), "a-new-session")
+}
+
+fn in_session(fixture: common::Fixture, session: &str) -> common::Fixture {
+    fixture.json(|body| body["session_id"] = json!(session))
 }
 
 fn keyless(fixture: common::Fixture) -> common::Fixture {
@@ -135,6 +140,52 @@ async fn an_empty_store_says_nothing_relevant() {
         injections(&server, 1).await[0].status,
         "memory: OK, nothing relevant"
     );
+}
+
+/// What a session said is in its context already when it compacts or is resumed (#1382).
+#[tokio::test]
+async fn a_session_is_not_shown_its_own_messages() {
+    let server = TestServer::start().await;
+    let (own, other) = (
+        "the kestrel nests on this cliff",
+        "the kestrel left that cliff",
+    );
+    let stop = |id, secs, text| {
+        event("stop", id, secs, 1).json(|body| body["last_assistant_message"] = json!(text))
+    };
+    let post = async |capture| {
+        let response = server.post_event("laptop", &capture).await;
+        assert!(response.is(204, Some("stored")), "{response:?}");
+    };
+    post(stop("own", 0, own)).await;
+    server.wait_drained().await;
+    let alone = server
+        .read_context("laptop", &fixture("session-start-startup"), None)
+        .await;
+    assert_eq!(alone.status_line(), "memory: OK, nothing relevant");
+
+    post(in_session(stop("other", 1, other), "another-session")).await;
+    server.wait_drained().await;
+    for name in ["session-start-resume", "session-start-compact"] {
+        let answer = server.read_context("laptop", &fixture(name), None).await;
+        let block = answer.block().unwrap();
+        assert_eq!(answer.status_line(), "memory: OK");
+        assert!(block.contains(other) && !block.contains(own), "{block}");
+    }
+    let new = event("session-start-startup", "new", 2, 1);
+    let answer = server
+        .read_context("laptop", &in_session(new, "a-new-session"), None)
+        .await;
+    let block = answer.block().unwrap();
+    assert!(block.contains(other) && block.contains(own), "{block}");
+
+    let rows = injections(&server, 4).await;
+    let own = rows[0].candidates[0]["id"].as_i64().unwrap();
+    for row in &rows[..3] {
+        assert_eq!(candidate(row, own)["left_out"], "own session");
+        let seed = row.settings["seed"]["facts"].as_array().unwrap();
+        assert!(seed.contains(&json!(own)), "it still seeds the search");
+    }
 }
 
 #[tokio::test]
