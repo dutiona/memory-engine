@@ -83,6 +83,10 @@ enum Commands {
     /// Delete a fact, or every fact and event a machine wrote: the one operation that
     /// deletes. Writes the store: run it with the server stopped
     Erase(commands::erase::EraseArgs),
+    /// Keep, once, the prompts the store already holds as events, so `recall` finds those sent
+    /// before prompts were kept. Prints counts and no text. Writes the store: run it with the
+    /// server stopped
+    IndexPrompts(commands::index_prompts::IndexPromptsArgs),
     /// Correct the lane of captured events by appending an audited maintenance record. Writes
     /// the store: run it with the server stopped
     Relane(commands::relane::RelaneArgs),
@@ -177,6 +181,11 @@ async fn main() -> ExitCode {
         Commands::Erase(ref args) => commands::erase::run(store(db), args, cli.format)
             .await
             .map(|()| ExitCode::SUCCESS),
+        Commands::IndexPrompts(ref args) => {
+            commands::index_prompts::run(store(db), args, cli.format)
+                .await
+                .map(|()| ExitCode::SUCCESS)
+        }
         Commands::Relane(ref args) => commands::relane::run(store(db), args, cli.format)
             .await
             .map(|()| ExitCode::SUCCESS),

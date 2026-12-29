@@ -1030,7 +1030,8 @@ podman exec <container> memory-engine-cli --db <db> status
 The server keeps each prompt of a main agent that says something by itself in a table of its own, `prompts` (schema
 v23, #1339), one row per prompt event, with a full-text index and a vector. The row commits with its event, live or
 imported, and a repeated delivery adds none. `recall` shows them beside the memories (below); the session-start block
-and the nightly job never read the table.
+and the nightly job never read the table. The prompts stored as events by a release before schema v23 come in once, with
+`memory-engine-cli index-prompts` ([CLI reference](cli-inspector.md)).
 
 **In `recall`.** A search answers with its memories, unchanged, and with at most five prompts under `prompts`:
 
