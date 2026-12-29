@@ -9,7 +9,8 @@
 //!
 //! Pipeline:
 //! 1. **Select** un-dream-cycled facts in the window.
-//! 2. **Cluster** per [`FactType`] with DBSCAN over embeddings; a cluster whose
+//! 2. **Propose** each imported how-to note for promotion by itself (ADR-0022 §7), then
+//!    **cluster** per [`FactType`] with DBSCAN over embeddings; a cluster whose
 //!    representative (highest-importance medoid) clears the per-type P75 importance
 //!    threshold yields a [`CycleDelta::Promote`].
 //! 3. **Rescore** from outcome history: net `positive − negative` (clamped to ±2)
@@ -30,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use me_traits::{CycleCtx, DreamCycle};
 use me_types::error::Result;
 use me_types::types::cycle_report::{CycleDelta, CycleMetadata, CycleReport, IdentityOutput};
-use me_types::types::{DreamCycleConfig, Fact, FactId, FactType, PromotionProvenance};
+use me_types::types::{DreamCycleConfig, Fact, FactId, FactType, PromotionProvenance, is_how_to};
 
 use crate::dbscan::dbscan;
 
@@ -44,6 +45,8 @@ const MIN_PTS: usize = 3;
 const QUARANTINE_NEGATIVE_THRESHOLD: u32 = 3;
 /// Identifier stamped into each report's `method_version`.
 const METHOD_VERSION: &str = "dbscan-v1";
+/// The `method_version` of a promotion that a how-to tag alone proposed, not a cluster.
+const HOW_TO_METHOD_VERSION: &str = "how-to-tag-v1";
 
 /// The shipped pure-Rust DBSCAN dream cycle.
 ///
@@ -71,6 +74,9 @@ pub struct DefaultDreamCycle {
 impl DefaultDreamCycle {
     /// The `method_version` of its reports, for a record that has no report to read it from.
     pub const METHOD_VERSION: &'static str = METHOD_VERSION;
+
+    /// The `method_version` in the provenance of a promotion proposed for a how-to tag alone.
+    pub const HOW_TO_METHOD_VERSION: &'static str = HOW_TO_METHOD_VERSION;
 
     /// Construct with an explicit [`DreamCycleConfig`].
     #[must_use]
@@ -158,7 +164,24 @@ impl DreamCycle for DefaultDreamCycle {
         let mut deltas: Vec<CycleDelta> = Vec::new();
         let mut promoted: HashSet<FactId> = HashSet::new();
 
-        // 2. Per-FactType DBSCAN → promotion candidates.
+        // 2a. An imported how-to note is a candidate by itself, whatever its neighbours weigh.
+        for fact in facts.iter().filter(|fact| is_how_to(&fact.metadata)) {
+            deltas.push(CycleDelta::Promote {
+                fact_id: fact.id,
+                provenance: PromotionProvenance {
+                    source_count: 1,
+                    session_count: 1,
+                    date_range_start: fact.t_created,
+                    date_range_end: fact.t_created,
+                    confidence: 1.0,
+                    method_version: HOW_TO_METHOD_VERSION.to_owned(),
+                    representative_ids: vec![fact.id],
+                },
+            });
+            promoted.insert(fact.id);
+        }
+
+        // 2b. Per-FactType DBSCAN → promotion candidates.
         for fact_type in [FactType::Episodic, FactType::Semantic, FactType::Procedural] {
             let bucket: Vec<&Fact> = facts.iter().filter(|f| f.fact_type == fact_type).collect();
             if bucket.len() < MIN_PTS {
@@ -184,7 +207,8 @@ impl DreamCycle for DefaultDreamCycle {
                 }) else {
                     continue;
                 };
-                if by_id[&medoid].base_importance >= p75 {
+                // A how-to note that leads its cluster is already proposed.
+                if !promoted.contains(&medoid) && by_id[&medoid].base_importance >= p75 {
                     deltas.push(CycleDelta::Promote {
                         fact_id: medoid,
                         provenance: cluster_provenance(&cluster, &by_id),
@@ -256,6 +280,7 @@ mod tests {
     use crate::cognitive::run_dream_cycle;
     use crate::test_support::TestEngine;
     use me_types::types::Outcome;
+    use serde_json::json;
 
     const DIM: usize = 4;
 
@@ -282,6 +307,112 @@ mod tests {
             report.deltas
         );
         assert_eq!(report.metadata.facts_selected, 3);
+    }
+
+    /// The promotions of a report: the memory and the method that proposed it.
+    fn promotions(report: &CycleReport) -> Vec<(FactId, &str)> {
+        report
+            .deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                CycleDelta::Promote {
+                    fact_id,
+                    provenance,
+                } => Some((*fact_id, provenance.method_version.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One of 24 directions no two of which are neighbours: the 8 axes and the 16 diagonals of
+    /// the store's four dimensions, at least 60 degrees apart.
+    fn apart(n: usize) -> Vec<f32> {
+        if n < 8 {
+            let mut vector = vec![0.0; DIM];
+            vector[n / 2] = if n % 2 == 0 { 1.0 } else { -1.0 };
+            return vector;
+        }
+        (0..DIM)
+            .map(|bit| if (n - 8) >> bit & 1 == 0 { 0.5 } else { -0.5 })
+            .collect()
+    }
+
+    /// ADR-0022 §7: a how-to tag makes a memory a candidate by itself, whatever the importance
+    /// of the memories around it and with no cluster at all.
+    #[tokio::test]
+    async fn a_how_to_note_is_proposed_whatever_its_neighbours_weigh() {
+        let engine = TestEngine::new(DIM).await;
+        for n in 0..21 {
+            engine
+                .add_episodic(&format!("captured {n}"), 0.5, apart(n), json!({}))
+                .await;
+        }
+        let tagged = |concept: &str| json!({ "concepts": ["what-changed", concept] });
+        let heavier = engine
+            .add_episodic("a gotcha", 0.6, apart(21), tagged("gotcha"))
+            .await;
+        let level = engine
+            .add_episodic("a pattern", 0.5, apart(22), tagged("pattern"))
+            .await;
+        engine
+            .add_episodic("a change", 0.9, apart(23), tagged("discovery"))
+            .await;
+        let report = run_dream_cycle(engine.ctx(), &engine, &DefaultDreamCycle::with_defaults())
+            .await
+            .unwrap();
+        assert_eq!(
+            promotions(&report),
+            [(heavier, "how-to-tag-v1"), (level, "how-to-tag-v1")]
+        );
+        assert_eq!(report.deltas.len(), 2, "{:?}", report.deltas);
+        let CycleDelta::Promote { provenance, .. } = &report.deltas[0] else {
+            panic!("{:?}", report.deltas);
+        };
+        assert_eq!((provenance.source_count, provenance.session_count), (1, 1));
+        assert_eq!(provenance.representative_ids, [heavier]);
+        assert_eq!(provenance.date_range_start, provenance.date_range_end);
+        assert!((provenance.confidence - 1.0).abs() < f64::EPSILON);
+    }
+
+    /// A cluster led by a how-to note proposes it once, as the how-to note; a cluster led by
+    /// another memory still proposes its own.
+    #[tokio::test]
+    async fn a_tagged_medoid_is_proposed_once() {
+        let engine = TestEngine::new(DIM).await;
+        let near = |n: usize| {
+            let mut vector = apart(0);
+            vector[1] = 0.01 * f32::from(u8::try_from(n).unwrap());
+            vector
+        };
+        let lead = engine
+            .add_episodic("the lead", 0.8, near(0), json!({ "concepts": ["pattern"] }))
+            .await;
+        for n in 1..3 {
+            engine
+                .add_episodic(&format!("beside {n}"), 0.5, near(n), json!({}))
+                .await;
+        }
+        let report = run_dream_cycle(engine.ctx(), &engine, &DefaultDreamCycle::with_defaults())
+            .await
+            .unwrap();
+        assert_eq!(promotions(&report), [(lead, "how-to-tag-v1")]);
+
+        // The tagged memory is not the heaviest of its cluster: both are proposed.
+        let engine = TestEngine::new(DIM).await;
+        let tagged = engine
+            .add_episodic("tagged", 0.5, near(0), json!({ "concepts": ["pattern"] }))
+            .await;
+        let heaviest = engine
+            .add_episodic("heaviest", 0.8, near(1), json!({}))
+            .await;
+        engine.add_episodic("third", 0.5, near(2), json!({})).await;
+        let report = run_dream_cycle(engine.ctx(), &engine, &DefaultDreamCycle::with_defaults())
+            .await
+            .unwrap();
+        assert_eq!(
+            promotions(&report),
+            [(tagged, "how-to-tag-v1"), (heaviest, "dbscan-v1")]
+        );
     }
 
     #[tokio::test]

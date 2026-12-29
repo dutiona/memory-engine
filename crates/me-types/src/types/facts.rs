@@ -250,6 +250,37 @@ impl Fact {
     }
 }
 
+/// The imported concepts that mark a memory as a how-to note (#1026 decision 2).
+///
+/// The importer starts such a memory at a higher importance, and the nightly job proposes it
+/// for promotion by itself (ADR-0022 §7).
+pub const HOW_TO_TAGS: [&str; 3] = ["problem-solution", "pattern", "gotcha"];
+
+/// Whether `metadata` names one of [`HOW_TO_TAGS`] in its `concepts`.
+///
+/// # Examples
+///
+/// ```
+/// use me_types::types::is_how_to;
+/// use serde_json::json;
+///
+/// assert!(is_how_to(&json!({ "concepts": ["what-changed", "gotcha"] })));
+/// assert!(!is_how_to(&json!({ "concepts": ["what-changed"] })));
+/// assert!(!is_how_to(&json!({})));
+/// ```
+#[must_use]
+pub fn is_how_to(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("concepts")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|concepts| {
+            concepts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|concept| HOW_TO_TAGS.contains(&concept))
+        })
+}
+
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
 ///
 /// `recall` shows it to the model, and a consolidation unit retires only what was captured

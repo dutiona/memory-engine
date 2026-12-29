@@ -170,6 +170,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("of", "counts a list: stores nothing"),
     ("pending_segments", "read"),
     ("segment_work", "read"),
+    ("nightly_signals", "read"),
     ("nightly_backlog", "read"),
     ("nightly_names", "read"),
     ("read_last_nightly", "read"),

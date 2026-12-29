@@ -13,7 +13,7 @@ use me_types::error::Result;
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
 };
-use me_types::types::nightly::SegmentWork;
+use me_types::types::nightly::{HomeSignal, SegmentWork};
 
 #[async_trait]
 impl Lifecycle for SqliteBackend {
@@ -84,6 +84,13 @@ impl Lifecycle for SqliteBackend {
     // READ
     async fn segment_work(&self, id: i64) -> Result<SegmentWork> {
         self.block_read(move |c| lifecycle::segment_work(c, id))
+            .await
+    }
+
+    // READ
+    async fn nightly_signals(&self, homes: &[i64]) -> Result<Vec<HomeSignal>> {
+        let homes = homes.to_vec();
+        self.block_read(move |c| crate::store::nightly::signals(c, &homes))
             .await
     }
 

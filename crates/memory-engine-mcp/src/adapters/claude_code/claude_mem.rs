@@ -8,11 +8,11 @@
 use std::collections::BTreeMap;
 
 use memory_engine::bootstrap::parse_timestamp;
-use memory_engine::types::FactType;
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     Actor, Content, ImportItem, ImportMemory, MemoryItem, NeutralRecord,
 };
+use memory_engine::types::{FactType, HOW_TO_TAGS};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -23,11 +23,9 @@ use crate::adapters::{
 /// The kind, and the prefix of every event ID.
 const KIND: &str = "claude-mem";
 
-/// The concepts that mark an observation as a how-to note (#1026 decision 2): it starts at
-/// `HOW_TO_IMPORTANCE` (below), still decayable, as a nudge for ME's promotion cycle.
-pub const HOW_TO: [&str; 3] = ["problem-solution", "pattern", "gotcha"];
-
-/// A how-to note's starting importance: a hand-written memory file's, never above it.
+/// A how-to note's starting importance (#1026 decision 2): a hand-written memory file's, never
+/// above it, and still decayable. Its concepts are `me_types`' `HOW_TO_TAGS`, which also make it
+/// a promotion candidate of the nightly job.
 const HOW_TO_IMPORTANCE: f64 = 0.6;
 
 /// Every other observation's and summary's: the builder's default, a final message's.
@@ -114,7 +112,7 @@ enum Row {
 /// A non-empty prompt is a main `prompt`, in full, at its `created_at`, with event ID
 /// `bf.claude-mem.<session>.p<prompt number>`. An observation with a title, subtitle, text,
 /// narrative or fact is one Episodic memory, `bf.claude-mem.o<id>`, its starting importance
-/// 0.6 when its `concepts` holds one of [`HOW_TO`], else 0.5; a session summary with a
+/// 0.6 when its `concepts` holds one of [`HOW_TO_TAGS`], else 0.5; a session summary with a
 /// non-empty field is one Episodic memory, `bf.claude-mem.s<id>`, of importance 0.5. Every
 /// memory is dated by its row and carries `source`, `memory_type` and `session_id` in its
 /// metadata, an observation its `observation_type` and `concepts` too. A digest is the SHA-256
@@ -300,7 +298,7 @@ fn observation(object: &Map<String, Value>) -> Option<Row> {
     }
     let how_to = concepts
         .as_ref()
-        .is_some_and(|c| c.iter().any(|c| HOW_TO.contains(&c.as_str())));
+        .is_some_and(|c| c.iter().any(|c| HOW_TO_TAGS.contains(&c.as_str())));
     let mut metadata = json!({
         "source": KIND,
         "memory_type": "observation",
@@ -396,6 +394,29 @@ mod tests {
             ))
             .unwrap();
         store
+    }
+
+    /// Each of the shared how-to tags, alone, starts its observation at 0.6; another concept
+    /// does not.
+    #[test]
+    fn each_how_to_tag_raises_the_starting_importance() {
+        let importance = |concept: &str| {
+            let body = format!(
+                r#"{{"table":"observations","id":7,"content_session_id":"s1","type":"bugfix","title":"Timeout raised","subtitle":null,"text":null,"narrative":null,"facts":"[]","concepts":"[\"{concept}\"]","created_at":"2026-03-25T10:04:00.000Z"}}"#
+            );
+            let mapped = read(body.as_bytes()).unwrap();
+            let ImportItem::Memory(memory) = &mapped.items[0] else {
+                panic!("a memory");
+            };
+            memory.item.importance
+        };
+        for tag in HOW_TO_TAGS {
+            assert!(
+                (importance(tag) - HOW_TO_IMPORTANCE).abs() < f64::EPSILON,
+                "{tag}"
+            );
+        }
+        assert!((importance("what-changed") - IMPORTANCE).abs() < f64::EPSILON);
     }
 
     #[test]

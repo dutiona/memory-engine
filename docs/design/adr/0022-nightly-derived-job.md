@@ -176,6 +176,9 @@ it. The decisions above stand; this note records how they were read and what is 
   proposed.
 - §4: `AddFact` is not applied yet. No backend of this slice makes one and nothing checks its provenance, so the unit's
   write refuses every delta but `AdjustScore` and `TagOutcome`.
+- §7 (#1366, 2026-12-29): "recall history" is read as what session starts were served, since a model's own recalls are
+  still rare. The order is: served most recently, then the oldest segment of the run, then a how-to note still to read,
+  then the scope ID. A how-to tag proposes its memory with a provenance of its own (`how-to-tag-v1`).
 - §9 (#1365, 2026-12-28): `nightly list` and `nightly show` read the store's file, read-only and without the lock, as
   `status` does. They do not go through the operator route: it is for what writes, and its authentication is settled
   with `apply` and `reject`.

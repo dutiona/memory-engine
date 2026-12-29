@@ -2,8 +2,10 @@
 //! (`lifecycle_segments.dreamt_at`) and one row per unit (`nightly_units`).
 
 use me_types::error::{MemoryError, Result};
-use me_types::types::nightly::{FoundMemory, RunLine, RunNames, RunUnit, SegmentName, UnitRecord};
-use me_types::types::{FactId, MemoryKind, Timestamp};
+use me_types::types::nightly::{
+    FoundMemory, HomeSignal, RunLine, RunNames, RunUnit, SegmentName, UnitRecord,
+};
+use me_types::types::{FactId, HOW_TO_TAGS, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{ScopeStore, classify};
@@ -224,6 +226,65 @@ pub fn names(conn: &Connection, units: &[RunUnit]) -> Result<RunNames> {
     Ok(names)
 }
 
+/// What a run orders `homes` by (#1366), one entry per Home in the order given: when a session
+/// start was last served one of its memories, and whether it holds a how-to note still to read.
+///
+/// One scan of `recall_injections`: no index serves a search by served memory.
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure.
+pub(crate) fn signals(conn: &Connection, homes: &[i64]) -> Result<Vec<HomeSignal>> {
+    let asked = serde_json::to_string(homes)?;
+    let mut served = std::collections::HashMap::new();
+    // An item names its memory under `fact`; the candidates are not what a session was shown.
+    // The field is read by its path in the whole array: an item that is no object has none,
+    // where reading it as a document of its own would fail the statement.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT f.scope_id, MAX(r.read_at)
+               FROM recall_injections r, json_each(r.items) i
+               JOIN facts f ON f.id = json_extract(r.items, i.fullkey || '.fact')
+              WHERE json_type(r.items, i.fullkey || '.fact') = 'integer'
+                AND f.scope_id IN (SELECT value FROM json_each(?1))
+              GROUP BY f.scope_id",
+        )
+        .map_err(classify)?;
+    let mut rows = stmt.query(params![asked]).map_err(classify)?;
+    while let Some(row) = rows.next().map_err(classify)? {
+        let at: String = row.get(1).map_err(classify)?;
+        let at = super::parse_timestamp(&at).map_err(classify)?;
+        served.insert(row.get::<_, i64>(0).map_err(classify)?, at);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT DISTINCT f.scope_id
+               FROM facts f, json_each(f.metadata, '$.concepts') c
+              WHERE f.scope_id IN (SELECT value FROM json_each(?1))
+                AND f.t_expired IS NULL
+                AND json_type(f.metadata, '$.dream_cycle') IS NULL
+                AND json_type(f.metadata, '$.concepts') = 'array'
+                AND c.type = 'text'
+                AND c.value IN (SELECT value FROM json_each(?2))",
+        )
+        .map_err(classify)?;
+    let tagged: std::collections::HashSet<i64> = stmt
+        .query_map(params![asked, serde_json::to_string(&HOW_TO_TAGS)?], |r| {
+            r.get(0)
+        })
+        .map_err(classify)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(classify)?;
+    Ok(homes
+        .iter()
+        .map(|&home| HomeSignal {
+            home,
+            served_at: served.get(&home).copied(),
+            how_to: tagged.contains(&home),
+        })
+        .collect())
+}
+
 /// The Homes whose latest unit was full or failed, in scope ID order.
 ///
 /// # Errors
@@ -249,6 +310,7 @@ mod tests {
     use me_types::types::nightly::{Observation, ReportedDelta};
 
     use super::*;
+    use crate::test_util::{seed_without_vector, setup_memory_db};
 
     fn record(run: &str, home: i64) -> UnitRecord {
         let at = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
@@ -361,5 +423,108 @@ mod tests {
             [held(10), held(20)]
         );
         assert_eq!(unit(&conn, 9).unwrap(), None);
+    }
+
+    /// A memory of `home` with `metadata`.
+    fn memory(conn: &Connection, home: i64, content: &str, metadata: &str) -> i64 {
+        conn.execute(
+            "INSERT OR IGNORE INTO scopes (id, parent_id, label, depth) VALUES (?1, 1, ?2, 1)",
+            params![home, format!("project:{home}")],
+        )
+        .unwrap();
+        let id = seed_without_vector(conn, content);
+        conn.execute(
+            "UPDATE facts SET scope_id = ?1, metadata = ?2 WHERE id = ?3",
+            params![home, metadata, id],
+        )
+        .unwrap();
+        id
+    }
+
+    /// A session start read at `read_at` that was served `items` and held `candidates`.
+    fn start(conn: &Connection, event: &str, read_at: &str, items: &str, candidates: &str) {
+        conn.execute(
+            "INSERT INTO recall_injections
+                 (machine, event_id, session_id, start_key, read_at, duration_ms, settings,
+                  candidates, items, block_bytes, status)
+             VALUES ('laptop', ?1, 's', 'k', ?2, 1, '{}', ?3, ?4, 0, 'memory: OK')",
+            params![event, read_at, candidates, items],
+        )
+        .unwrap();
+    }
+
+    /// #1366: a Home was served when a start's items name one of its memories under `fact`, at
+    /// the latest such read; it holds a how-to note while a tagged memory is active and unread.
+    #[test]
+    fn the_signals_of_a_home() {
+        let conn = setup_memory_db();
+        let served = memory(&conn, 2, "served twice", "{}");
+        let candidate = memory(&conn, 3, "only a candidate", "{}");
+        memory(&conn, 4, "never named", "{}");
+        let early = "2026-12-01T08:00:00.000000Z";
+        let late = "2026-12-02T08:00:00.000000Z";
+        start(
+            &conn,
+            "e1",
+            late,
+            &format!(r#"[{{"fact":{served}}}]"#),
+            "[]",
+        );
+        start(
+            &conn,
+            "e2",
+            early,
+            &format!(r#"[{{"fact":{served}}}]"#),
+            "[]",
+        );
+        // Named among the candidates only, by an entry with no `fact`, and by one that is no
+        // integer: none of them is a memory a session was served.
+        let named = format!(r#"[{{"fact":{candidate}}}]"#);
+        start(&conn, "e3", late, "[]", &named);
+        // An item that is no object is passed over too, and fails nothing.
+        let odd = format!(r#"[{{"position":1}},{{"fact":"{candidate}"}},"unexpected",7,null]"#);
+        start(&conn, "e4", late, &odd, "[]");
+
+        let tagged = r#"{"concepts":["what-changed","gotcha"]}"#;
+        memory(&conn, 5, "a how-to note", tagged);
+        memory(
+            &conn,
+            6,
+            "another concept",
+            r#"{"concepts":["what-changed"]}"#,
+        );
+        // The cycle reads the tags from a list only, and so does the signal.
+        memory(&conn, 9, "no list", r#"{"concepts":"gotcha"}"#);
+        memory(
+            &conn,
+            7,
+            "read already",
+            r#"{"concepts":["pattern"],"dream_cycle":3}"#,
+        );
+        let expired = memory(&conn, 8, "expired", tagged);
+        conn.execute(
+            "UPDATE facts SET t_expired = '2026-12-03T00:00:00Z' WHERE id = ?1",
+            [expired],
+        )
+        .unwrap();
+
+        let signals = signals(&conn, &[8, 2, 3, 4, 5, 6, 7, 9]).unwrap();
+        let read: Vec<(i64, Option<String>, bool)> = signals
+            .iter()
+            .map(|s| (s.home, s.served_at.map(Timestamp::to_utc_micros), s.how_to))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (8, None, false),
+                (2, Some(late.to_owned()), false),
+                (3, None, false),
+                (4, None, false),
+                (5, None, true),
+                (6, None, false),
+                (7, None, false),
+                (9, None, false),
+            ]
+        );
     }
 }
