@@ -2205,6 +2205,52 @@ mod tests {
         segment_work(&h.conn, segment).unwrap()
     }
 
+    /// #1397: the answers of two segments of one session, pinned before their read changes: each
+    /// keeps its own start, Homes and verdict, a late event and another machine's included.
+    #[test]
+    fn the_segments_of_a_session_keep_their_own_work() {
+        let h = Harness::new();
+        event_in(&h, "a", "s", 0, Kind::Prompt, "p");
+        event_in(&h, "end1", "s", 10, Kind::SessionEnd, "p");
+        event_in(&h, "c", "s", 40, Kind::Prompt, "next");
+        h.deliver("err", "s", 50, Kind::Stop, stop_as("main", "api_error"));
+        event_in(&h, "end2", "s", 60, Kind::SessionEnd, "next");
+        // The same session ID on another machine, and a late event inside the first bounds.
+        h.deliver_as("desktop", "b", "s", 5, Kind::Prompt, |c| {
+            as_engine("desktop", "main", json!({}))(c);
+            "desktop".clone_into(&mut c.home);
+        });
+        event_in(&h, "late", "s", 5, Kind::Prompt, "late");
+        let segments = segment_ids(&h, "s");
+        let ours: Vec<i64> = segments
+            .iter()
+            .copied()
+            .filter(|&id| work(&h, id).homes != homes_of(&h, &["desktop"]))
+            .collect();
+        assert_eq!(ours.len(), 2, "two segments on the laptop: {segments:?}");
+
+        assert_eq!(
+            work(&h, ours[0]),
+            SegmentWork {
+                segment: ours[0],
+                start: key(0, "a").to_text(),
+                homes: homes_of(&h, &["p", "late"]),
+                waiting: false,
+                no_summary: Some(NoSummary::WentOn),
+            }
+        );
+        assert_eq!(
+            work(&h, ours[1]),
+            SegmentWork {
+                segment: ours[1],
+                start: key(40, "c").to_text(),
+                homes: homes_of(&h, &["next"]),
+                waiting: false,
+                no_summary: Some(NoSummary::Error),
+            }
+        );
+    }
+
     #[test]
     fn only_ended_unmarked_segments_are_pending() {
         let h = Harness::new();
