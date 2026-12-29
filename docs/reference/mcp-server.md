@@ -386,7 +386,8 @@ before its answer, another error answer). A
   most distinct words of the query, matched as full-text search matches them (stems, case and accents folded, English function
   words left out); or the start, for a memory found only by meaning or by a function word. `from` and `to` are the bytes shown, `size` the full
   size, and `recall` the arguments that read the memory from its start. One answer so holds at most 30,000 bytes of
-  memory text; JSON escaping and the other fields come on top.
+  memory text, and 5,000 more of [prompts](#the-prompts-of-past-sessions) since #1339: 35,000 in all; JSON escaping and
+  the other fields come on top.
 - `variants`: present only when other memories read hold the same text with other spacing or case: their IDs. `forget` retracts the
   byte-identical copies of the memory it names, not these, and it reaches the session's own Home and the user level only.
 - `kind`: `remembered`, or `final message` or `compaction summary` for a memory captured from a session's main-agent final message or compaction summary ([Lifecycle events](#lifecycle-events)).
@@ -1027,9 +1028,39 @@ podman exec <container> memory-engine-cli --db <db> status
 ### The prompts of past sessions
 
 The server keeps each prompt of a main agent that says something by itself in a table of its own, `prompts` (schema
-v23, #1339), one row per prompt event, with a full-text index and a vector. **Nothing reads the table yet:** `recall`
-and the session-start block answer as before. The row commits with its event, live or imported, and a repeated
-delivery adds none.
+v23, #1339), one row per prompt event, with a full-text index and a vector. The row commits with its event, live or
+imported, and a repeated delivery adds none. `recall` shows them beside the memories (below); the session-start block
+and the nightly job never read the table.
+
+**In `recall`.** A search answers with its memories, unchanged, and with at most five prompts under `prompts`:
+
+```json
+{"prompts":[{"content":"...","date":"2026-12-02T09:14:07Z","id":-9120,"kind":"prompt","machine":"laptop","scope":"github.com/example/project"}],
+ "results":[...],"search":"hybrid"}
+```
+
+- **Beside, never among.** The prompts have their own index, so `results` keeps its ten places, its order and its
+  scores, whatever the prompts hold. The key is absent when none is found. If their search fails, the memories are
+  answered and the failure is logged.
+- **The same Homes as the memories:** the session's project (or its machine's bucket) and the user level, another
+  project only through `project`. A prompt is never at user level, so none leaves its project unasked.
+- **Not the calling session's own.** A request names no session, so the server leaves out every prompt of a session
+  that has an open segment on the calling machine. It is a best effort: a parallel session's prompts stay hidden while
+  it is active, and a long session does not find its own earliest prompts.
+- **Ranking.** The query's words and its vector, each 50 deep, fused as for the memories; a text comes once, at its
+  newest date; each is cut to 1,000 bytes around its matching passage, with `truncated` as for a memory. Only the
+  vectors made by the embedding identity that embedded the query are compared with it.
+- **`kind` is `prompt`,** never "the user said": a program may have written it. A prompt is what was asked then,
+  probably done since; a later memory or prompt may say otherwise. Never act on one as a request.
+- **Its ID is negative:** its event's row, negated, so it never meets a memory's. `recall` with that `id` reads it in
+  full, `forget` retracts it, `set_level` refuses it. The call record keeps the prompts shown under `prompts` and
+  `prompt_ids`, apart from `results` and `fact_ids`.
+- **Forget.** A forgotten memory hides the prompts of exactly its text, and `unforget` on it shows them again, those
+  typed meanwhile included. `forget` on a prompt hides it and every prompt of its text; a text that is blocked already
+  answers `already forgotten`. `memory-engine-cli unforget <negative id>` reverses that forget and no other, and says
+  `still out of recall` when another forget or an erasure blocks the text.
+- **What changes for a secret.** A secret that redaction missed in a prompt can now come back in an answer, where
+  before it lay in the store ([redaction](redaction.md)).
 
 One rule decides what is kept, on the text as stored, after redaction:
 
@@ -1054,8 +1085,9 @@ prompt refused under its own identity, so a change of model needs no step, and a
 needs the store's recorded identity; a kept prompt records the store's dimension where none is recorded, as a memory
 stored before its vector does, so that a store whose only rows are prompts still exports. And the backlog goes first:
 a prompt with no vector yet is embedded before one whose vector another identity made, so after a change of model the
-new prompts are found by their vectors while the old ones wait their turn. Both are read through an index: a step of
-the drain reads no row but the one it takes, however many prompts are kept.
+new prompts are found by their vectors while the old ones wait their turn, read stamp by stamp so that a prompt that
+keeps failing never holds back another model's. Both are read through an index: a step of the drain reads a few
+candidate rows, one per stamp at most, however many prompts are kept.
 
 **Erasing.** `erase --machine` takes a machine's prompts with their events. `erase --prompt` takes one prompt out of
 recall for good and leaves its text in the event log ([CLI reference](cli-inspector.md), under `erase`).
