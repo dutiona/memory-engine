@@ -257,7 +257,8 @@ its `Imported::held_by` (per session, the other origins holding it), each memory
 the SHA-256 and the length of a value's JSON, hashed as it is written (#1189). `BACKFILL_BODY_BYTES` (256 MiB) is the
 limit of a file, and `BACKFILL_TRANSCRIPT_BYTES` (512 MiB) that of a transcript (#1190), for the route and the bootstrap
 alike. The readers both use are in `memory_engine::bootstrap` (#1172): `transcript::read` and `transcript::read_each` for a
-session log, `read_memory_file` for a memory file, each a `Mapped`. What they are made of is public for the server's other
+session log, `read_memory_file` for a memory file, each a `Mapped`; `collect_files` lists the files of a folder in path order, those of
+subagents left out. What they are made of is public for the server's other
 readers: `Raw`, `Keyer`, `each_json_object`, `is_event_id`, `tool_content`, `result_text`, `each_json_line`,
 `read_json_lines`, `memory_item`, `parse_timestamp` and `records_an_interrupt`.
 

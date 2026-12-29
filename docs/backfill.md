@@ -17,9 +17,12 @@ The allowlist of a host splits its copy in two:
 The claude-mem and claude-memory plugin stores go through the route too, exported first: see
 [Plugin stores](#plugin-stores).
 
-`memory-engine-cli bootstrap` refuses the service's store. It reads the same files through the same import, for an
-embedded store ([Importing your session logs](usage/bootstrapping-sessions.md)): it knows neither the machine nor the
-project of a log, so a session would never find what it files.
+**For the logs a machine holds itself,** `memory-engine-cli bootstrap --server-url` is the short way: it sends each one to
+the project it came from ([Into a server](usage/bootstrapping-sessions.md#into-a-server)). This page is for what it does
+not do: a review of each file by somebody, copies of another machine's history, subagent files and plugin stores.
+
+`bootstrap --db` refuses the service's store: it reads the same files through the same import, but for an embedded store.
+It knows neither the machine nor the project of a log, so a session would never find what it files.
 
 ## Before a host
 

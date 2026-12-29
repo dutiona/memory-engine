@@ -3,10 +3,9 @@
 Claude Code keeps every session as a log in `~/.claude/projects`. `memory-engine-cli bootstrap` reads those logs into a
 memory store, so that you do not start from an empty one. It shows you what it would store before it stores anything.
 
-This page is for a store of your own, which you search with the CLI or the library. **If you run a memory-engine
-server,** do not point this command at its store: your sessions look for memories under their own project, and would
-never find these. The command refuses such a store. Use the server's upload route instead, as [Backfill](../backfill.md)
-says.
+The first part of this page is for a store of your own, which you search with the CLI or the library. **If you run a
+memory-engine server,** read [Into a server](#into-a-server) instead, and do not point `--db` at its store: your sessions
+look for memories under their own project, and would never find these. The command refuses such a store.
 
 ## What you need
 
@@ -126,6 +125,52 @@ which `query --scope` can then search alone; without it, everything is at the ro
 
 The event log makes the store larger than its memories alone: it holds every prompt and tool call. The import embeds the memories only. The prompts of
 that table stay without a vector, and `status` counts them as waiting: nothing searches them yet.
+
+## Into a server
+
+With the Claude Code plugin (`plugins/memory-engine/README.md`), a session reads the memories of its own project and
+yours. So the server must file each log under the project it came from. Run the command on the machine that holds the
+logs, with a server that has a [list of names to hide](../reference/redaction.md#the-denylists-reach); an empty file is
+enough:
+
+```sh
+memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://memory.example.net --dry-run
+memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://memory.example.net
+```
+
+The machine's token is read from the plugin's token file; `--token-file` names another. **The logs travel as they are,
+and the server redacts them:** over `http://` to another host they travel in clear, and the command says so. The server
+makes the vectors in its own time. A second run adds nothing, nor does a session that the plugin already captured.
+
+### Which project a log goes to
+
+The command reads the folder that the log names and asks `git` there, as the plugin does for a live session:
+
+| The folder today | Where its logs go |
+|---|---|
+| A repository with an `upstream` or `origin` remote | The project of that remote |
+| A folder without a usable remote | Where the plugin files that folder's sessions: pass `--dev-root` with the value of the plugin's `dev_root` option, or `--no-dev-root` if it has none. Without either, nothing is sent |
+| A deleted worktree, under `.worktrees/` or `.claude/worktrees/` of a repository that is still there | That repository's project |
+| Any other folder that is gone | Nowhere: the log is left out and listed with its old folder |
+
+For a folder that moved, a new clone, or logs copied from another place, name the project yourself, one run per project:
+`--jsonl-dir <the folder of its logs> --project <the project's folder today>`. Take care: a log filed under the wrong
+project cannot be moved by sending it again.
+
+Memory files go with `--memory-dir`, such as `~/.claude/projects/<project>/memory`: each goes to the project of the newest
+log beside that folder.
+
+### When the server refuses
+
+A file that the server refuses is named with the reason, and the others go on. The command stops when the server gives no
+answer, does not know the token or has no list of names to hide. What it wrote is kept: run it again to go on.
+
+To take the import back, stop the server and erase the machine's rows, which takes the live sessions of that machine too:
+`memory-engine-cli --db <store> erase --machine <name>`.
+
+If you imported into a store of your own before and a server opens it now, send the logs to the server all the same: its
+memories come beside the first ones, which no session reads. `erase --machine bootstrap`, with the server stopped, removes
+the first ones alone.
 
 ## Limits
 

@@ -21,3 +21,4 @@ pub mod stats;
 pub mod status;
 pub mod types;
 pub mod unforget;
+pub mod upload;

@@ -25,6 +25,9 @@ to whichever URL a session recorded last.
 | `kb_url` | Optional. The knowledge-base server's base URL, without a trailing `/`. Its server stays unavailable until it is set; an unset URL fails that server alone. |
 | `dev_root` | Optional. The machine's dev root: an absolute path in printable ASCII without space, `"`, `%` or `\`. Any other value is ignored. It must be its physical path, as `pwd -P` prints it: a dev root reached through a symlink gives remote-less projects no key, on both channels. |
 
+The plugin captures sessions from now on. To send the ones before it to the server too, see [Into a
+server](../../docs/usage/bootstrapping-sessions.md#into-a-server).
+
 The helper lives in `libexec/`, not `bin/`: the hooks run it by path, and Claude Code 2.1.337's `claude plugin validate
 --strict` refuses a plugin with files in `bin/` (claude.ai does not accept one).
 

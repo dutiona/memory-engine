@@ -169,8 +169,15 @@ memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --crea
   --embed-url http://localhost:11434/v1/embeddings --embed-model nomic-embed-text
 ```
 
-[Importing your session logs](docs/usage/bootstrapping-sessions.md) says what to look at in the preview, how to
-search, update or take back the import, and what to do if you run a server.
+If you run a memory-engine server, send them to it instead, each log to the project it came from:
+
+```sh
+memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://memory.example.net --dry-run
+memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://memory.example.net
+```
+
+[Importing your session logs](docs/usage/bootstrapping-sessions.md) says what to look at in the preview, and how to
+search, update or take back the import.
 
 ## Workspace Crates
 

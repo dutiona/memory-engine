@@ -816,7 +816,7 @@ project's export of a claude-mem or claude-memory plugin store (#1117). It sits
 behind the same Bearer layer, and the machine is the one the token names, so each source host uploads with its own
 token. The supervised procedure that drives it is [Backfill](../backfill.md). An upload is a **dry run**, which runs the
 whole import in one store transaction and rolls it back, or the **write** of a reviewed dry run, which runs the same code
-and commits only when its effects are the ones that dry run reported. There is no upload client in this repository.
+and commits only when its effects are the ones that dry run reported. `memory-engine-cli bootstrap --server-url` is a client of it for a machine's own transcripts and memory files ([CLI](cli-inspector.md)).
 
 **Headers.** The body is read as raw bytes, `Content-Type` is ignored, and each header is present at most once and at
 most 4,096 bytes:
