@@ -27,6 +27,151 @@ impl NotKept {
     }
 }
 
+/// What the first pass over the stored prompts found (#1352): counts only, never a text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct IndexReport {
+    /// Whether nothing was written.
+    pub dry_run: bool,
+    /// The stored events walked: a main agent's prompts that had no row.
+    pub events: usize,
+    /// The prompts kept, or in a dry run those that would be.
+    pub kept: usize,
+    /// The events not kept, by reason: a [`NotKept`] label, `blocked` (a forget or an erasure
+    /// blocks the text), `no_text`, `malformed` (the payload is no JSON), `root_scope`, or
+    /// `incomplete` (no machine or no session).
+    pub skipped: std::collections::BTreeMap<String, usize>,
+    /// The texts by how they open: `plain`, `comment`, `command`, or `tag <name>`.
+    pub openings: std::collections::BTreeMap<String, usize>,
+    /// The texts by size in bytes: `under 20`, `under 200`, `under 2000`, `under 8000`,
+    /// `8000 or more`.
+    pub sizes: std::collections::BTreeMap<String, usize>,
+    /// The events by where they came from.
+    pub sources: std::collections::BTreeMap<String, usize>,
+    /// The bytes of the texts the keeping rule keeps, before the blocked ones are left out.
+    pub bytes: usize,
+}
+
+/// How a stored text opens, for [`IndexReport::openings`]: a label, never the text.
+fn opening(text: &str) -> String {
+    let text = text.trim_start();
+    if text.starts_with("<!--") {
+        "comment".to_owned()
+    } else if let Some(name) = tag_name(text) {
+        // A tag's name is markup; a long one is cut, so no sentence passes as a name.
+        format!("tag {}", &name[..name.len().min(32)])
+    } else if text.starts_with('/') {
+        "command".to_owned()
+    } else {
+        "plain".to_owned()
+    }
+}
+
+const fn size(bytes: usize) -> &'static str {
+    match bytes {
+        0..20 => "under 20",
+        20..200 => "under 200",
+        200..2_000 => "under 2000",
+        2_000..8_000 => "under 8000",
+        _ => "8000 or more",
+    }
+}
+
+impl super::MemoryEngine {
+    /// Keep the prompts the store already holds as events (#1352), once: every main agent's
+    /// prompt event that has no row, under the rule of [`searchable`], in batches of
+    /// [`INDEX_BATCH`].
+    ///
+    /// Each text is redacted again with today's rules and this engine's author denylist. A
+    /// text that a forget or an erasure blocks is left out. An event with a malformed payload,
+    /// no text, no machine, no session or the root scope is counted and skipped. A run that
+    /// stops continues when it is run again, since the rows are its record, and a second run
+    /// adds nothing. A `dry_run` counts the same and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend
+    /// failure, and the redaction's error when a text cannot be redacted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let report = engine.index_stored_prompts(true).await.unwrap();
+    /// assert_eq!((report.events, report.kept), (0, 0));
+    /// # });
+    /// ```
+    pub async fn index_stored_prompts(&self, dry_run: bool) -> crate::error::Result<IndexReport> {
+        use crate::types::{NewPrompt, Timestamp};
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let denylist = self.denylist().unwrap_or_default();
+        let now = Timestamp::now();
+        let mut report = IndexReport {
+            dry_run,
+            ..IndexReport::default()
+        };
+        let skip = |report: &mut IndexReport, reason: &str| {
+            *report.skipped.entry(reason.to_owned()).or_default() += 1;
+        };
+        let mut after = 0;
+        loop {
+            let batch = self.storage.stored_prompts(after, INDEX_BATCH).await?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after = last.event_id;
+            let mut keep = Vec::new();
+            for event in batch {
+                report.events += 1;
+                *report.sources.entry(event.source).or_default() += 1;
+                if event.malformed {
+                    skip(&mut report, "malformed");
+                    continue;
+                }
+                let Some(text) = event.text else {
+                    skip(&mut report, "no_text");
+                    continue;
+                };
+                *report.openings.entry(opening(&text)).or_default() += 1;
+                *report.sizes.entry(size(text.len()).to_owned()).or_default() += 1;
+                if event.scope_id == 1 {
+                    skip(&mut report, "root_scope");
+                    continue;
+                }
+                let (Some(machine), Some(session_id)) = (event.machine, event.session_id) else {
+                    skip(&mut report, "incomplete");
+                    continue;
+                };
+                let (redacted, _) = crate::redact::scrub_with(&text, denylist)?;
+                match searchable(&redacted) {
+                    Err(why) => skip(&mut report, why.as_str()),
+                    Ok(text) => {
+                        report.bytes += text.len();
+                        keep.push(NewPrompt {
+                            event_id: event.event_id,
+                            scope_id: event.scope_id,
+                            machine,
+                            session_id,
+                            at: event.at,
+                            text,
+                        });
+                    }
+                }
+            }
+            let added = self.storage.add_prompts(&keep, now, dry_run).await?;
+            report.kept += added.added;
+            if added.blocked > 0 {
+                *report.skipped.entry("blocked".to_owned()).or_default() += added.blocked;
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// The events one transaction of [`MemoryEngine::index_stored_prompts`](super::MemoryEngine::index_stored_prompts) takes.
+pub const INDEX_BATCH: usize = 1_000;
+
 /// The distinct words below which a prompt says nothing alone ("yes", "2. ok"): the floor of a
 /// final message in the session-start block.
 pub const MIN_WORDS: usize = 4;
