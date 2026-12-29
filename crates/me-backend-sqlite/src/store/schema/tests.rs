@@ -3312,7 +3312,7 @@ fn fresh_vs_migrated_recall_log_converge() {
 /// release: the tests execute the documented file.
 fn simulate_v19(conn: &Connection) {
     init_schema(conn).unwrap();
-    conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
+    conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
         .unwrap();
 }
 
@@ -3423,7 +3423,7 @@ fn the_way_back_refuses_a_schema_it_does_not_know() {
         }
         let trigger = normalized_object_sql(&conn, "facts_fts_au");
 
-        conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
             .expect_err("an unknown schema is refused");
         if !conn.is_autocommit() {
             conn.execute_batch("ROLLBACK").unwrap();
@@ -3449,7 +3449,9 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     insert_ended_segment(&conn, "marked");
     conn.execute_batch(
         "UPDATE lifecycle_segments SET dreamt_at = '2026-01-02T00:00:00Z';
-         INSERT INTO nightly_units (run, home, report) VALUES ('2026-01-02T00:00:00Z', 1, '{}');",
+         INSERT INTO nightly_units (run, home, report) VALUES ('2026-01-02T00:00:00Z', 1, '{}');
+         INSERT INTO nightly_decisions (unit, position, change, fact_id, decision, decided_at, made, trace)
+              VALUES (1, 0, 'retire', 9000, 'applied', '2026-01-03T00:00:00Z', 4, '{}');",
     )
     .unwrap();
 
@@ -3469,7 +3471,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     )
     .unwrap();
 
-    for version in ["23", "22", "21", "20", "19"] {
+    for version in ["24", "23", "22", "21", "20", "19"] {
         set_config(&conn, "schema_version", version).unwrap();
         // A text changed behind the trigger's back.
         conn.execute_batch(
@@ -3478,7 +3480,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         .unwrap();
         check_text_index(&conn).expect_err("the index is out of step");
 
-        conn.execute_batch(include_str!("downgrade_v23_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
             .unwrap();
         assert_eq!(
             get_config(&conn, "schema_version").unwrap().as_deref(),
@@ -3510,7 +3512,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     let content: String = conn
         .query_row("SELECT content FROM facts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(content, "kestrel nest nest nest nest nest");
+    assert_eq!(content, "kestrel nest nest nest nest nest nest");
     assert_eq!(
         dreamt_at(&conn, "marked").as_deref(),
         Some("2026-01-02T00:00:00Z")
@@ -3540,6 +3542,9 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         .unwrap();
     assert_eq!(named, 1);
     check_prompt_index(&conn);
+    // What schema 24 added stayed where it was: the decision is found again, though the memory
+    // it names was never there for the older release to keep (no foreign key holds it).
+    assert_eq!(decisions(&conn), [(1, 0, "applied".to_string())]);
 }
 
 // --- v21 → v22 (the nightly job's segment mark and kept reports, #1289) ---
@@ -3795,4 +3800,85 @@ fn a_prompt_goes_with_its_event_and_leaves_the_index_in_step() {
         )
         .unwrap();
     assert_eq!(named, None);
+}
+
+// --- v23 → v24 (the owner's decisions on held proposals, #1396) ---
+
+/// Roll a fresh DB back to a simulated v23 state: schema 24 added one table.
+fn simulate_v23(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch("DROP TABLE nightly_decisions;").unwrap();
+    set_config(conn, "schema_version", "23").unwrap();
+}
+
+/// Every decision kept, as `(unit, position, decision)`.
+fn decisions(conn: &Connection) -> Vec<(i64, i64, String)> {
+    conn.prepare("SELECT unit, position, decision FROM nightly_decisions ORDER BY unit, position")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn migrate_v23_to_v24_adds_the_decisions() {
+    let conn = open_memory().unwrap();
+    simulate_v23(&conn);
+    assert!(!object_exists(&conn, "nightly_decisions"));
+    // A unit kept by a release at 23 is not touched by the step.
+    conn.execute(
+        "INSERT INTO nightly_units (run, home, report) VALUES ('2026-01-02T00:00:00Z', 1, '{\"held\":[]}')",
+        [],
+    )
+    .unwrap();
+    let unit = |conn: &Connection| -> (i64, String, i64, String) {
+        conn.query_row("SELECT id, run, home, report FROM nightly_units", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+    };
+    let before = unit(&conn);
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    assert!(object_exists(&conn, "nightly_decisions"));
+    assert_eq!(unit(&conn), before);
+    assert!(decisions(&conn).is_empty(), "no row means held");
+    // The table's own rules: an applied decision names what it made, a rejected one makes
+    // nothing, only an applied one is reverted, and an address is decided once.
+    let insert = |decision: &str, made: &str, reverted: &str, position: i64| {
+        conn.execute(
+            &format!(
+                "INSERT INTO nightly_decisions
+                     (unit, position, change, fact_id, decision, decided_at, made, reverted_at, trace)
+                 VALUES (1, {position}, 'promote', 7, '{decision}', 't', {made}, {reverted}, '{{}}')"
+            ),
+            [],
+        )
+    };
+    insert("applied", "NULL", "NULL", 0).expect_err("applied, and nothing made");
+    insert("rejected", "9", "NULL", 0).expect_err("rejected, and something made");
+    insert("rejected", "NULL", "'t'", 0).expect_err("a rejection reverted");
+    insert("held", "NULL", "NULL", 0).expect_err("held is the absence of a row");
+    insert("applied", "9", "NULL", 0).unwrap();
+    insert("rejected", "NULL", "NULL", 0).expect_err("decided twice");
+    insert("rejected", "NULL", "NULL", 1).unwrap();
+}
+
+#[test]
+fn fresh_vs_migrated_decisions_converge() {
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+    let migrated = open_memory().unwrap();
+    simulate_v23(&migrated);
+    migrate(&migrated, None).unwrap();
+    assert_eq!(
+        normalized_object_sql(&fresh, "nightly_decisions"),
+        normalized_object_sql(&migrated, "nightly_decisions"),
+    );
 }
