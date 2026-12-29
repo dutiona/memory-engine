@@ -18,12 +18,17 @@ use super::status::escape_controls;
 use crate::output::{OutputFormat, print_json};
 use crate::project::{Facts, Place, encoded, facts_of};
 
-/// How many entries of a log are read for its working directory.
+/// How much of a log is read for its working directory: so many entries, and no more bytes than this,
+/// since one line can be as long as the file.
 const ENTRIES_FOR_CWD: usize = 200;
+const BYTES_FOR_CWD: u64 = 16 << 20;
 /// A dry run and its write are repeated when live capture changed the store between them.
 const PREVIEWS: u32 = 3;
 /// How long a server that is busy is asked again.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// The longest one request may take, its file sent and imported: a server that says nothing for ever
+/// must not hold the run for ever.
+const ONE_REQUEST: Duration = Duration::from_secs(1800);
 
 /// The plugin's `dev_root` option, by which the server files a folder without a usable remote.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +78,14 @@ struct Upload {
     source: String,
     kind: &'static str,
     facts: Facts,
+    /// The folder that the log itself named, by which it is filed.
+    cwd: Option<String>,
+}
+
+/// A path as it may be shown: without the secrets that the built-in rules know. The server's list of
+/// names is not known here; what it answers has lost them too.
+fn shown(path: &str) -> String {
+    memory_engine::redact::scrub(path).unwrap_or_else(|_| "[not shown]".to_owned())
 }
 
 /// Run the import. What was sent before an error is reported before it.
@@ -90,7 +103,7 @@ pub async fn run(request: &Request<'_>, format: OutputFormat) -> anyhow::Result<
         let names: Vec<String> = undecided
             .iter()
             .take(5)
-            .map(|u| escape_controls(&u.source))
+            .map(|u| escape_controls(&shown(&u.source)))
             .collect();
         let say = format!(
             "{} files come from a folder without a usable remote, such as {}. The server files \
@@ -107,6 +120,7 @@ pub async fn run(request: &Request<'_>, format: OutputFormat) -> anyhow::Result<
             .no_proxy()
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
+            .timeout(ONE_REQUEST)
             .build()?,
         endpoint,
         token,
@@ -114,16 +128,22 @@ pub async fn run(request: &Request<'_>, format: OutputFormat) -> anyhow::Result<
             DevRoot::Is(dir) => Some(dir.to_owned()),
             DevRoot::None | DevRoot::NotSaid => None,
         },
+        asked: request.dev_root != DevRoot::NotSaid,
     };
     let mut stopped = None;
     for upload in &uploads {
         match server.import(upload, request.dry_run).await {
             Ok(outcome) => files.push(FileReport {
-                file: upload.source.clone(),
+                file: match &outcome {
+                    Outcome::Answered { report } => report["source"].as_str().map(str::to_owned),
+                    _ => None,
+                }
+                .unwrap_or_else(|| shown(&upload.source)),
                 outcome,
             }),
             Err(error) => {
-                stopped = Some(error.context(format!("at {}", escape_controls(&upload.source))));
+                stopped =
+                    Some(error.context(format!("at {}", escape_controls(&shown(&upload.source)))));
                 break;
             }
         }
@@ -231,16 +251,17 @@ fn plan(request: &Request<'_>) -> anyhow::Result<(Vec<Upload>, Vec<FileReport>)>
                     source,
                     kind,
                     facts,
+                    cwd: cwd.filter(|_| named.is_none() && kind == "transcript"),
                 }),
                 None => left_out.push(FileReport {
-                    file: source,
+                    file: shown(&source),
                     outcome: Outcome::LeftOut {
                         why: if cwd.is_some() {
                             "its folder is gone"
                         } else {
                             "nothing says which folder it is of"
                         },
-                        cwd,
+                        cwd: cwd.as_deref().map(shown),
                     },
                 }),
             }
@@ -251,12 +272,18 @@ fn plan(request: &Request<'_>) -> anyhow::Result<(Vec<Upload>, Vec<FileReport>)>
 
 /// The working directory of the first entry of a log that names one.
 fn first_cwd(path: &Path) -> Option<String> {
+    cwd_in(std::io::BufReader::new(std::fs::File::open(path).ok()?))
+}
+
+fn cwd_in(log: impl std::io::BufRead) -> Option<String> {
     use std::io::BufRead as _;
-    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    file.split(b'\n').take(ENTRIES_FOR_CWD).find_map(|line| {
-        let entry: Value = serde_json::from_slice(&line.ok()?).ok()?;
-        Some(entry.get("cwd")?.as_str()?.to_owned())
-    })
+    log.take(BYTES_FOR_CWD)
+        .split(b'\n')
+        .take(ENTRIES_FOR_CWD)
+        .find_map(|line| {
+            let entry: Value = serde_json::from_slice(&line.ok()?).ok()?;
+            Some(entry.get("cwd")?.as_str()?.to_owned())
+        })
 }
 
 /// The working directory of the newest log beside the `memory/` folder that holds `path`.
@@ -274,11 +301,23 @@ fn cwd_beside(path: &Path) -> Option<String> {
     logs.iter().rev().find_map(|(_, log)| first_cwd(log))
 }
 
+/// The file, but one byte over `limit` at most.
+fn read_up_to(path: &Path, limit: usize) -> std::io::Result<Bytes> {
+    use std::io::Read as _;
+    let mut body = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)?;
+    Ok(body.into())
+}
+
 struct Server {
     client: Client,
     endpoint: reqwest::Url,
     token: String,
     dev_root: Option<String>,
+    /// Whether the plugin's dev root was given, or said to be none.
+    asked: bool,
 }
 
 /// What one request was answered.
@@ -292,23 +331,37 @@ enum Answer {
 impl Server {
     /// The dry run of one file and, unless `dry_run`, the write of what it showed.
     async fn import(&self, upload: &Upload, dry_run: bool) -> anyhow::Result<Outcome> {
-        let Ok(body) = std::fs::read(&upload.path).map(Bytes::from) else {
-            return Ok(Outcome::Refused {
-                why: "unreadable".to_owned(),
-            });
+        let refused = |why: &str| {
+            Ok(Outcome::Refused {
+                why: why.to_owned(),
+            })
         };
+        let limit = match upload.kind {
+            "transcript" => memory_engine::BACKFILL_TRANSCRIPT_BYTES,
+            _ => memory_engine::BACKFILL_BODY_BYTES,
+        };
+        let Ok(body) = read_up_to(&upload.path, limit) else {
+            return refused("unreadable");
+        };
+        if body.len() > limit {
+            return refused("over the size the server takes");
+        }
+        // The project was found before: a log replaced since then would go to the old one's.
+        if upload.cwd.is_some() && cwd_in(&body[..]) != upload.cwd {
+            return refused("it changed while the command ran: run the command again");
+        }
         for _ in 0..PREVIEWS {
-            let shown = match self.send(upload, &body, None, dry_run).await? {
+            let preview = match self.send(upload, &body, None, dry_run).await? {
                 Answer::Report(report) => report,
                 Answer::Refused(why) => return Ok(Outcome::Refused { why }),
                 Answer::Changed => anyhow::bail!("the server answered 412 to a dry run"),
             };
             anyhow::ensure!(
-                shown["machine"] != "bootstrap",
+                preview["machine"] != "bootstrap",
                 "the server knows this machine as `bootstrap`, the name under which `bootstrap --db` \
                  files its own imports: give the machine another name in the server's token file"
             );
-            if let Some(dropped) = shown["project"]["dropped"]
+            if let Some(dropped) = preview["project"]["dropped"]
                 .as_object()
                 .filter(|d| !d.is_empty())
             {
@@ -317,13 +370,20 @@ impl Server {
                     why: format!("the server cannot use its project's {}", facts.join(", ")),
                 });
             }
-            if dry_run {
-                return Ok(Outcome::Answered { report: shown });
+            // Only the server knows which remotes it can use. Without a key for one, it files by the dev
+            // root, which nobody has told.
+            if !self.asked && !dry_run && preview["project"]["key"].is_null() {
+                return refused(
+                    "the server cannot use the remote of its folder: pass --dev-root or --no-dev-root",
+                );
             }
-            let preview = shown["preview"]
+            if dry_run {
+                return Ok(Outcome::Answered { report: preview });
+            }
+            let digest = preview["preview"]
                 .as_str()
                 .context("no preview in the answer")?;
-            match self.send(upload, &body, Some(preview), false).await? {
+            match self.send(upload, &body, Some(digest), false).await? {
                 Answer::Report(report) => return Ok(Outcome::Answered { report }),
                 Answer::Refused(why) => return Ok(Outcome::Refused { why }),
                 Answer::Changed => {}
@@ -480,7 +540,7 @@ fn print(
 }
 
 fn print_table(files: &[FileReport], sums: &Totals, request: &Request<'_>) {
-    let mut gone: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut gone: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for file in files {
         let name = escape_controls(&file.file);
         match &file.outcome {
@@ -496,7 +556,7 @@ fn print_table(files: &[FileReport], sums: &Totals, request: &Request<'_>) {
                     );
                 }
             }
-            Outcome::LeftOut { cwd: Some(cwd), .. } => *gone.entry(cwd).or_default() += 1,
+            Outcome::LeftOut { cwd: Some(cwd), .. } => gone.entry(cwd).or_default().push(name),
             Outcome::LeftOut { why, .. } => println!("{name}: left out, {why}"),
             Outcome::Refused { why } => println!("{name}: refused, {why}"),
         }
@@ -518,8 +578,8 @@ fn print_table(files: &[FileReport], sums: &Totals, request: &Request<'_>) {
     println!("  redacted: {} secrets or hidden names", sums.redacted);
     if !gone.is_empty() {
         println!("Left out, because the folder of the session is gone:");
-        for (cwd, count) in &gone {
-            println!("  {}: {count} files", escape_controls(cwd));
+        for (cwd, names) in &gone {
+            println!("  {}: {}", escape_controls(cwd), names.join(", "));
         }
         println!(
             "To import them, name the project they are of, one run per project: \

@@ -196,6 +196,52 @@ impl Server {
     }
 }
 
+/// What `recall` answers a session of the project `name`, or of none.
+async fn recall(server: &Server, machine: &Machine, name: &str, query: &str) -> String {
+    let answer = reqwest::Client::new()
+        .post(format!("{}/mcp", server.url))
+        .bearer_auth(&machine.token)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .header("ME-Project-Origin-Url", format!("{HOST}/{name}.git"))
+        .body(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "recall", "arguments": { "query": query } },
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    answer.text().await.unwrap()
+}
+
+/// The live event `kind` of `session`, as the plugin sends it.
+async fn live(server: &Server, machine: &Machine, session: &str, at: &str, body: Value) {
+    let mut event = json!({ "session_id": session, "cwd": "/x", "transcript_path": "/x" });
+    event
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    let answer = reqwest::Client::new()
+        .post(format!("{}/lifecycle/events", server.url))
+        .bearer_auth(&machine.token)
+        .header("ME-Event-Id", at.replace(['T', 'Z', ':'], "-") + session)
+        .header("ME-Event-Time", at)
+        .header("ME-Event-Seq", "000000")
+        .header("ME-Harness", "claude-code")
+        .header("ME-Client-Version", "0.5.1")
+        .header("ME-Project-Origin-Url", format!("{HOST}/one.git"))
+        .body(event.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 204);
+}
+
 fn home(project: &str) -> String {
     format!("user:alice/project:example.com%2Falice%2F{project}")
 }
@@ -239,12 +285,44 @@ async fn the_cli_files_each_log_under_its_project_and_a_second_run_adds_nothing(
         ["The second project uses make."]
     );
 
+    let found = recall(&server, &machine, "one", "project ninja").await;
+    assert!(found.contains("builds with ninja"), "{found}");
+    let elsewhere = recall(&server, &machine, "two", "project ninja").await;
+    assert!(!elsewhere.contains("builds with ninja"), "{elsewhere}");
+
     let again = report(&machine.send(&server.url, &[]));
     assert_eq!(again["totals"]["memories"], 0, "{again}");
     assert_eq!(again["totals"]["unchanged"], 2, "{again}");
     for text in [preview.to_string(), said(&run), again.to_string()] {
         assert!(!text.contains(&machine.token), "the token is shown");
     }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_captured_live_is_not_imported_twice() {
+    let machine = Machine::new();
+    machine.log(
+        "p1",
+        "s1",
+        &machine.repository("one"),
+        "The project builds with ninja.",
+    );
+    let server = Server::start(&machine, "laptop", &machine.path("server.db")).await;
+    let prompt =
+        json!({ "hook_event_name": "UserPromptSubmit", "prompt": "please go on with it now" });
+    live(&server, &machine, "s1", "2026-03-19T10:00:00Z", prompt).await;
+    let stop = json!({
+        "hook_event_name": "Stop", "stop_hook_active": false,
+        "last_assistant_message": "The project builds with ninja.",
+    });
+    live(&server, &machine, "s1", "2026-03-19T10:00:05Z", stop).await;
+    assert_eq!(server.memories(&home("one")).await.len(), 1);
+
+    let run = report(&machine.send(&server.url, &[]));
+    assert_eq!(run["totals"]["memories"], 0, "{run}");
+    assert_eq!(run["totals"]["held_already"], 2, "{run}");
+    assert_eq!(server.memories(&home("one")).await.len(), 1);
     server.stop().await;
 }
 
@@ -317,7 +395,7 @@ async fn stub(answer: ResponseTemplate) -> MockServer {
 fn shown() -> Value {
     json!({
         "preview": "0".repeat(64), "machine": "laptop",
-        "project": { "home": "user:alice", "dropped": {} },
+        "project": { "home": "user:alice", "key": "example.com/alice/one", "dropped": {} },
         "facts": { "created": 1 }, "events": { "stored": 2, "duplicate": 0, "live_overlap": 0 },
         "redaction": { "found": 0 },
     })
@@ -424,6 +502,54 @@ async fn a_dropped_fact_stops_the_write_of_its_file() {
         server.received_requests().await.unwrap().len(),
         1,
         "no write"
+    );
+}
+
+/// Only the server knows which remotes it can use. When it has no key for one, the dev root decides,
+/// so the write asks for it instead of filing the log where live sessions are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_the_server_cannot_use_is_not_written_without_the_dev_root() {
+    let machine = Machine::new();
+    let repo = machine.repository("one");
+    git(
+        &repo,
+        &["remote", "set-url", "origin", "https://example.com"],
+    );
+    machine.log("p1", "s1", &repo, "One.");
+    let server = Server::start(&machine, "laptop", &machine.path("server.db")).await;
+    let run = report(&machine.send(&server.url, &[]));
+    assert_eq!(run["totals"]["refused"], 1, "{run}");
+    assert!(
+        run["files"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("--dev-root")
+    );
+    assert_eq!(
+        server.engine.list_active_facts(None).await.unwrap().len(),
+        0
+    );
+    let dev = machine.path("dev");
+    let run = report(&machine.send(&server.url, &["--dev-root", dev.to_str().unwrap()]));
+    assert_eq!(run["totals"]["memories"], 1, "{run}");
+    assert_eq!(
+        server.memories("user:alice/project:laptop%3Aone").await,
+        ["One."]
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_in_a_path_is_not_shown() {
+    let machine = Machine::new();
+    let key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    machine.log(&key, "s1", &machine.path(&format!("dev/{key}")), "One.");
+    let run = machine.send("http://127.0.0.1:1", &[]);
+    let all = said(&run) + &String::from_utf8_lossy(&run.stdout);
+    assert_eq!(report(&run)["totals"]["left_out"], 1, "{all}");
+    assert!(
+        all.contains("[REDACTED:aws-access-key]") && !all.contains(&key),
+        "{all}"
     );
 }
 

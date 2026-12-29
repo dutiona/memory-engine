@@ -138,8 +138,8 @@ memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://
 memory-engine-cli bootstrap --jsonl-dir ~/.claude/projects --server-url https://memory.example.net
 ```
 
-The machine's token is read from the plugin's token file; `--token-file` names another. **The logs travel as they are,
-and the server redacts them:** over `http://` to another host they travel in clear, and the command says so. The server
+The machine's token is read from the plugin's token file; `--token-file` names another. **The logs travel as they are, for
+a `--dry-run` too, and the server redacts them:** over `http://` to another host they travel in clear, and the command says so. The server
 makes the vectors in its own time. A second run adds nothing, nor does a session that the plugin already captured.
 
 ### Which project a log goes to
@@ -149,7 +149,7 @@ The command reads the folder that the log names and asks `git` there, as the plu
 | The folder today | Where its logs go |
 |---|---|
 | A repository with an `upstream` or `origin` remote | The project of that remote |
-| A folder without a usable remote | Where the plugin files that folder's sessions: pass `--dev-root` with the value of the plugin's `dev_root` option, or `--no-dev-root` if it has none. Without either, nothing is sent |
+| A folder without a usable remote | Where the plugin files that folder's sessions: pass `--dev-root` with the value of the plugin's `dev_root` option, or `--no-dev-root` if it has none. Without either, nothing is imported |
 | A deleted worktree, under `.worktrees/` or `.claude/worktrees/` of a repository that is still there | That repository's project |
 | Any other folder that is gone | Nowhere: the log is left out and listed with its old folder |
 
