@@ -2416,7 +2416,8 @@ mod tests {
             SegmentWork {
                 segment: ours[1],
                 start: key(40, "c").to_text(),
-                homes: homes_of(&h, &["next"]),
+                // The stop was delivered under the harness's default Home.
+                homes: homes_of(&h, &["p", "next"]),
                 waiting: false,
                 no_summary: Some(NoSummary::Error),
             }
