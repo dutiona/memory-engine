@@ -103,8 +103,8 @@ async fn the_operator_listener_serves_nothing_else() {
     }
     for path in NIGHT_PATHS {
         let url = format!("{}{path}", server.operator_url);
-        let read = server.client.get(url).send().await.unwrap();
-        assert_eq!(read.status(), 405, "{path}");
+        let read = server.client.get(url).bearer_auth(server.operator_key());
+        assert_eq!(read.send().await.unwrap().status(), 405, "{path}");
         let with_body = server.operator(path).body("{}").send().await.unwrap();
         assert_eq!(with_body.status(), 413, "{path}");
     }
