@@ -1241,7 +1241,8 @@ impl Retrieval {
 
 /// The memories among `results` whose embedding was still to come when the search read them: those
 /// read without a vector that the embedder has not refused. The queue as it is now cannot tell,
-/// because an embedding that landed since has left it (#1312).
+/// because an embedding that landed since has left it (#1312). One that landed inside the search has
+/// its vector score (#1392).
 async fn waiting(
     engine: &memory_engine::engine::MemoryEngine,
     results: &[SearchResult],

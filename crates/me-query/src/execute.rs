@@ -439,7 +439,8 @@ where
         let channels = Channels {
             fts,
             vector: vec![],
-            embedded: false,
+            embedding: None,
+            depth,
             lexical_ms,
             vector_ms: None,
             filter: text_filter,
@@ -452,10 +453,11 @@ where
     };
     let (channels, handed) =
         search_channels_then(storage, text, embedding, &filter, depth, handover).await?;
-    if let Some(answer) = handed.filter(|_| !channels.embedded) {
+    if let Some(answer) = handed.filter(|_| channels.embedding.is_none()) {
         return Ok(answer);
     }
-    search_query.mode = infer_search_mode(explicit, query.text.is_some(), channels.embedded);
+    search_query.mode =
+        infer_search_mode(explicit, query.text.is_some(), channels.embedding.is_some());
     let (results, diagnostics) =
         fuse_and_fetch(storage, &search_query, channels, valid_time).await?;
     with_expired_probe(ctx, query, scope_ids, results, diagnostics).await
