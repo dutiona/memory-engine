@@ -61,7 +61,7 @@ No rule can know that a name, a client or a host is private. Put those in a file
 export ME_REDACT_DENYLIST_FILE=~/.config/memory-engine/denylist
 ```
 
-The command says at each run how many of these it loaded. A session's ID is stored as it is.
+The command says at each run how many of these are in effect; one shorter than 4 bytes is ignored. A session's ID is stored as it is.
 
 ## 2. Import
 

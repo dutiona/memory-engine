@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,6 +38,7 @@ pub mod builder;
 pub(crate) mod cognitive;
 mod conflict;
 mod consolidation;
+pub(crate) mod denylist_state;
 mod dormant;
 pub(crate) mod embed_queue;
 mod graph;
@@ -251,6 +253,9 @@ pub struct MemoryEngine {
     /// The deployment's machine names ([`MemoryEngineBuilder::machines`], #1136): the write
     /// gates keep a top-level `machine` member naming one as written.
     machines: Box<[String]>,
+    /// The author denylist ([`MemoryEngineBuilder::denylist`], #1356), which every write gate
+    /// applies. `None`: never given.
+    denylist: Option<Box<[String]>>,
 }
 
 impl std::fmt::Debug for MemoryEngine {
@@ -412,6 +417,7 @@ impl MemoryEngine {
             reopen_required: AtomicUsize::new(0),
             embed_work: tokio::sync::Notify::new(),
             machines: Box::default(),
+            denylist: None,
         })
     }
 
@@ -784,11 +790,12 @@ impl MemoryEngine {
             check_json_size(metadata, "fact metadata")?;
         }
         let mut req = req.clone();
-        let (content, mut found) = redact::scrub_with(&req.content, &[])?;
+        let denylist = &self.literals(&[]);
+        let (content, mut found) = redact::scrub_with(&req.content, denylist)?;
         req.content = content;
         if let Some(metadata) = req.opts.as_mut().and_then(|o| o.metadata.as_mut()) {
             let machine = self.take_declared_machine(metadata);
-            found += redact::scrub_json(metadata, &[])?;
+            found += redact::scrub_json(metadata, denylist)?;
             restore_machine(metadata, machine);
         }
         Ok((req, found))
@@ -802,10 +809,31 @@ impl MemoryEngine {
         check_json_size(&event.payload, "event payload")?;
         let mut event = event.clone();
         let machine = self.take_declared_machine(&mut event.payload);
-        let found = redact::scrub_payload(&mut event.payload)?;
+        let found = redact::scrub_payload(&mut event.payload, &self.literals(&[]))?;
         restore_machine(&mut event.payload, machine);
         check_json_size(&event.payload, "event payload")?;
         Ok((event, found))
+    }
+
+    /// The author denylist this engine was built with: `None` when none was given, which is not an
+    /// empty one ([`MemoryEngineBuilder::denylist`](builder::MemoryEngineBuilder::denylist)).
+    #[must_use]
+    pub fn denylist(&self) -> Option<&[String]> {
+        self.denylist.as_deref()
+    }
+
+    /// The literals a write redacts: the engine's own, then those of `more`, one call's, that it
+    /// does not hold.
+    fn literals<'a>(&'a self, more: &'a [String]) -> Cow<'a, [String]> {
+        let own = self.denylist.as_deref().unwrap_or_default();
+        if own.is_empty() {
+            return Cow::Borrowed(more);
+        }
+        if more.iter().all(|m| own.contains(m)) {
+            return Cow::Borrowed(own);
+        }
+        let new = more.iter().filter(|m| !own.contains(m));
+        Cow::Owned(own.iter().chain(new).cloned().collect())
     }
 
     /// Take out of `value` a top-level `machine` member that names a declared machine (#1136),

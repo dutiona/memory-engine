@@ -524,10 +524,9 @@ impl MemoryMcpServer {
         let Ok(read) = tokio::task::spawn_blocking(move || claude_code::read(&owned)).await else {
             return Answer::status(StatusCode::UNPROCESSABLE_ENTITY);
         };
-        let denylist = self.denylist.as_deref().unwrap_or_default();
         match self
             .engine
-            .record_lifecycle_event(&delivery, read, denylist)
+            .record_lifecycle_event(&delivery, read, &[])
             .await
         {
             Ok(Recorded::Stored { .. }) => Answer::done("stored"),

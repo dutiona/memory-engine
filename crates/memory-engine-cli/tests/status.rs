@@ -18,6 +18,7 @@ use tempfile::TempDir;
 
 fn cli(db: &Path) -> Command {
     let mut cmd = Command::cargo_bin("memory-engine-cli").unwrap();
+    cmd.env_remove("ME_REDACT_DENYLIST_FILE");
     cmd.arg("--db").arg(db);
     cmd
 }
@@ -638,4 +639,82 @@ async fn status_says_a_run_did_not_finish() {
     assert!(json["nightly"]["run"]["ended_at"].is_null(), "{json}");
     let shown = stdout(cli(&db).args(["--format", "plain", "status"]));
     assert!(shown.contains("\nnightly.ended_at=\n"), "{shown}");
+}
+
+/// #1356: what became of the author denylist at the server's last start, in the three formats.
+#[tokio::test]
+async fn status_reports_the_state_of_the_list_of_hidden_names() {
+    use memory_engine::{DenylistAtStart, DenylistState};
+
+    let names = |in_effect, ignored| DenylistState::Names { in_effect, ignored };
+    let (_dir, db, mut engine) = store(&[]).await;
+    engine.close().await.unwrap();
+    let plain = |db: &Path| {
+        let out = cli(db)
+            .args(["--format", "plain", "status"])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    cli(&db)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hidden names").not());
+    let json = stdout_json(cli(&db).args(["--format", "json", "status"]));
+    assert!(json["hidden_names"].is_null(), "{json}");
+    assert!(plain(&db).contains("hidden_names.state=\n"));
+
+    let started_at = Timestamp::from_ymd_hms(2026, 12, 28, 18, 0, 0).unwrap();
+    let shown = started_at.to_rfc3339();
+    for (denylist, table, state, counts) in [
+        (names(12, 0), "12", "names", ("12", "0")),
+        (
+            names(11, 1),
+            "11, 1 ignored (shorter than 4 bytes)",
+            "names",
+            ("11", "1"),
+        ),
+        (DenylistState::Empty, "none", "empty", ("", "")),
+        (DenylistState::NotSet, "none", "not_set", ("", "")),
+        (
+            DenylistState::Unreadable,
+            "the list could not be read, built-in rules only",
+            "unreadable",
+            ("", ""),
+        ),
+    ] {
+        let mut engine = MemoryEngine::builder(4).path(db.clone()).build().unwrap();
+        let record = DenylistAtStart {
+            denylist,
+            started_at,
+        };
+        engine.record_denylist_state(&record).await.unwrap();
+        engine.close().await.unwrap();
+        drop(engine);
+        cli(&db)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "hidden names: {table} (server start {shown})\n"
+            )));
+        let json = stdout_json(cli(&db).args(["--format", "json", "status"]));
+        assert_eq!(json["hidden_names"]["state"], state, "{json}");
+        assert_eq!(
+            json["hidden_names"]["in_effect"]
+                .as_u64()
+                .map(|n| n.to_string()),
+            Some(counts.0.to_owned()).filter(|n| !n.is_empty())
+        );
+        let plain = plain(&db);
+        for line in [
+            format!("hidden_names.state={state}\n"),
+            format!("hidden_names.in_effect={}\n", counts.0),
+            format!("hidden_names.ignored={}\n", counts.1),
+            format!("hidden_names.started_at={shown}\n"),
+        ] {
+            assert!(plain.contains(&line), "{line}{plain}");
+        }
+    }
 }

@@ -192,7 +192,7 @@ fn scrub_json_redacts_keys_and_keeps_every_member() {
         ("input".to_owned(), object(vec![(other, json!("x"))])),
         ("machine".to_owned(), json!("laptop")),
     ]);
-    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
+    assert_eq!(scrub_payload(&mut payload, &[]).unwrap(), 1);
     assert_eq!(
         payload,
         json!({ "input": { "[REDACTED:aws-access-key]": "x" }, "machine": "laptop" })
@@ -390,7 +390,7 @@ fn genuine_provenance_keeps_its_paths_and_loses_machine_tokens() {
     let mut payload =
         json!({ PROVENANCE_KEY: provenance(uuid_root, &json!(null)), "error": uuid_root });
     assert_eq!(
-        scrub_payload(&mut payload).unwrap(),
+        scrub_payload(&mut payload, &[]).unwrap(),
         1,
         "only the error is redacted"
     );
@@ -398,7 +398,7 @@ fn genuine_provenance_keeps_its_paths_and_loses_machine_tokens() {
     assert_eq!(payload["error"], "[REDACTED:high-entropy]");
 
     let mut forged = json!({ PROVENANCE_KEY: provenance("/dev/sk-learn-tutorial-2024", &json!(machine_token())) });
-    assert_eq!(scrub_payload(&mut forged).unwrap(), 1);
+    assert_eq!(scrub_payload(&mut forged, &[]).unwrap(), 1);
     assert_eq!(
         forged[PROVENANCE_KEY]["facts"]["root"],
         "/dev/sk-learn-tutorial-2024"
@@ -413,14 +413,14 @@ fn a_lane_in_the_provenance_keeps_its_bytes() {
     let mut block = provenance("/r", &json!(null));
     block["facts"]["lane"] = json!(lane);
     let mut payload = json!({ PROVENANCE_KEY: block });
-    assert_eq!(scrub_payload(&mut payload).unwrap(), 0);
+    assert_eq!(scrub_payload(&mut payload, &[]).unwrap(), 0);
     assert_eq!(payload[PROVENANCE_KEY]["facts"]["lane"], lane);
     assert_eq!(payload[PROVENANCE_KEY]["facts"]["root"], "/r");
 
     let mut token = provenance("/r", &json!(null));
     token["facts"]["lane"] = json!(machine_token());
     let mut payload = json!({ PROVENANCE_KEY: token });
-    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
+    assert_eq!(scrub_payload(&mut payload, &[]).unwrap(), 1);
     assert_eq!(
         payload[PROVENANCE_KEY]["facts"]["lane"],
         "[REDACTED:machine-token]"
@@ -431,17 +431,17 @@ fn a_lane_in_the_provenance_keeps_its_bytes() {
 #[test]
 fn content_cannot_hide_under_the_provenance_key() {
     let mut payload = json!({ PROVENANCE_KEY: { "note": ghp() } });
-    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
+    assert_eq!(scrub_payload(&mut payload, &[]).unwrap(), 1);
     assert_eq!(payload[PROVENANCE_KEY]["note"], "[REDACTED:github-pat]");
     let mut long_key =
         json!({ PROVENANCE_KEY: provenance("/r", &json!("k".repeat(MAX_KEY_BYTES + 1))) });
     assert!(!is_provenance(&long_key[PROVENANCE_KEY]));
-    assert_eq!(scrub_payload(&mut long_key).unwrap(), 0);
+    assert_eq!(scrub_payload(&mut long_key, &[]).unwrap(), 0);
     let mut stray = provenance("/r", &json!(null));
     stray["facts"]["lanes"] = json!(ghp());
     assert!(!is_provenance(&stray));
     let mut payload = json!({ PROVENANCE_KEY: stray });
-    assert_eq!(scrub_payload(&mut payload).unwrap(), 1);
+    assert_eq!(scrub_payload(&mut payload, &[]).unwrap(), 1);
 }
 
 // ── The author denylist on the capture path (#1026) ─────────────────────────
@@ -533,7 +533,7 @@ fn the_capture_path_takes_the_denylist() {
     assert_eq!(ids["event_id"], "bf.[REDACTED:machine-token].p");
     // Any other event payload is a caller's: no member of it is a validated identifier.
     let mut ingested = json!({ "machine": "q7m2x9k4v8w3z6p1r5t0y8u2", "kind": aws() });
-    assert_eq!(scrub_payload(&mut ingested).unwrap(), 2);
+    assert_eq!(scrub_payload(&mut ingested, &[]).unwrap(), 2);
 
     let mut live = json!({ "prompt": format!("deploy to {host} now") });
     assert_eq!(
@@ -596,14 +596,65 @@ fn an_excerpt_is_settled_and_within_the_cap() {
 
 #[test]
 fn every_placeholder_is_a_fixpoint() {
-    let rules = SECRET_PREFIXES
-        .iter()
-        .map(|&(rule, _, _)| rule)
-        .chain(FIXED_RULES.iter().copied());
-    for rule in rules {
+    for rule in rules() {
         let text = format!("x [REDACTED:{rule}] y");
-        assert_eq!(scrub_with(&text, &[]).unwrap(), (text.clone(), 0), "{rule}");
+        // Not even a list that holds the marker's own words changes it.
+        let list = ["REDACTED".to_owned(), rule.to_owned()];
+        assert_eq!(
+            scrub_with(&text, &list).unwrap(),
+            (text.clone(), 0),
+            "{rule}"
+        );
     }
+}
+
+/// Only a placeholder of ours hides its inside from the denylist: a text that merely holds
+/// `[REDACTED:` hides nothing up to the next bracket.
+#[test]
+fn a_false_marker_hides_no_listed_name() {
+    let list = ["orion-host".to_owned()];
+    for (text, clean) in [
+        (
+            "x [REDACTED:foo orion-host] y",
+            "x [REDACTED:foo [REDACTED:denylist]] y",
+        ),
+        (
+            "it writes `[REDACTED:` before the rule; orion-host runs it, see [1]",
+            "it writes `[REDACTED:` before the rule; [REDACTED:denylist] runs it, see [1]",
+        ),
+        (
+            "[REDACTED:denylist orion-host] and [REDACTED:denylist]",
+            "[REDACTED:denylist [REDACTED:denylist]] and [REDACTED:denylist]",
+        ),
+    ] {
+        assert_eq!(scrub_with(text, &list).unwrap(), (clean.to_owned(), 1));
+        assert_eq!(scrub_with(clean, &list).unwrap(), (clean.to_owned(), 0));
+    }
+}
+
+/// A guard: a text full of a denylisted name costs time in proportion to its length.
+#[test]
+fn a_text_full_of_a_listed_name_takes_linear_time() {
+    let list = ["orion-host".to_owned()];
+    let time = |bytes: usize| {
+        let text = "orion-host ".repeat(bytes / 11);
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                assert!(scrub_with(&text, &list).unwrap().1 > 0);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    // A busy machine can slow one measure and not the other: the best times of the rounds count.
+    let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    let linear = (0..5).any(|_| {
+        small = small.min(time(256 << 10));
+        large = large.min(time(1 << 20));
+        large < small * 8
+    });
+    assert!(linear, "{small:?} for 256 KiB, {large:?} for 1 MiB");
 }
 
 proptest::proptest! {

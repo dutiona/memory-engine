@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::embedding_args::EmbeddingArgs;
 use crate::commands::types::deserialize_fact_type;
-use crate::db::{create_engine, ensure_store_absent, open_engine_writable_with_embedder};
+use crate::db::{
+    create_engine, ensure_store_absent, load_denylist, open_engine_writable_with_embedder,
+};
 use crate::output::{OutputFormat, print_json};
 
 // ---------------------------------------------------------------------------
@@ -419,16 +421,17 @@ pub async fn run(db: &Path, args: &BatchIngestArgs, format: OutputFormat) -> any
     // built before the open too, at --embed-dim (a never-embedded store, #613) or the
     // recorded dimension, and the open declares its identity: a store that records another
     // one is refused before it migrates (#1132).
+    let denylist = Some(load_denylist()?);
     let (mut engine, embedder) = if args.create {
         let embed_dim = args
             .embed_dim
             .ok_or_else(|| anyhow::anyhow!("--embed-dim is required when using --create"))?;
         ensure_store_absent(db)?;
         let embedder = args.embed.build_required_blocking(embed_dim).await?;
-        let engine = create_engine(db, embed_dim)?;
+        let engine = create_engine(db, embed_dim, denylist)?;
         (engine, embedder)
     } else {
-        open_engine_writable_with_embedder(db, args.embed_dim, &args.embed).await?
+        open_engine_writable_with_embedder(db, args.embed_dim, &args.embed, denylist).await?
     };
 
     let summary = ingest_from_reader(

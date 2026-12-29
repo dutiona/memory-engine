@@ -320,17 +320,21 @@ async fn the_denylist_never_renames_a_metadata_member() {
         "feedback_rule.md",
         "---\nname: rule\ndescription: a rule for the memory_type field\nmetadata:\n  type: feedback\n---\nKeep the rule.\n",
     );
-    let engine = MemoryEngine::builder(4).build().unwrap();
-    let config = BootstrapConfig {
-        denylist: vec!["memory_type".to_owned()],
-        ..config()
-    };
-    import(&engine, root, &config).await;
+    let list = vec!["memory_type".to_owned()];
+    // The run's own list, then the engine's (#1356).
+    for (own, run) in [(vec![], list.clone()), (list, vec![])] {
+        let engine = MemoryEngine::builder(4).denylist(own).build().unwrap();
+        let config = BootstrapConfig {
+            denylist: run,
+            ..config()
+        };
+        import(&engine, root, &config).await;
 
-    let fact = &engine.list_active_facts(None).await.unwrap()[0];
-    assert_eq!(fact.metadata["memory_type"], "feedback");
-    assert_eq!(
-        fact.metadata["description"],
-        "a rule for the [REDACTED:denylist] field"
-    );
+        let fact = &engine.list_active_facts(None).await.unwrap()[0];
+        assert_eq!(fact.metadata["memory_type"], "feedback");
+        assert_eq!(
+            fact.metadata["description"],
+            "a rule for the [REDACTED:denylist] field"
+        );
+    }
 }

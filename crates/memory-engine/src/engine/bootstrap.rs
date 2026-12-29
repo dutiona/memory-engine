@@ -181,7 +181,7 @@ impl MemoryEngine {
         kind: Kind,
         marked: bool,
     ) -> Result<FileReport> {
-        let Ok((shown, _)) = redact::scrub_with(&source, &config.denylist) else {
+        let Ok((shown, _)) = redact::scrub_with(&source, &self.literals(&config.denylist)) else {
             let outcome = FileOutcome::Refused(UNSETTLED_PATH);
             return Ok(FileReport::untouched("[not shown]".to_owned(), outcome));
         };

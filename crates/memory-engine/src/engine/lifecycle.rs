@@ -36,7 +36,7 @@ const TASK_NOTIFICATION_MARKER: &str = "<task-notification>";
 const BOUNDARY_SOURCES: [&str; 4] = ["startup", "resume", "clear", "fork"];
 
 /// How one capture is redacted and labelled: the author's denylist its content loses (live
-/// capture and imports alike, #1121; empty for signatures only), and where the event came from.
+/// capture and imports alike, #1121), and where the event came from.
 pub(super) struct Capture<'a> {
     pub(super) denylist: &'a [String],
     pub(super) origin: Origin<'a>,
@@ -103,7 +103,7 @@ impl MemoryEngine {
     ///   bytes, an empty compaction summary, a tool name over the 1 MiB write limit, a delivery or
     ///   a text over [`LIFECYCLE_BODY_BYTES`]) is [`Recorded::Refused`], and leaves no key;
     /// - a record is redacted (every signature rule, and the author `denylist` on every content
-    ///   member, never on an identifier: `&[]` applies signatures only), bounded and stored: its
+    ///   member, never on an identifier; it adds to the engine's own), bounded and stored: its
     ///   event, the activity of a tool call the adapter did not ignore, the memory a main final
     ///   message or compaction summary becomes (queued for its vector, so capture succeeds with
     ///   the embedder down; skipped when a tombstone blocks its text), and its session's segment
@@ -166,7 +166,7 @@ impl MemoryEngine {
     ) -> Result<Recorded> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let plan = plan(delivery, body, denylist).await?;
+        let plan = plan(delivery, body, &self.literals(denylist)).await?;
         let (write, refusal, found, stubbed) = match plan {
             Plan::Refuse(reason) => (DeliveryWrite::Check, Some(reason), 0, 0),
             Plan::Skip(reason) => (DeliveryWrite::Skip(reason), None, 0, 0),
@@ -239,12 +239,9 @@ impl MemoryEngine {
     /// `(machine, event_id)` writes the row and a later one writes nothing: `Ok(true)` when it was
     /// written, `Ok(false)` when the key was held.
     ///
-    /// The row is redacted like every other write: `status`, `source` and `project_key` take the
-    /// signature rules, and so does every leaf of the `settings`, `candidates` and `items` JSON,
-    /// with `denylist` — the author's, as lifecycle captures take it — applied on top of both: a
-    /// non-empty list replaces each of its literals with `[REDACTED:denylist]` in the row it
-    /// stores, not only in what the signature rules catch. The found counts join the engine's
-    /// totals.
+    /// The row is redacted like every other write: `status`, `source`, `project_key` and every
+    /// leaf of the `settings`, `candidates` and `items` JSON take the built-in rules, the engine's
+    /// author denylist and `denylist`, which adds to it. The found counts join the engine's totals.
     ///
     /// # Errors
     ///
@@ -293,7 +290,7 @@ impl MemoryEngine {
     ) -> Result<bool> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        let (row, found) = prepare_injection(injection, denylist)?;
+        let (row, found) = prepare_injection(injection, &self.literals(denylist))?;
         let written = self.storage.record_injection(&row).await?;
         if written {
             self.tally(found, 0).await;

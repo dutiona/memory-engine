@@ -269,8 +269,8 @@ impl MemoryEngine {
         };
         let (failure, settled) = failure_of(&error, item.attempts, backoff, now);
         // #1024: the error can quote an upstream body; it is stored and shown by `status`.
-        let (text, found) =
-            crate::redact::scrub_with(&error.to_string(), &[]).unwrap_or_else(|_| {
+        let (text, found) = crate::redact::scrub_with(&error.to_string(), &self.literals(&[]))
+            .unwrap_or_else(|_| {
                 (
                     "embedding failed; its error text did not settle redaction".into(),
                     0,
@@ -349,8 +349,8 @@ impl MemoryEngine {
             Err(error) => error,
         };
         let (failure, settled) = failure_of(&error, item.attempts, backoff, now);
-        let (text, found) =
-            crate::redact::scrub_with(&error.to_string(), &[]).unwrap_or_else(|_| {
+        let (text, found) = crate::redact::scrub_with(&error.to_string(), &self.literals(&[]))
+            .unwrap_or_else(|_| {
                 (
                     "embedding failed; its error text did not settle redaction".into(),
                     0,

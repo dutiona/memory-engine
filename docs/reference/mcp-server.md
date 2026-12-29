@@ -416,8 +416,14 @@ call 9f1c2b7a40d3e6f5
 stored 412 in project github.com/example/project, visible to all agents
 ```
 
-`stored 412 in user, visible to all agents`, or `stored 412 in unscoped on laptop, visible to all agents`. When the
-content reads as belonging at the other level, a second line names `set_level`; it never refuses and never moves the
+`stored 412 in user, visible to all agents`, or `stored 412 in unscoped on laptop, visible to all agents`. When
+[redaction](redaction.md) changed the text, the next line says how many times, and never what it was:
+
+```text
+redacted: 2 (secrets or hidden names replaced in the stored text)
+```
+
+When the content reads as belonging at the other level, a last line names `set_level`; it never refuses and never moves the
 memory:
 
 ```text
@@ -462,7 +468,7 @@ userinfo of every URL it quotes removed first: in the scheme form (the
 authority runs to the next `/`, across spaces, and a URL that rule 11 would drop loses everything through its last
 `@`) and in the scp form (per space-delimited token, so an scp user name holding a space keeps its first part).
 A `set_level` record is a move only when it carries `from` and `to`, which is what re-filing replays.
-`remember`'s content is redacted before it is stored or queued for its vector, and `recall` redacts its query before
+`remember`'s content is redacted, with the author denylist, before it is stored or queued for its vector, and `recall` redacts its query before
 it searches or embeds it ([redaction](redaction.md)).
 Records sit under the calling machine's bucket, except a valid `remember`'s, which sits under the Home it wrote to.
 
@@ -741,7 +747,7 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   captured tool result that names its call ID, through `lifecycle_receipts.call_event`. `fact_ids` holds the memories shown;
   `results` holds their copies too, each with `left_out` (`same text`) and, in `same_as`, the ID that stands for it.
 
-Every free value of an injection is redacted with the signature rules and the author denylist, where a `recall` call's record takes the signature rules only; `erase --machine` takes a machine's injections and uptake
+Every free value of an injection and of a `recall` call's record is redacted with the built-in rules and the author denylist; `erase --machine` takes a machine's injections and uptake
 rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row names: they are IDs, not content. The JSON
 `export`/`import` does not carry the two tables; the file backups and the restore drill do.
 
@@ -852,13 +858,12 @@ or a byte of the body. A 5xx always means the same request can work later, after
 A file over its kind's limit is refused whole, and a file within it is read to its end (#1190). A single line over 8 MiB
 is skipped and counted in `census.malformed`.
 
-**The author denylist.** The route redacts with the literals of `ME_REDACT_DENYLIST_FILE`, read once at start: harvested
+**The author denylist.** The server reads the literals of `ME_REDACT_DENYLIST_FILE` once, at start, and every write
+redacts with them ([its reach](redaction.md#the-denylists-reach)), this route included: harvested
 history is the input most likely to hold the author's names, hosts and paths. Set and readable, the file's literals
-apply (an empty or comments-only file is an explicit "none"); unset or unreadable, the server starts, logs which, and
-answers every upload 503, so no dry run is reviewed under weaker redaction than its write would get. Every report
-states `denylist_literals`. Live capture ([lifecycle events](#lifecycle-events)) redacts its content with the same
-literals when they are loaded, never an identifier (#1121), and applies signatures only without them: it never answers
-503 for the denylist.
+apply (an empty or comments-only file is an explicit "none"); unset or unreadable, the server starts, logs which (a
+warning for an unreadable file alone), and answers every upload 503, so no dry run is reviewed under weaker redaction than its write would get. Every report
+states `denylist_literals`. Without a list every other write applies the built-in rules alone and never answers 503 for it.
 
 **What a transcript stores.** The reader reads each line as a JSON object by field name, so one field of an unexpected
 type drops the field, never the line, and maps each entry by the table of

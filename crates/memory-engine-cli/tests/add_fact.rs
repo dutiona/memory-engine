@@ -64,6 +64,7 @@ fn cli() -> Command {
     for var in EMBED_ENV {
         cmd.env_remove(var);
     }
+    cmd.env_remove("ME_REDACT_DENYLIST_FILE");
     cmd
 }
 

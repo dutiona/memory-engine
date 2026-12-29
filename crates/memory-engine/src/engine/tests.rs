@@ -1932,6 +1932,31 @@ async fn engine_write_then_read_across_threads() {
     );
 }
 
+/// #1356: a call's own list adds to the engine's, and none of it is needed.
+#[test]
+fn a_calls_denylist_adds_to_the_engines() {
+    let list = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+    for (own, more, all) in [
+        (None, vec![], vec![]),
+        (None, vec!["lyra"], vec!["lyra"]),
+        (Some(vec![]), vec!["lyra"], vec!["lyra"]),
+        (Some(vec!["orion"]), vec![], vec!["orion"]),
+        (
+            Some(vec!["orion"]),
+            vec!["lyra", "orion"],
+            vec!["orion", "lyra"],
+        ),
+    ] {
+        let mut builder = MemoryEngine::builder(DIM);
+        if let Some(own) = &own {
+            builder = builder.denylist(list(own));
+        }
+        let engine = builder.build().unwrap();
+        assert_eq!(engine.denylist().is_some(), own.is_some());
+        assert_eq!(engine.literals(&list(&more)).as_ref(), list(&all));
+    }
+}
+
 // --- Phase 3 / T9: resume_context ---
 
 #[tokio::test]

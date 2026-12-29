@@ -3,6 +3,7 @@ use std::path::Path;
 
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::RunReport;
+use memory_engine::{DenylistAtStart, DenylistState};
 use serde::Serialize;
 
 use super::nightly;
@@ -32,6 +33,8 @@ struct StatusReport {
     /// Deliveries the capture contract did not keep, by reason (#1171): store-wide, and it
     /// survives `erase --machine`.
     skipped: std::collections::BTreeMap<String, u64>,
+    /// What became of the author denylist at the last start of a server; `null` before one (#1356).
+    hidden_names: Option<DenylistAtStart>,
     /// The nightly job's last run with the units it kept; `null` before the first (#1289).
     nightly: Option<RunReport>,
 }
@@ -50,6 +53,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
+    let hidden_names = memory_engine::read_denylist_state(db)?;
     let nightly = memory_engine::read_last_nightly(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
@@ -68,6 +72,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         stubbed: counts.stubbed,
         quarantined,
         skipped,
+        hidden_names,
         nightly,
     };
 
@@ -101,6 +106,23 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             println!("prompts.failed={}", report.prompts.failed);
             println!("redacted={}", report.redacted);
             println!("stubbed={}", report.stubbed);
+            let (state, in_effect, ignored) = match report.hidden_names.map(|r| r.denylist) {
+                None => ("", None, None),
+                Some(DenylistState::Names { in_effect, ignored }) => {
+                    ("names", Some(in_effect), Some(ignored))
+                }
+                Some(DenylistState::Empty) => ("empty", None, None),
+                Some(DenylistState::NotSet) => ("not_set", None, None),
+                Some(DenylistState::Unreadable) => ("unreadable", None, None),
+            };
+            let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+            println!("hidden_names.state={state}");
+            println!("hidden_names.in_effect={}", number(in_effect));
+            println!("hidden_names.ignored={}", number(ignored));
+            println!(
+                "hidden_names.started_at={}",
+                time(report.hidden_names.map(|r| r.started_at)).unwrap_or_default()
+            );
             println!("quarantined={}", report.quarantined);
             for (reason, total) in &report.skipped {
                 println!("skipped.{reason}={total}");
@@ -147,6 +169,25 @@ fn print_table(report: &StatusReport) {
         "redaction: {} redacted, {} stubbed",
         report.redacted, report.stubbed
     );
+    if let Some(record) = &report.hidden_names {
+        let names = match record.denylist {
+            DenylistState::Names {
+                in_effect,
+                ignored: 0,
+            } => in_effect.to_string(),
+            DenylistState::Names { in_effect, ignored } => {
+                format!("{in_effect}, {ignored} ignored (shorter than 4 bytes)")
+            }
+            DenylistState::Empty | DenylistState::NotSet => "none".to_owned(),
+            DenylistState::Unreadable => {
+                "the list could not be read, built-in rules only".to_owned()
+            }
+        };
+        println!(
+            "hidden names: {names} (server start {})",
+            record.started_at.to_rfc3339()
+        );
+    }
     print!("lifecycle: {} quarantined", report.quarantined);
     for (reason, total) in &report.skipped {
         print!("; skipped: {reason} {total}");

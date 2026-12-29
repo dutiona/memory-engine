@@ -103,9 +103,10 @@ impl MemoryEngine {
         // its metadata is scrubbed.
         check_str_size(&new_fact.content, "fact content")?;
         check_json_size(&new_fact.metadata, "fact metadata")?;
-        crate::redact::require_clean(&new_fact.content)?;
+        let denylist = &self.literals(&[]);
+        crate::redact::require_clean(&new_fact.content, denylist)?;
         let mut candidate = new_fact.clone();
-        let found = crate::redact::scrub_json(&mut candidate.metadata, &[])?;
+        let found = crate::redact::scrub_json(&mut candidate.metadata, denylist)?;
         let resolution = me_resolve::resolve_conflict(
             self.mem_ctx(),
             &self.graph,

@@ -1314,6 +1314,47 @@ async fn the_preview_of_a_mixed_batch_is_pinned() {
     );
 }
 
+/// #1356: a dry run gives the same preview, items and sample whether the engine holds the author's
+/// list or the call brings it, and the list reaches all of them.
+#[tokio::test]
+async fn a_dry_run_is_the_same_whoever_gave_the_list() {
+    let name = "orion-internal-codename";
+    let list = [name.to_owned()];
+    let items = vec![main_item(
+        "bf.1.p",
+        0,
+        prompt(&format!("deploy {name} now")),
+    )];
+    let mut dry_runs = Vec::new();
+    for (own, call) in [
+        (Some(&list), &[] as &[String]),
+        (None, &list),
+        (Some(&list), &list),
+        (None, &[]),
+    ] {
+        let mut builder = MemoryEngine::builder(DIM);
+        if let Some(own) = own {
+            builder = builder.denylist(own.to_vec());
+        }
+        let engine = builder.build().unwrap();
+        let (dry, sample) = engine
+            .preview_backfill_with_event_sample(&upload(HOME), items.clone(), call)
+            .await
+            .unwrap();
+        dry_runs.push((dry.preview, format!("{:?}", dry.items), sample));
+    }
+    assert_eq!(dry_runs[0], dry_runs[1]);
+    assert_eq!(dry_runs[0], dry_runs[2]);
+    assert_ne!(dry_runs[0].0, dry_runs[3].0, "without a list");
+    assert_eq!(
+        dry_runs[0].2,
+        [BackfillEventSample::Prompt {
+            line: 1,
+            text: "deploy [REDACTED:denylist] now".to_owned(),
+        }]
+    );
+}
+
 /// A dry run can sample the event texts it would store (#1170): a prompt and a tool call come
 /// back as the write would hold them, after redaction, and the write's stored payload agrees.
 #[tokio::test]

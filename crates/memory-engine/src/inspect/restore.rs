@@ -43,6 +43,7 @@ const MANAGED_CONFIG_KEYS: &[&str] = &[
     crate::store::facts::DEDUP_WATERMARK,
     crate::store::facts::CONSOLIDATION_GENERATION,
     crate::engine::nightly::LAST_RUN_KEY,
+    crate::engine::denylist_state::DENYLIST_KEY,
 ];
 
 // ---------------------------------------------------------------------------
@@ -2387,6 +2388,8 @@ mod tests {
         config.insert("custom_key".to_string(), "imported-value".to_string());
         // The last nightly run names units the snapshot does not carry (#1289).
         config.insert("nightly_last_run".to_string(), "{}".to_string());
+        // What became of a list at the start of the server the snapshot came from (#1356).
+        config.insert("denylist_at_start".to_string(), "{}".to_string());
 
         let snapshot = EngineSnapshot {
             sequences: BTreeMap::new(),
@@ -2437,6 +2440,10 @@ mod tests {
         assert!(
             get_config(&conn, "nightly_last_run").unwrap().is_none(),
             "a restored store has had no nightly run"
+        );
+        assert!(
+            get_config(&conn, "denylist_at_start").unwrap().is_none(),
+            "no server has started on a restored store"
         );
 
         // The non-managed custom key IS imported, verbatim.

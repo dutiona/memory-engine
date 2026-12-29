@@ -56,7 +56,7 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
     let record = super::call_record(ctx, call, "forget", detail);
     let bucket = ctx.bucket().path(ctx.user);
     // The tombstone keeps ADR-0020 §6's excerpt: redacted, then cut.
-    let reason = match memory_engine::redact::excerpt(&reason) {
+    let reason = match super::excerpt(ctx, &reason) {
         Ok(reason) => reason,
         Err(e) => return refuse(e.to_string()).await,
     };

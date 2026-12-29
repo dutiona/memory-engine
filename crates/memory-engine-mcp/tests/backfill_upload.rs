@@ -1650,20 +1650,23 @@ async fn a_native_auto_memory_file_imports_correctly() {
     );
 }
 
+fn post_to(server: &ServerProcess, machine: &str, upload: &Upload) -> reqwest::blocking::Response {
+    let mut request = reqwest::blocking::Client::new()
+        .post(format!("{}/backfill/uploads", server.url()))
+        .bearer_auth(token(machine))
+        .body(upload.body.clone());
+    for (name, value) in &upload.headers {
+        request = request.header(name, value);
+    }
+    request.send().unwrap()
+}
+
 /// The dry run and the write of `upload` against a server process; the write's report.
 fn write_to(server: &ServerProcess, machine: &str, upload: &Upload) -> Value {
-    let client = reqwest::blocking::Client::new();
     let mut answers = Vec::new();
     let mut upload = upload.clone();
     for _ in 0..2 {
-        let mut request = client
-            .post(format!("{}/backfill/uploads", server.url()))
-            .bearer_auth(token(machine))
-            .body(upload.body.clone());
-        for (name, value) in &upload.headers {
-            request = request.header(name, value);
-        }
-        let response = request.send().unwrap();
+        let response = post_to(server, machine, &upload);
         assert_eq!(response.status(), 200);
         let report: Value = response.json().unwrap();
         upload = upload.write(report["preview"].as_str().unwrap());
@@ -1765,6 +1768,10 @@ fn erasing_a_machine_takes_its_imported_rows() {
         ));
         assert_eq!(post(machine, &memory)["committed"], true);
     }
+    // The four tools' records and memories name the machine too (#1356).
+    let content = json!({ "content": format!("{laptop} remembered") });
+    let reply = server.tool("laptop", "remember", &content);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert!(server.terminate().success(), "{}", server.stderr());
     let db = dir.path().join("memory.db");
     let report = erase(&db, &EraseTarget::Machine("laptop".into()));
@@ -2357,4 +2364,78 @@ async fn chrono_era_backfill_replay() {
     }
     assert_eq!(imported_events(&server), events);
     assert_eq!(table_counts(&server), before);
+}
+
+/// Each start leaves in the store what became of the list, in place of the start before, and warns
+/// only of a list that was named and cannot be read (#1356).
+#[test]
+fn each_start_records_what_became_of_the_list() {
+    use memory_engine::DenylistState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let list = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        Some(path)
+    };
+    let unreadable = DenylistState::Unreadable;
+    let names = |in_effect, ignored| DenylistState::Names { in_effect, ignored };
+    let cases = [
+        (list("two", "orion-host\nlyra-host\n"), names(2, 0)),
+        (list("short", "orion-host\nBob\n"), names(1, 1)),
+        (list("none", "# none\n"), DenylistState::Empty),
+        (None, DenylistState::NotSet),
+        (Some(dir.path().to_path_buf()), unreadable),
+        (Some(dir.path().join("absent")), unreadable),
+    ];
+    let mut previous = None;
+    for (file, expected) in cases {
+        let env: Vec<(&str, &str)> = file
+            .iter()
+            .map(|f| (DENYLIST_VARIABLE, f.to_str().unwrap()))
+            .collect();
+        let mut server = ServerProcess::spawn(dir.path(), &[], &env);
+        server.wait_ready().unwrap();
+        let log = server.stderr();
+        assert_eq!(
+            log.contains("WARN"),
+            expected == unreadable,
+            "{expected:?}: {log}"
+        );
+        let record = memory_engine::read_denylist_state(&db).unwrap().unwrap();
+        assert_eq!(record.denylist, expected, "{log}");
+        assert!(previous < Some(record.started_at), "{expected:?}");
+        previous = Some(record.started_at);
+        let upload = Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z");
+        let refused = matches!(expected, DenylistState::NotSet | DenylistState::Unreadable);
+        let status = post_to(&server, "laptop", &upload).status();
+        assert_eq!(status == 503, refused, "{expected:?}: {status}");
+        assert!(server.terminate().success(), "{}", server.stderr());
+    }
+}
+
+/// A memory file's date that cannot be read is logged by its field alone: the log holds no text of
+/// a file, which no rule has judged there.
+#[test]
+fn an_unreadable_date_is_logged_without_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("denylist");
+    std::fs::write(&list, "").unwrap();
+    let mut server = ServerProcess::spawn(
+        dir.path(),
+        &[],
+        &[
+            (DENYLIST_VARIABLE, list.to_str().unwrap()),
+            ("RUST_LOG", "memory_engine_mcp=info,memory_engine=warn"),
+        ],
+    );
+    server.wait_ready().unwrap();
+    let upload = Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z")
+        .body("---\nname: note\ndate: the-day-of-orion\n---\nTabs, not spaces.\n");
+    write_to(&server, "laptop", &upload);
+    assert!(server.terminate().success());
+    let log = server.stderr();
+    assert!(log.contains("unparseable frontmatter date"), "{log}");
+    assert!(!log.contains("the-day-of-orion"), "{log}");
 }

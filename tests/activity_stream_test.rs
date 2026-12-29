@@ -589,6 +589,33 @@ mod capture {
         assert!(holds_no_fragment(&fact.content, &token), "{}", fact.content);
     }
 
+    /// #1356: the engine's denylist reaches the tool, its input and result, and the promotion.
+    #[tokio::test]
+    async fn a_listed_name_reaches_no_activity_and_no_promotion() {
+        let name = "orion-internal-codename";
+        let engine = MemoryEngine::builder(DIM)
+            .denylist(vec![name.to_owned()])
+            .build()
+            .unwrap();
+        let promote = ActivityFilterConfig::new(0, [] as [&str; 0], ["commit"]);
+        let call = request(
+            &format!("git_commit {name}"),
+            json!({ "m": format!("for {name}") }),
+            Some(format!("pushed to {name}")),
+        );
+        let recorded = engine
+            .record_activity(&call, Some(embedder()), &promote)
+            .await
+            .unwrap();
+        let fact = engine.get_fact(recorded.promoted_fact_id.unwrap()).await;
+        let stored = format!("{:?} {:?}", activities(&engine).await, fact.unwrap());
+        assert!(!stored.contains(name), "{stored}");
+        assert!(
+            stored.matches("[REDACTED:denylist]").count() >= 4,
+            "{stored}"
+        );
+    }
+
     #[tokio::test]
     async fn a_forgotten_promotion_with_a_secret_stays_forgotten() {
         let s = store();

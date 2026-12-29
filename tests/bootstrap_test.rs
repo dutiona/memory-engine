@@ -460,11 +460,14 @@ async fn planted_secrets_reach_no_table_and_no_report() {
 
     let db = tempfile::tempdir().unwrap();
     let path = db.path().join("memory.db");
-    let mut engine = MemoryEngine::builder(4).path(&path).build().unwrap();
+    let mut engine = MemoryEngine::builder(4)
+        .denylist(vec![NAME.into()])
+        .path(&path)
+        .build()
+        .unwrap();
     for dry_run in [true, false] {
         let config = BootstrapConfig {
             dry_run,
-            denylist: vec![NAME.into()],
             ..config()
         };
         let report = import_one(&engine, dir.path(), &config).await;

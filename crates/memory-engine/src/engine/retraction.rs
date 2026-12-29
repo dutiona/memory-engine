@@ -84,7 +84,7 @@ impl MemoryEngine {
         self.ensure_writable()?;
         check_str_size(reason, "forget reason")?;
         let (record, record_found) = self.scrubbed_event(record)?;
-        let (reason, reason_found) = crate::redact::scrub_with(reason, &[])?;
+        let (reason, reason_found) = crate::redact::scrub_with(reason, &self.literals(&[]))?;
         check_str_size(&reason, "forget reason")?;
         let homes: Vec<i64> = {
             let tree = self.scope_tree.read();

@@ -355,7 +355,7 @@ impl MemoryEngine {
         // Answered after the source: an upload that cannot be read says so first.
         let refused = self.ensure_open().and_then(|()| self.ensure_writable());
         let (machine, received_at) = (upload.machine.clone(), upload.received_at);
-        let (upload, denylist) = (upload.clone(), denylist.to_vec());
+        let (upload, denylist) = (upload.clone(), self.literals(denylist).into_owned());
         let prepared =
             tokio::task::spawn_blocking(move || prepare_upload(upload, source, &denylist, refused))
                 .await

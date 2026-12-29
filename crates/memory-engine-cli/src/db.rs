@@ -125,6 +125,26 @@ pub fn open_engine_event_log(path: &Path) -> anyhow::Result<MemoryEngine> {
         .build()?)
 }
 
+/// The author denylist (#1356), for a command that stores a text: loaded with its other input, before
+/// the store lock, so a list that cannot be read refuses the run with nothing opened. It says how
+/// many names are in effect, none included, so a shell without the variable is not mistaken for one
+/// with it. A command that stores no text opens without a list and never reads the file.
+pub fn load_denylist() -> anyhow::Result<Vec<String>> {
+    use memory_engine::DenylistState;
+    let literals = memory_engine::bootstrap::load_secret_denylist()
+        .map_err(|e| anyhow::anyhow!("failed to load the author denylist: {e}"))?;
+    let (names, ignored) = match DenylistState::of(&literals) {
+        DenylistState::Names { in_effect, ignored } => (in_effect, ignored),
+        _ => (0, 0),
+    };
+    let ignored = match ignored {
+        0 => String::new(),
+        n => format!(", {n} ignored (shorter than 4 bytes)"),
+    };
+    eprintln!("redaction: built-in rules and {names} hidden names{ignored}");
+    Ok(literals)
+}
+
 /// A writable engine together with the store lock it holds (ADR-0020 §8).
 ///
 /// Every command that opens the store writable goes through this module, so none can open
@@ -182,13 +202,17 @@ pub fn ensure_store_exists(path: &Path) -> anyhow::Result<()> {
 pub fn open_engine_writable(path: &Path) -> anyhow::Result<Writable> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
-    open_locked(path, lock)
+    open_locked(path, lock, None)
 }
 
 /// [`open_engine_writable`] under a store lock already taken.
-pub fn open_locked(path: &Path, lock: StoreLock) -> anyhow::Result<Writable> {
+pub fn open_locked(
+    path: &Path,
+    lock: StoreLock,
+    denylist: Option<Vec<String>>,
+) -> anyhow::Result<Writable> {
     let embed_dim = peek_embed_dim_from_db(path)?;
-    build_writable(path, embed_dim, None, lock)
+    build_writable(path, embed_dim, None, lock, denylist)
 }
 
 /// Refuse a store from an older schema (run `migrate`) instead of migrating it. Call it under the
@@ -215,6 +239,7 @@ fn ensure_current_schema(path: &Path) -> anyhow::Result<()> {
 pub fn open_engine_writable_or_event_log(
     path: &Path,
     migrate: bool,
+    denylist: Option<Vec<String>>,
 ) -> anyhow::Result<(Writable, bool)> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
@@ -222,7 +247,7 @@ pub fn open_engine_writable_or_event_log(
     if !migrate || recorded.is_none() {
         ensure_current_schema(path)?;
     }
-    let engine = build_writable(path, recorded.unwrap_or(1), None, lock)?;
+    let engine = build_writable(path, recorded.unwrap_or(1), None, lock, denylist)?;
     Ok((engine, recorded.is_none()))
 }
 
@@ -241,10 +266,11 @@ pub fn open_engine_writable_with_dim(
     path: &Path,
     embed_dim: usize,
     declared: Option<memory_engine::EmbeddingFingerprint>,
+    denylist: Option<Vec<String>>,
 ) -> anyhow::Result<Writable> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
-    build_writable(path, embed_dim, declared, lock)
+    build_writable(path, embed_dim, declared, lock, denylist)
 }
 
 /// Open an existing store writable for a command that embeds: take the lock, read the dimension
@@ -261,10 +287,11 @@ pub async fn open_engine_writable_with_embedder(
     path: &Path,
     embed_dim: Option<usize>,
     embed: &EmbeddingArgs,
+    denylist: Option<Vec<String>>,
 ) -> anyhow::Result<(Writable, HttpEmbeddingProvider)> {
     ensure_store_exists(path)?;
     let lock = lock_store(path)?;
-    open_locked_with_embedder(path, lock, embed_dim, embed).await
+    open_locked_with_embedder(path, lock, embed_dim, embed, denylist).await
 }
 
 /// [`open_engine_writable_with_embedder`] under a store lock already taken.
@@ -273,6 +300,7 @@ pub async fn open_locked_with_embedder(
     lock: StoreLock,
     embed_dim: Option<usize>,
     embed: &EmbeddingArgs,
+    denylist: Option<Vec<String>>,
 ) -> anyhow::Result<(Writable, HttpEmbeddingProvider)> {
     let dim = match embed_dim {
         Some(dim) => dim,
@@ -280,29 +308,35 @@ pub async fn open_locked_with_embedder(
     };
     let embedder = embed.build_required_blocking(dim).await?;
     let declared = EmbeddingProvider::fingerprint(&embedder);
-    let engine = build_writable(path, dim, Some(declared), lock).map_err(|e| match e
-        .downcast_ref::<MemoryError>()
-    {
-        Some(
-            MemoryError::EmbeddingModelMismatch { .. } | MemoryError::EmbeddingDimension { .. },
-        ) => {
-            anyhow::anyhow!("embedding identity check failed: {e}")
-        }
-        _ => e,
-    })?;
+    let engine =
+        build_writable(path, dim, Some(declared), lock, denylist).map_err(|e| match e
+            .downcast_ref::<MemoryError>()
+        {
+            Some(
+                MemoryError::EmbeddingModelMismatch { .. } | MemoryError::EmbeddingDimension { .. },
+            ) => {
+                anyhow::anyhow!("embedding identity check failed: {e}")
+            }
+            _ => e,
+        })?;
     Ok((engine, embedder))
 }
 
 /// Create a new store at `path` (the `--create` paths of `batch-ingest` and `bootstrap`),
 /// holding its lock from before the file exists.
-pub fn create_engine(path: &Path, embed_dim: usize) -> anyhow::Result<Writable> {
+pub fn create_engine(
+    path: &Path,
+    embed_dim: usize,
+    denylist: Option<Vec<String>>,
+) -> anyhow::Result<Writable> {
     let lock = lock_store(path)?;
     ensure_store_absent(path)?;
-    let engine = MemoryEngine::builder(embed_dim)
-        .path(path.to_path_buf())
-        .build()?;
+    let mut builder = MemoryEngine::builder(embed_dim).path(path.to_path_buf());
+    if let Some(literals) = denylist {
+        builder = builder.denylist(literals);
+    }
     Ok(Writable {
-        engine,
+        engine: builder.build()?,
         _lock: lock,
     })
 }
@@ -324,6 +358,7 @@ fn build_writable(
     embed_dim: usize,
     declared: Option<memory_engine::EmbeddingFingerprint>,
     lock: StoreLock,
+    denylist: Option<Vec<String>>,
 ) -> anyhow::Result<Writable> {
     let backup_dir = path.parent().map(Path::to_path_buf);
     let mut builder = MemoryEngine::builder(embed_dim).path(path.to_path_buf());
@@ -332,6 +367,9 @@ fn build_writable(
     }
     if let Some(identity) = declared {
         builder = builder.declared_identity(identity);
+    }
+    if let Some(literals) = denylist {
+        builder = builder.denylist(literals);
     }
     Ok(Writable {
         engine: builder.build()?,
@@ -445,7 +483,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(open_engine_event_log(&bare).unwrap().embed_dim(), 1);
-        let (engine, event_only) = open_engine_writable_or_event_log(&bare, true).unwrap();
+        let (engine, event_only) = open_engine_writable_or_event_log(&bare, true, None).unwrap();
         assert_eq!((engine.embed_dim(), event_only), (1, true));
         drop(engine);
         assert_eq!(
@@ -473,7 +511,7 @@ mod tests {
         assert_eq!(open_engine_event_log(&waiting).unwrap().embed_dim(), 4);
         for migrate in [true, false] {
             let (engine, event_only) =
-                open_engine_writable_or_event_log(&waiting, migrate).unwrap();
+                open_engine_writable_or_event_log(&waiting, migrate, None).unwrap();
             assert_eq!((engine.embed_dim(), event_only), (4, false));
         }
     }
@@ -535,10 +573,10 @@ mod tests {
         let _a = StoreLock::acquire(&existing).unwrap();
         let _b = StoreLock::acquire(&fresh).unwrap();
         for err in [
-            open_engine_writable_with_dim(&existing, 4, None)
+            open_engine_writable_with_dim(&existing, 4, None, None)
                 .err()
                 .unwrap(),
-            create_engine(&fresh, 4).err().unwrap(),
+            create_engine(&fresh, 4, None).err().unwrap(),
         ] {
             assert!(
                 err.to_string()
@@ -560,7 +598,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let err = create_engine(&db, 4).err().unwrap();
+        let err = create_engine(&db, 4, None).err().unwrap();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 

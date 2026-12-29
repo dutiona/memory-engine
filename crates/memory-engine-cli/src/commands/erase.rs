@@ -54,7 +54,7 @@ pub async fn run(db: &Path, args: &EraseArgs, format: OutputFormat) -> anyhow::R
     };
     // Opening writable migrates a store from an older schema, and a dry run writes nothing. A store
     // that records no dimension (events and no fact) opens at a runtime one that is never recorded.
-    let (mut engine, event_only) = open_engine_writable_or_event_log(db, !args.dry_run)?;
+    let (mut engine, event_only) = open_engine_writable_or_event_log(db, !args.dry_run, None)?;
     let report = if args.dry_run {
         engine.erase_dry_run(&target).await?
     } else {

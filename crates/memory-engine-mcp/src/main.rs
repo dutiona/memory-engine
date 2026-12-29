@@ -130,11 +130,17 @@ async fn run() -> Result<(), BoxError> {
     let embedder = tokio::task::block_in_place(|| build_embedder(resolved))?;
 
     // 4. Open MemoryEngine
+    // The author denylist is read once, and every write redacts with it (#1356). Without one the
+    // backfill route refuses every upload; everything else applies the built-in rules alone.
+    let (denylist, denylist_state) = load_denylist();
     // The token file's machines are the identifiers the engine keeps as written in the
     // records and memories it files for them, where `erase --machine` finds them (#1136).
     let mut builder = MemoryEngine::builder(embed_dim)
         .machines(tokens.machines().map(|m| m.as_str().to_owned()))
         .path(mcp_config.engine.db_path.clone());
+    if let Some(literals) = denylist {
+        builder = builder.denylist(literals);
+    }
     if let Some(dir) = &mcp_config.engine.backup_dir {
         // Checked now: `VACUUM INTO` would only fail at the next pending migration.
         if !dir.is_dir() {
@@ -178,14 +184,10 @@ async fn run() -> Result<(), BoxError> {
     })?;
     let engine = Arc::new(engine);
 
-    // 6. Construct and serve. The author denylist is read once: the backfill route requires
-    //    it, and live capture and the session-start block redact with it when loaded. Without
-    //    it the server still starts, the route refuses every upload, and live capture and the
-    //    session-start block apply signatures only.
-    let mut mcp_server = server::MemoryMcpServer::new(engine, embedder, cli.user.clone());
-    if let Some(literals) = load_denylist() {
-        mcp_server = mcp_server.with_denylist(literals);
-    }
+    record_denylist(&engine, denylist_state).await;
+
+    // 6. Construct and serve.
+    let mcp_server = server::MemoryMcpServer::new(engine, embedder, cli.user.clone());
 
     let nightly = match operator {
         Some((at, listener)) => {
@@ -235,32 +237,46 @@ fn log_filter(rust_log: &str) -> EnvFilter {
     EnvFilter::builder().parse_lossy(format!("warn,{rust_log}"))
 }
 
-/// The author denylist of `ME_REDACT_DENYLIST_FILE` (#1026): its literals when the variable is
-/// set and the file readable, an empty or comments-only file meaning an explicit "none"; `None`
-/// when the variable is unset or the file unreadable, logged as which.
-fn load_denylist() -> Option<Vec<String>> {
+/// The author denylist of `ME_REDACT_DENYLIST_FILE` (#1026) and what to say of it. An empty or
+/// comments-only file is an explicit "none", and no variable is no list: neither is a fault. A file
+/// that is named and cannot be read is one: the server starts without it, and says so.
+fn load_denylist() -> (Option<Vec<String>>, memory_engine::DenylistState) {
+    use memory_engine::DenylistState;
     use memory_engine::bootstrap::{DENYLIST_ENV_VAR, load_secret_denylist};
     if std::env::var_os(DENYLIST_ENV_VAR).is_none() {
-        tracing::warn!(
-            "{DENYLIST_ENV_VAR} is unset: backfill uploads answer 503, live capture and the session-start block apply signatures only"
+        tracing::info!(
+            "no author denylist ({DENYLIST_ENV_VAR} is unset): backfill uploads answer 503"
         );
-        return None;
+        return (None, DenylistState::NotSet);
     }
     match load_secret_denylist() {
         Ok(literals) => {
+            let state = DenylistState::of(&literals);
             tracing::info!(
-                literals = literals.len(),
-                "author denylist loaded for backfill uploads, live capture and session-start reads"
+                ?state,
+                "author denylist loaded: every write redacts with it"
             );
-            Some(literals)
+            (Some(literals), state)
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "the author denylist is unreadable: backfill uploads answer 503, live capture and the session-start block apply signatures only"
+                "the author denylist is unreadable: every write applies the built-in rules alone, and backfill uploads answer 503"
             );
-            None
+            (None, DenylistState::Unreadable)
         }
+    }
+}
+
+/// Leave in the store what became of the list: `status` reads the store, not this server. A write that
+/// fails stops nothing.
+async fn record_denylist(engine: &MemoryEngine, denylist: memory_engine::DenylistState) {
+    let record = memory_engine::DenylistAtStart {
+        denylist,
+        started_at: memory_engine::types::Timestamp::now(),
+    };
+    if let Err(error) = engine.record_denylist_state(&record).await {
+        tracing::warn!(%error, "status will not show the state of the author denylist");
     }
 }
 

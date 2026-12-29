@@ -29,6 +29,7 @@ fn token() -> String {
 
 fn cli(db: &Path) -> Command {
     let mut cmd = Command::cargo_bin("memory-engine-cli").unwrap();
+    cmd.env_remove("ME_REDACT_DENYLIST_FILE");
     cmd.arg("--db").arg(db);
     cmd
 }

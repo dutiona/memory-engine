@@ -596,18 +596,21 @@ async fn the_route_redacts_the_session_start_with_the_server_denylist() {
     assert!(source.contains("[REDACTED:denylist]"), "{source}");
 }
 
-/// The block is scrubbed with the denylist before it is injected, so a memory stored without
-/// one (a `remember`, which applies signature rules only) cannot show the literal the row hides.
+/// The block is scrubbed with the denylist before it is injected, so a memory stored before its
+/// name was listed cannot show the literal the row hides.
 #[tokio::test]
 async fn an_injected_fact_is_scrubbed_with_the_server_denylist() {
     let literal = "orion-internal-codename";
-    let server = TestServer::start_with_denylist(&[literal]).await;
+    let mut server = TestServer::start().await;
     server
         .seed(
             Some(PROJECT_HOME),
             &format!("the host {literal} is prod"),
             json!({}),
         )
+        .await;
+    server
+        .restart_with_denylist(Some(vec![literal.to_owned()]))
         .await;
 
     let answer = server.read_context("laptop", &start(), None).await;
@@ -646,7 +649,7 @@ async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
     // Four bytes: the shortest literal the denylist honours, so the marker is the largest
     // relative growth a literal can cause.
     let literal = "kyra";
-    let server = TestServer::start_with_denylist(&[literal]).await;
+    let mut server = TestServer::start().await;
     for i in 0..8 {
         server
             .seed(
@@ -656,6 +659,9 @@ async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
             )
             .await;
     }
+    server
+        .restart_with_denylist(Some(vec![literal.to_owned()]))
+        .await;
 
     let answer = server.read_context("laptop", &start(), None).await;
     assert_eq!(answer.status, 200);
@@ -695,13 +701,16 @@ async fn a_denylisted_block_at_the_cap_is_measured_after_the_scrub() {
 #[tokio::test]
 async fn a_cut_inside_a_placeholder_drops_the_partial_marker() {
     let literal = "kyra";
-    let server = TestServer::start_with_denylist(&[literal]).await;
+    let mut server = TestServer::start().await;
     // 1,488 bytes of filler and two spaces put the first marker at 1,490, so the 1,500-byte cut
     // falls ten bytes into it, exactly at the colon of `[REDACTED:`.
     let filler = format!("{}{}", "kestrel ".repeat(186), "  ");
     let markers = format!("{literal} ").repeat(300);
     server
         .seed(Some(PROJECT_HOME), &format!("{filler}{markers}"), json!({}))
+        .await;
+    server
+        .restart_with_denylist(Some(vec![literal.to_owned()]))
         .await;
 
     let answer = server.read_context("laptop", &start(), None).await;
