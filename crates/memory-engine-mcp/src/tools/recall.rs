@@ -340,17 +340,34 @@ async fn search(
     detail.insert("settings".to_owned(), settings);
     let (shown, log) = cpu(move || once_each(&found, &passage_query)).await?;
     detail.insert("results".to_owned(), log);
+    let (results, cut) = shaped(ctx, &shown, &homes, project.as_deref())?;
+    let fact_ids: Vec<i64> = shown.iter().map(|s| s.fact.id).collect();
+    detail.insert("fact_ids".to_owned(), json!(fact_ids));
+    if !cut.is_empty() {
+        detail.insert("cut".to_owned(), cut.into());
+    }
+    answer["results"] = results.into();
+    Ok((answer.to_string(), detail))
+}
+
+/// The memories as the answer shows them, and the cuts its call record keeps.
+fn shaped(
+    ctx: &CallContext<'_>,
+    shown: &[Shown],
+    homes: &[Home; 2],
+    project: Option<&str>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut results = Vec::new();
     let mut cut = Vec::new();
     for Shown {
         fact,
         bytes,
         variants,
-    } in &shown
+    } in shown
     {
-        let home = super::holder(ctx, fact, &homes)
+        let home = super::holder(ctx, fact, homes)
             .ok_or_else(|| format!("fact {} is outside the Homes read", fact.id))?;
-        let next = call_args(fact.id, None, project.as_deref());
+        let next = call_args(fact.id, None, project);
         let mut result = shape(fact, home.scope_label(), bytes.clone(), Some(next));
         if !variants.is_empty() {
             result["variants"] = json!(variants);
@@ -360,13 +377,7 @@ async fn search(
             cut.push(json!({ "id": fact.id, "from": bytes.start, "to": bytes.end }));
         }
     }
-    let fact_ids: Vec<i64> = shown.iter().map(|s| s.fact.id).collect();
-    detail.insert("fact_ids".to_owned(), json!(fact_ids));
-    if !cut.is_empty() {
-        detail.insert("cut".to_owned(), cut.into());
-    }
-    answer["results"] = results.into();
-    Ok((answer.to_string(), detail))
+    Ok((results, cut))
 }
 
 /// The prompts of past sessions nearest to the query, as the answer shows them, and what the call

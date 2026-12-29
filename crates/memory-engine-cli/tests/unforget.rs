@@ -272,8 +272,9 @@ async fn a_store_whose_facts_all_wait_serves_every_maintenance_command() {
 
 const PROJECT: &str = "user:alice/project:p";
 
-/// Deliver a prompt of an ended session of the project, as its hook would; its ID in `recall`.
-async fn typed(engine: &memory_engine::MemoryEngine, id: &str, session: &str, text: &str) -> i64 {
+/// Deliver a prompt of the project, as its hook would, and end its session: a prompt of an open
+/// session is never shown on its own machine.
+async fn deliver(engine: &memory_engine::MemoryEngine, id: &str, session: &str, text: &str) {
     use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
     let now = memory_engine::types::Timestamp::now();
     let delivery = Delivery {
@@ -302,15 +303,18 @@ async fn typed(engine: &memory_engine::MemoryEngine, id: &str, session: &str, te
         .record_lifecycle_event(&delivery, Ok(record), &[])
         .await
         .unwrap();
-    // Its session is over: a prompt of an open session is never shown on its own machine.
     let later = now + memory_engine::types::Duration::seconds(7_200);
     engine.end_idle_segments(later).await.unwrap();
+}
+
+/// [`deliver`] a prompt that a search then shows; its ID in `recall`.
+async fn typed(engine: &memory_engine::MemoryEngine, id: &str, session: &str, text: &str) -> i64 {
+    deliver(engine, id, session, text).await;
     let found = shown(engine, "kestrel").await;
-    -found
-        .iter()
-        .find(|hit| hit.content == text)
-        .map(|hit| hit.event_id)
-        .unwrap_or_else(|| panic!("the prompt is searchable: {found:?}"))
+    -found.iter().find(|hit| hit.content == text).map_or_else(
+        || panic!("the prompt is searchable: {found:?}"),
+        |hit| hit.event_id,
+    )
 }
 
 /// The prompts a search of the project shows for `word`.
@@ -419,36 +423,7 @@ async fn a_forgotten_memory_hides_the_prompts_of_its_text_until_it_is_unforgotte
         .unwrap();
     assert_eq!(shown(&engine, "kestrel").await, []);
     // Typed while the memory is forgotten: kept, and hidden with the other.
-    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
-    let now = memory_engine::types::Timestamp::now();
-    let delivery = Delivery {
-        machine: "laptop".into(),
-        event_id: "e2".into(),
-        time: now,
-        seq: 1,
-        harness: "claude-code".into(),
-        client_version: "1.0.0".into(),
-        body_sha256: [0; 32],
-        body_size: 42,
-        received_at: now,
-        home: PROJECT.into(),
-        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
-    };
-    let record_meanwhile = NeutralRecord {
-        session_id: "s2".into(),
-        actor: Actor::Main,
-        cwd: None,
-        harness_version: None,
-        content: Content::Prompt {
-            text: Some(text.into()),
-        },
-    };
-    engine
-        .record_lifecycle_event(&delivery, Ok(record_meanwhile), &[])
-        .await
-        .unwrap();
-    let later = now + memory_engine::types::Duration::seconds(7_200);
-    engine.end_idle_segments(later).await.unwrap();
+    deliver(&engine, "e2", "s2", text).await;
     assert_eq!(shown(&engine, "kestrel").await, []);
     // The text is blocked already: a prompt's forget adds nothing.
     let again = engine

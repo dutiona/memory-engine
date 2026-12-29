@@ -240,17 +240,12 @@ pub fn unforget(
     Ok(Some(restored))
 }
 
-/// Append a maintenance record (`unforget`, `erase`): a `SystemEvent` at the root, source
-/// `maintenance`, attributed to no machine (no top-level `machine` key). Returns its id.
+/// Forget the prompt of event `event_id` (#1339, decision 9).
 ///
-/// # Errors
-///
-/// `MemoryError::Storage` on SQL failure.
-/// Forget the prompt of event `event_id` (#1339, decision 9): one tombstone that names it, with
-/// its text's hash and the call record `record`, so that no read shows it or any prompt of the
-/// same text. A text that a tombstone blocks already answers `AlreadyForgotten` and adds none.
-/// A prompt outside `homes` answers as a missing one. A memory that holds the same text stays
-/// until it is forgotten itself.
+/// One tombstone names it, with its text's hash and the call record `record`, so that no read
+/// shows it or any prompt of the same text. A text that a tombstone blocks already answers
+/// `AlreadyForgotten` and adds none. A prompt outside `homes` answers as a missing one. A
+/// memory that holds the same text stays until it is forgotten itself.
 ///
 /// # Errors
 ///
@@ -296,10 +291,11 @@ pub fn forget_prompt(
     Ok(ForgetOutcome::Forgotten)
 }
 
-/// Reverse the forget that named the prompt of event `event_id`: its tombstone goes, and no
-/// other. `None` when no tombstone names it; else whether the prompt shows again, which it does
-/// not while another tombstone (a memory's forget, an erasure) still blocks its text. A
-/// maintenance record names the prompt.
+/// Reverse the forget that named the prompt of event `event_id`: its tombstone goes, and no other.
+///
+/// `None` when no tombstone names it; else whether the prompt shows again, which it does not
+/// while another tombstone (a memory's forget, an erasure) still blocks its text. A maintenance
+/// record names the prompt.
 ///
 /// # Errors
 ///
@@ -337,6 +333,12 @@ pub fn unforget_prompt(
     Ok(Some(!blocked))
 }
 
+/// Append a maintenance record (`unforget`, `erase`): a `SystemEvent` at the root, source
+/// `maintenance`, attributed to no machine (no top-level `machine` key). Returns its id.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on SQL failure.
 pub fn append_maintenance(
     conn: &Connection,
     registry: &UpcasterRegistry,

@@ -77,24 +77,23 @@ impl Retraction for SqliteBackend {
                 // A negative ID is a prompt's (#1339): its event's row, negated.
                 if id < 0 {
                     let event_id = id.saturating_neg();
-                    let outcome = match tombstones::unforget_prompt(&tx, &registry, event_id, now)?
-                    {
-                        Some(shown) => UnforgetOutcome::Restored {
+                    let shown = tombstones::unforget_prompt(&tx, &registry, event_id, now)?;
+                    let outcome = if let Some(shown) = shown {
+                        UnforgetOutcome::Restored {
                             facts: vec![(id, shown)],
-                        },
-                        None => {
-                            let kept: bool = tx
-                                .query_row(
-                                    "SELECT EXISTS (SELECT 1 FROM prompts WHERE event_id = ?1)",
-                                    params![event_id],
-                                    |r| r.get(0),
-                                )
-                                .map_err(StorageError::backend)?;
-                            if kept {
-                                UnforgetOutcome::NotForgotten
-                            } else {
-                                UnforgetOutcome::NotFound
-                            }
+                        }
+                    } else {
+                        let kept: bool = tx
+                            .query_row(
+                                "SELECT EXISTS (SELECT 1 FROM prompts WHERE event_id = ?1)",
+                                params![event_id],
+                                |r| r.get(0),
+                            )
+                            .map_err(StorageError::backend)?;
+                        if kept {
+                            UnforgetOutcome::NotForgotten
+                        } else {
+                            UnforgetOutcome::NotFound
                         }
                     };
                     tx.commit().map_err(StorageError::backend)?;

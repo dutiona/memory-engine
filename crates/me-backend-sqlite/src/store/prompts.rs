@@ -343,24 +343,25 @@ fn shown(conn: &Connection, homes: &str, machine: &str, ranked: &[i64]) -> Resul
 /// `MemoryError::Storage` on a query failure or a vector that is no whole number of `f32`.
 pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>> {
     let homes = serde_json::to_string(&search.homes).map_err(StorageError::backend)?;
-    let mut text: Vec<(i64, f64)> = Vec::new();
-    if let Some(terms) = &search.terms {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT p.event_id, bm25(prompts_fts) AS score
-                   FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
-                  WHERE prompts_fts MATCH ?3 AND {VISIBLE}
-                  ORDER BY score, p.event_id LIMIT {DEPTH}"
-            ))
-            .map_err(classify)?;
-        text = stmt
-            .query_map(params![homes, search.machine, terms], |r| {
+    let text: Vec<(i64, f64)> = match &search.terms {
+        None => Vec::new(),
+        Some(terms) => {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT p.event_id, bm25(prompts_fts) AS score
+                       FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
+                      WHERE prompts_fts MATCH ?3 AND {VISIBLE}
+                      ORDER BY score, p.event_id LIMIT {DEPTH}"
+                ))
+                .map_err(classify)?;
+            stmt.query_map(params![homes, search.machine, terms], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .map_err(classify)?
             .collect::<rusqlite::Result<_>>()
-            .map_err(classify)?;
-    }
+            .map_err(classify)?
+        }
+    };
     let mut vector: Vec<(i64, f32)> = Vec::new();
     if let Some((query, identity)) = &search.vector {
         let mut stmt = conn
