@@ -238,12 +238,14 @@ pub(crate) fn signals(conn: &Connection, homes: &[i64]) -> Result<Vec<HomeSignal
     let asked = serde_json::to_string(homes)?;
     let mut served = std::collections::HashMap::new();
     // An item names its memory under `fact`; the candidates are not what a session was shown.
+    // The field is read by its path in the whole array: an item that is no object has none,
+    // where reading it as a document of its own would fail the statement.
     let mut stmt = conn
         .prepare_cached(
             "SELECT f.scope_id, MAX(r.read_at)
                FROM recall_injections r, json_each(r.items) i
-               JOIN facts f ON f.id = json_extract(i.value, '$.fact')
-              WHERE json_type(i.value, '$.fact') = 'integer'
+               JOIN facts f ON f.id = json_extract(r.items, i.fullkey || '.fact')
+              WHERE json_type(r.items, i.fullkey || '.fact') = 'integer'
                 AND f.scope_id IN (SELECT value FROM json_each(?1))
               GROUP BY f.scope_id",
         )
@@ -261,6 +263,8 @@ pub(crate) fn signals(conn: &Connection, homes: &[i64]) -> Result<Vec<HomeSignal
               WHERE f.scope_id IN (SELECT value FROM json_each(?1))
                 AND f.t_expired IS NULL
                 AND json_type(f.metadata, '$.dream_cycle') IS NULL
+                AND json_type(f.metadata, '$.concepts') = 'array'
+                AND c.type = 'text'
                 AND c.value IN (SELECT value FROM json_each(?2))",
         )
         .map_err(classify)?;
@@ -477,7 +481,8 @@ mod tests {
         // integer: none of them is a memory a session was served.
         let named = format!(r#"[{{"fact":{candidate}}}]"#);
         start(&conn, "e3", late, "[]", &named);
-        let odd = format!(r#"[{{"position":1}},{{"fact":"{candidate}"}}]"#);
+        // An item that is no object is passed over too, and fails nothing.
+        let odd = format!(r#"[{{"position":1}},{{"fact":"{candidate}"}},"unexpected",7,null]"#);
         start(&conn, "e4", late, &odd, "[]");
 
         let tagged = r#"{"concepts":["what-changed","gotcha"]}"#;
@@ -488,6 +493,8 @@ mod tests {
             "another concept",
             r#"{"concepts":["what-changed"]}"#,
         );
+        // The cycle reads the tags from a list only, and so does the signal.
+        memory(&conn, 9, "no list", r#"{"concepts":"gotcha"}"#);
         memory(
             &conn,
             7,
@@ -501,7 +508,7 @@ mod tests {
         )
         .unwrap();
 
-        let signals = signals(&conn, &[8, 2, 3, 4, 5, 6, 7]).unwrap();
+        let signals = signals(&conn, &[8, 2, 3, 4, 5, 6, 7, 9]).unwrap();
         let read: Vec<(i64, Option<String>, bool)> = signals
             .iter()
             .map(|s| (s.home, s.served_at.map(Timestamp::to_utc_micros), s.how_to))
@@ -516,6 +523,7 @@ mod tests {
                 (5, None, true),
                 (6, None, false),
                 (7, None, false),
+                (9, None, false),
             ]
         );
     }
