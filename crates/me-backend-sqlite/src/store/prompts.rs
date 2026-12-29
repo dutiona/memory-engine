@@ -532,9 +532,10 @@ pub fn stored(conn: &Connection, after: i64, limit: usize) -> Result<Vec<StoredP
 
 /// Keep `prompts`, due for their vectors at `now`, in one transaction (#1352).
 ///
-/// A text that a tombstone blocks is left out and counted, so a forgotten or erased prompt
-/// stays so. An event that already has its row adds nothing. A `dry_run` decides the same and
-/// writes nothing.
+/// A prompt whose text a tombstone blocks is left out and counted, so a forgotten or erased
+/// prompt stays so. The tombstone holds the hash of the text as it was kept then, so the text
+/// before today's redaction is looked up too. An event that already has its row adds nothing.
+/// A `dry_run` decides the same, for prompts of distinct events, and writes nothing.
 ///
 /// # Errors
 ///
@@ -548,10 +549,11 @@ pub fn add(
     let tx = conn.unchecked_transaction().map_err(classify)?;
     let mut outcome = AddedPrompts::default();
     for prompt in prompts {
+        let earlier = prompt.earlier_text.as_deref().unwrap_or(&prompt.text);
         let blocked: bool = tx
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM fact_tombstones WHERE content_hash = ?1)",
-                [content_hash(&prompt.text)],
+                "SELECT EXISTS (SELECT 1 FROM fact_tombstones WHERE content_hash IN (?1, ?2))",
+                [content_hash(&prompt.text), content_hash(earlier)],
                 |r| r.get(0),
             )
             .map_err(classify)?;
@@ -578,7 +580,10 @@ pub fn add(
                 now,
             )?
         };
-        outcome.added += usize::from(added);
+        if added {
+            outcome.added += 1;
+            outcome.bytes += prompt.text.len();
+        }
     }
     tx.commit().map_err(classify)?;
     Ok(outcome)
@@ -1375,6 +1380,7 @@ mod tests {
             session_id: "s".into(),
             at: at(7),
             text: text.into(),
+            earlier_text: None,
         }
     }
 
@@ -1499,24 +1505,35 @@ mod tests {
         ];
 
         let outcome = add(&conn, &batch, at(100), false).unwrap();
-        assert_eq!(
-            outcome,
-            AddedPrompts {
-                added: 1,
-                blocked: 2
-            }
-        );
+        let one = AddedPrompts {
+            added: 1,
+            blocked: 2,
+            bytes: "a heron text nobody blocked".len(),
+        };
+        assert_eq!(outcome, one);
         let rows: Vec<i64> = list_all(&conn).iter().map(|p| p.event_id).collect();
         assert_eq!(rows, [1, 12]);
         // A second run adds nothing: the event has its row.
         let again = add(&conn, &batch, at(100), false).unwrap();
-        assert_eq!(
-            again,
-            AddedPrompts {
-                added: 0,
-                blocked: 2
-            }
+        let blocked = |blocked| AddedPrompts {
+            blocked,
+            ..AddedPrompts::default()
+        };
+        assert_eq!(again, blocked(2));
+
+        // A tombstone holds the hash of the text as it was kept then: a prompt that today's
+        // redaction changed is blocked by the forget of its earlier text.
+        stored_event(
+            &conn,
+            13,
+            "Interaction",
+            &main_prompt("forgotten heron text here"),
         );
+        let changed = NewPrompt {
+            earlier_text: Some("forgotten heron text here".into()),
+            ..new_prompt(13, "forgotten [REDACTED:denylist] text here")
+        };
+        assert_eq!(add(&conn, &[changed], at(100), false).unwrap(), blocked(1));
     }
 
     /// #1352: a dry run decides as the write does and writes nothing; the row it would write is
@@ -1532,13 +1549,12 @@ mod tests {
         );
         let batch = [new_prompt(1, "why does the heron wade")];
         let dry = add(&conn, &batch, at(100), true).unwrap();
-        assert_eq!(
-            dry,
-            AddedPrompts {
-                added: 1,
-                blocked: 0
-            }
-        );
+        let one = AddedPrompts {
+            added: 1,
+            blocked: 0,
+            bytes: "why does the heron wade".len(),
+        };
+        assert_eq!(dry, one);
         assert_eq!(list_all(&conn).len(), 0);
         assert_eq!(add(&conn, &batch, at(100), false).unwrap(), dry);
         let rows = list_all(&conn);

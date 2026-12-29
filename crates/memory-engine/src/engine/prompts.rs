@@ -40,14 +40,15 @@ pub struct IndexReport {
     /// blocks the text), `no_text`, `malformed` (the payload is no JSON), `root_scope`, or
     /// `incomplete` (no machine or no session).
     pub skipped: std::collections::BTreeMap<String, usize>,
-    /// The texts by how they open: `plain`, `comment`, `command`, or `tag <name>`.
+    /// The texts, after redaction, by how they open: `plain`, `comment`, `command`, or
+    /// `tag <name>`. Counted for the events that have a text, a project, a machine and a session.
     pub openings: std::collections::BTreeMap<String, usize>,
-    /// The texts by size in bytes: `under 20`, `under 200`, `under 2000`, `under 8000`,
+    /// The same texts by size in bytes: `under 20`, `under 200`, `under 2000`, `under 8000`,
     /// `8000 or more`.
     pub sizes: std::collections::BTreeMap<String, usize>,
     /// The events by where they came from.
     pub sources: std::collections::BTreeMap<String, usize>,
-    /// The bytes of the texts the keeping rule keeps, before the blocked ones are left out.
+    /// The bytes of the texts kept.
     pub bytes: usize,
 }
 
@@ -82,7 +83,8 @@ impl super::MemoryEngine {
     /// [`INDEX_BATCH`].
     ///
     /// Each text is redacted again with today's rules and this engine's author denylist. A
-    /// text that a forget or an erasure blocks is left out. An event with a malformed payload,
+    /// text that a forget or an erasure blocks is left out, whether the block names the text as
+    /// it is kept today or as the event's stored text gave it. An event with a malformed payload,
     /// no text, no machine, no session or the root scope is counted and skipped. A run that
     /// stops continues when it is run again, since the rows are its record, and a second run
     /// adds nothing. A `dry_run` counts the same and writes nothing.
@@ -133,8 +135,6 @@ impl super::MemoryEngine {
                     skip(&mut report, "no_text");
                     continue;
                 };
-                *report.openings.entry(opening(&text)).or_default() += 1;
-                *report.sizes.entry(size(text.len()).to_owned()).or_default() += 1;
                 if event.scope_id == 1 {
                     skip(&mut report, "root_scope");
                     continue;
@@ -143,24 +143,34 @@ impl super::MemoryEngine {
                     skip(&mut report, "incomplete");
                     continue;
                 };
+                // Counted from the redacted text: nothing of the stored one reaches the report.
                 let (redacted, _) = crate::redact::scrub_with(&text, denylist)?;
+                *report.openings.entry(opening(&redacted)).or_default() += 1;
+                *report
+                    .sizes
+                    .entry(size(redacted.len()).to_owned())
+                    .or_default() += 1;
                 match searchable(&redacted) {
                     Err(why) => skip(&mut report, why.as_str()),
-                    Ok(text) => {
-                        report.bytes += text.len();
+                    Ok(kept) => {
+                        // What a forget or an erasure made before today's rules would name.
+                        let earlier_text =
+                            searchable(&text).ok().filter(|earlier| *earlier != kept);
                         keep.push(NewPrompt {
                             event_id: event.event_id,
                             scope_id: event.scope_id,
                             machine,
                             session_id,
                             at: event.at,
-                            text,
+                            text: kept,
+                            earlier_text,
                         });
                     }
                 }
             }
             let added = self.storage.add_prompts(&keep, now, dry_run).await?;
             report.kept += added.added;
+            report.bytes += added.bytes;
             if added.blocked > 0 {
                 *report.skipped.entry("blocked".to_owned()).or_default() += added.blocked;
             }

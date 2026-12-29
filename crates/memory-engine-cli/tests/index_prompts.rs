@@ -43,7 +43,7 @@ async fn store() -> (TempDir, PathBuf) {
     let texts = [
         KEPT[0],
         "yes",
-        "<task-notification>done</task-notification>",
+        "<!-- a template wrote this prompt, not a person -->",
         KEPT[1],
     ];
     for (n, text) in texts.iter().enumerate() {
@@ -118,11 +118,8 @@ async fn index_prompts_dry_run_shows_counts_and_no_text() {
         table.contains("4 prompt events without a row: would keep 2, skipped 2"),
         "{table}"
     );
-    assert!(table.contains("skipped: markup 1, too_short 1"), "{table}");
-    assert!(
-        table.contains("opens: plain 3, tag task-notification 1"),
-        "{table}"
-    );
+    assert!(table.contains("skipped: comment 1, too_short 1"), "{table}");
+    assert!(table.contains("opens: comment 1, plain 3"), "{table}");
     let plain = said(cli(&db).args(["--format", "plain", "index-prompts", "--dry-run"]));
     assert!(
         plain.contains("dry_run=true\nevents=4\nkept=2\n"),
@@ -131,7 +128,7 @@ async fn index_prompts_dry_run_shows_counts_and_no_text() {
     assert!(plain.contains("skipped.too_short=1\n"), "{plain}");
     let json = said(cli(&db).args(["--format", "json", "index-prompts", "--dry-run"]));
     for out in [&table, &plain, &json] {
-        for word in ["kestrel", "survey", "cliff", "done"] {
+        for word in ["kestrel", "survey", "cliff", "template"] {
             assert!(!out.contains(word), "a prompt's text in the output: {out}");
         }
     }

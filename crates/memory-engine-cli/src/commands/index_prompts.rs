@@ -24,17 +24,26 @@ pub async fn run(db: &Path, args: &IndexPromptsArgs, format: OutputFormat) -> an
     // The list is read before the store is opened: one that is named and cannot be read stops
     // the run with nothing touched. An empty list is normal.
     let denylist = load_denylist()?;
-    let (mut engine, no_dimension) = open_engine_writable_or_event_log(db, true, Some(denylist))?;
+    // Opening writable migrates a store from an older schema, and a dry run writes nothing: it
+    // refuses such a store and names `migrate`.
+    let (mut engine, no_dimension) =
+        open_engine_writable_or_event_log(db, !args.dry_run, Some(denylist))?;
     anyhow::ensure!(
         !no_dimension,
         "this store records no embedding dimension (it holds no memory): its prompts could get \
          no vector, so nothing was indexed"
     );
     let report = engine.index_stored_prompts(args.dry_run).await;
-    let closed = engine.close().await;
+    // Not a dry run's: closing rewrites the snapshot sidecar, and nothing changed to persist.
+    let closed = if args.dry_run {
+        Ok(false)
+    } else {
+        engine.close().await
+    };
     let report = report?;
     print(&report, format)?;
     closed
+        .map(|_| ())
         .map_err(|e| anyhow::anyhow!("the prompts are indexed; closing the store then failed: {e}"))
 }
 

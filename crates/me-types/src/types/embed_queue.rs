@@ -135,6 +135,9 @@ pub struct NewPrompt {
     pub at: Timestamp,
     /// Its searchable text.
     pub text: String,
+    /// The searchable text the event gave when it was stored, when today's redaction changes
+    /// it: a forget or an erasure made then blocks that text, and so blocks this prompt.
+    pub earlier_text: Option<String>,
 }
 
 /// What became of a batch of [`NewPrompt`]s.
@@ -144,6 +147,8 @@ pub struct AddedPrompts {
     pub added: usize,
     /// Left out because a forget or an erasure blocks their text.
     pub blocked: usize,
+    /// The bytes of the texts kept.
+    pub bytes: usize,
 }
 
 /// How a failed embedding attempt changes the queue.

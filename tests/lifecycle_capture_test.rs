@@ -693,7 +693,7 @@ async fn the_history_is_indexed_once() {
     s.send(
         "c",
         2,
-        prompt("<task-notification>done</task-notification>"),
+        prompt("<!-- a template wrote this prompt, not a person -->"),
     )
     .await;
     s.send_as(
@@ -727,8 +727,8 @@ async fn the_history_is_indexed_once() {
         (dry.events, dry.kept, &dry.skipped, &dry.openings)
     );
     assert_eq!(written.skipped["too_short"], 1);
-    assert_eq!(written.skipped["markup"], 1);
-    assert_eq!(written.openings["tag task-notification"], 1);
+    assert_eq!(written.skipped["comment"], 1);
+    assert_eq!(written.openings["comment"], 1);
     assert_eq!(written.sources["lifecycle"], 4);
     assert_eq!(prompt_rows(&s.db), live);
 
@@ -874,4 +874,76 @@ async fn a_forgotten_or_erased_prompt_stays_out_of_the_index() {
     let report = s.engine.index_stored_prompts(false).await.unwrap();
     assert_eq!((report.kept, report.skipped["blocked"]), (1, 2));
     assert_eq!(prompt_rows(&s.db), live[2..]);
+}
+
+/// A prompt erased before its name was listed stays out: the erasure names the text as it was
+/// kept then, and today's redaction gives another.
+#[tokio::test]
+async fn a_prompt_erased_before_its_name_was_listed_stays_out() {
+    let s = Store::new();
+    s.send(
+        "a",
+        0,
+        prompt("ask merlincorp why the kestrel survey is late"),
+    )
+    .await;
+    s.send("b", 1, prompt("tell merlincorp the kestrel count is done"))
+        .await;
+    let live = prompt_rows(&s.db);
+    s.engine
+        .erase(&memory_engine::types::EraseTarget::Prompt(live[0].0))
+        .await
+        .unwrap();
+    forget_the_rows(&s.db);
+    let (dir, db) = s.close().await;
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["merlincorp".to_owned()])
+        .build()
+        .unwrap();
+    let report = engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.kept, report.skipped["blocked"]), (1, 1));
+    let rows = prompt_rows(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].5,
+        "tell [REDACTED:denylist] the kestrel count is done"
+    );
+    drop(dir);
+}
+
+/// A history longer than one batch is walked whole, every event once.
+#[tokio::test]
+async fn a_history_longer_than_a_batch_is_walked_whole() {
+    let s = Store::new();
+    s.send("a", 0, prompt("why does the login test fail on main?"))
+        .await;
+    let scope = prompt_rows(&s.db)[0].1;
+    forget_the_rows(&s.db);
+    let conn = Connection::open(&s.db).unwrap();
+    let more = 2 * memory_engine::prompts::INDEX_BATCH + 50;
+    for n in 0..more {
+        let text = format!("please look at the heron case number {n} again");
+        let payload =
+            json!({"kind":"prompt","actor":"main","machine":"laptop","prompt":text}).to_string();
+        conn.execute(
+            "INSERT INTO events (timestamp, event_type, payload, source, session_id, scope_id)
+             VALUES ('2026-11-21T09:00:00Z', 'Interaction', ?1, 'lifecycle', 's', ?2)",
+            rusqlite::params![payload, scope],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let dry = s.engine.index_stored_prompts(true).await.unwrap();
+    assert_eq!((dry.events, dry.kept), (more + 1, more + 1));
+    let written = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!(
+        (written.events, written.kept, written.bytes),
+        (dry.events, dry.kept, dry.bytes)
+    );
+    assert_eq!(prompt_rows(&s.db).len(), more + 1);
+    assert_eq!(
+        s.engine.index_stored_prompts(false).await.unwrap().events,
+        0
+    );
 }

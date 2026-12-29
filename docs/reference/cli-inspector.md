@@ -390,7 +390,7 @@ Bulk-ingests facts from a JSONL file (or stdin with `--file -`). Each line is a 
 | `--embed-dim`     | —                                          | Required with `--create`             |
 | `--scope`         | —                                          | Default scope for all facts          |
 
-**Hidden names:** `add-fact`, `batch-ingest`, `bootstrap`, `consolidate` and `relane` redact what they store with the names of `ME_REDACT_DENYLIST_FILE` ([redaction](redaction.md#the-denylists-reach)), and say on stderr how many are in effect. Name the server's own file, or a name it hides is stored by these. Without the variable there is no list; a file that cannot be read refuses the run. No other command reads it.
+**Hidden names:** `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `index-prompts` and `relane` redact what they store with the names of `ME_REDACT_DENYLIST_FILE` ([redaction](redaction.md#the-denylists-reach)), and say on stderr how many are in effect. Name the server's own file, or a name it hides is stored by these. Without the variable there is no list; a file that cannot be read refuses the run. No other command reads it.
 
 **Input first:** the input (`--file`, or `bootstrap`'s directories; the denylist for each command above) is checked before the store lock, so a run refused for its input leaves an older store unmigrated and creates no store; a bad input against a held store reports the input, not the lock.
 
@@ -465,7 +465,11 @@ memory-engine-cli index-prompts
 The server keeps a prompt for `recall` when it stores the prompt's event ([the prompts of past sessions](mcp-server.md#the-prompts-of-past-sessions)). A store
 written by a release before that holds its prompts as events only. `index-prompts` walks those events once, with the
 server stopped, and keeps the ones a live prompt's rule keeps: a main agent's prompt, of a project, that says something
-by itself. A dry run takes the store lock too, so that its counts are those of the write that follows.
+by itself.
+
+**The dry run takes the store lock too:** beside a running server it is refused like the write, so that its counts are
+those of the write that follows. It writes nothing, so it does not migrate a store from an older schema either: it
+refuses it and names `migrate`, which the write would do by itself.
 
 ```text
 redaction: built-in rules and 3 hidden names
@@ -486,9 +490,14 @@ redaction: built-in rules and 3 hidden names
   `bootstrap` loads it. No list, or an empty one, is normal. A list that is named and cannot be read stops the run
   before the store is opened.
 - **Nothing comes back.** A text that a forget or an erasure blocks is skipped, so a prompt forgotten or erased before
-  the run stays out.
-- **Once.** A run that is stopped continues when it is run again, and a second run keeps nothing new: it walks only the
-  events that have no row, which are then those the rule does not keep.
+  the run stays out. The block is looked up for the text as it is kept today and as the event's stored text gave it,
+  so a name listed since does not lift it. A block made under redaction rules older than the stored event's is not
+  found.
+- **Once.** A run that is stopped continues when it is run again, and a second run keeps nothing new. Each run walks
+  the events that have no row: those it skipped before are counted again, and a prompt whose block was lifted by
+  `unforget` is kept by the next run.
+- **Counts of the redacted text.** How a text opens and its size are counted after redaction, so a hidden name or a
+  secret is in no count's label.
 - **Vectors come afterwards.** The command stores the texts and their full-text index, so words find them at once. The
   running server then makes their vectors in the background, memories first
   ([embedding queue](mcp-server.md#embedding-queue)).

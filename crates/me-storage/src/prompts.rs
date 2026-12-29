@@ -77,9 +77,10 @@ pub trait PromptStore: Send + Sync {
     /// event, and an interaction event whose payload is no JSON.
     async fn stored_prompts(&self, after: i64, limit: usize) -> Result<Vec<StoredPrompt>>;
 
-    /// Keep `prompts`, due for their vectors at `now`, in one transaction (#1352). A text that
-    /// a forget or an erasure blocks is left out and counted, and an event that already has
-    /// its row adds nothing. A `dry_run` decides the same and writes nothing.
+    /// Keep `prompts`, of distinct events, due for their vectors at `now`, in one transaction
+    /// (#1352). A prompt whose text, or whose earlier text, a forget or an erasure blocks is
+    /// left out and counted, and an event that already has its row adds nothing. A `dry_run`
+    /// decides the same and writes nothing.
     async fn add_prompts(
         &self,
         prompts: &[NewPrompt],
