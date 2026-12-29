@@ -576,7 +576,7 @@ async fn the_kept_runs_and_a_proposal_are_read_without_an_engine() {
     assert_eq!(kept.names.homes.values().collect::<Vec<_>>(), [P]);
     let started = read_nightly_run(&store.db, last).unwrap().unwrap();
     assert_eq!(started.last, Some(nightly_run(run(2))));
-    assert!(started.units.is_empty());
+    assert_eq!(started.units.len(), 0);
     assert_eq!(
         read_nightly_run(&store.db, "2026-12-26T03:15:00.000000Z").unwrap(),
         None
@@ -627,4 +627,26 @@ async fn the_kept_runs_and_a_proposal_are_read_without_an_engine() {
     let proposal = read_nightly_proposal(&store.db, unit, 0).unwrap().unwrap();
     assert_eq!(proposal.memories[0].found, None);
     assert!(!proposal.memories[1].found.as_ref().unwrap().active);
+}
+
+/// #1365: a held promotion is read with its one memory.
+#[tokio::test]
+async fn a_promotion_is_read_with_its_one_memory() {
+    let store = Store::new().await;
+    corpus(&store).await;
+    let record = store.unit(run(1)).await;
+    let CycleDelta::Promote { fact_id, .. } = record.held[0].delta else {
+        panic!("{:?}", record.held);
+    };
+    let kept = read_nightly_run(&store.db, "2026-12-26T01:15:00.000000Z")
+        .unwrap()
+        .unwrap();
+    let unit = kept.units[0].id.unwrap();
+    let proposal = read_nightly_proposal(&store.db, unit, 0).unwrap().unwrap();
+    assert_eq!(proposal.held, record.held[0]);
+    let [memory] = &proposal.memories[..] else {
+        panic!("{:?}", proposal.memories);
+    };
+    assert_eq!(memory.id, fact_id);
+    assert!(memory.found.as_ref().unwrap().active);
 }

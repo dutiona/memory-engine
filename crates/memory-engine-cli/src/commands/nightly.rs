@@ -131,7 +131,7 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
 /// the end and the waiting count, which the store keeps for the last run only.
 fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
     if matches!(format, OutputFormat::Json) {
-        return Ok(output::print_json(kept)?);
+        return output::print_json(kept);
     }
     if let Some(last) = &kept.last {
         let report = RunReport {
