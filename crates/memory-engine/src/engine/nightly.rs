@@ -532,8 +532,9 @@ pub fn read_nightly_run(db: &Path, run: &str) -> Result<Option<KeptRun>> {
 }
 
 /// The proposal at `position` (from 0) in the `held` of the kept unit `unit`, with the memories
-/// it names as the store holds them now, all from one read transaction; `None` when the unit is
-/// not kept or holds nothing there.
+/// it names as the store holds them now.
+///
+/// All from one read transaction; `None` when the unit is not kept or holds nothing there.
 ///
 /// # Errors
 ///
