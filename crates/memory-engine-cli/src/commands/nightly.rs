@@ -8,8 +8,8 @@ use anyhow::Context as _;
 use memory_engine::CycleDelta;
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
-    KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames, RunReport,
-    RunUnit,
+    Decision, KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames,
+    RunReport, RunUnit,
 };
 use reqwest::{Client, StatusCode, redirect};
 
@@ -110,6 +110,9 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
                     line.held,
                     line.observed
                 );
+                for decision in &line.decided {
+                    println!("  {}", decided(decision));
+                }
             }
         }
         OutputFormat::Plain => {
@@ -122,6 +125,16 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
                     line.held,
                     line.observed
                 );
+                for decision in &line.decided {
+                    println!(
+                        "decision={}/{} run={} state={} at={}",
+                        decision.unit,
+                        decision.position,
+                        escape_controls(&line.run),
+                        decision.state(),
+                        decided_at(decision).to_rfc3339()
+                    );
+                }
             }
         }
     }
@@ -159,6 +172,9 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
             kept.units.len()
         );
         print_units(&kept.units, &kept.names);
+        for decision in kept.decided.values() {
+            println!("  {}", decided(decision));
+        }
     } else {
         println!("nightly.run={}", escape_controls(&kept.run));
         println!("nightly.units={}", kept.units.len());
@@ -169,12 +185,36 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
 }
 
 /// `nightly show <unit>/<position>`: the proposal, then each memory it names.
+/// When a decision took its present state: its revert, else the decision itself.
+fn decided_at(decision: &Decision) -> Timestamp {
+    decision.reverted_at.unwrap_or(decision.decided_at)
+}
+
+/// A decision in one line: `applied 17/1 (<at>)`, `rejected …`, or
+/// `reverted 17/1 (<at>, applied <at>)`.
+fn decided(decision: &Decision) -> String {
+    let address = format!("{}/{}", decision.unit, decision.position);
+    let at = decided_at(decision).to_rfc3339();
+    match decision.reverted_at {
+        None => format!("{} {address} ({at})", decision.state()),
+        Some(_) => format!(
+            "reverted {address} ({at}, applied {})",
+            decision.decided_at.to_rfc3339()
+        ),
+    }
+}
+
 fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<()> {
     let address = format!("{}/{}", proposal.unit, proposal.position);
     match format {
         OutputFormat::Json => output::print_json(proposal)?,
         OutputFormat::Table => {
-            println!("held {address}: {}", self::proposal(&proposal.held));
+            match &proposal.decision {
+                None => println!("held {address}: {}", self::proposal(&proposal.held)),
+                Some(decision) => {
+                    println!("{}: {}", decided(decision), self::proposal(&proposal.held));
+                }
+            }
             for memory in &proposal.memories {
                 match &memory.found {
                     None => println!("  #{} [erased]", memory.id),
@@ -192,6 +232,13 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
         OutputFormat::Plain => {
             println!("proposal={address}");
             println!("change={}", self::proposal(&proposal.held));
+            if let Some(decision) = &proposal.decision {
+                println!(
+                    "decision={} {}",
+                    decision.state(),
+                    decided_at(decision).to_rfc3339()
+                );
+            }
             for (n, memory) in proposal.memories.iter().enumerate() {
                 let key = format!("memory.{n}");
                 println!("{key}.id={}", memory.id);

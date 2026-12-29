@@ -99,10 +99,17 @@ pub fn runs(conn: &Connection) -> Result<Vec<RunLine>> {
                 failed: count(row, 2)?,
                 held: count(row, 3)?,
                 observed: count(row, 4)?,
+                decided: Vec::new(),
             })
         })
         .map_err(classify)?;
-    Ok(lines.collect::<rusqlite::Result<_>>().map_err(classify)?)
+    let mut lines: Vec<RunLine> = lines.collect::<rusqlite::Result<_>>().map_err(classify)?;
+    // A decided proposal no longer waits.
+    for line in &mut lines {
+        line.decided = decisions_of(conn, &line.run)?;
+        line.held = line.held.saturating_sub(line.decided.len() as u64);
+    }
+    Ok(lines)
 }
 
 /// The units of the run named `run`, in the order they were kept: any kept run, where
@@ -396,6 +403,7 @@ mod tests {
             failed,
             held,
             observed,
+            decided: Vec::new(),
         };
         assert_eq!(
             runs(&conn).unwrap(),

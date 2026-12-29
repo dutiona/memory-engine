@@ -571,6 +571,7 @@ async fn the_kept_runs_and_a_proposal_are_read_without_an_engine() {
         failed: 0,
         held,
         observed: 0,
+        decided: Vec::new(),
     };
     let (older, last) = ("2026-12-26T01:15:00.000000Z", "2026-12-26T02:15:00.000000Z");
     assert_eq!(

@@ -130,6 +130,10 @@ pub struct RunLine {
     pub held: u64,
     /// The observations, every one counted, also those a unit's list left out.
     pub observed: u64,
+    /// What the owner decided on this run's proposals, by unit and position (#1396). `held`
+    /// counts what still waits.
+    #[serde(default)]
+    pub decided: Vec<Decision>,
 }
 
 /// One kept run as `nightly show` reads it (#1365): any run, where a [`RunReport`] is the last.
@@ -144,6 +148,9 @@ pub struct KeptRun {
     pub units: Vec<RunUnit>,
     /// The names of what the records point at by ID.
     pub names: RunNames,
+    /// What the owner decided on this run's proposals, by address (`<unit>/<position>`).
+    #[serde(default)]
+    pub decided: BTreeMap<String, Decision>,
 }
 
 /// One held proposal with the memories it names (#1365), addressed as `<unit>/<position>`.
@@ -158,6 +165,9 @@ pub struct Proposal {
     /// The memories it names: a promotion's one memory; a retirement's old one, then its new
     /// one; none for any other change.
     pub memories: Vec<ProposalMemory>,
+    /// What the owner decided on it; `None` while it is held.
+    #[serde(default)]
+    pub decision: Option<Decision>,
 }
 
 /// A memory that a proposal names.
@@ -305,7 +315,7 @@ impl Verdict {
 
 /// The owner's decision on the proposal at `unit`/`position`, as kept (#1396). It is written in
 /// the transaction of the change it records, and a proposal is decided once.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub unit: i64,
     pub position: usize,

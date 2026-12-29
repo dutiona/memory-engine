@@ -673,6 +673,7 @@ pub fn read_nightly_runs(db: &Path) -> Result<Vec<RunLine>> {
                 failed: 0,
                 held: 0,
                 observed: 0,
+                decided: Vec::new(),
             });
             lines.sort_by(|a, b| b.run.cmp(&a.run));
         }
@@ -698,11 +699,16 @@ pub fn read_nightly_run(db: &Path, run: &str) -> Result<Option<KeptRun>> {
         return Ok(None);
     }
     let names = crate::store::nightly::names(&tx, &units)?;
+    let decided = crate::store::nightly::decisions_of(&tx, run)?
+        .into_iter()
+        .map(|decision| (format!("{}/{}", decision.unit, decision.position), decision))
+        .collect();
     Ok(Some(KeptRun {
         run: run.to_owned(),
         last,
         units,
         names,
+        decided,
     }))
 }
 
@@ -739,11 +745,13 @@ pub fn read_nightly_proposal(db: &Path, unit: i64, position: usize) -> Result<Op
             })
         })
         .collect::<Result<_>>()?;
+    let decision = crate::store::nightly::decision_at(&tx, unit, position)?;
     Ok(Some(Proposal {
         unit,
         position,
         held,
         memories,
+        decision,
     }))
 }
 
