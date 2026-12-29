@@ -13,7 +13,7 @@ use memory_engine::types::nightly::{
 use memory_engine::{CycleDelta, MemoryEngine, PromotionProvenance, StoreLock};
 use predicates::prelude::*;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The plan's sample, verbatim.
@@ -44,11 +44,39 @@ fn cli() -> Command {
     cmd
 }
 
-/// An operator listener that answers `route` with `answer`, and 404 elsewhere.
+/// The key a server would have published beside the store of [`asking`].
+const KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+/// A store's path with an operator key beside it, as a running server leaves it (#1396).
+fn keyed_store() -> &'static std::path::Path {
+    static STORE: std::sync::OnceLock<(TempDir, std::path::PathBuf)> = std::sync::OnceLock::new();
+    let (_, db) = STORE.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("memory.db");
+        std::fs::write(
+            memory_engine::operator_key_path(&db).unwrap(),
+            format!("{KEY}\n"),
+        )
+        .unwrap();
+        (dir, db)
+    });
+    db
+}
+
+/// [`cli`] on the store of [`keyed_store`]: what a request to the server needs.
+fn asking() -> Command {
+    let mut cmd = cli();
+    cmd.arg("--db").arg(keyed_store());
+    cmd
+}
+
+/// An operator listener that answers `route` with `answer` to a caller that sends the store's
+/// key, and 404 elsewhere.
 async fn listener(route: &str, answer: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(route))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
         .respond_with(answer)
         .mount(&server)
         .await;
@@ -170,6 +198,7 @@ async fn nightly_runs_beside_a_held_store_lock() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("memory.db");
     drop(MemoryEngine::builder(4).path(db.clone()).build().unwrap());
+    std::fs::write(memory_engine::operator_key_path(&db).unwrap(), KEY).unwrap();
     let _held = StoreLock::acquire(&db).unwrap();
     let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
     let answer = ResponseTemplate::new(200).set_body_json(&report);
@@ -183,7 +212,7 @@ async fn nightly_runs_beside_a_held_store_lock() {
         .assert()
         .success()
         .stdout(SAMPLE);
-    let out = cli()
+    let out = asking()
         .args(["--format", "json", "nightly", "--operator-port", &port])
         .assert()
         .success()
@@ -227,7 +256,7 @@ async fn a_dry_run_asks_for_a_dry_run() {
     let server = listener("/nightly/dry-run", answer).await;
 
     // The server's own variable names the port, and no store is named at all.
-    cli()
+    asking()
         .env(
             "MEMORY_MCP_OPERATOR_PORT",
             server.address().port().to_string(),
@@ -274,7 +303,7 @@ async fn a_proxy_in_the_environment_is_ignored() {
     // A call sent through this proxy would find nothing there.
     let dead = format!("http://127.0.0.1:{}", dead_port());
 
-    let mut cmd = cli();
+    let mut cmd = asking();
     for variable in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         cmd.env(variable, &dead);
     }
@@ -289,7 +318,7 @@ async fn a_proxy_in_the_environment_is_ignored() {
 #[tokio::test]
 async fn a_busy_and_an_absent_server_are_told_apart() {
     let refused = |port: u16, line: String| {
-        cli()
+        asking()
             .args(["nightly", "--operator-port", &port.to_string()])
             .assert()
             .failure()
@@ -635,12 +664,19 @@ async fn list_and_show_run_beside_a_writer_and_never_migrate() {
 }
 
 #[tokio::test]
-async fn a_run_request_still_needs_no_db_and_list_needs_one() {
+async fn every_nightly_command_needs_the_store() {
     let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
     let answer = ResponseTemplate::new(200).set_body_json(&report);
     let server = listener("/nightly/run", answer).await;
     let port = server.address().port().to_string();
+    // A request needs the store's path for the key beside it, and makes no call without it.
     cli()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("give --db"));
+    assert!(asked(&server).await.is_empty());
+    asking()
         .args(["nightly", "--operator-port", &port])
         .assert()
         .success()
@@ -663,4 +699,49 @@ async fn a_run_request_still_needs_no_db_and_list_needs_one() {
         ));
     // No request was made for a read.
     assert_eq!(asked(&server).await, ["/nightly/run"]);
+}
+
+/// #1396: the request carries the key that lies beside the store, and a store with no key, or
+/// one this user cannot read, sends nothing and names the file.
+#[tokio::test]
+async fn a_request_carries_the_stores_key() {
+    let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
+    let answer = ResponseTemplate::new(200).set_body_json(&report);
+    let server = listener("/nightly/run", answer).await;
+    let port = server.address().port().to_string();
+    asking()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .success();
+    let sent = server.received_requests().await.unwrap();
+    let value = sent[0].headers.get("authorization").unwrap();
+    assert_eq!(value.to_str().unwrap(), format!("Bearer {KEY}"));
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    let key = memory_engine::operator_key_path(&db).unwrap();
+    cli()
+        .arg("--db")
+        .arg(&db)
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("cannot read the operator key"))
+        .stderr(predicate::str::contains(key.to_str().unwrap()))
+        .stderr(predicate::str::contains("is the nightly job on"));
+    // A server that refuses the key says so in plain words.
+    std::fs::write(&key, "another").unwrap();
+    cli()
+        .arg("--db")
+        .arg(&db)
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("404"));
+    assert_eq!(
+        asked(&server).await.len(),
+        2,
+        "the store with no key asked nothing"
+    );
 }

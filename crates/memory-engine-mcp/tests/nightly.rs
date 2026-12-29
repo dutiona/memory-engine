@@ -176,3 +176,77 @@ async fn a_request_with_an_origin_is_403() {
     assert_eq!(server.number(LAST_RUNS), 0);
     assert_eq!(server.number(UNITS), 1, "the backlog's own");
 }
+
+/// #1396: every path of the operator listener asks for the key that lies beside the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_without_the_stores_key_is_refused() {
+    let server = TestServer::start_nightly().await;
+    server.backlog(NIGHT_HOME).await;
+    for path in NIGHT_PATHS {
+        let none = server.operator_bare(path).send().await.unwrap();
+        assert_eq!(none.status(), 401, "{path}: no key");
+        let other = server.operator_bare(path).bearer_auth("0".repeat(64));
+        assert_eq!(
+            other.send().await.unwrap().status(),
+            401,
+            "{path}: another key"
+        );
+        let machine = server.operator_bare(path).bearer_auth(token("laptop"));
+        assert_eq!(
+            machine.send().await.unwrap().status(),
+            401,
+            "{path}: a machine's token"
+        );
+        // The origin is refused first, key or not.
+        let origin = server.operator(path).header("Origin", "null");
+        assert_eq!(origin.send().await.unwrap().status(), 403, "{path}");
+    }
+    assert_eq!(server.number(LAST_RUNS), 0);
+    assert_eq!(server.number(UNITS), 1, "the backlog's own");
+}
+
+/// #1396: the key is a file of the server's user alone, new at each start, and stored nowhere
+/// else.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_is_the_servers_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut server = TestServer::start_nightly().await;
+    let path = memory_engine::operator_key_path(&server.db()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let first = server.operator_key();
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    let kept: i64 = rusqlite::Connection::open(server.db())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM config WHERE instr(value, ?1) > 0",
+            [&first],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0, "the key is in no stored value");
+
+    // A link left at the path is replaced, and what it pointed at is not written.
+    server.stop().await;
+    let elsewhere = server.db().with_file_name("elsewhere");
+    std::fs::write(&elsewhere, "untouched").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    server.restart().await;
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+    assert!(
+        !std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let second = server.operator_key();
+    assert_ne!(second, first, "a new key at each start");
+    let old = server.operator_bare("/nightly/dry-run").bearer_auth(&first);
+    assert_eq!(old.send().await.unwrap().status(), 401);
+    let answer = server.operator("/nightly/dry-run").send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+}
