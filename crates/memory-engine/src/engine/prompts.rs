@@ -220,11 +220,12 @@ impl super::MemoryEngine {
 /// The events one transaction of [`MemoryEngine::index_stored_prompts`](super::MemoryEngine::index_stored_prompts) takes.
 pub const INDEX_BATCH: usize = 1_000;
 
-/// How Claude Code opens the message it writes itself when a session is continued after its
-/// context ran out (#1394). Its spelling is the harness's own, pinned by
-/// `a_harness_continuation_summary_is_not_kept`. The live hooks never deliver that message as a
-/// prompt, and today's importer reads it as a compaction; events of an older import hold it as
-/// a prompt.
+/// How Claude Code opens the message it writes itself when a session goes on after its context
+/// ran out (#1394).
+///
+/// Its spelling is the harness's own, pinned by `a_harness_continuation_summary_is_not_kept`.
+/// The live hooks never deliver that message as a prompt, and today's importer reads it as a
+/// compaction; events of an older import hold it as a prompt.
 pub const CONTINUATION_MARKER: &str =
     "This session is being continued from a previous conversation";
 
