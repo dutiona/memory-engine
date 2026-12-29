@@ -1145,6 +1145,40 @@ mod tests {
         assert_eq!(once, [(2, at(30))]);
     }
 
+    /// More copies of a text than a channel is deep hide neither its newest copy nor another
+    /// text.
+    #[test]
+    fn the_copies_of_a_text_take_no_other_texts_place() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(
+            &conn,
+            1,
+            2,
+            "s0",
+            1,
+            "the heron suite failed twice on the laptop today",
+        );
+        for id in 2..=70 {
+            prompt(&conn, id, 2, "s1", id, "run the heron suite again");
+        }
+        let hits = super::search(&conn, &asked(&[2], Some("heron"), None), 5).unwrap();
+        let mut once: Vec<(i64, Timestamp)> =
+            hits.iter().map(|hit| (hit.event_id, hit.at)).collect();
+        once.sort_unstable();
+        assert_eq!(once, [(1, at(1)), (70, at(70))]);
+
+        // The same by vectors: the copies hold one vector, nearer to the query than the other text's.
+        complete(&conn, 1, &[0.9, 0.1, 0.0, 0.0], "model", 4).unwrap();
+        for id in 2..=70 {
+            complete(&conn, id, &[1.0, 0.0, 0.0, 0.0], "model", 4).unwrap();
+        }
+        let query = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            found(&conn, &asked(&[2], None, Some((&query, "model")))),
+            [70, 1]
+        );
+    }
+
     /// #1351, decision 9, each rule in both directions: a prompt's forget hides every prompt of
     /// its text and is reversed by its own `unforget` and by no other; a memory's forget or an
     /// erasure of the same text keeps its block.
