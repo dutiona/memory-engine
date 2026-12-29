@@ -336,3 +336,36 @@ async fn a_listed_name_is_not_shown_in_a_prompt_stored_before_it_was_listed() {
         .unwrap();
     assert_eq!(stored, 1);
 }
+
+/// #1386: the drain gives a kept prompt its vector under the identity `recall` asks with, so a
+/// query that shares no word with the prompt finds it. Without an embedder the same query finds
+/// nothing: the find is the vector's.
+#[tokio::test]
+async fn a_prompt_the_drain_embedded_is_found_by_its_vector() {
+    let text = "why does the kestrel nest in the tower";
+    let query = json!({ "query": "osprey migration route" });
+
+    let wordless = TestServer::start_without_embedder().await;
+    prompt(&wordless, "a", "ended", 0, text).await;
+    end(&wordless, "b", "ended", 10).await;
+    let found = recall(&wordless, "laptop", true, query.clone()).await;
+    assert!(found.get("prompts").is_none(), "{found}");
+
+    let server = TestServer::start().await;
+    prompt(&server, "a", "ended", 0, text).await;
+    end(&server, "b", "ended", 10).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status = server.engine.prompt_queue_status().await.unwrap();
+        if status.kept == 1 && status.waiting == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prompt got no vector in 10 s: {status:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let found = recall(&server, "laptop", true, query).await;
+    assert_eq!(contents(&found["prompts"]), [text], "{found}");
+}
