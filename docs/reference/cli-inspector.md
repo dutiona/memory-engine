@@ -24,7 +24,7 @@ cargo build -p memory-engine-cli --release
 
 ### Usage
 
-Every command but `nightly` (below) requires `--db <path>` (or set `MEMORY_ENGINE_DB` env
+Every command but `nightly` and `bootstrap --server-url` (below) requires `--db <path>` (or set `MEMORY_ENGINE_DB` env
 var):
 
 ```bash
@@ -377,7 +377,7 @@ Bulk-ingests facts from a JSONL file (or stdin with `--file -`). Each line is a 
 
 #### `bootstrap` — Import Your Claude Code Logs
 
-Imports session transcripts and native memory files into a store no server uses.
+Imports session transcripts and native memory files into a store no server uses, or sends them to a running server.
 [Importing your session logs](../usage/bootstrapping-sessions.md) is the guide.
 
 ```bash
@@ -393,11 +393,22 @@ memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --dry-
 | `--reprocess` | false | Also import the logs an older release bootstrapped by keywords |
 | `--create`, `--embed-dim` | false, — | Create the store, of this dimension |
 | `--embed-url`, `--embed-model`, … | required but on a dry run | The embedder, as for `batch-ingest` |
+| `--server-url` | — | Send the files to this memory-engine server instead. Opens no store, takes no lock and no embedder; refuses `--create`, `--embed-dim`, `--scope` and `--reprocess` |
+| `--token-file` | the plugin's | With `--server-url`: the file whose first line is the machine's token |
+| `--dev-root`, `--no-dev-root` | — | With `--server-url`: the plugin's `dev_root`, or that it has none; asked for when a folder has no usable remote |
+| `--project` | each log's own | With `--server-url`: the folder of the project every file of the run is of |
 
 A store the memory service has written is refused, by the sign `consolidate` uses (below). The report is one line per
 file that adds something or was left out, then the sums; `--format json` gives `{"dry_run", "totals", "files"}`, with the
 memories and, on a dry run, a sample of the events. Exit code 1 when memories still wait for their vectors: they are
 stored, and the command to run again is printed.
+
+With `--server-url` the files go one at a time to [`POST /backfill/uploads`](mcp-server.md#backfill-uploads), a dry run and
+then the write of what it showed; no proxy and no redirect is followed. [Into a
+server](../usage/bootstrapping-sessions.md#into-a-server) says which project a log goes to. A busy server is asked again
+for a minute, and a store that changed between the two gets a new dry run, three times at most. The JSON holds, for each
+file, `outcome`: `answered` with the server's `report`, `left_out` with `why` and `cwd`, or `refused` with `why`. Exit code
+1 when the run stopped before its last file; what was written is kept.
 
 #### `prune` — Expire Decayed Facts
 

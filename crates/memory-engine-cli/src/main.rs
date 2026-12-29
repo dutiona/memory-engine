@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod output;
+mod project;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,7 +23,7 @@ use output::OutputFormat;
     after_help = "Set MEMORY_ENGINE_DB to avoid passing --db on every invocation."
 )]
 struct Cli {
-    /// Path to the memory-engine `SQLite` database; every command but `nightly` needs it
+    /// Path to the memory-engine `SQLite` database; every command but `nightly` and `bootstrap --server-url` needs it
     #[arg(long, env = "MEMORY_ENGINE_DB")]
     db: Option<PathBuf>,
 
@@ -95,8 +96,8 @@ enum Commands {
     Nightly(commands::nightly::NightlyArgs),
 }
 
-/// The store of a command that opens one: every command but `nightly`, which asks the running
-/// server. Without it, exit as `clap` does for a required argument.
+/// The store of a command that opens one: every command but `nightly` and `bootstrap --server-url`,
+/// which ask the running server. Without it, exit as `clap` does for a required argument.
 fn store(db: Option<&Path>) -> &Path {
     db.unwrap_or_else(|| {
         Cli::command()
@@ -146,6 +147,11 @@ async fn main() -> ExitCode {
         Commands::BatchIngest(ref args) => commands::batch_ingest::run(store(db), args, cli.format)
             .await
             .map(|()| ExitCode::SUCCESS),
+        Commands::Bootstrap(ref args) if args.to_server() => {
+            commands::bootstrap::send(args, cli.format)
+                .await
+                .map(|()| ExitCode::SUCCESS)
+        }
         Commands::Bootstrap(ref args) => commands::bootstrap::run(store(db), args, cli.format)
             .await
             .map(|()| ExitCode::SUCCESS),

@@ -26,17 +26,22 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # Direct runtime dep for the Stage E cutover (`#[tokio::main]`/`block_on` at the
 # command boundary). Already present transitively via memory-engine, where tokio
 # is non-optional (#702); named here so the cutover can use it directly. (#631 Stage D)
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-# `nightly` posts plain HTTP to the server's loopback operator port: no TLS (#1289).
-reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# TLS for `bootstrap --server-url` (#1172), as the embedder's client has it.
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+# One copy of a log, up to 512 MiB, for its dry run, its write and their repeats.
+bytes = "1"
 
 [dev-dependencies]
+# The server's own router, for `bootstrap --server-url`. Nothing depends the other way.
+memory-engine-mcp = { path = "../memory-engine-mcp" }
+sha2 = "0.11"
 assert_cmd = "2"
 predicates = "3"
 proptest = "1"
 tempfile = "3"
 wiremock = "0.6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"

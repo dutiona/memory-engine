@@ -18,6 +18,7 @@ use memory_engine::{Backoff, MemoryEngine, NextEmbedding, Settled};
 
 use crate::commands::embedding_args::EmbeddingArgs;
 use crate::commands::status::escape_controls;
+use crate::commands::upload::{self, DevRoot};
 use crate::db::{
     create_engine, ensure_store_absent, ensure_store_exists, load_denylist, lock_store,
     open_engine_writable_or_event_log, open_locked_with_embedder, written_by_the_service,
@@ -28,6 +29,7 @@ use crate::output::{OutputFormat, print_json, shell_command};
 const FAILURES_IN_A_ROW: u32 = 3;
 
 #[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // each is a flag of the command line
 pub struct BootstrapArgs {
     /// Directory of Claude Code session transcripts, such as ~/.claude/projects: every `.jsonl` at any
     /// depth but those under `subagents/`
@@ -64,6 +66,58 @@ pub struct BootstrapArgs {
     /// Embedding dimension (required with `--create`)
     #[arg(long)]
     embed_dim: Option<usize>,
+
+    /// Send the files to the memory-engine server at this address instead, each under the project it
+    /// came from. The server redacts and embeds them; no --db and no embedder is used
+    #[arg(long, conflicts_with_all = ["create", "embed_dim", "scope", "reprocess"])]
+    server_url: Option<String>,
+
+    /// The file whose first line is this machine's token [default: the Claude Code plugin's,
+    /// ~/.config/memory-engine/secrets/token]
+    #[arg(long, requires = "server_url")]
+    token_file: Option<PathBuf>,
+
+    /// The plugin's `dev_root` option, for the folders that have no usable git remote
+    #[arg(long, requires = "server_url", value_parser = crate::project::parse_dev_root)]
+    dev_root: Option<String>,
+
+    /// The plugin has no `dev_root`: file the folders without a usable remote under the machine
+    #[arg(long, requires = "server_url", conflicts_with = "dev_root")]
+    no_dev_root: bool,
+
+    /// The folder of the project that every file of this run is of, for one that moved or is gone
+    #[arg(long, requires = "server_url")]
+    project: Option<PathBuf>,
+}
+
+impl BootstrapArgs {
+    /// Whether the files go to a server, so that no store is opened.
+    pub const fn to_server(&self) -> bool {
+        self.server_url.is_some()
+    }
+}
+
+/// `bootstrap --server-url`.
+///
+/// # Errors
+///
+/// As [`upload::run`], and a directory given that is none.
+pub async fn send(args: &BootstrapArgs, format: OutputFormat) -> anyhow::Result<()> {
+    ensure_sources(args.jsonl_dir.as_deref(), args.memory_dir.as_deref())?;
+    let request = upload::Request {
+        url: args.server_url.as_deref().unwrap_or_default(),
+        token_file: args.token_file.as_deref(),
+        jsonl_dir: args.jsonl_dir.as_deref(),
+        memory_dir: args.memory_dir.as_deref(),
+        dev_root: match (&args.dev_root, args.no_dev_root) {
+            (Some(dir), _) => DevRoot::Is(dir),
+            (None, true) => DevRoot::None,
+            (None, false) => DevRoot::NotSaid,
+        },
+        project: args.project.as_deref(),
+        dry_run: args.dry_run,
+    };
+    upload::run(&request, format).await
 }
 
 /// At least one source, and each one given a directory. `run` checks this before the store
@@ -268,7 +322,8 @@ fn ensure_embedded(db: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         !written_by_the_service(db)?,
         "this store belongs to the memory service, whose sessions would not find what `bootstrap` \
-         files in it: import through the server's backfill uploads instead (docs/backfill.md)"
+         files in it: send the files to the running server with --server-url instead \
+         (docs/usage/bootstrapping-sessions.md)"
     );
     Ok(())
 }

@@ -43,7 +43,11 @@ pub const CLIENT: &str = "bootstrap/";
 ///
 /// Claude Code keeps `<project>/<session>.jsonl`, so a scan of the top level would find nothing in
 /// `~/.claude/projects`. A symbolic link is not followed: a circular one would never end.
-pub(crate) fn collect_files(dir: &Path, extension: &str) -> std::io::Result<Vec<PathBuf>> {
+///
+/// # Errors
+///
+/// The first directory that cannot be read.
+pub fn collect_files(dir: &Path, extension: &str) -> std::io::Result<Vec<PathBuf>> {
     fn walk(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
