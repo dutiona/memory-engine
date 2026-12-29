@@ -1250,6 +1250,12 @@ fn session_work_by(
         .map_err(classify)?;
     while let Some(row) = rows.next().map_err(classify)? {
         let key = key_of(row)?;
+        let within = |segment: &Gathered| segment.bounds.start <= key && key <= segment.bounds.last;
+        // An event of no listed segment is not read further, as before: its other fields may
+        // hold anything.
+        if !segments.iter().any(within) {
+            continue;
+        }
         let event: i64 = row.get(3).map_err(classify)?;
         let home: i64 = row.get(4).map_err(classify)?;
         let kind: Option<String> = row.get(5).map_err(classify)?;
@@ -2044,6 +2050,12 @@ mod tests {
                 .any(|step| step.contains("idx_facts_source_event")),
             "{plan:?}"
         );
+        // The receipts are looked up by their event too: a scan would be paid once a segment.
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_lifecycle_receipts_event")),
+            "{plan:?}"
+        );
     }
 
     /// A stop as the engine writes it: its payload names the machine, the event, the key's
@@ -2393,13 +2405,34 @@ mod tests {
             "desktop".clone_into(&mut c.home);
         });
         event_in(&h, "late", "s", 5, Kind::Prompt, "late");
+        // A third segment: a queued memory, and a completed stop with its message.
+        let queued = fact_of(&h.deliver("m", "s", 100, Kind::Stop, |c| {
+            stop_as("main", "completed")(c);
+            c.event.payload["message"] = json!("done");
+            c.fact = Some(vectorless("queued"));
+        }));
+        event_in(&h, "end3", "s", 110, Kind::SessionEnd, "p");
         let segments = segment_ids(&h, "s");
-        let ours: Vec<i64> = segments
+        let (theirs, ours): (Vec<i64>, Vec<i64>) = segments
             .iter()
             .copied()
-            .filter(|&id| work(&h, id).homes != homes_of(&h, &["desktop"]))
-            .collect();
-        assert_eq!(ours.len(), 2, "two segments on the laptop: {segments:?}");
+            .partition(|&id| work(&h, id).homes == homes_of(&h, &["desktop"]));
+        assert_eq!(ours.len(), 3, "three segments on the laptop: {segments:?}");
+        // The other machine's segment of the same session ID has its own event alone.
+        let [desktop] = theirs.as_slice() else {
+            panic!("one segment on the desktop: {segments:?}");
+        };
+        assert_eq!(work(&h, *desktop).start, key(5, "b").to_text());
+        let third = work(&h, ours[2]);
+        assert_eq!(third.start, key(100, "m").to_text());
+        assert_eq!(third.no_summary, None, "a completed stop with its message");
+        assert!(third.waiting && queued > 0, "its memory waits for a vector");
+        // Read together, the listed segments answer as each does alone.
+        let together = session_work(&h.conn, ours[0], &segments).unwrap();
+        assert_eq!(
+            together,
+            ours.iter().map(|&id| work(&h, id)).collect::<Vec<_>>()
+        );
 
         assert_eq!(
             work(&h, ours[0]),

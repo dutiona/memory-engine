@@ -1245,9 +1245,9 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 - A memory the embedder refused for good is never read by a unit.
 - A scope that is no Home of the owner (the root, a nested legacy scope) gets no unit, and no segment waits for it. The
   line that ends a run counts such scopes (`outside`); the report does not.
-- A segment with no Home is never marked, and each run reads it again: its events were all erased, or are all filed at
-  such scopes.
-- An error that is no unit's own ends the run, such as any error reading a segment's work. `status` then says
+- A segment with no Home is never marked, and each run reads its session's events again: the segment's events were all
+  erased, or are all filed at such scopes.
+- An error that is no unit's own ends the run, such as any error reading a session's work. `status` then says
   `did not finish`. It says the same while a run is still going.
 - No retention rule prunes `nightly_units`.
 - A copy can be proposed twice. When the user writes a text that captured copies already hold, the unit that reads it

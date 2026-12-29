@@ -812,6 +812,51 @@ mod tests {
         assert_eq!(done.expect("the read ended").unwrap(), GIVES_WAY);
     }
 
+    /// #1397: the work is read session by session, and a report still lists its segments in ID
+    /// order, each once.
+    #[tokio::test]
+    async fn a_report_lists_each_segment_once_in_id_order() {
+        let store = Store::new().await;
+        store.add(P, "a note").await;
+        // Two sessions, each cut in two by a gap: their segments' IDs interleave.
+        for secs in [0, 7_200] {
+            for session in ["a", "b"] {
+                store.prompt(P, session, secs).await;
+            }
+        }
+        let pending = store.end_sessions().await;
+        assert_eq!(pending.len(), 4, "two segments a session");
+
+        let report = store.run().await;
+
+        let home = store.scope(P);
+        assert_eq!(unit(&report, home).record.segments, pending);
+    }
+
+    /// The step of a read is not called while a session start is being read, whatever the
+    /// number of its attempts (#1397 bounds them), and is called once the start is served.
+    #[tokio::test]
+    async fn a_read_waits_for_a_start_before_each_attempt() {
+        let store = Store::new().await;
+        let starts = Arc::clone(&store.server.context);
+        let called = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let step = |_: Arc<MemoryEngine>| {
+            let called = Arc::clone(&called);
+            async move {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let claim = Claim::take(&starts, ("laptop".into(), "start".into())).unwrap();
+        let held = tokio::time::timeout(Duration::from_millis(200), store.job.read(step)).await;
+        assert!(held.is_err(), "the read waits for the start");
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(claim);
+        store.job.read(step).await.unwrap();
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn no_read_begins_while_a_start_is_read() {
         let store = Store::new().await;
