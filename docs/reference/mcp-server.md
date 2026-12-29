@@ -1034,7 +1034,7 @@ and the nightly job never read the table.
 
 **In `recall`.** A search answers with its memories, unchanged, and with at most five prompts under `prompts`:
 
-```json
+```text
 {"prompts":[{"content":"...","date":"2026-12-02T09:14:07Z","id":-9120,"kind":"prompt","machine":"laptop","scope":"github.com/example/project"}],
  "results":[...],"search":"hybrid"}
 ```
