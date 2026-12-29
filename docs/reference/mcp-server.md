@@ -1138,7 +1138,7 @@ the held proposals and the rescorings stay. Going back to an older image is a sc
 #### What a run does
 
 A run takes the Homes of the ended segments it has not marked, and the Homes whose latest unit was full or failed. A
-segment's Homes are the scopes of its events and the current scopes of the active memories made from them.
+segment's Homes are those of the owner's Homes that its events, or the active memories made from them, are filed at.
 
 The Homes run in the order that matters when a run cannot finish:
 
