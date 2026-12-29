@@ -1549,6 +1549,19 @@ async fn a_parent_and_its_subagent_file_store_the_same_in_either_order() {
     assert_eq!(stored[0], stored[1]);
 }
 
+/// An activity log of a hook is no memory (#1383): written after its dry run, it leaves nothing.
+#[tokio::test]
+async fn an_activity_log_leaves_nothing() {
+    let server = TestServer::start_with_denylist(&[]).await;
+    let log = b"# activity\n\n- [2026-03-19 10:00 UTC] (5c0b84dc) Created a.md in b\n";
+    let log = Upload::of("memory-file", "memory/activity.md", log.to_vec())
+        .header("ME-Backfill-Mtime", "2026-03-20T08:00:00Z");
+    let before = table_counts(&server);
+    let (_, write) = dry_run_then_write(&server, &log).await;
+    assert_eq!(write["census"]["skipped"]["log"], 1, "{write}");
+    assert_eq!(table_counts(&server), before);
+}
+
 /// A native auto-memory file in the `my-dotfiles#134` format imports correctly: its type, its
 /// Home, its metadata, its date by priority, found by `recall`; the index is skipped and a
 /// `user` memory carries the `set_level` hint.

@@ -882,8 +882,9 @@ first occurrence, and counted `replayed entry`. A tool call whose result is not 
 turn with no completed message is an `incomplete_turn`: a later upload of the grown file brings them. A transcript
 records no session start or end, so its events open segments by the rules of ADR-0020 §5 and the idle sweep ends them.
 
-**What a memory file stores.** `MEMORY.md` (the index) and a frontmatter-only stub are skipped with a 200 and write
-nothing. Any other file is one fact by ADR-0009's memory-file rules: `feedback` Procedural, `project` Episodic, any
+**What a memory file stores.** `MEMORY.md` (the index), a frontmatter-only stub and an activity log are skipped with a 200
+and write nothing; `census.skipped` says `index`, `empty` or `log`. A log is a file without frontmatter of which at least
+half of the lines that are not blank start as `- [2026-10-05 14:00` does (#1383). Any other file is one fact by ADR-0009's memory-file rules: `feedback` Procedural, `project` Episodic, any
 other type Semantic (`reference` tagged `route: knowledge-base`), importance 0.6, dated by its frontmatter, else its file
 name, else `ME-Backfill-Mtime`, with its frontmatter as metadata plus `machine`. It is filed at the upload's Home, its
 project or the machine's bucket, whatever its type; a `user` memory carries the report hint `set_level`. One

@@ -4,7 +4,7 @@
 //! each with shallow YAML frontmatter (`name`, `description`, `metadata.type`) and a Markdown body.
 //! [`read_memory_file`] makes one memory of a fact file, dated by its frontmatter, else by its name,
 //! else by its modification time. The index, which carries pointers and no memory of its own
-//! (#1119), is left out.
+//! (#1119), is left out, and so is an activity log that a hook keeps beside the notes (#1383).
 //!
 //! The frontmatter scanner here is deliberately minimal: it understands only the handful of fields
 //! the native-memory schema uses, not arbitrary YAML, so the engine takes on no YAML dependency.
@@ -56,9 +56,6 @@ pub struct ParsedMemory {
 /// every field is `None`.
 #[must_use]
 pub fn parse_memory_file(raw: &str) -> ParsedMemory {
-    // Some editors (notably on Windows) prepend a UTF-8 BOM, which would sit
-    // before the leading `---` and defeat frontmatter detection. Strip it first.
-    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let (front, body) = split_frontmatter(raw);
 
     let mut parsed = ParsedMemory {
@@ -108,8 +105,11 @@ pub fn parse_memory_file(raw: &str) -> ParsedMemory {
 /// Split a leading `---` frontmatter block from the body.
 ///
 /// Returns `(Some(frontmatter), body)` when the file opens with a `---` line and
-/// has a matching closing `---`; otherwise `(None, whole_input)`.
+/// has a matching closing `---`; otherwise `(None, whole_input)`, less a byte-order mark.
 fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
+    // Some editors (notably on Windows) prepend a UTF-8 BOM, which would sit
+    // before the leading `---` and defeat frontmatter detection. Strip it first.
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let after_open = if let Some(r) = raw.strip_prefix("---\n") {
         r
     } else if let Some(r) = raw.strip_prefix("---\r\n") {
@@ -267,14 +267,42 @@ fn build_metadata(file: &str, parsed: &ParsedMemory, route_kb: bool) -> serde_js
     metadata
 }
 
+/// Whether a file's text is an activity log and no memory (#1383): at least half of its lines are
+/// dated entries. Front matter keeps any file: its author made a note of it.
+fn is_log(raw: &str) -> bool {
+    let (None, body) = split_frontmatter(raw) else {
+        return false;
+    };
+    let (mut lines, mut dated) = (0_usize, 0_usize);
+    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        lines += 1;
+        dated += usize::from(is_dated_entry(line));
+    }
+    dated > 0 && 2 * dated >= lines
+}
+
+/// Whether `line` starts as `- [2026-10-05 14:00` does.
+fn is_dated_entry(line: &str) -> bool {
+    const SHAPE: &[u8] = b"- [0000-00-00 00:00";
+    line.len() >= SHAPE.len()
+        && line.bytes().zip(SHAPE).all(|(byte, &shape)| {
+            if shape == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == shape
+            }
+        })
+}
+
 /// Read one native memory file, named `name`, from its text `raw`, without redacting or embedding.
 ///
 /// The memory is the file's body, routed by its memory type (`feedback` Procedural, `project`
 /// Episodic, any other Semantic, `reference` tagged `route: knowledge-base`), dated by its
 /// frontmatter, else its file name, else `fallback`, and described by its metadata. `None` for
 /// the `MEMORY.md` index — a file named exactly `MEMORY.md` (both callers pass the file name,
-/// so an index at any depth is skipped) — and for an empty body, such as a
-/// frontmatter-only stub.
+/// so an index at any depth is skipped) — for an empty body, such as a
+/// frontmatter-only stub, and for an activity log: a file without frontmatter of which at least
+/// half of the lines that are not blank start as `- [2026-10-05 14:00` does.
 ///
 /// # Examples
 ///
@@ -291,10 +319,11 @@ fn build_metadata(file: &str, parsed: &ParsedMemory, route_kb: bool) -> serde_js
 /// assert_eq!(item.metadata["file"], "feedback_2026_02_14.md");
 /// assert!(memory_item("stub.md", "---\nname: stub\n---\n", mtime).is_none());
 /// assert!(memory_item("MEMORY.md", "- [a](a.md)\n", mtime).is_none());
+/// assert!(memory_item("activity.md", "# activity\n\n- [2026-10-05 14:00] a commit\n", mtime).is_none());
 /// ```
 #[must_use]
 pub fn memory_item(name: &str, raw: &str, fallback: Timestamp) -> Option<MemoryItem> {
-    if name == MEMORY_INDEX {
+    if name == MEMORY_INDEX || is_log(raw) {
         return None;
     }
     let parsed = parse_memory_file(raw);
@@ -321,8 +350,8 @@ pub fn memory_item(name: &str, raw: &str, fallback: Timestamp) -> Option<MemoryI
 /// Read one memory file, named `name`, filed under the scope path `home`, with the copy's
 /// modification time `mtime` as its last date (#1026).
 ///
-/// `MEMORY.md` is skipped as `index`, and a file with an empty body (a frontmatter-only stub) as
-/// `empty`. Otherwise the file is one [`ImportMemory`], typed and dated by
+/// `MEMORY.md` is skipped as `index`, an activity log as `log`, and a file with an empty body (a
+/// frontmatter-only stub) as `empty`. Otherwise the file is one [`ImportMemory`], typed and dated by
 /// [`memory_item`]. Its event ID is `bf.m.` and the first 24 hex digits of the SHA-256 of its
 /// home, a zero byte, its name, a zero byte and its body, so the same file re-sent is one
 /// memory and the same body under two names or two projects is two; its digest is the
@@ -362,6 +391,8 @@ pub fn read_memory_file(
     let Some(item) = item else {
         let reason = if name == MEMORY_INDEX {
             "index"
+        } else if is_log(text) {
+            "log"
         } else {
             "empty"
         };
@@ -622,6 +653,36 @@ mod tests {
         let empty = read_memory_file(name, HOME, &fixture(name), mtime()).unwrap();
         assert_eq!(empty.items.len(), 0);
         assert_eq!(empty.skipped.get("empty"), Some(&1));
+    }
+
+    const LOG: &str = "# activity\n\n- [2026-10-05 22:06 UTC] (5c0b84dc) Created a.md in b\n";
+
+    #[test]
+    fn an_activity_log_is_skipped() {
+        let long = format!(
+            "{LOG}a line the hook copied\n- [2026-10-06 08:00 UTC] (5c0b84dc) Tests passed\n"
+        );
+        let marked = format!("\u{FEFF}{}", &LOG["# activity\n\n".len()..]);
+        for body in [LOG, &long, &marked, &LOG.replace('\n', "\r\n")] {
+            let mapped = read_memory_file("activity.md", HOME, body.as_bytes(), mtime()).unwrap();
+            assert_eq!(mapped.items.len(), 0, "{body:?}");
+            assert_eq!(mapped.skipped.get("log"), Some(&1), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_note_with_dates_is_a_memory() {
+        let front = "---\nname: decisions\n---\n";
+        for body in [
+            "# release\n\nTag on Mondays.\n- [2026-10-05 22:06] the last one\nNever on a Friday.\n",
+            "- [2026-10-05] never tag on a Friday\n",
+            "- [2026-10-05 é22:06] never tag on a Friday\n",
+            &format!("{front}{LOG}"),
+            &format!("\u{FEFF}{front}{LOG}"),
+        ] {
+            let mapped = read_memory_file("m.md", HOME, body.as_bytes(), mtime()).unwrap();
+            assert!(!one(&mapped).item.text.is_empty(), "{body:?}");
+        }
     }
 
     #[test]

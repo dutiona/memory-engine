@@ -128,7 +128,8 @@ impl MemoryEngine {
     }
 
     /// Import every native memory file under `dir`: the `*.md` files at any depth, each `MEMORY.md`
-    /// index and empty stub left out.
+    /// index, empty stub and activity log left out
+    /// ([`memory_item`](crate::bootstrap::memory_item)).
     ///
     /// As [`bootstrap_directory`](Self::bootstrap_directory), with one memory per file: its body, typed
     /// by its frontmatter and dated by it, else by its name, else by its modification time. A memory

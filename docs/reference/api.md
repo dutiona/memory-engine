@@ -337,7 +337,7 @@ readers: `Raw`, `Keyer`, `each_json_object`, `is_event_id`, `tool_content`, `res
 | Method | Signature | Description |
 | ------ | --------- | ----------- |
 | `bootstrap_directory` | `async (&self, dir: &Path, config: &BootstrapConfig) -> Result<BootstrapReport>` | Import every Claude Code session log (`*.jsonl`) under a directory, `subagents/` folders left out, each through the reader and the import of the backfill route (#1172). |
-| `bootstrap_memory_directory` | `async (&self, dir: &Path, config: &BootstrapConfig) -> Result<BootstrapReport>` | The same for native memory files (`*.md`), one memory per file. |
+| `bootstrap_memory_directory` | `async (&self, dir: &Path, config: &BootstrapConfig) -> Result<BootstrapReport>` | The same for native memory files (`*.md`), one memory per file, but for each index and activity log. |
 
 Both redact first and store each file in a transaction of its own; the memories are queued for their vectors. A second run
 stores only what is new. See [Importing your session logs](../usage/bootstrapping-sessions.md).
