@@ -69,21 +69,23 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
         .add_fact_deferred(&request)
         .await
         .map_err(|e| e.to_string())?;
-    let mut answer = placement::receipt(id, &target);
+    let mut lines = vec![placement::receipt(id, &target)];
     // The engine scrubbed and counted the same text; it gives the ID alone. A text it took settles.
     let denylist = ctx.engine.denylist().unwrap_or_default();
     let found =
         memory_engine::redact::scrub_with(&request.content, denylist).map_or(0, |(_, found)| found);
     if found > 0 {
-        answer.push_str(&format!(
-            "\nredacted: {found} (secrets or hidden names replaced in the stored text)"
+        lines.push(format!(
+            "redacted: {found} (secrets or hidden names replaced in the stored text)"
         ));
     }
-    if let Some(hint) = placement::hint(&request.content, id, &target, &ctx.own_home()) {
-        answer.push('\n');
-        answer.push_str(&hint);
-    }
-    Ok(answer)
+    lines.extend(placement::hint(
+        &request.content,
+        id,
+        &target,
+        &ctx.own_home(),
+    ));
+    Ok(lines.join("\n"))
 }
 
 fn validate(args: Value) -> Result<(String, Level), String> {
