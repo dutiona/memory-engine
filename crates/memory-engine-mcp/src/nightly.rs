@@ -87,11 +87,12 @@ impl Nightly {
     /// Run the job once; `None`, at once, when a run is in progress.
     ///
     /// The run takes the Homes of the ended segments it has not marked, and those whose last
-    /// unit was full or failed, one unit each, in the order of [`ordered`]. A segment with a memory that waits for its vector
-    /// is left for later and counted. A segment is marked with the last of its Homes, once all
-    /// of them have run. A unit that errors or panics fails alone: its record says so, and the
-    /// next run takes its Home again. A scope that is no Home of the owner is left out, and the
-    /// run's last log line counts those. A `dry_run` writes nothing: its units have no ID.
+    /// unit was full or failed, one unit each: the Home served last first, then the oldest work.
+    /// A segment with a memory that waits for its vector is left for later and counted. A segment
+    /// is marked with the last of its Homes, once all of them have run. A unit that errors or
+    /// panics fails alone: its record says so, and the next run takes its Home again. A scope
+    /// that is no Home of the owner is left out, and the run's last log line counts those. A
+    /// `dry_run` writes nothing: its units have no ID.
     ///
     /// # Errors
     ///
