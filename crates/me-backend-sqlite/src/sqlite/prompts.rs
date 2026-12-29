@@ -95,4 +95,11 @@ impl PromptStore for SqliteBackend {
         self.block_write(move |c| prompts::add(c, &new, now, dry_run))
             .await
     }
+
+    // READ
+    async fn unmatched_prompt_blocks(&self, texts: &[String]) -> Result<(usize, usize)> {
+        let texts = texts.to_vec();
+        self.block_read(move |c| prompts::unmatched_blocks(c, &texts))
+            .await
+    }
 }

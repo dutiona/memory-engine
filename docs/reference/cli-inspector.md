@@ -478,6 +478,7 @@ redaction: built-in rules and 3 hidden names
   opens: command 50, comment 107, plain 1884, tag agent-message 518
   size: under 20 130, under 200 1502, under 2000 880, under 8000 27, 8000 or more 20
   source: lifecycle 2559
+  blocks that name no memory: 2, of which 0 match no stored prompt
   about 1100 kB of text to store and index, and 1884 vectors for the server to make
 ```
 
@@ -492,7 +493,10 @@ redaction: built-in rules and 3 hidden names
 - **Nothing comes back.** A text that a forget or an erasure blocks is skipped, so a prompt forgotten or erased before
   the run stays out. The block is looked up for the text as it is kept today and as the event's stored text gave it,
   so a name listed since does not lift it. A block made under redaction rules older than the stored event's is not
-  found.
+  found, and its prompt would come back. **The report counts what could be such a case:** `blocks that name no memory:
+  N, of which M match no stored prompt` (`blocks=` and `unmatched_blocks=`), in a dry run too. A block that names no
+  memory is a prompt's, or a forgotten memory's once that memory was erased; the store cannot tell which. One that
+  matches no prompt is harmless when it was a memory's. **If M is not 0, find out why before the run that writes.**
 - **Once.** A run that is stopped continues when it is run again, and a second run keeps nothing new. Each run walks
   the events that have no row: those it skipped before are counted again, and a prompt whose block was lifted by
   `unforget` is kept by the next run.

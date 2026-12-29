@@ -589,6 +589,39 @@ pub fn add(
     Ok(outcome)
 }
 
+/// The blocks that name no memory: how many there are, and how many of them match neither a
+/// kept prompt nor one of `texts` (#1352).
+///
+/// A forget or an erasure of a prompt leaves such a block, and so does a forgotten memory once
+/// it is erased; the store cannot tell them apart. One that matches nothing may be a prompt's
+/// block whose text today's rules no longer give.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a query failure.
+pub fn unmatched_blocks(conn: &Connection, texts: &[String]) -> Result<(usize, usize)> {
+    let mut known: std::collections::HashSet<String> =
+        texts.iter().map(|text| content_hash(text)).collect();
+    let mut stmt = conn
+        .prepare("SELECT content_hash FROM prompts")
+        .map_err(classify)?;
+    for hash in stmt.query_map([], |r| r.get(0)).map_err(classify)? {
+        known.insert(hash.map_err(classify)?);
+    }
+    let mut stmt = conn
+        .prepare("SELECT content_hash FROM fact_tombstones WHERE fact_id IS NULL")
+        .map_err(classify)?;
+    let (mut blocks, mut unmatched) = (0, 0);
+    for hash in stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(classify)?
+    {
+        blocks += 1;
+        unmatched += usize::from(!known.contains(&hash.map_err(classify)?));
+    }
+    Ok((blocks, unmatched))
+}
+
 /// Take prompt `event_id` out of recall for good; `false` when no such prompt is kept.
 ///
 /// Its row goes, with its index entry and its vector, and a tombstone that names nothing
@@ -1534,6 +1567,36 @@ mod tests {
             ..new_prompt(13, "forgotten [REDACTED:denylist] text here")
         };
         assert_eq!(add(&conn, &[changed], at(100), false).unwrap(), blocked(1));
+    }
+
+    /// #1352: a block that names no memory is matched by a kept prompt or by a text the walk
+    /// gives; one that matches neither is counted, and a memory's own forget is not a such block.
+    #[test]
+    fn a_block_that_matches_no_prompt_is_counted() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "s", 1, "a kept heron prompt that is forgotten");
+        let block = |text: &str| {
+            conn.execute(
+                "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+                 VALUES (?1, '2026-01-02T00:00:00Z')",
+                [content_hash(text)],
+            )
+            .unwrap();
+        };
+        block("a kept heron prompt that is forgotten");
+        block("an erased heron prompt whose event is walked");
+        block("a text that no prompt gives any more");
+        // A forgotten memory's block names its memory.
+        let memory = crate::test_util::seed_without_vector(&conn, "a forgotten memory");
+        conn.execute(
+            "INSERT INTO fact_tombstones (fact_id, content_hash, forgotten_at)
+             VALUES (?1, ?2, '2026-01-02T00:00:00Z')",
+            params![memory, content_hash("a forgotten memory")],
+        )
+        .unwrap();
+        let walked = ["an erased heron prompt whose event is walked".to_owned()];
+        assert_eq!(unmatched_blocks(&conn, &walked).unwrap(), (3, 1));
+        assert_eq!(unmatched_blocks(&conn, &[]).unwrap(), (3, 2));
     }
 
     /// #1352: a dry run decides as the write does and writes nothing; the row it would write is

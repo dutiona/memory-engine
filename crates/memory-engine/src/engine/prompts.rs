@@ -50,6 +50,13 @@ pub struct IndexReport {
     pub sources: std::collections::BTreeMap<String, usize>,
     /// The bytes of the texts kept.
     pub bytes: usize,
+    /// The blocks that name no memory: a forget or an erasure of a prompt leaves one, and so
+    /// does a forgotten memory once it is erased.
+    pub blocks: usize,
+    /// Those of them that match no kept prompt and no stored prompt event, under today's
+    /// redaction or the event's own. One may be a prompt's block made under older rules, which
+    /// then hides it no longer: look before a run that writes.
+    pub unmatched_blocks: usize,
 }
 
 /// How a stored text opens, for [`IndexReport::openings`]: a label, never the text.
@@ -116,6 +123,8 @@ impl super::MemoryEngine {
         let skip = |report: &mut IndexReport, reason: &str| {
             *report.skipped.entry(reason.to_owned()).or_default() += 1;
         };
+        // Every text a block could name: as kept today, and as the stored event gave it.
+        let mut texts: Vec<String> = Vec::new();
         let mut after = 0;
         loop {
             let batch = self.storage.stored_prompts(after, INDEX_BATCH).await?;
@@ -150,12 +159,14 @@ impl super::MemoryEngine {
                     .sizes
                     .entry(size(redacted.len()).to_owned())
                     .or_default() += 1;
+                // What a forget or an erasure made before today's rules would name.
+                let earlier = searchable(&text).ok();
+                texts.extend(earlier.clone());
                 match searchable(&redacted) {
                     Err(why) => skip(&mut report, why.as_str()),
                     Ok(kept) => {
-                        // What a forget or an erasure made before today's rules would name.
-                        let earlier_text =
-                            searchable(&text).ok().filter(|earlier| *earlier != kept);
+                        let earlier_text = earlier.filter(|earlier| *earlier != kept);
+                        texts.push(kept.clone());
                         keep.push(NewPrompt {
                             event_id: event.event_id,
                             scope_id: event.scope_id,
@@ -175,6 +186,8 @@ impl super::MemoryEngine {
                 *report.skipped.entry("blocked".to_owned()).or_default() += added.blocked;
             }
         }
+        (report.blocks, report.unmatched_blocks) =
+            self.storage.unmatched_prompt_blocks(&texts).await?;
         Ok(report)
     }
 }

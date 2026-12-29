@@ -87,4 +87,10 @@ pub trait PromptStore: Send + Sync {
         now: Timestamp,
         dry_run: bool,
     ) -> Result<AddedPrompts>;
+
+    /// The blocks that name no memory (#1352): how many there are, and how many of them match
+    /// neither a kept prompt nor one of `texts`. A forget or an erasure of a prompt leaves such
+    /// a block, and so does a forgotten memory once it is erased. One that matches nothing may
+    /// be a prompt's block made under older redaction rules, which then no longer hides it.
+    async fn unmatched_prompt_blocks(&self, texts: &[String]) -> Result<(usize, usize)>;
 }

@@ -61,6 +61,8 @@ fn print(report: &IndexReport, format: OutputFormat) -> anyhow::Result<()> {
             println!("events={}", report.events);
             println!("kept={}", report.kept);
             println!("bytes={}", report.bytes);
+            println!("blocks={}", report.blocks);
+            println!("unmatched_blocks={}", report.unmatched_blocks);
             for (name, counts) in groups {
                 for (key, n) in counts {
                     println!("{name}.{}={n}", key.replace(' ', "_"));
@@ -82,6 +84,12 @@ fn print(report: &IndexReport, format: OutputFormat) -> anyhow::Result<()> {
                     println!("  {name}: {}", line.join(", "));
                 }
             }
+            // A block that matches no prompt may be a prompt's, made under older redaction
+            // rules: it would no longer hide it.
+            println!(
+                "  blocks that name no memory: {}, of which {} match no stored prompt",
+                report.blocks, report.unmatched_blocks
+            );
             // The text and its full-text index; a vector is 4 bytes a dimension, made by the
             // server's drain afterwards, memories first.
             println!(

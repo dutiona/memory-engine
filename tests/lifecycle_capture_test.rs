@@ -909,6 +909,19 @@ async fn a_prompt_erased_before_its_name_was_listed_stays_out() {
         rows[0].5,
         "tell [REDACTED:denylist] the kestrel count is done"
     );
+    // The erasure's block is matched by the event's own text: nothing is unaccounted for.
+    assert_eq!((report.blocks, report.unmatched_blocks), (1, 0));
+    // A block whose text no stored prompt gives is counted, in a dry run too.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+             VALUES ('0123456789abcdef0123456789abcdef', '2026-11-22T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let dry = engine.index_stored_prompts(true).await.unwrap();
+    assert_eq!((dry.blocks, dry.unmatched_blocks), (2, 1));
     drop(dir);
 }
 
