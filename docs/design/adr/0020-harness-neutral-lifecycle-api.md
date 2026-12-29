@@ -250,13 +250,14 @@ A session that compacts or resumes gets the block again, and in a session at wor
 its own last messages. In the starts counted, half of what they were shown was their own words, which their context
 already held.
 
-- **§10: a session is not shown what it said itself.** A captured message whose session and machine are the asking
-  session's is not offered to it. It still seeds the search, since it says best what the session is working on. A
-  remembered memory is offered whoever stored it, and `recall` is unchanged.
-- **After a compaction or a resume its messages are not searched either.** The general search leaves them out before it
-  ranks, as it does compaction summaries: a long session has more of them than the search reads, and would hide every
-  other session's. One that still reaches the choice, the seed's at the deadline for one, is logged as `own session`,
-  unless another reason stands first.
+- **§10: a session is not shown what it said itself.** A memory that names the asking session as its own, a captured
+  message or an imported note of it, is not offered to it, on whatever machine the session goes on. It still seeds the
+  search, since it says best what the session is working on. What `remember` stores names no session and is offered
+  whoever stored it, and `recall` is unchanged.
+- **After a compaction or a resume its memories are not searched either.** Both searches leave them out before they rank,
+  as the general one does compaction summaries: a long session has more messages than that search reads, and would hide
+  every other session's. One that still reaches the choice, the seed's at the deadline for one, is logged as
+  `own session`, unless another reason stands first.
 - **Who shares a search (#1237):** the starts of new sessions in one Home, as before. A session that goes on searches
   for itself.
 
@@ -668,8 +669,8 @@ vector search, the evidence is a cosine at or above the vector floor, or a full-
 was still to come when the search read it; one the embedder refused for good has no such exception. In a read without a
 vector, a full-text match is the evidence. The seed's own memories and a listing are exempt.
 
-A captured message of the asking session itself is never offered to it, though it may seed the search. After a
-compaction or a resume the general search leaves such messages out before it ranks (the #1382 amendment).
+What the asking session said itself is never offered to it, though it may seed the search. After a compaction or a
+resume both searches leave it out before they rank (the #1382 amendment).
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.

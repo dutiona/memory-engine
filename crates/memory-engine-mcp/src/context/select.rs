@@ -13,8 +13,8 @@
 //! evidence. The seed's own memories and a listing are exempt.
 //!
 //! A message the asking session said itself is not shown to it (#1382), though it may seed the
-//! search: after a compaction or a resume, the session's context already holds it. The general search
-//! of such a start leaves those messages out before it ranks; this rule takes what still comes.
+//! search: after a compaction or a resume, the session's context already holds it. The searches of
+//! such a start leave those messages out before they rank; this rule takes what still comes.
 //!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.
@@ -61,21 +61,11 @@ pub(super) struct Evidence<'e> {
     pub waiting: &'e HashSet<i64>,
 }
 
-/// The session a read is for.
-#[derive(Clone, Copy)]
-pub(super) struct Asking<'a> {
-    pub machine: &'a str,
-    pub session: &'a str,
-}
-
-impl Asking<'_> {
-    /// Whether this session said `fact` itself: a capture of its own, on its own machine. Its
-    /// summary, or its restored conversation, already holds it (#1382).
-    fn said(self, fact: &Fact) -> bool {
-        MemoryKind::of(fact) != MemoryKind::Remembered
-            && fact.metadata["session_id"] == self.session
-            && fact.metadata["machine"] == self.machine
-    }
+/// What a session may be shown: every memory but what it said itself, which its summary or its
+/// restored conversation already holds (#1382). A capture names its session, on whatever machine
+/// the session goes on; what `remember` stores names none.
+pub(super) fn not_said_by(session: &str) -> MetadataPredicate {
+    MetadataPredicate::KeyNotEquals("session_id".into(), json!(session))
 }
 
 /// Why the block may not show this memory to any session, or `None` when it may.
@@ -126,7 +116,7 @@ pub struct Selection<'a> {
 /// candidate is offered only on its evidence, never to the session that said it, and a text once
 /// ([`offer`]). Every result stays a logged candidate with its verdict.
 pub(super) fn select<'a>(
-    asking: Asking<'_>,
+    session: &str,
     results: &'a [SearchResult],
     durable: usize,
     general_slots: usize,
@@ -136,7 +126,7 @@ pub(super) fn select<'a>(
     let proofs: Vec<_> = results.iter().map(|r| proof(r, evidence)).collect();
     let entries = candidates.as_array_mut().into_iter().flatten();
     for ((entry, result), proof) in entries.zip(results).zip(&proofs) {
-        annotate(entry, &result.fact, asking);
+        annotate(entry, &result.fact, session);
         entry["evidence"] = json!(proof.ok());
         if entry["left_out"].is_null() {
             entry["left_out"] = json!(proof.err());
@@ -172,7 +162,7 @@ fn proof(result: &SearchResult, e: &Evidence<'_>) -> Proof {
 
 /// Apply the rule to the seed's memories, served when the searches missed the build deadline.
 /// Their candidates keep [`results_log`]'s keys, with no score, in the lane `seed`.
-pub(super) fn select_seed<'a>(asking: Asking<'_>, facts: &'a [Fact]) -> Selection<'a> {
+pub(super) fn select_seed<'a>(session: &str, facts: &'a [Fact]) -> Selection<'a> {
     let candidates = facts
         .iter()
         .enumerate()
@@ -185,7 +175,7 @@ pub(super) fn select_seed<'a>(asking: Asking<'_>, facts: &'a [Fact]) -> Selectio
                 "vector": null,
                 "lanes": ["seed"],
             });
-            annotate(&mut entry, fact, asking);
+            annotate(&mut entry, fact, session);
             entry["evidence"] = json!("seed");
             entry
         })
@@ -260,8 +250,8 @@ fn folded(text: &str) -> String {
 }
 
 /// A candidate's kind, word count and why the block may not show it.
-fn annotate(entry: &mut Value, fact: &Fact, asking: Asking<'_>) {
-    let own = asking.said(fact).then_some("own session");
+fn annotate(entry: &mut Value, fact: &Fact, session: &str) {
+    let own = (!not_said_by(session).holds(&fact.metadata)).then_some("own session");
     entry["kind"] = json!(MemoryKind::of(fact).label());
     entry["words"] = json!(words(&fact.content).count());
     entry["left_out"] = json!(left_out(fact).or(own));
@@ -277,10 +267,7 @@ mod tests {
     use super::*;
 
     /// A session that said none of the tests' memories.
-    const ANOTHER: Asking<'_> = Asking {
-        machine: "laptop",
-        session: "another",
-    };
+    const ANOTHER: &str = "another";
 
     fn result(id: i64, content: &str, capture: Option<&str>, fact_type: FactType) -> SearchResult {
         let mut new = NewFact::builder(content, Vec::new(), fact_type)
@@ -638,46 +625,35 @@ mod tests {
 
     #[test]
     fn a_session_is_not_offered_what_it_said_itself() {
-        let said_by = |machine: &str, session: &str, mut result: SearchResult| {
-            result.fact.metadata["machine"] = json!(machine);
+        let said_by = |session: &str, mut result: SearchResult| {
             result.fact.metadata["session_id"] = json!(session);
             result
         };
         let text = "the kestrel nests on the cliff";
         let results = [
-            said_by("laptop", "asking", final_message(1, text)),
-            said_by(
-                "laptop",
-                "other",
-                final_message(2, "the osprey migrates south"),
-            ),
-            said_by(
-                "desktop",
-                "asking",
-                final_message(3, "the falcon hunts at dawn"),
-            ),
-            said_by("laptop", "asking", remembered(4, "never tag on a Friday")),
+            said_by("asking", final_message(1, text)),
+            said_by("other", final_message(2, "the osprey migrates south")),
+            // An imported note of the same session, which carries no capture marker.
+            said_by("asking", remembered(3, "the falcon hunts at dawn")),
+            remembered(4, "never tag on a Friday"),
             // The same words from another session are news of that session.
-            said_by("laptop", "other", final_message(5, text)),
+            said_by("other", final_message(5, text)),
         ];
-        let asking = Asking {
-            machine: "laptop",
-            session: "asking",
-        };
         let (seed, none) = (seeded(&results), HashSet::new());
         let searched = select(
-            asking,
+            "asking",
             &results,
             0,
             usize::MAX,
             &evidence(ReadKind::Vector, &seed, &none),
         );
         let facts = results.clone().map(|r| r.fact);
-        for selection in [searched, select_seed(asking, &facts)] {
-            assert_eq!(ids(&selection.offer), [4, 2, 3, 5]);
+        for selection in [searched, select_seed("asking", &facts)] {
+            assert_eq!(ids(&selection.offer), [4, 2, 5]);
             let log = verdicts(&selection.candidates);
-            assert_eq!(log[0], (1, Some("own session"), None));
-            assert!(log[1..].iter().all(|v| v.1.is_none()), "{log:?}");
+            let own = Some("own session");
+            let left_out: Vec<_> = log.iter().map(|v| v.1).collect();
+            assert_eq!(left_out, [own, None, own, None, None]);
         }
     }
 

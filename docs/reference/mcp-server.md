@@ -656,9 +656,10 @@ read it (not one the embedder refused for good); in a read without a vector, a f
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
 
 A session is not shown what it said itself (#1382), though its messages may seed the search. After a compaction or a
-resume, the general search leaves the session's captured messages out before it ranks, so the block holds what other
+resume, both searches leave out what names the session as its own before they rank, so the block holds what other
 sessions found, and says `nothing relevant` when they found nothing close. One that still reaches the choice, as the seed
-does at the deadline, takes no place and is logged as `own session`. A remembered memory is shown whoever stored it.
+does at the deadline, takes no place and is logged as `own session`. What `remember` stores names no session, so it is
+shown whoever stored it.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured

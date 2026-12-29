@@ -13,7 +13,7 @@
 mod flight;
 pub mod select;
 pub mod warm;
-use select::{Asking, Evidence, ReadKind};
+use select::{Evidence, ReadKind};
 
 pub use flight::Shared;
 use flight::{Boarded, Route};
@@ -36,7 +36,7 @@ use memory_engine::traits::EmbeddingProvider as _;
 use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{Content, Injection, OrderKey};
 use memory_engine::types::search::{ChannelScore, SearchResult};
-use memory_engine::types::{EmbedQueueStatus, Fact, FactType, MemoryKind, MetadataPredicate};
+use memory_engine::types::{EmbedQueueStatus, Fact, FactType, MemoryKind};
 use memory_engine::{MemoryQuery, QueryResponse};
 use serde_json::{Value, json};
 
@@ -929,14 +929,11 @@ impl Read {
         let queue = queue.transpose()?;
         let (served, cause) = settle(progress, &self.marks)?;
 
-        let asking = Asking {
-            machine: self.machine.as_str(),
-            session: &self.session_id,
-        };
+        let session = self.session_id.as_str();
         let selection = served.as_ref().map(|served| match served {
             Served::Search(found) => {
                 let mut selection = select::select(
-                    asking,
+                    session,
                     &found.results,
                     found.durable_count,
                     CANDIDATES,
@@ -945,7 +942,7 @@ impl Read {
                 found.log_lanes(&mut selection.candidates);
                 selection
             }
-            Served::Seed(facts) => select::select_seed(asking, facts),
+            Served::Seed(facts) => select::select_seed(session, facts),
         });
         let denylist = engine.denylist().unwrap_or_default();
         let (own_id, user_id) = (
@@ -1178,10 +1175,7 @@ impl Retrieval {
         let mut query = general_query(own_path, user_path);
         // Left out before the ranking: the messages of a long session would fill all that is read.
         if let Some(session) = &route.going_on {
-            query = query.metadata(MetadataPredicate::KeyNotEquals(
-                "session_id".into(),
-                json!(session),
-            ));
+            query = query.metadata(select::not_said_by(session));
         }
         if let Some(terms) = &terms {
             query = query.text(terms.clone());
@@ -1663,12 +1657,8 @@ mod tests {
             .into_iter()
             .map(result)
             .collect();
-        let asking = Asking {
-            machine: "laptop",
-            session: "s",
-        };
         let mut candidates = select::select(
-            asking,
+            "s",
             &results,
             results.len(),
             CANDIDATES,
