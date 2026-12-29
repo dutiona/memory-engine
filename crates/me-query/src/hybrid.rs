@@ -1199,9 +1199,9 @@ mod tests {
         const QUERY: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
 
         /// A search for `kestrel` over two embedded facts, the first near the query and the second
-        /// far, and a third stored without a vector, which gets the query's own after the channels
-        /// ran. The vector list counts as full at `depth`. Returns each fact's vector rank.
-        async fn raced(depth: usize) -> [Option<usize>; 3] {
+        /// far, and a third stored without a vector, which gets `landed` after the channels ran.
+        /// The vector list counts as full at `depth`. Returns each fact's vector rank.
+        async fn raced(depth: usize, landed: [f32; 4]) -> [Option<usize>; 3] {
             let storage = seeded_storage().await;
             let near = storage
                 .insert_fact(&new_fact("kestrel nests", vec![0.8, 0.6, 0.0, 0.0]))
@@ -1231,7 +1231,7 @@ mod tests {
 
             let fingerprint = EmbeddingFingerprint::new("test-model", "tei", 4);
             storage
-                .complete_embedding(late, &QUERY, &fingerprint, 4, Timestamp::now())
+                .complete_embedding(late, &landed, &fingerprint, 4, Timestamp::now())
                 .await
                 .unwrap();
             let query = SearchQuery::new(SearchMode::Hybrid, 10)
@@ -1249,12 +1249,19 @@ mod tests {
 
         #[tokio::test]
         async fn a_vector_landed_since_takes_its_place_in_the_list() {
-            assert_eq!(raced(3).await, [Some(2), Some(3), Some(1)]);
+            assert_eq!(raced(3, QUERY).await, [Some(2), Some(3), Some(1)]);
             assert_eq!(
-                raced(2).await,
+                raced(2, QUERY).await,
                 [Some(2), None, Some(1)],
                 "a full list stays as deep"
             );
+        }
+
+        #[tokio::test]
+        async fn a_vector_landed_far_from_the_query_gains_nothing() {
+            let far = [-1.0, 0.0, 0.0, 0.0];
+            assert_eq!(raced(3, far).await, [Some(1), Some(2), Some(3)], "last");
+            assert_eq!(raced(2, far).await, [Some(1), Some(2), None], "ranked out");
         }
 
         #[tokio::test]
