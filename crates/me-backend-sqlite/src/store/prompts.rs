@@ -313,77 +313,94 @@ pub fn get(
     .map_err(|e| StorageError::backend(e).into())
 }
 
-/// The prompts among `ranked` that may still be shown, with their texts: the read after the
-/// ranking, which applies [`VISIBLE`] again, so a forget that commits in between hides its prompt.
-fn shown(conn: &Connection, homes: &str, machine: &str, ranked: &[i64]) -> Result<Vec<PromptHit>> {
-    let wanted = serde_json::to_string(ranked).map_err(StorageError::backend)?;
+/// The newest prompt of each text in `texts` (content hashes) that may still be shown.
+///
+/// The read after the ranking: it applies [`VISIBLE`] again, so a forget that commits in
+/// between hides its prompt, and it takes the newest copy whether or not that copy has a vector.
+fn shown(
+    conn: &Connection,
+    homes: &str,
+    machine: &str,
+    texts: &[&str],
+) -> Result<Vec<(String, PromptHit)>> {
+    let wanted = serde_json::to_string(texts).map_err(StorageError::backend)?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT p.event_id, p.scope_id, p.machine, p.session_id, p.at, p.content
+            "SELECT p.event_id, p.scope_id, p.machine, p.session_id, p.at, p.content, p.content_hash
                FROM prompts p
-              WHERE p.event_id IN (SELECT value FROM json_each(?3)) AND {VISIBLE}"
+              WHERE p.content_hash IN (SELECT value FROM json_each(?3)) AND {VISIBLE}
+              ORDER BY p.at DESC, p.event_id DESC"
         ))
         .map_err(classify)?;
-    let found = stmt
-        .query_map(params![homes, machine, wanted], hit)
+    let mut rows = stmt
+        .query(params![homes, machine, wanted])
         .map_err(classify)?;
-    Ok(found.collect::<rusqlite::Result<_>>().map_err(classify)?)
+    let mut newest: Vec<(String, PromptHit)> = Vec::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        let text: String = row.get(6).map_err(classify)?;
+        if newest.iter().all(|(seen, _)| *seen != text) {
+            newest.push((text, hit(row).map_err(classify)?));
+        }
+    }
+    Ok(newest)
 }
 
-/// The full-text channel: the [`DEPTH`] best texts for `terms`, each by its newest copy, with
-/// its BM25 score.
-fn by_words(conn: &Connection, homes: &str, machine: &str, terms: &str) -> Result<Vec<(i64, f64)>> {
-    // The copies of a text score alike, so the newest comes first among them.
+/// The full-text channel: the [`DEPTH`] best texts for `terms`, by content hash, each with its
+/// BM25 score. The copies of a text score alike and count once.
+fn by_words(
+    conn: &Connection,
+    homes: &str,
+    machine: &str,
+    terms: &str,
+) -> Result<Vec<(String, f64)>> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT p.event_id, bm25(prompts_fts) AS score, p.content_hash
+            "SELECT p.content_hash, bm25(prompts_fts) AS score
                FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
               WHERE prompts_fts MATCH ?3 AND {VISIBLE}
-              ORDER BY score, p.at DESC, p.event_id DESC"
+              ORDER BY score, p.event_id"
         ))
         .map_err(classify)?;
     let mut rows = stmt
         .query(params![homes, machine, terms])
         .map_err(classify)?;
-    let mut texts = std::collections::HashSet::new();
-    let mut found: Vec<(i64, f64)> = Vec::new();
+    let mut found: Vec<(String, f64)> = Vec::new();
     while found.len() < DEPTH {
         let Some(row) = rows.next().map_err(classify)? else {
             break;
         };
-        if texts.insert(row.get::<_, String>(2).map_err(classify)?) {
-            found.push((row.get(0).map_err(classify)?, row.get(1).map_err(classify)?));
+        let text: String = row.get(0).map_err(classify)?;
+        if found.iter().all(|(seen, _)| *seen != text) {
+            found.push((text, row.get(1).map_err(classify)?));
         }
     }
-    // Equal scores keep the order of arrival.
-    found.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     Ok(found)
 }
 
 /// The vector channel: the [`DEPTH`] texts nearest to `query` among those `identity` embedded,
-/// each by its newest embedded copy, with its cosine.
+/// by content hash, each with its cosine. The copies of a text hold one vector: one is compared.
 fn by_vectors(
     conn: &Connection,
     homes: &str,
     machine: &str,
     query: &[f32],
     identity: &str,
-) -> Result<Vec<(i64, f32)>> {
+) -> Result<Vec<(String, f32)>> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT p.event_id, p.embedding, p.content_hash FROM prompts p
+            "SELECT p.content_hash, p.embedding, p.event_id FROM prompts p
               WHERE p.embedded_by = ?3 AND p.embedding IS NOT NULL AND {VISIBLE}
-              ORDER BY p.at DESC, p.event_id DESC"
+              ORDER BY p.event_id"
         ))
         .map_err(classify)?;
     let mut rows = stmt
         .query(params![homes, machine, identity])
         .map_err(classify)?;
-    // Newest first: the first copy of a text stands for it, and the others are not compared.
     let mut texts = std::collections::HashSet::new();
-    let mut found: Vec<(i64, f32)> = Vec::new();
+    let mut found: Vec<(String, f32, i64)> = Vec::new();
     while let Some(row) = rows.next().map_err(classify)? {
-        if !texts.insert(row.get::<_, String>(2).map_err(classify)?) {
+        let text: String = row.get(0).map_err(classify)?;
+        if texts.contains(&text) {
             continue;
         }
         let blob: Vec<u8> = row.get(1).map_err(classify)?;
@@ -391,20 +408,24 @@ fn by_vectors(
         if blob.len() == query.len() * 4 {
             let stored = deserialize_embedding(&blob, query.len())?;
             let cosine = me_types::math::cosine_similarity(query, &stored);
-            found.push((row.get(0).map_err(classify)?, cosine));
+            texts.insert(text.clone());
+            found.push((text, cosine, row.get(2).map_err(classify)?));
         }
     }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2)));
     found.truncate(DEPTH);
-    Ok(found)
+    Ok(found
+        .into_iter()
+        .map(|(text, cosine, _)| (text, cosine))
+        .collect())
 }
 
 /// The prompts of `search.homes` nearest to the query, at most `limit`, best first.
 ///
 /// Two channels, each [`DEPTH`] texts deep: the full-text index, and the vectors that the
-/// query's own embedding identity made, compared by cosine. In each, the newest copy of a text
-/// stands for it, so copies take no other text's place. They are fused by reciprocal rank as
-/// the memories' are. A text comes once, at its newest date. The texts are fetched after the
+/// query's own embedding identity made, compared by cosine. Both rank texts, not rows, so the
+/// copies of a text take no other text's place. They are fused by reciprocal rank as the
+/// memories' are. A text comes once, as its newest copy. The texts are fetched after the
 /// ranking by a read that applies [`VISIBLE`] again, so a forget that commits in between hides
 /// its prompt.
 ///
@@ -421,34 +442,34 @@ pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<
         None => Vec::new(),
         Some((query, identity)) => by_vectors(conn, &homes, &search.machine, query, identity)?,
     };
-
-    // Reciprocal rank fusion, as `me_query::rrf_merge` does for the memories.
-    let reciprocal = |rank: usize| {
-        1.0 / f64::from(RRF_K.saturating_add(u32::try_from(rank).unwrap_or(u32::MAX)))
-    };
-    let mut fused: std::collections::HashMap<i64, PromptHit> = std::collections::HashMap::new();
-    let mut ranked: Vec<i64> = text
+    let mut ranked: Vec<&str> = text
         .iter()
-        .map(|(id, _)| *id)
-        .chain(vector.iter().map(|(id, _)| *id))
+        .map(|(hash, _)| hash.as_str())
+        .chain(vector.iter().map(|(hash, _)| hash.as_str()))
         .collect();
     ranked.sort_unstable();
     ranked.dedup();
     if ranked.is_empty() {
         return Ok(Vec::new());
     }
-    for found in shown(conn, &homes, &search.machine, &ranked)? {
-        fused.insert(found.event_id, found);
-    }
-    for (place, &(id, score)) in text.iter().enumerate() {
-        if let Some(hit) = fused.get_mut(&id) {
-            hit.text = Some((place + 1, score));
+    let mut fused: std::collections::HashMap<String, PromptHit> =
+        shown(conn, &homes, &search.machine, &ranked)?
+            .into_iter()
+            .collect();
+
+    // Reciprocal rank fusion, as `me_query::rrf_merge` does for the memories.
+    let reciprocal = |rank: usize| {
+        1.0 / f64::from(RRF_K.saturating_add(u32::try_from(rank).unwrap_or(u32::MAX)))
+    };
+    for (place, (hash, score)) in text.iter().enumerate() {
+        if let Some(hit) = fused.get_mut(hash) {
+            hit.text = Some((place + 1, *score));
             hit.score += reciprocal(place + 1);
         }
     }
-    for (place, &(id, cosine)) in vector.iter().enumerate() {
-        if let Some(hit) = fused.get_mut(&id) {
-            hit.vector = Some((place + 1, cosine));
+    for (place, (hash, cosine)) in vector.iter().enumerate() {
+        if let Some(hit) = fused.get_mut(hash) {
+            hit.vector = Some((place + 1, *cosine));
             hit.score += reciprocal(place + 1);
         }
     }
@@ -458,24 +479,8 @@ pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<
             .total_cmp(&a.score)
             .then(a.event_id.cmp(&b.event_id))
     });
-    // A text once, in its best copy's place and at its newest date.
-    let mut once: Vec<PromptHit> = Vec::new();
-    for found in hits {
-        match once.iter_mut().find(|kept| kept.content == found.content) {
-            Some(kept) if found.at > kept.at => {
-                *kept = PromptHit {
-                    text: kept.text,
-                    vector: kept.vector,
-                    score: kept.score,
-                    ..found
-                };
-            }
-            Some(_) => {}
-            None => once.push(found),
-        }
-    }
-    once.truncate(limit);
-    Ok(once)
+    hits.truncate(limit);
+    Ok(hits)
 }
 
 /// Take prompt `event_id` out of recall for good; `false` when no such prompt is kept.
@@ -1154,10 +1159,15 @@ mod tests {
             [content_hash("the heron fishes at dawn")],
         )
         .unwrap();
-        let read: Vec<i64> = shown(&conn, "[2]", "laptop", &ranked)
+        let texts = [
+            content_hash("why does the heron wade"),
+            content_hash("the heron fishes at dawn"),
+        ];
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let read: Vec<i64> = shown(&conn, "[2]", "laptop", &texts)
             .unwrap()
             .iter()
-            .map(|hit| hit.event_id)
+            .map(|(_, hit)| hit.event_id)
             .collect();
         assert_eq!(read, [1]);
     }
