@@ -161,6 +161,94 @@ fn check_unit(store: &FactStore<'_>, class: VisibilityClass, record: &UnitRecord
     Ok(())
 }
 
+/// Write what a promotion writes: a pinned copy of `fact_id` in `home`, with the provenance in
+/// its metadata, and its lineage record. `None` when a forget blocks the source's text, and
+/// nothing is written then. Returns the copy's ID and its vector.
+fn promote_copy(
+    conn: &rusqlite::Connection,
+    embed_dim: usize,
+    fact_id: i64,
+    provenance: &PromotionProvenance,
+    home: i64,
+    now: Timestamp,
+) -> Result<Option<(i64, Vec<f32>)>> {
+    let source = FactStore::new(conn, embed_dim).get(fact_id)?;
+    if tombstones::blocks(conn, &source.content)? {
+        return Ok(None);
+    }
+    // Defends against a stored vector of another dimension, as `promote_in_conn` does.
+    if source.embedding.len() != embed_dim {
+        return Err(MemoryError::EmbeddingDimension {
+            expected: embed_dim,
+            actual: source.embedding.len(),
+        });
+    }
+    // #613/#615: a promotion needs a stamped store.
+    crate::store::embedding_meta::require_present(conn)?;
+    let mut metadata = match source.metadata.clone() {
+        serde_json::Value::Object(map) => serde_json::Value::Object(map),
+        _ => serde_json::json!({}),
+    };
+    if let serde_json::Value::Object(ref mut map) = metadata {
+        map.insert(
+            "promotion_provenance".to_owned(),
+            serde_json::to_value(provenance)
+                .map_err(|e| MemoryError::Internal(format!("serialize provenance: {e}")))?,
+        );
+    }
+    let copy = me_types::types::NewFact {
+        content: source.content,
+        content_hash: String::new(),
+        embedding: source.embedding.clone(),
+        fact_type: source.fact_type,
+        t_created: now,
+        t_expired: None,
+        t_valid: None,
+        t_invalid: None,
+        source_event_id: None,
+        base_importance: source.base_importance,
+        access_count: 0,
+        last_accessed: now,
+        metadata,
+        scope_id: home,
+        is_pinned: true,
+    };
+    let promoted_id = FactStore::new(conn, embed_dim).insert(&copy)?;
+    LineageStore::new(conn).insert(
+        &NewLineageRecord {
+            wisdom_fact_id: promoted_id,
+            source_fact_ids: vec![fact_id],
+        },
+        provenance,
+    )?;
+    Ok(Some((promoted_id, source.embedding)))
+}
+
+/// Write what a retirement writes: `old_id` expired at `now`, and the `supersedes` edge from
+/// `new_id` to it, in the scope of `new_id`. Returns the edge's ID.
+fn retire_for(
+    conn: &rusqlite::Connection,
+    embed_dim: usize,
+    old_id: i64,
+    new_id: i64,
+    now: Timestamp,
+) -> Result<i64> {
+    use crate::store::edges::EdgeStore;
+    use me_types::types::{NewEdge, RelationType};
+    let store = FactStore::new(conn, embed_dim);
+    let new_fact = store.get(new_id)?;
+    store.expire(old_id, now)?;
+    EdgeStore::new(conn).insert(&NewEdge {
+        source_fact_id: new_id,
+        target_fact_id: old_id,
+        relation_type: RelationType::Supersedes,
+        weight: 1.0,
+        t_created: now,
+        t_expired: None,
+        scope_id: new_fact.scope_id,
+    })
+}
+
 #[async_trait]
 impl ConsolidationStore for SqliteBackend {
     // -------------------------------------------------------------------------
@@ -549,75 +637,22 @@ impl ConsolidationStore for SqliteBackend {
                             fact_id,
                             provenance,
                         } => {
-                            // Promote blocker: promote_in_conn calls ensure_scope_with_conn
-                            // which writes scope_tree (engine-owned in-memory state). In Stage
-                            // A we handle the DB side verbatim; scope_id=1 (root) is used
-                            // unconditionally, matching the current cycle apply path exactly
-                            // (Promote in apply_cycle_report always passes scope: None → 1).
-                            let source = FactStore::new(&tx, embed_dim).get(*fact_id)?;
-                            if tombstones::blocks(&tx, &source.content)? {
+                            // Root without a class: `promote_in_conn` resolves a scope through the
+                            // engine-owned scope tree, which the cycle path never had (it always
+                            // passed `scope: None`).
+                            let home = class.map_or(1, |c| c.home());
+                            let Some((promoted_id, embedding)) =
+                                promote_copy(&tx, embed_dim, *fact_id, provenance, home, now)?
+                            else {
                                 result.blocked += 1;
                                 continue;
-                            }
-
-                            // Embedding dimension guard, as `promote_in_conn` applies it.
-                            // Defends against a pre-existing data integrity violation producing a
-                            // wrong-dimension embedded fact.
-                            if source.embedding.len() != embed_dim {
-                                return Err(MemoryError::EmbeddingDimension {
-                                    expected: embed_dim,
-                                    actual: source.embedding.len(),
-                                });
-                            }
-
-                            // #613/#615 — promotion identity guard
-                            crate::store::embedding_meta::require_present(&tx)?;
-
-                            // Inject provenance into metadata
-                            let mut metadata = match source.metadata.clone() {
-                                serde_json::Value::Object(map) => serde_json::Value::Object(map),
-                                _ => serde_json::json!({}),
                             };
-                            if let serde_json::Value::Object(ref mut map) = metadata {
-                                map.insert(
-                                    "promotion_provenance".to_owned(),
-                                    serde_json::to_value(provenance).map_err(|e| {
-                                        MemoryError::Internal(format!("serialize provenance: {e}"))
-                                    })?,
-                                );
-                            }
-                            let prov_clone = provenance.clone();
-                            let promote_fact = me_types::types::NewFact {
-                                content: source.content,
-                                content_hash: String::new(),
-                                embedding: source.embedding.clone(),
-                                fact_type: source.fact_type,
-                                t_created: now,
-                                t_expired: None,
-                                t_valid: None,
-                                t_invalid: None,
-                                source_event_id: None,
-                                base_importance: source.base_importance,
-                                access_count: 0,
-                                last_accessed: now,
-                                metadata,
-                                // Root without a class: see the Promote blocker note above.
-                                scope_id: class.map_or(1, |c| c.home()),
-                                is_pinned: true,
-                            };
-                            let promoted_id =
-                                FactStore::new(&tx, embed_dim).insert(&promote_fact)?;
-                            LineageStore::new(&tx).insert(
-                                &NewLineageRecord {
-                                    wisdom_fact_id: promoted_id,
-                                    source_fact_ids: vec![*fact_id],
-                                },
-                                &prov_clone,
-                            )?;
                             result.promoted += 1;
                             result.promoted_fact_ids.push(promoted_id);
                             #[cfg(feature = "ann")]
-                            to_index.push((promoted_id, source.embedding));
+                            to_index.push((promoted_id, embedding));
+                            #[cfg(not(feature = "ann"))]
+                            let _ = embedding;
                         }
                         CycleDelta::TagOutcome { fact_id, outcome } => {
                             let events = EventStore::new(&tx, &upcaster_registry);
@@ -625,18 +660,7 @@ impl ConsolidationStore for SqliteBackend {
                             result.outcomes_tagged += 1;
                         }
                         CycleDelta::Supersede { old_id, new_id } => {
-                            let store = FactStore::new(&tx, embed_dim);
-                            let new_fact = store.get(*new_id)?;
-                            store.expire(*old_id, now)?;
-                            let edge_id = EdgeStore::new(&tx).insert(&NewEdge {
-                                source_fact_id: *new_id,
-                                target_fact_id: *old_id,
-                                relation_type: RelationType::Supersedes,
-                                weight: 1.0,
-                                t_created: now,
-                                t_expired: None,
-                                scope_id: new_fact.scope_id,
-                            })?;
+                            let edge_id = retire_for(&tx, embed_dim, *old_id, *new_id, now)?;
                             expired_ids.push(*old_id);
                             supersede_edges.push((*new_id, *old_id, edge_id));
                             supersede_new_ids.push(*new_id);
