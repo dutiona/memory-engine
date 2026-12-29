@@ -227,6 +227,7 @@ pub enum NightlyTrigger {
     Request,
 }
 
+<<<<<<< HEAD
 /// A text without its layout and case: what two copies of one memory share (ADR-0022 §5).
 ///
 /// Runs of whitespace become one space and the case is lowered. The nightly job's retirement
@@ -238,6 +239,139 @@ pub enum NightlyTrigger {
 /// assert_eq!(folded("Use  Ninja\n"), folded("use ninja"));
 /// assert_ne!(folded("use ninja"), folded("use make"));
 /// ```
+=======
+/// What the owner asks of one held proposal (#1396).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalAct {
+    /// Make the change the proposal names.
+    Apply,
+    /// Record that it is refused: the same change is not held again.
+    Reject,
+    /// Undo an applied proposal.
+    Revert,
+}
+
+/// The kind of change a held proposal makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalChange {
+    /// Pin a copy of a memory, with its lineage.
+    Promote,
+    /// Expire a copy for the memory that is kept, with the `supersedes` edge.
+    Retire,
+}
+
+impl ProposalChange {
+    /// The change `delta` makes and the memory it acts on: the source of a promotion, the copy
+    /// a retirement expires. `None` for a delta that is never held.
+    #[must_use]
+    pub const fn of(delta: &CycleDelta) -> Option<(Self, FactId)> {
+        match delta {
+            CycleDelta::Promote { fact_id, .. } => Some((Self::Promote, *fact_id)),
+            CycleDelta::Supersede { old_id, .. } => Some((Self::Retire, *old_id)),
+            _ => None,
+        }
+    }
+
+    /// The word the store keeps.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Promote => "promote",
+            Self::Retire => "retire",
+        }
+    }
+}
+
+/// What the owner decided. A held proposal has no decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Applied,
+    Rejected,
+}
+
+impl Verdict {
+    /// The word the store keeps.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// The owner's decision on the proposal at `unit`/`position`, as kept (#1396). It is written in
+/// the transaction of the change it records, and a proposal is decided once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub unit: i64,
+    pub position: usize,
+    pub change: ProposalChange,
+    /// The memory acted on: the source of a promotion, the copy retired.
+    pub fact_id: FactId,
+    pub decision: Verdict,
+    pub decided_at: Timestamp,
+    /// What an applied decision made: the pinned copy, or the `supersedes` edge.
+    pub made: Option<i64>,
+    /// When an applied decision was undone. A reverted proposal is closed.
+    pub reverted_at: Option<Timestamp>,
+    /// The unit's ground and the checks that passed. It lists what ran and nothing else.
+    pub trace: serde_json::Value,
+}
+
+impl Decision {
+    /// `applied`, `rejected` or `reverted`: how a proposal that is no longer held is shown.
+    #[must_use]
+    pub const fn state(&self) -> &'static str {
+        match (self.decision, &self.reverted_at) {
+            (Verdict::Rejected, _) => "rejected",
+            (Verdict::Applied, None) => "applied",
+            (Verdict::Applied, Some(_)) => "reverted",
+        }
+    }
+}
+
+/// A decision that is kept, with what the vector index said afterwards. The index is told after
+/// the commit, and its failure (`MemoryError::IndexInconsistent`) does not undo the decision.
+#[derive(Debug)]
+pub struct Decided {
+    pub decision: Decision,
+    pub index: crate::error::Result<()>,
+}
+
+/// Why a decision is refused, with nothing written. IDs and fixed words only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProposalRefusal {
+    /// The address already has a decision.
+    #[error("the proposal is already {0}")]
+    Decided(&'static str),
+    /// The same change to the same memory was decided at another address.
+    #[error("the same change to memory {0} was already decided")]
+    SameChange(FactId),
+    /// A memory the proposal names is no longer as its ground needs it.
+    #[error("memory {0} changed since the report")]
+    Changed(FactId),
+    /// Only an applied proposal is reverted.
+    #[error("the proposal is {0}, not applied")]
+    NotApplied(&'static str),
+    /// What an applied decision wrote no longer stands as written.
+    #[error("what was applied changed since: {0} {1}")]
+    AppliedChanged(&'static str, i64),
+    /// A kind of proposal that cannot be decided.
+    #[error("{0} cannot be decided yet")]
+    Unsupported(&'static str),
+    /// Today's redaction would change what a promotion copies.
+    #[error("memory {0} holds what today's redaction would change")]
+    NotClean(FactId),
+}
+
+/// A text with its runs of whitespace folded to one space and its case lowered: what makes two
+/// memories "identical" for a retirement (ADR-0022 §5).
+>>>>>>> 0d3319f7d8 (feat(engine): apply, reject or revert a held nightly proposal)
 #[must_use]
 pub fn folded(text: &str) -> String {
     text.split_whitespace()

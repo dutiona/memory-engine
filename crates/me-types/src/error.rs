@@ -415,6 +415,11 @@ pub enum CycleError {
     #[error("a night applies only a rescoring or an outcome tag: this delta needs approval")]
     NeedsApproval,
 
+    /// The owner's decision on a held proposal is refused (#1396); nothing was written. The
+    /// message holds IDs and fixed words, never a memory's text.
+    #[error("{0}")]
+    Proposal(crate::types::nightly::ProposalRefusal),
+
     /// A cycle that runs inside one visibility class called a method that reads or writes the
     /// whole store.
     #[error("`{0}` is not available to a cycle that runs inside one visibility class")]

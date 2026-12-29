@@ -25,9 +25,12 @@ use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
 use me_types::error::{CycleError, MemoryError, Result};
 use me_types::types::cycle_report::{CycleDelta, IMPORTANCE_STEP, MAX_ADJUSTMENT};
-use me_types::types::nightly::{RunNames, RunUnit, UnitRecord};
+use me_types::types::nightly::{
+    Decided, Decision, ProposalAct, ProposalChange, ProposalRefusal, RunNames, RunUnit, UnitRecord,
+    Verdict, folded,
+};
 use me_types::types::{
-    ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
+    ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, MemoryKind, NewEvent,
     NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
     VisibilityClass,
 };
@@ -247,6 +250,210 @@ fn retire_for(
         t_expired: None,
         scope_id: new_fact.scope_id,
     })
+}
+
+/// What a kept decision asks of the vector index, after the commit.
+#[derive(Default)]
+struct IndexNotice {
+    insert: Option<(i64, Vec<f32>)>,
+    expire: Option<i64>,
+}
+
+fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
+    Err(MemoryError::Cycle(CycleError::Proposal(refusal)))
+}
+
+/// Memory `id` as a held proposal's ground needs it now: it exists, is not expired, is still
+/// valid, and is filed at the unit's Home. Otherwise it "changed since the report".
+fn standing(facts: &FactStore<'_>, id: i64, home: i64, now: Timestamp) -> Result<Fact> {
+    match facts.get(id) {
+        Ok(fact)
+            if fact.t_expired.is_none()
+                && fact.t_invalid.is_none_or(|end| end > now)
+                && fact.scope_id == home =>
+        {
+            Ok(fact)
+        }
+        Ok(_) | Err(MemoryError::NotFound(_)) => refused(ProposalRefusal::Changed(id)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Decide the proposal at `unit`/`position` inside the caller's transaction (#1396): check,
+/// write the change and keep the decision, or refuse and write nothing. `promotions` says
+/// whether a promotion may be applied: ADR-0022 §7 asks for gates that no code runs yet, and
+/// the owner decides whether their own `apply` stands for them.
+#[allow(clippy::too_many_lines)]
+fn decide(
+    conn: &rusqlite::Connection,
+    embed_dim: usize,
+    unit: i64,
+    position: usize,
+    act: ProposalAct,
+    promotions: bool,
+    now: Timestamp,
+) -> Result<(Decision, IndexNotice)> {
+    use crate::store::edges::EdgeStore;
+
+    let missing = || MemoryError::NotFound(format!("proposal {unit}/{position}"));
+    let kept = nightly::unit(conn, unit)?.ok_or_else(missing)?;
+    let held = kept.record.held.get(position).ok_or_else(missing)?;
+    let home = kept.record.home;
+    let Some((change, fact_id)) = ProposalChange::of(&held.delta) else {
+        return refused(ProposalRefusal::Unsupported("this kind of proposal"));
+    };
+    let facts = FactStore::new(conn, embed_dim);
+    let existing = nightly::decision_at(conn, unit, position)?;
+    let mut notice = IndexNotice::default();
+
+    if act == ProposalAct::Revert {
+        let Some(mut decision) = existing else {
+            return refused(ProposalRefusal::NotApplied("held"));
+        };
+        let Some(made) = decision.made.filter(|_| decision.reverted_at.is_none()) else {
+            return refused(ProposalRefusal::NotApplied(decision.state()));
+        };
+        match held.delta {
+            CycleDelta::Promote { fact_id, .. } => {
+                // The text must not lose its last memory: the source still stands.
+                standing(&facts, fact_id, home, now)?;
+                let copy = facts.get(made).ok().filter(|copy| {
+                    copy.t_expired.is_none() && copy.is_pinned && copy.scope_id == home
+                });
+                if copy.is_none() {
+                    return refused(ProposalRefusal::AppliedChanged("memory", made));
+                }
+                facts.expire(made, now)?;
+                notice.expire = Some(made);
+            }
+            CycleDelta::Supersede { old_id, new_id } => {
+                let changed = |id| refused(ProposalRefusal::AppliedChanged("memory", id));
+                let Ok(copy) = facts.get(old_id) else {
+                    return changed(old_id);
+                };
+                // Only the expiry this decision wrote is undone.
+                if copy.scope_id != home || copy.t_expired != Some(decision.decided_at) {
+                    return changed(old_id);
+                }
+                let edge = EdgeStore::new(conn).get(made).ok().filter(|edge| {
+                    edge.t_expired.is_none()
+                        && edge.source_fact_id == new_id
+                        && edge.target_fact_id == old_id
+                });
+                if edge.is_none() {
+                    return refused(ProposalRefusal::AppliedChanged("edge", made));
+                }
+                let Ok(kept_memory) = standing(&facts, new_id, home, now) else {
+                    return changed(new_id);
+                };
+                // A forget of either text since then stays a forget, whatever the case.
+                if tombstones::blocks(conn, &copy.content)?
+                    || tombstones::blocks(conn, &kept_memory.content)?
+                {
+                    return changed(old_id);
+                }
+                let restored = conn
+                    .execute(
+                        "UPDATE facts SET t_expired = NULL WHERE id = ?1 AND t_expired = ?2",
+                        rusqlite::params![old_id, decision.decided_at.to_rfc3339()],
+                    )
+                    .map_err(StorageError::backend)?;
+                if restored != 1 {
+                    return changed(old_id);
+                }
+                // It sits below dedup's watermark (#1080): it is compared again.
+                crate::store::facts::rewind_dedup_watermark(conn, old_id)?;
+                EdgeStore::new(conn).expire(made, now)?;
+                notice.insert = Some((old_id, copy.embedding));
+            }
+            _ => return refused(ProposalRefusal::Unsupported("this kind of proposal")),
+        }
+        nightly::mark_reverted(conn, unit, position, now)?;
+        decision.reverted_at = Some(now);
+        return Ok((decision, notice));
+    }
+
+    if let Some(decision) = existing {
+        return refused(ProposalRefusal::Decided(decision.state()));
+    }
+    // A unit prepared before a decision may hold the same change at another address.
+    if nightly::decided(conn, &held.delta)? {
+        return refused(ProposalRefusal::SameChange(fact_id));
+    }
+    let mut checks: Vec<&str> = Vec::new();
+    let made = match (&held.delta, act) {
+        (_, ProposalAct::Reject) => None,
+        (CycleDelta::Supersede { old_id, new_id }, _) => {
+            let copy = standing(&facts, *old_id, home, now)?;
+            let kept_memory = standing(&facts, *new_id, home, now)?;
+            checks.push("both memories stand at the unit's Home");
+            if copy.is_pinned || !MemoryKind::of(&copy).is_captured() {
+                return refused(ProposalRefusal::Changed(*old_id));
+            }
+            checks.push("the copy is captured and not pinned");
+            if folded(&copy.content) != folded(&kept_memory.content) {
+                return refused(ProposalRefusal::Changed(*old_id));
+            }
+            checks.push("the two texts are identical once folded");
+            notice.expire = Some(*old_id);
+            Some(retire_for(conn, embed_dim, *old_id, *new_id, now)?)
+        }
+        (
+            CycleDelta::Promote {
+                fact_id,
+                provenance,
+            },
+            _,
+        ) => {
+            if !promotions {
+                return refused(ProposalRefusal::Unsupported("a promotion"));
+            }
+            let source = standing(&facts, *fact_id, home, now)?;
+            checks.push("the memory stands at the unit's Home");
+            let pinned_twin: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM facts
+                      WHERE scope_id = ?1 AND content_hash = ?2 AND is_pinned = 1
+                        AND t_expired IS NULL",
+                    rusqlite::params![home, source.content_hash],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::backend)?;
+            if source.is_pinned || pinned_twin {
+                return refused(ProposalRefusal::Changed(*fact_id));
+            }
+            checks.push("no pinned memory of the Home has this text");
+            // A forgotten text is a refusal here, never a silent skip.
+            let Some((copy, embedding)) =
+                promote_copy(conn, embed_dim, *fact_id, provenance, home, now)?
+            else {
+                return refused(ProposalRefusal::Changed(*fact_id));
+            };
+            checks.push("no forget blocks the text");
+            // The copy carries its source's tags: no unit proposes it in its turn.
+            facts.mark_dream_cycled(&[copy], 0, now)?;
+            notice.insert = Some((copy, embedding));
+            Some(copy)
+        }
+        _ => return refused(ProposalRefusal::Unsupported("this kind of proposal")),
+    };
+    let decision = Decision {
+        unit,
+        position,
+        change,
+        fact_id,
+        decision: if made.is_some() {
+            Verdict::Applied
+        } else {
+            Verdict::Rejected
+        },
+        decided_at: now,
+        made,
+        reverted_at: None,
+        trace: serde_json::json!({ "ground": held.ground, "checks": checks }),
+    };
+    nightly::insert_decision(conn, &decision)?;
+    Ok((decision, notice))
 }
 
 #[async_trait]
@@ -959,6 +1166,76 @@ impl ConsolidationStore for SqliteBackend {
         let record = record.clone();
         self.block_write(move |c| nightly::insert_unit(c, &record))
             .await
+    }
+
+    // ATOMIC WRITE — one decision: checked, then its change and its record in one transaction.
+    async fn decide_nightly_proposal(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+        embed_dim: usize,
+        promotions: bool,
+    ) -> Result<Decided> {
+        let (decision, notice) = self
+            .block_write(move |conn| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(StorageError::backend)?;
+                let decided = decide(
+                    &tx,
+                    embed_dim,
+                    unit,
+                    position,
+                    act,
+                    promotions,
+                    Timestamp::now(),
+                )?;
+                tx.commit().map_err(StorageError::backend)?;
+                Ok(decided)
+            })
+            .await?;
+        // The decision is kept: what the index says now cannot undo it.
+        #[cfg(feature = "ann")]
+        let index = {
+            if let Some(id) = notice.expire {
+                self.hnsw_notify_expire(id);
+            }
+            notice.insert.map_or(Ok(()), |(id, embedding)| {
+                self.hnsw_notify_insert(id, &embedding)
+            })
+        };
+        #[cfg(not(feature = "ann"))]
+        let index = {
+            let _ = notice;
+            Ok(())
+        };
+        Ok(Decided { decision, index })
+    }
+
+    // READ
+    async fn nightly_held(
+        &self,
+        unit: i64,
+        position: usize,
+    ) -> Result<Option<me_types::types::nightly::ReportedDelta>> {
+        self.block_read(move |conn| {
+            Ok(nightly::unit(conn, unit)?
+                .and_then(|kept| kept.record.held.into_iter().nth(position)))
+        })
+        .await
+    }
+
+    // READ
+    async fn nightly_decided(&self, deltas: &[CycleDelta]) -> Result<Vec<bool>> {
+        let deltas = deltas.to_vec();
+        self.block_read(move |conn| {
+            deltas
+                .iter()
+                .map(|delta| nightly::decided(conn, delta))
+                .collect()
+        })
+        .await
     }
 
     // READ

@@ -2,8 +2,10 @@
 //! (`lifecycle_segments.dreamt_at`) and one row per unit (`nightly_units`).
 
 use me_types::error::{MemoryError, Result};
+use me_types::types::cycle_report::CycleDelta;
 use me_types::types::nightly::{
-    FoundMemory, HomeSignal, RunLine, RunNames, RunUnit, SegmentName, UnitRecord,
+    Decision, FoundMemory, HomeSignal, ProposalChange, RunLine, RunNames, RunUnit, SegmentName,
+    UnitRecord, Verdict,
 };
 use me_types::types::{FactId, HOW_TO_TAGS, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -527,4 +529,160 @@ mod tests {
             ]
         );
     }
+}
+
+const DECISION_COLUMNS: &str =
+    "unit, position, change, fact_id, decision, decided_at, made, reverted_at, trace";
+
+fn row_to_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Decision> {
+    let text = |index: usize, value: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("not a value of this column: {value}").into(),
+        )
+    };
+    let at = |index: usize, value: String| {
+        Timestamp::parse_rfc3339(&value).map_err(|_| text(index, value))
+    };
+    let change = match row.get::<_, String>(2)?.as_str() {
+        "promote" => ProposalChange::Promote,
+        "retire" => ProposalChange::Retire,
+        other => return Err(text(2, other.to_owned())),
+    };
+    let decision = match row.get::<_, String>(4)?.as_str() {
+        "applied" => Verdict::Applied,
+        "rejected" => Verdict::Rejected,
+        other => return Err(text(4, other.to_owned())),
+    };
+    let trace: String = row.get(8)?;
+    Ok(Decision {
+        unit: row.get(0)?,
+        position: usize::try_from(row.get::<_, i64>(1)?).map_err(|_| text(1, "negative".into()))?,
+        change,
+        fact_id: row.get(3)?,
+        decision,
+        decided_at: at(5, row.get(5)?)?,
+        made: row.get(6)?,
+        reverted_at: row
+            .get::<_, Option<String>>(7)?
+            .map(|value| at(7, value))
+            .transpose()?,
+        trace: serde_json::from_str(&trace).map_err(|_| text(8, trace))?,
+    })
+}
+
+/// The decision on the proposal at `unit`/`position`, if the owner made one (#1396).
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure or a row that is no decision.
+pub fn decision_at(conn: &Connection, unit: i64, position: usize) -> Result<Option<Decision>> {
+    conn.query_row(
+        &format!(
+            "SELECT {DECISION_COLUMNS} FROM nightly_decisions WHERE unit = ?1 AND position = ?2"
+        ),
+        params![unit, i64::try_from(position).unwrap_or(i64::MAX)],
+        row_to_decision,
+    )
+    .optional()
+    .map_err(|error| classify(error).into())
+}
+
+/// Every decision on a proposal of the run `run`, by unit and position.
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure or a row that is no decision.
+pub fn decisions_of(conn: &Connection, run: &str) -> Result<Vec<Decision>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {DECISION_COLUMNS} FROM nightly_decisions
+              WHERE unit IN (SELECT id FROM nightly_units WHERE run = ?1)
+              ORDER BY unit, position"
+        ))
+        .map_err(classify)?;
+    stmt.query_map([run], row_to_decision)
+        .map_err(classify)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|error| classify(error).into())
+}
+
+/// Keep `decision`. A proposal is decided once: a second row at its address is refused by the
+/// table.
+pub(crate) fn insert_decision(conn: &Connection, decision: &Decision) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO nightly_decisions ({DECISION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        params![
+            decision.unit,
+            i64::try_from(decision.position).unwrap_or(i64::MAX),
+            decision.change.as_str(),
+            decision.fact_id,
+            decision.decision.as_str(),
+            decision.decided_at.to_rfc3339(),
+            decision.made,
+            decision.reverted_at.map(|at| at.to_rfc3339()),
+            decision.trace.to_string(),
+        ],
+    )
+    .map_err(classify)?;
+    Ok(())
+}
+
+/// Mark the applied decision at `unit`/`position` as reverted at `at`.
+pub(crate) fn mark_reverted(
+    conn: &Connection,
+    unit: i64,
+    position: usize,
+    at: Timestamp,
+) -> Result<()> {
+    let changed = conn
+        .execute(
+            "UPDATE nightly_decisions SET reverted_at = ?3
+              WHERE unit = ?1 AND position = ?2 AND decision = 'applied' AND reverted_at IS NULL",
+            params![
+                unit,
+                i64::try_from(position).unwrap_or(i64::MAX),
+                at.to_rfc3339()
+            ],
+        )
+        .map_err(classify)?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(MemoryError::Internal(
+            "the decision to revert is not an applied one".into(),
+        ))
+    }
+}
+
+/// Whether the owner already decided the change `delta` makes, at any address (#1396): a
+/// retirement of the same memory, whatever it is retired for; a promotion of the same memory, or
+/// of one that has the text of a decided promotion's memory in the same Home. The text is
+/// compared by the hash the memories already carry, and nothing of it is kept with a decision:
+/// once that memory is erased, its decision matches nothing.
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure.
+pub fn decided(conn: &Connection, delta: &CycleDelta) -> Result<bool> {
+    let Some((change, fact_id)) = ProposalChange::of(delta) else {
+        return Ok(false);
+    };
+    let sql = match change {
+        ProposalChange::Retire => {
+            "SELECT COUNT(*) > 0 FROM nightly_decisions WHERE change = 'retire' AND fact_id = ?1"
+        }
+        ProposalChange::Promote => {
+            "SELECT COUNT(*) > 0 FROM nightly_decisions d
+              WHERE d.change = 'promote'
+                AND (d.fact_id = ?1
+                     OR EXISTS (SELECT 1 FROM facts theirs, facts mine
+                                 WHERE theirs.id = d.fact_id AND mine.id = ?1
+                                   AND theirs.content_hash = mine.content_hash
+                                   AND theirs.scope_id = mine.scope_id))"
+        }
+    };
+    conn.query_row(sql, [fact_id], |row| row.get(0))
+        .map_err(|error| classify(error).into())
 }

@@ -164,6 +164,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "ids, numbers and fixed phrases, no memory's text (tests/nightly_unit_test.rs)",
     ),
     ("fail_unit", "an error class, a static name"),
+    (
+        "decide_proposal",
+        "copies a stored text it first requires clean, and writes ids, times and fixed words (tests/nightly_unit_test.rs)",
+    ),
     ("failed_unit", "builds a record: writes nothing"),
     ("keep_nightly_run", "times, a count and a trigger: no text"),
     (

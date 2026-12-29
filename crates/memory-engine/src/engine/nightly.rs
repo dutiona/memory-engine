@@ -6,12 +6,14 @@ use std::path::Path;
 
 use crate::cognitive::{CycleDelta, DefaultDreamCycle};
 use crate::error::{CycleError, Result, StorageError};
+use crate::graph::EdgeData;
 use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory,
-    ReportedDelta, RunLine, RunNames, RunReport, RunUnit, SegmentWork, UnitRecord, folded,
+    Decided, Decision, HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal,
+    ProposalAct, ProposalChange, ProposalMemory, ProposalRefusal, ReportedDelta, RunLine, RunNames,
+    RunReport, RunUnit, SegmentWork, UnitRecord, folded,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -31,6 +33,13 @@ const NO_GROUND_TO_RETIRE: &str =
 const HOW_TO_NOTE: &str = "an imported how-to note";
 const IDENTICAL: &str = "identical text";
 const SIMILAR: &str = "similar, not identical";
+const ALREADY_DECIDED: &str = "the owner has already decided this change";
+
+/// A promotion is not applied yet (#1396). ADR-0022 §7 asks for a recorded gate trace
+/// (ADR-0010) and the adversarial check of #161 before one, and no code runs either: whether
+/// the owner's own `apply` stands for them is the owner's decision. Until then
+/// [`MemoryEngine::decide_proposal`] refuses a promotion; this constant is the one rule.
+pub const PROMOTIONS_NEED_THE_OWNERS_WORD: bool = true;
 
 /// One unit read and decided, and not yet written: [`MemoryEngine::prepare_unit`] makes it and
 /// [`MemoryEngine::commit_unit`] writes it.
@@ -175,7 +184,143 @@ impl MemoryEngine {
         if !record.read.is_empty() {
             self.add_near_pairs(class, &mut record).await?;
         }
+        self.refuse_the_decided(&mut record).await?;
         Ok(PreparedUnit { class, record })
+    }
+
+    /// Move from `held` to `refused` each proposal whose change the owner already decided
+    /// (#1396): a decided change is not held again, in a dry run either.
+    async fn refuse_the_decided(&self, record: &mut UnitRecord) -> Result<()> {
+        if record.held.is_empty() {
+            return Ok(());
+        }
+        let deltas: Vec<CycleDelta> = record.held.iter().map(|held| held.delta.clone()).collect();
+        let decided = self.storage.nightly_decided(&deltas).await?;
+        let mut decided = decided.into_iter();
+        let (again, held): (Vec<_>, Vec<_>) = std::mem::take(&mut record.held)
+            .into_iter()
+            .partition(|_| decided.next().unwrap_or(false));
+        record.held = held;
+        record.refused.extend(
+            again
+                .into_iter()
+                .map(|held| reported(held.delta, ALREADY_DECIDED)),
+        );
+        Ok(())
+    }
+
+    /// Decide the held proposal at `unit`/`position`, for the owner (#1396, ADR-0022 §9):
+    /// apply it, reject it, or revert it once applied. The change and its record are one
+    /// transaction ([`decide_nightly_proposal`](crate::storage::ConsolidationStore::decide_nightly_proposal)
+    /// says what is checked), and the in-memory graph follows.
+    ///
+    /// A promotion is refused for now ([`PROMOTIONS_NEED_THE_OWNERS_WORD`]).
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written on an error but one: `MemoryError::IndexInconsistent` comes after
+    /// the decision was kept and the graph updated, when the vector index could not follow;
+    /// asking again is then refused by the kept decision. Otherwise: `MemoryError::NotFound`
+    /// when the unit holds no proposal there; [`CycleError::Proposal`] with the refusal;
+    /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Storage`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::MemoryError;
+    /// use memory_engine::types::nightly::ProposalAct;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let none = engine.decide_proposal(1, 0, ProposalAct::Reject).await;
+    /// assert!(matches!(none, Err(MemoryError::NotFound(_))));
+    /// # });
+    /// ```
+    pub async fn decide_proposal(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+    ) -> Result<Decision> {
+        let promotions = !PROMOTIONS_NEED_THE_OWNERS_WORD;
+        self.decide_proposal_with(unit, position, act, promotions)
+            .await
+    }
+
+    /// [`decide_proposal`](Self::decide_proposal), with the rule on promotions as a value.
+    async fn decide_proposal_with(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+        promotions: bool,
+    ) -> Result<Decision> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        if act == ProposalAct::Apply && promotions {
+            self.require_a_clean_promotion(unit, position).await?;
+        }
+        let decided = self
+            .storage
+            .decide_nightly_proposal(unit, position, act, self.embed_dim, promotions)
+            .await?;
+        self.settle_decision(decided).await
+    }
+
+    /// A promotion copies its source's text and metadata and writes its provenance: what
+    /// today's redaction would change is refused, as [`promote`](Self::promote) refuses or
+    /// scrubs it. Nothing is rewritten on the way.
+    async fn require_a_clean_promotion(&self, unit: i64, position: usize) -> Result<()> {
+        let Some(held) = self.storage.nightly_held(unit, position).await? else {
+            return Ok(());
+        };
+        let CycleDelta::Promote {
+            fact_id,
+            provenance,
+        } = held.delta
+        else {
+            return Ok(());
+        };
+        // A memory that is gone is the store's refusal to give, with its own words.
+        let Ok(source) = self.storage.get_fact(fact_id).await else {
+            return Ok(());
+        };
+        let denylist = &self.literals(&[]);
+        let mut metadata = source.metadata.clone();
+        let clean = crate::redact::require_clean(&source.content, denylist).is_ok()
+            && crate::redact::scrub_json(&mut metadata, denylist)? == 0
+            && crate::redact::scrub_with(&provenance.method_version, denylist)?.1 == 0;
+        if clean {
+            Ok(())
+        } else {
+            Err(CycleError::Proposal(ProposalRefusal::NotClean(fact_id)).into())
+        }
+    }
+
+    /// What follows a kept decision: the graph, then the index's word. For a retirement,
+    /// applied or reverted, the retired memory's edges in the graph become what a reopen would
+    /// load: dropped, then its active ones added back from the store.
+    async fn settle_decision(&self, decided: Decided) -> Result<Decision> {
+        let Decided { decision, index } = decided;
+        if decision.change == ProposalChange::Retire && decision.made.is_some() {
+            let id = decision.fact_id;
+            let mut edges = self.storage.list_active_edges_by_source(id).await?;
+            edges.extend(self.storage.list_active_edges_by_target(id).await?);
+            let mut graph = self.graph.write();
+            graph.remove_edges_by_fact(id);
+            for edge in edges {
+                graph.add_edge(
+                    edge.source_fact_id,
+                    edge.target_fact_id,
+                    EdgeData {
+                        edge_id: edge.id,
+                        relation_type: edge.relation_type,
+                        weight: edge.weight,
+                    },
+                );
+            }
+        }
+        index.map(|()| decision)
     }
 
     /// Add to `record` what the near pairs of the memories it read say.
