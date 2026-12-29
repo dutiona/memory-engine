@@ -1215,6 +1215,27 @@ mod tests {
         );
     }
 
+    /// A text found through an older copy's vector comes at its newest copy, one that still waits
+    /// for its vector included, and takes both channels' ranks.
+    #[test]
+    fn a_text_found_by_an_older_copys_vector_comes_at_its_newest_date() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "s1", 10, "run the heron suite again");
+        prompt(&conn, 2, 2, "s2", 20, "run the heron suite again");
+        complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "model", 4).unwrap();
+        let query = [1.0, 0.0, 0.0, 0.0];
+        let hits = super::search(&conn, &asked(&[2], None, Some((&query, "model"))), 5).unwrap();
+        let once: Vec<(i64, Timestamp)> = hits.iter().map(|hit| (hit.event_id, hit.at)).collect();
+        assert_eq!(once, [(2, at(20))]);
+        let both = asked(&[2], Some("heron"), Some((&query, "model")));
+        let hits = super::search(&conn, &both, 5).unwrap();
+        let ranks: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.event_id, hit.text.map(|t| t.0), hit.vector.map(|v| v.0)))
+            .collect();
+        assert_eq!(ranks, [(2, Some(1), Some(1))]);
+    }
+
     /// #1351, decision 9, each rule in both directions: a prompt's forget hides every prompt of
     /// its text and is reversed by its own `unforget` and by no other; a memory's forget or an
     /// erasure of the same text keeps its block.
