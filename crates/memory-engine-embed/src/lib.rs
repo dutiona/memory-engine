@@ -34,14 +34,13 @@
 //! of its own calls: this is for those your program makes.
 //!
 //! ```
-//! use std::sync::Arc;
-//!
 //! use memory_engine::traits::EmbeddingProvider;
 //! use memory_engine_embed::HttpEmbeddingProvider;
 //! use tokio::task::spawn_blocking;
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let url = "http://localhost:11434/v1/embeddings".to_string();
 //! # let server = wiremock::MockServer::start().await;
 //! # let answer = serde_json::json!({ "data": [{ "embedding": [0.1, 0.2, 0.3, 0.4] }] });
 //! # wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -49,18 +48,13 @@
 //! #     .mount(&server)
 //! #     .await;
 //! # let url = format!("{}/v1/embeddings", server.uri());
-//! // `url` is the server's, such as "http://localhost:11434/v1/embeddings".to_string()
-//! let provider = spawn_blocking(move || {
-//!     HttpEmbeddingProvider::new(url, "a-model".into(), "ollama".into(), None, 4, 30)
+//! let vector = spawn_blocking(move || {
+//!     let provider =
+//!         HttpEmbeddingProvider::new(url, "a-model".into(), "ollama".into(), None, 4, 30)?;
+//!     provider.embed("a text")
 //! })
 //! .await??;
-//! let provider = Arc::new(provider);
-//!
-//! let shared = Arc::clone(&provider);
-//! let vector = spawn_blocking(move || shared.embed("a text")).await??;
 //! assert_eq!(vector.len(), 4);
-//!
-//! spawn_blocking(move || drop(provider)).await?;
 //! # Ok(())
 //! # }
 //! ```
