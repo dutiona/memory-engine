@@ -320,25 +320,28 @@ impl MemoryEngine {
         self.storage.pending_segments().await
     }
 
-    /// What the ended segment `id` asks of the nightly job: the Homes it touched, whether one of
-    /// its memories still waits for a vector, and whether it ended without a summary.
+    /// What the segments of `listed` that belong to the session of segment `id` ask of the
+    /// nightly job, in ID order: the Homes each touched, whether one of its memories still waits
+    /// for a vector, and whether it ended without a summary. The session's events are read
+    /// once for all of them (#1397); `listed` is the caller's reading of
+    /// [`pending_segments`](Self::pending_segments).
     ///
     /// # Errors
     ///
-    /// `MemoryError::NotFound` when no segment has this ID, `MemoryError::Storage` on a backend
-    /// failure.
+    /// `MemoryError::NotFound` when no segment has the ID `id`, `MemoryError::Storage` on a
+    /// backend failure.
     ///
     /// # Examples
     ///
     /// ```
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
-    /// let err = engine.segment_work(7).await.unwrap_err();
+    /// let err = engine.session_work(7, &[7]).await.unwrap_err();
     /// assert!(matches!(err, memory_engine::MemoryError::NotFound(_)));
     /// # });
     /// ```
-    pub async fn segment_work(&self, id: i64) -> Result<SegmentWork> {
-        self.storage.segment_work(id).await
+    pub async fn session_work(&self, id: i64, listed: &[i64]) -> Result<Vec<SegmentWork>> {
+        self.storage.session_work(id, listed).await
     }
 
     /// What the nightly job orders `homes` by (#1366), one entry per Home in the order given:

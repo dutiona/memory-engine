@@ -173,7 +173,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("read_denylist_state", "read"),
     ("of", "counts a list: stores nothing"),
     ("pending_segments", "read"),
-    ("segment_work", "read"),
+    ("session_work", "read"),
     ("nightly_signals", "read"),
     ("nightly_backlog", "read"),
     ("nightly_names", "read"),

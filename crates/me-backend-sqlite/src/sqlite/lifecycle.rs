@@ -82,8 +82,9 @@ impl Lifecycle for SqliteBackend {
     }
 
     // READ
-    async fn segment_work(&self, id: i64) -> Result<SegmentWork> {
-        self.block_read(move |c| lifecycle::segment_work(c, id))
+    async fn session_work(&self, id: i64, listed: &[i64]) -> Result<Vec<SegmentWork>> {
+        let listed = listed.to_vec();
+        self.block_read(move |c| lifecycle::session_work(c, id, &listed))
             .await
     }
 

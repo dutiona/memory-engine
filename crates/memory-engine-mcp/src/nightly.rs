@@ -53,6 +53,10 @@ pub enum RunError {
     Failed(&'static str),
 }
 
+/// How many times one reading step of the job is dropped for a session start before it runs
+/// to its end (#1397).
+const GIVES_WAY: u32 = 3;
+
 /// The nightly job over one server's store, for its owner. Its clones share one run at a time.
 #[derive(Clone)]
 pub struct Nightly {
@@ -118,20 +122,34 @@ impl Nightly {
 
         let mut segments: Vec<SegmentWork> = Vec::new();
         let mut homes = BTreeSet::new();
-        let pending = self
+        // The run's one listing: it takes exactly these segments. Their work is read session
+        // by session, a session's events once for all its segments (#1397).
+        let listed: Arc<[i64]> = self
             .read(|engine| async move { engine.pending_segments().await })
-            .await?;
-        for id in pending {
-            let work = self
-                .read(|engine| async move { engine.segment_work(id).await })
+            .await?
+            .into();
+        let mut left: BTreeSet<i64> = listed.iter().copied().collect();
+        while let Some(&id) = left.first() {
+            let works = self
+                .read(|engine| {
+                    let listed = Arc::clone(&listed);
+                    async move { engine.session_work(id, &listed).await }
+                })
                 .await?;
-            if work.waiting {
-                run.waiting += 1;
-            } else {
-                homes.extend(work.homes.iter().copied());
-                segments.push(work);
+            // `id` leaves too, whatever the read returned: the loop ends.
+            left.remove(&id);
+            for work in works {
+                left.remove(&work.segment);
+                if work.waiting {
+                    run.waiting += 1;
+                } else {
+                    homes.extend(work.homes.iter().copied());
+                    segments.push(work);
+                }
             }
         }
+        // Session by session is not ID order: a report lists its segments as it always did.
+        segments.sort_unstable_by_key(|work| work.segment);
         homes.extend(
             self.read(|engine| async move { engine.nightly_backlog().await })
                 .await?,
@@ -271,6 +289,10 @@ impl Nightly {
     /// One reading step: begun while no session start is being read, dropped when one arrives
     /// and begun again after it. A dropped read stops its SQL (#1266). A stopping server begins
     /// none.
+    ///
+    /// A step gives way [`GIVES_WAY`] times: its next attempt still begins only while no start
+    /// is being read, then runs to its end, so starts that keep arriving do not hold a step off
+    /// for ever (#1397). A start that arrives meanwhile shares the read pool with it.
     async fn read<T, F>(
         &self,
         step: impl Fn(Arc<MemoryEngine>) -> F,
@@ -279,6 +301,7 @@ impl Nightly {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
+        let mut dropped = 0;
         loop {
             self.starts.quiet().await;
             // A dry run writes nothing, so only this look at the fence ends it on a stop.
@@ -288,7 +311,8 @@ impl Nightly {
             let mut task = tokio::spawn(step(Arc::clone(&self.engine)));
             let done = tokio::select! {
                 done = &mut task => done,
-                () = self.starts.arrival() => {
+                () = self.starts.arrival(), if dropped < GIVES_WAY => {
+                    dropped += 1;
                     task.abort();
                     task.await
                 }
@@ -760,6 +784,32 @@ mod tests {
         let report = run.await.unwrap().unwrap().unwrap();
         assert_eq!(report.units.len(), 1);
         assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
+    }
+
+    /// #1397: a step that a session start interrupts at every attempt gives way three times,
+    /// then runs to its end, and a start is still taken and released meanwhile.
+    #[tokio::test]
+    async fn a_read_that_starts_keep_interrupting_still_ends() {
+        let store = Store::new().await;
+        let starts = Arc::clone(&store.server.context);
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let step = |_: Arc<MemoryEngine>| {
+            let (starts, attempts) = (Arc::clone(&starts), Arc::clone(&attempts));
+            async move {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(attempt < 100, "the step is begun again without end");
+                // A session start arrives during every attempt, the last included.
+                let key = ("laptop".to_owned(), format!("start-{attempt}"));
+                let claim = Claim::take(&starts, key).expect("a start of its own");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(claim);
+                Ok(attempt)
+            }
+        };
+
+        let done = tokio::time::timeout(Duration::from_secs(30), store.job.read(step)).await;
+
+        assert_eq!(done.expect("the read ended").unwrap(), GIVES_WAY);
     }
 
     #[tokio::test]

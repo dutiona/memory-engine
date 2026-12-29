@@ -1138,7 +1138,7 @@ First use:
 4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly list`
    lists every kept run, and `nightly show` prints one of them or one held proposal with the memories it names.
 
-The first run reads the events of every ended segment once. On a host with a slow disk, compare session starts during a
+The first run reads every event of each session that has an ended segment, once. On a host with a slow disk, compare session starts during a
 run with a baseline before leaving the schedule on ([Recall log](#recall-log)).
 
 To turn the job off, remove the variable (and `MEMORY_MCP_OPERATOR_PORT`, if set) and restart. The marks, the reports,
@@ -1149,6 +1149,11 @@ the held proposals and the rescorings stay. Going back to an older image is a sc
 
 A run takes the Homes of the ended segments it has not marked, and the Homes whose latest unit was full or failed. A
 segment's Homes are those of the owner's Homes that its events, or the active memories made from them, are filed at.
+
+Before its units, a run reads: the IDs of the ended segments it has not marked, once, and it takes exactly those; then,
+for each session that has one of them, every event of that session on its machine, once whatever the number of its
+segments, with the active memories made from those segments' events; the Homes left from earlier runs; and what orders
+the Homes, the recall log included. A session cut into many segments used to be read once for each of them (#1397).
 
 The Homes run in the order that matters when a run cannot finish:
 
@@ -1195,12 +1200,14 @@ left no final message, or its last turn ended on an API error. A report holds no
 
 #### Session starts come first
 
-The run works in steps: the read of one segment, the read and comparison of one unit, the write of one unit. Before each
-step it waits until no session start (`POST /lifecycle/context`) is being read. A start that arrives during a reading
-step drops it: a dropped read stops its SQL within 1,000 SQLite instructions, and the step begins again once the start is
-served. A writing step is never interrupted, since no start waits for the store's write lock; the bound of 256 keeps it
-short. A comparison already on the blocking pool runs to its end, on the processor only. Starts that never stop hold the
-job off. `recall` calls do not.
+The run works in steps: the read of one session's segments, the read and comparison of one unit, the write of one unit.
+Before each step it waits until no session start (`POST /lifecycle/context`) is being read. A start that arrives during a
+reading step drops it: a dropped read stops its SQL within 1,000 SQLite instructions, and the step begins again once the
+start is served. A reading step gives way three times; its fourth attempt still begins only while no start is being
+read, then runs to its end, and a start that arrives meanwhile shares the read pool with it. A writing step is never
+interrupted, since no start waits for the store's write lock; the bound of 256 keeps it short. A comparison already on
+the blocking pool runs to its end, on the processor only. Starts that overlap without a gap still hold the job off.
+`recall` calls do not.
 
 #### The operator listener
 
