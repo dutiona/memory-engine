@@ -430,6 +430,7 @@ Pruning is never the model's (ADR-0020 §8).
 
 ```bash
 memory-engine-cli unforget 412
+memory-engine-cli unforget -9120   # a prompt
 ```
 
 The model's `forget` retracts a memory behind a tombstone and never deletes it (#1023); only this command reverses it.
@@ -442,6 +443,14 @@ for duplicates again at the next `consolidate`. It writes the store, so it takes
 
 To find what to unforget: `dump events` lists the forget call records (`"tool":"forget"`), `explain <id>` shows a
 fact's forget and its reason, then `unforget <id>`.
+
+**A prompt's forget** (#1339) is reversed by the prompt's negative ID, as `recall` showed it and as the forget's call
+record keeps it under `prompt_ids`: `memory-engine-cli unforget -9120`. It removes the tombstone that names that prompt,
+and no other: the prompts of its text show again, unless a memory's forget or an erasure still blocks the text, which
+it says. Output: `unforgot prompt -9120: back in recall`, or `…: still out of recall (another forget or an erasure
+blocks its text)`; `{"restored":[{"prompt_id":-9120,"active":true}]}`; `prompt_id=-9120 active=true`. A prompt that no
+forget names (another prompt of the same text may have been the one forgotten), or a number that names no prompt,
+exits 1. Forgetting a memory hides the prompts of exactly its text; `unforget` on that memory shows them again.
 
 #### `erase --fact <id>… [--with-receipt] | --machine <name> | --prompt <id> [--dry-run]` — Delete for Good
 

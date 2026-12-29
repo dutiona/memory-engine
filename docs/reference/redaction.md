@@ -313,6 +313,14 @@ event, and `MemoryEngine::record_lifecycle_event` redacts it before anything is 
 redaction tripwire lists it as gated. Capture is not restore: a captured event is redacted even though it is the
 client's own session.
 
+- **A kept prompt reaches `recall`** (#1339). A main agent's prompt that says something by itself is also kept, as
+  redacted, in the `prompts` table, and `recall` can show it to a later session of the same project
+  ([the prompts of past sessions](mcp-server.md#the-prompts-of-past-sessions)). So a secret that redaction missed in a
+  prompt, an unquoted plain-word password for instance, no longer only lies in the store: it can come back in an
+  answer. A name on the author denylist cannot: `recall` applies the list again when it answers, so a prompt stored
+  before the name was listed is shown with its placeholder, though its row and its full-text index still hold the
+  name. `forget` on the prompt hides it and every prompt of its text; `erase --prompt` takes it out of recall for
+  good; neither removes the text from the event log, which only `erase --machine` does.
 - **Texts.** A prompt, a final message and a compaction summary are redacted and kept in full. They are bounded at the
   wire only, by the route's 16 MiB body limit (`LIFECYCLE_BODY_BYTES`): the engine applies neither the 1 MiB payload
   check nor the 1 MiB fact check to them, so a text that fits the body is stored whole after redaction, whatever the

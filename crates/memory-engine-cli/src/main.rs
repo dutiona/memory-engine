@@ -72,10 +72,11 @@ enum Commands {
     /// Expire facts whose decayed importance falls below a threshold. Writes the store: run
     /// it with the server stopped
     Prune(commands::prune::PruneArgs),
-    /// Reverse a forget: return a forgotten fact to recall. Writes the store: run it with the
-    /// server stopped
+    /// Reverse a forget: return a forgotten fact, or a forgotten prompt, to recall. Writes the
+    /// store: run it with the server stopped
     Unforget {
-        /// Fact ID
+        /// Fact ID, or a prompt's negative ID
+        #[arg(allow_negative_numbers = true)]
         id: i64,
     },
     /// Delete a fact, or every fact and event a machine wrote: the one operation that

@@ -160,6 +160,11 @@ async fn forget_and_set_level_answer_not_found_alike() {
         let reply = server
             .tool("laptop", "set_level", json!({ "id": id, "level": "user" }))
             .await;
+        // A negative ID is a prompt's (#1339): refused whether or not one exists.
+        if id < 0 {
+            assert!(reply.is_error && reply.body.contains("prompt"), "{reply:?}");
+            continue;
+        }
         assert!(!reply.is_error, "set_level {id}: {reply:?}");
         bodies.push(reply.body);
     }
@@ -168,10 +173,11 @@ async fn forget_and_set_level_answer_not_found_alike() {
         .records()
         .into_iter()
         .map(|(_, payload, _)| payload)
-        .filter(|p| p["tool"] == "set_level")
+        .filter(|p| p["tool"] == "set_level" && p.get("fact_ids").is_some())
         .collect();
-    assert_eq!(moves.len(), ids.len(), "{moves:?}");
-    for (payload, id) in moves.iter().zip(ids) {
+    let ids = ids.map(|id| (id >= 0).then_some(id));
+    assert_eq!(moves.len(), ids.iter().flatten().count(), "{moves:?}");
+    for (payload, id) in moves.iter().zip(ids.into_iter().flatten()) {
         assert_eq!(payload["fact_ids"], json!([id]), "{payload}");
         assert!(
             payload.get("error").is_none() && payload.get("from").is_none(),

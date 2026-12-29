@@ -74,6 +74,31 @@ impl Retraction for SqliteBackend {
         let (outcome, embeddings) = self
             .block_write(move |c| {
                 let tx = c.unchecked_transaction().map_err(StorageError::backend)?;
+                // A negative ID is a prompt's (#1339): its event's row, negated.
+                if id < 0 {
+                    let event_id = id.saturating_neg();
+                    let shown = tombstones::unforget_prompt(&tx, &registry, event_id, now)?;
+                    let outcome = if let Some(shown) = shown {
+                        UnforgetOutcome::Restored {
+                            facts: vec![(id, shown)],
+                        }
+                    } else {
+                        let kept: bool = tx
+                            .query_row(
+                                "SELECT EXISTS (SELECT 1 FROM prompts WHERE event_id = ?1)",
+                                params![event_id],
+                                |r| r.get(0),
+                            )
+                            .map_err(StorageError::backend)?;
+                        if kept {
+                            UnforgetOutcome::NotForgotten
+                        } else {
+                            UnforgetOutcome::NotFound
+                        }
+                    };
+                    tx.commit().map_err(StorageError::backend)?;
+                    return Ok((outcome, Vec::new()));
+                }
                 let Some(restored) = tombstones::unforget(&tx, &registry, id, now)? else {
                     let exists: bool = tx
                         .query_row(

@@ -188,6 +188,28 @@ seed, so the search started from one text
 - **The seed holds different texts.** It skips a text it already holds of the same kind. Per kind, because the seed's
   memories need no evidence: a captured copy must not cost the remembered one its exemption.
 
+### The #1339 amendment
+
+§6 kept prompts in the event log only, so a decision the user stated was found later only if an agent repeated it
+([#1339](https://github.com/dutiona/memory-engine/issues/1339)). The owner asked for searchable prompts (2026-12-28):
+
+- **§6: a third rule-based projection.** A main agent's prompt that passes the keeping rule is kept, redacted, in a
+  table of its own with its own full-text index and vectors. It is not a memory: no fact, no place in the ANN index
+  or its snapshot sidecar, in consolidation, pruning or the nightly job. An export carries the table, and a restore
+  writes it. Tool events, subagent final messages and stops with outcome
+  `api_error` still stay in the event log only, and so do the prompts the rule does not keep.
+- **§8: `recall` shows them beside the memories, never among them.** At most five, under `prompts`, each with its date,
+  project and machine, labelled `prompt`: the store cannot tell a prompt the user typed from one a program sent, so the
+  answer never says "the user said". `results` keeps its ten places, its order and its scores. A prompt's ID is its
+  event's row, negated; `recall(id)`, `forget` and `unforget` take it, and `set_level` refuses it, since a prompt stays
+  in its project. The prompts of a session that has an open segment on the calling machine are left out, which is as
+  near as the server gets to "not the calling session's own": a request names no session.
+- **§8: forget and erase.** The tombstones of #1023 hide a prompt whose text they block, at every read. A prompt's
+  forget adds one tombstone that names it, and its `unforget` removes that one and no other.
+- **§9: the model recall record** keeps the prompts shown (ID, rank, channel scores, bytes) under `prompts`, apart from
+  `results` and `fact_ids`, so a query on the log written before means what it meant.
+- **The session-start block never holds a prompt.** It abstains without evidence of relevance, and prompts are many.
+
 ### The #1297 amendment
 
 `recall` showed every copy of a text too, so ten copies of one text could be the whole answer
@@ -440,12 +462,12 @@ Some activity is not captured at all, and the promise says nothing about it: a t
 - **The cap is 512 bytes.** Tool input, tool result and tool error are each cut to 512 bytes of UTF-8, back to a character boundary. That is at most 512 characters, and it is what `redact::cut` in `crates/memory-engine/src/redact/mod.rs` does.
 - **A sensitive-path stub** keeps the tool, the path, the outcome and the time, plus the event's provenance. The path is the matched path only; for a shell command, the matched token and never the command. Nothing of the input, the result or the error is kept.
 - **What becomes recallable.** A main-agent `stop` with outcome `completed` and a non-empty final message, and a main-agent `compact`, each become one Episodic fact under the event's project (or the machine's bucket, §7). Full-text search finds it at once; vector search finds it once it is embedded (#1021). A stop that a hook then continues still counts: it was a final message. The fact is valid from the event's client time, or from its receipt if that is earlier, so that a fast client clock cannot schedule a memory in the future (ADR-0003). §10 applies a separate eligibility rule to the session-start block. Compaction summaries and short final messages remain recallable.
-- **What stays in the event log only.** Prompts, tool events, subagent final messages and stops with outcome `api_error`. Facts the model remembers itself are stored as before.
+- **What stays in the event log only.** Tool events, subagent final messages, stops with outcome `api_error`, and the prompts the keeping rule drops; a kept prompt also has a row of its own (the #1339 amendment). Facts the model remembers itself are stored as before.
 - **The embedding drain is rate-limited and yields to interactive queries.** The rate is one embedding input in flight, shared by ME and KB, and no other limit (owner's decision, from dutiona/infra#77's measurements): three in flight drained no faster (2.77 vs 2.80 chunks/s of 541 tokens under load) and tripled a query's p95, while during a one-input drain under load a query's p95 was 175.0 ms (130-token items), 120.4 ms (256-token) and 320.9 ms (541-token), inside §10's 500 ms.
 
 #### Relation to ADR-0001
 
-ADR-0001 says: "Facts are consumer-derived via explicit `add_fact()` calls, not auto-projected from events." The two projections above are a narrow exception. They are rule-based, they are the only ones, and delivery forces them: the event and its effects commit in one transaction. ADR-0001 carries an "Amended by" line that points here.
+ADR-0001 says: "Facts are consumer-derived via explicit `add_fact()` calls, not auto-projected from events." The two projections above, and the kept prompts of the #1339 amendment, are a narrow exception. They are rule-based, they are the only ones, and delivery forces them: the event and its effects commit in one transaction. ADR-0001 carries an "Amended by" line that points here.
 
 ### 7. Project key and minimal scope contract
 

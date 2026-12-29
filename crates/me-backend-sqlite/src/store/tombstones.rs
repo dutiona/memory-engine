@@ -97,6 +97,11 @@ pub fn forget(
     now: Timestamp,
     record: i64,
 ) -> Result<(ForgetOutcome, Vec<i64>)> {
+    // A negative ID is a prompt's (#1339): its event's row, negated.
+    if id < 0 {
+        let outcome = forget_prompt(conn, id.saturating_neg(), homes, reason, now, record)?;
+        return Ok((outcome, Vec::new()));
+    }
     let homes_json = serde_json::to_string(homes).map_err(StorageError::backend)?;
     let content: Option<String> = conn
         .query_row(
@@ -233,6 +238,99 @@ pub fn unforget(
         now,
     )?;
     Ok(Some(restored))
+}
+
+/// Forget the prompt of event `event_id` (#1339, decision 9).
+///
+/// One tombstone names it, with its text's hash and the call record `record`, so that no read
+/// shows it or any prompt of the same text. A text that a tombstone blocks already answers
+/// `AlreadyForgotten` and adds none. A prompt outside `homes` answers as a missing one. A
+/// memory that holds the same text stays until it is forgotten itself.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a SQL failure.
+pub fn forget_prompt(
+    conn: &Connection,
+    event_id: i64,
+    homes: &[i64],
+    reason: &str,
+    now: Timestamp,
+    record: i64,
+) -> Result<ForgetOutcome> {
+    let homes_json = serde_json::to_string(homes).map_err(StorageError::backend)?;
+    let hash: Option<String> = conn
+        .query_row(
+            "SELECT content_hash FROM prompts
+              WHERE event_id = ?1 AND scope_id IN (SELECT value FROM json_each(?2))",
+            params![event_id, homes_json],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StorageError::backend)?;
+    let Some(hash) = hash else {
+        return Ok(ForgetOutcome::NotFound);
+    };
+    let blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM fact_tombstones WHERE content_hash = ?1)",
+            params![hash],
+            |r| r.get(0),
+        )
+        .map_err(StorageError::backend)?;
+    if blocked {
+        return Ok(ForgetOutcome::AlreadyForgotten);
+    }
+    conn.execute(
+        "INSERT INTO fact_tombstones (content_hash, reason, forgotten_at, record_event_id,
+                                      prompt_event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![hash, reason, now.to_rfc3339(), record, event_id],
+    )
+    .map_err(StorageError::backend)?;
+    Ok(ForgetOutcome::Forgotten)
+}
+
+/// Reverse the forget that named the prompt of event `event_id`: its tombstone goes, and no other.
+///
+/// `None` when no tombstone names it; else whether the prompt shows again, which it does not
+/// while another tombstone (a memory's forget, an erasure) still blocks its text. A maintenance
+/// record names the prompt.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a SQL failure.
+pub fn unforget_prompt(
+    conn: &Connection,
+    registry: &UpcasterRegistry,
+    event_id: i64,
+    now: Timestamp,
+) -> Result<Option<bool>> {
+    let hash: Option<String> = conn
+        .query_row(
+            "DELETE FROM fact_tombstones WHERE prompt_event_id = ?1 RETURNING content_hash",
+            params![event_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StorageError::backend)?;
+    let Some(hash) = hash else {
+        return Ok(None);
+    };
+    let blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM fact_tombstones WHERE content_hash = ?1)",
+            params![hash],
+            |r| r.get(0),
+        )
+        .map_err(StorageError::backend)?;
+    append_maintenance(
+        conn,
+        registry,
+        json!({ "op": "unforget", "prompt_ids": [event_id.saturating_neg()] }),
+        now,
+    )?;
+    Ok(Some(!blocked))
 }
 
 /// Append a maintenance record (`unforget`, `erase`): a `SystemEvent` at the root, source

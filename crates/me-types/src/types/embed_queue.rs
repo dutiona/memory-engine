@@ -58,6 +58,45 @@ pub struct PromptQueueStatus {
     pub failed: u64,
 }
 
+/// What a search of the prompts reads (#1339): the Homes, the query's two forms, and whose own
+/// prompts to leave out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptSearch {
+    /// The scope IDs of the Homes read; a prompt sits in exactly one.
+    pub homes: Vec<i64>,
+    /// The query as full-text terms, or none.
+    pub terms: Option<String>,
+    /// The query's vector with the digest of the identity that embedded it, or none: only the
+    /// prompts' vectors of that same identity are compared with it.
+    pub vector: Option<(Vec<f32>, String)>,
+    /// The calling machine: the prompts of a session with an open segment on it are left out,
+    /// which is as close as the server gets to "not the calling session's own".
+    pub machine: String,
+}
+
+/// One prompt a search found, or that an ID names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptHit {
+    /// The prompt, by its event's row. Its ID in `recall` is this number, negated.
+    pub event_id: i64,
+    /// The scope it is filed under.
+    pub scope_id: i64,
+    /// The machine the session ran on.
+    pub machine: String,
+    /// The session's identifier.
+    pub session_id: String,
+    /// When it was sent.
+    pub at: Timestamp,
+    /// Its searchable text.
+    pub content: String,
+    /// Its 1-based rank in the full-text channel and its `bm25`, when that channel found it.
+    pub text: Option<(usize, f64)>,
+    /// Its 1-based rank in the vector channel and its cosine, when that channel found it.
+    pub vector: Option<(usize, f32)>,
+    /// Its fused score; 0 for a prompt read by ID.
+    pub score: f64,
+}
+
 /// How a failed embedding attempt changes the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingFailure {

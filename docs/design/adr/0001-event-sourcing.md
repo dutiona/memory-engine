@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-03-10
-**Amended by:** ADR-0020 (two rule-based projections from lifecycle events)
+**Amended by:** ADR-0020 (two rule-based projections from lifecycle events, and a third, the kept prompts, by its #1339 amendment)
 
 ## Context
 

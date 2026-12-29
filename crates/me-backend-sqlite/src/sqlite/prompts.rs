@@ -3,7 +3,9 @@
 use async_trait::async_trait;
 use me_storage::prompts::PromptStore;
 use me_types::error::Result;
-use me_types::types::{EmbeddingFailure, NextPrompt, PromptQueueStatus, Timestamp};
+use me_types::types::{
+    EmbeddingFailure, NextPrompt, PromptHit, PromptQueueStatus, PromptSearch, Timestamp,
+};
 
 use super::SqliteBackend;
 use crate::store::prompts;
@@ -53,5 +55,25 @@ impl PromptStore for SqliteBackend {
     // READ
     async fn prompt_queue_status(&self) -> Result<PromptQueueStatus> {
         self.block_read(prompts::status).await
+    }
+
+    // READ
+    async fn search_prompts(&self, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>> {
+        let search = search.clone();
+        self.block_read(move |c| prompts::search(c, &search, limit))
+            .await
+    }
+
+    // READ
+    async fn get_prompt(
+        &self,
+        event_id: i64,
+        homes: &[i64],
+        machine: &str,
+    ) -> Result<Option<PromptHit>> {
+        let homes = homes.to_vec();
+        let machine = machine.to_owned();
+        self.block_read(move |c| prompts::get(c, event_id, &homes, &machine))
+            .await
     }
 }

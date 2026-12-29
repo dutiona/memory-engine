@@ -10,7 +10,7 @@ use rusqlite::{Connection, MAIN_DB};
 use crate::error::{EmbedderError, MemoryError, Result, StorageError};
 use crate::types::{
     EmbedQueueStatus, EmbeddingFailure, EmbeddingFingerprint, NextEmbedding, NextPrompt,
-    PendingEmbedding, PendingPrompt, PromptQueueStatus,
+    PendingEmbedding, PendingPrompt, PromptHit, PromptQueueStatus, PromptSearch,
 };
 
 use super::MemoryEngine;
@@ -371,6 +371,62 @@ impl MemoryEngine {
     pub async fn prompt_queue_status(&self) -> Result<PromptQueueStatus> {
         self.ensure_open()?;
         self.storage.prompt_queue_status().await
+    }
+
+    /// The prompts of past sessions nearest to a query (#1351), in the Homes at `scopes`, at
+    /// most `limit`, best first. A scope path that names no scope yet is skipped, as an
+    /// exact-set read of the memories skips it.
+    ///
+    /// `terms` is the query as full-text terms; `vector` is its vector with the fingerprint of
+    /// the provider that embedded it, and only the prompts' vectors of that identity are
+    /// compared with it. Never returned: a prompt whose text a forget or an erasure blocks, and
+    /// a prompt of a session that has an open segment on `machine`, the calling one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on a read failure.
+    pub async fn search_prompts(
+        &self,
+        scopes: &[String],
+        terms: Option<String>,
+        vector: Option<(Vec<f32>, &EmbeddingFingerprint)>,
+        machine: &str,
+        limit: usize,
+    ) -> Result<Vec<PromptHit>> {
+        self.ensure_open()?;
+        let search = PromptSearch {
+            homes: self.prompt_homes(scopes),
+            terms,
+            vector: vector.map(|(vector, fingerprint)| (vector, fingerprint.digest())),
+            machine: machine.to_owned(),
+        };
+        self.storage.search_prompts(&search, limit).await
+    }
+
+    /// The prompt whose event's row is `event_id`, when [`search_prompts`](Self::search_prompts)
+    /// over `scopes` from `machine` could return it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MemoryError::Storage` on a read failure.
+    pub async fn get_prompt(
+        &self,
+        event_id: i64,
+        scopes: &[String],
+        machine: &str,
+    ) -> Result<Option<PromptHit>> {
+        self.ensure_open()?;
+        self.storage
+            .get_prompt(event_id, &self.prompt_homes(scopes), machine)
+            .await
+    }
+
+    /// The scope IDs of the paths that name a scope.
+    fn prompt_homes(&self, scopes: &[String]) -> Vec<i64> {
+        scopes
+            .iter()
+            .filter_map(|path| self.resolve_scope_path(path))
+            .collect()
     }
 }
 
