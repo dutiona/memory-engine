@@ -816,7 +816,7 @@ impl MemoryEngine {
     }
 
     /// The author denylist this engine was built with: `None` when none was given, which is not an
-    /// empty one ([`MemoryEngineBuilder::denylist`]).
+    /// empty one ([`MemoryEngineBuilder::denylist`](builder::MemoryEngineBuilder::denylist)).
     #[must_use]
     pub fn denylist(&self) -> Option<&[String]> {
         self.denylist.as_deref()
