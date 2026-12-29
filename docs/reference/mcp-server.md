@@ -1144,7 +1144,7 @@ the held proposals and the rescorings stay. Going back to an older image is a sc
 #### What a run does
 
 A run takes the Homes of the ended segments it has not marked, and the Homes whose latest unit was full or failed. A
-segment's Homes are the scopes of its events and the current scopes of the active memories made from them.
+segment's Homes are those of the owner's Homes that its events, or the active memories made from them, are filed at.
 
 The Homes run in the order that matters when a run cannot finish:
 
@@ -1232,9 +1232,10 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 - A segment with a memory still in the [embedding queue](#embedding-queue) waits, and the run counts it (`waiting`). A
   server with no embedder never drains the queue, so such a segment waits for good.
 - A memory the embedder refused for good is never read by a unit.
-- A unit over a scope that is no Home of the owner (the root, a nested legacy scope) fails every night with class
-  `conflict`. Its segment stays unmarked, and each run adds rows to `nightly_units`.
-- A segment whose events were all erased has no Home, so it is never marked.
+- A scope that is no Home of the owner (the root, a nested legacy scope) gets no unit, and no segment waits for it. The
+  line that ends a run counts such scopes (`outside`); the report does not.
+- A segment with no Home is never marked, and each run reads it again: its events were all erased, or are all filed at
+  such scopes.
 - An error that is no unit's own ends the run, such as any error reading a segment's work. `status` then says
   `did not finish`. It says the same while a run is still going.
 - No retention rule prunes `nightly_units`.

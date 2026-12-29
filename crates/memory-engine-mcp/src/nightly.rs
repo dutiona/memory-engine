@@ -23,7 +23,7 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
-use memory_engine::error::Result;
+use memory_engine::error::{MemoryError, Result};
 use memory_engine::types::nightly::{
     HomeSignal, NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
 };
@@ -87,10 +87,12 @@ impl Nightly {
     /// Run the job once; `None`, at once, when a run is in progress.
     ///
     /// The run takes the Homes of the ended segments it has not marked, and those whose last
-    /// unit was full or failed, one unit each, in the order of [`ordered`]. A segment with a memory that waits for its vector
-    /// is left for later and counted. A segment is marked with the last of its Homes, once all
-    /// of them have run. A unit that errors or panics fails alone: its record says so, and the
-    /// next run takes its Home again. A `dry_run` writes nothing: its units have no ID.
+    /// unit was full or failed, one unit each: the Home served last first, then the oldest work.
+    /// A segment with a memory that waits for its vector is left for later and counted. A segment
+    /// is marked with the last of its Homes, once all of them have run. A unit that errors or
+    /// panics fails alone: its record says so, and the next run takes its Home again. A scope
+    /// that is no Home of the owner is left out, and the run's last log line counts those. A
+    /// `dry_run` writes nothing: its units have no ID.
     ///
     /// # Errors
     ///
@@ -135,7 +137,8 @@ impl Nightly {
                 .await?,
         );
 
-        let homes: Vec<i64> = homes.into_iter().collect();
+        let outside = self.outside(&homes).await?;
+        let homes: Vec<i64> = homes.difference(&outside).copied().collect();
         let signals = self
             .read(|engine| {
                 let homes = homes.clone();
@@ -171,6 +174,7 @@ impl Nightly {
             units = units.len(),
             failed = failed.len(),
             waiting = run.waiting,
+            outside = outside.len(),
             dry_run,
             "the nightly run ended"
         );
@@ -192,6 +196,26 @@ impl Nightly {
             }
         };
         Ok(Some(RunReport { run, units, names }))
+    }
+
+    /// The scopes among `homes` that are no Home of the owner: no unit can ever run over one, so
+    /// the run leaves them out and no segment waits for them.
+    async fn outside(&self, homes: &BTreeSet<i64>) -> std::result::Result<BTreeSet<i64>, RunError> {
+        let user = self.user;
+        self.read(|engine| {
+            let homes = homes.clone();
+            async move {
+                let mut outside = BTreeSet::new();
+                for home in homes {
+                    if let Err(MemoryError::Conflict(_)) = engine.visibility_class(home, user).await
+                    {
+                        outside.insert(home);
+                    }
+                }
+                Ok(outside)
+            }
+        })
+        .await
     }
 
     /// The unit of `home`: read and, unless `dry_run`, committed with the segments `finished`.
@@ -822,6 +846,35 @@ mod tests {
         assert_eq!(unit(&report, p).record.segments, [in_p]);
         assert_eq!(store.pending().await, [0_i64; 0]);
         assert_eq!(store.number(marked), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scope_that_is_no_home_never_runs_and_holds_no_segment() {
+        let store = Store::new().await;
+        let nested = "user:alice/project:p/session:old";
+        store.engine().ensure_scope_path(nested).await.unwrap();
+        store.prompt(nested, "alone", 0).await;
+        let alone = store.end_sessions().await;
+        store.prompt(P, "both", 0).await;
+        store.prompt(nested, "both", 60).await;
+        let both = *store.end_sessions().await.last().unwrap();
+        let (p, nested) = (store.scope(P), store.scope(nested));
+        // What an earlier version kept of it.
+        store
+            .engine()
+            .fail_unit(nested, Timestamp::now(), "conflict")
+            .await
+            .unwrap();
+
+        let dry = ran(&store.job, true).await;
+        let (first, second) = (store.run().await, store.run().await);
+        assert_eq!(
+            [&dry, &first, &second].map(outcomes),
+            [vec![(p, None)], vec![(p, None)], vec![]]
+        );
+        assert_eq!(unit(&first, p).record.segments, [both]);
+        assert_eq!(store.pending().await, alone);
+        assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 2);
     }
 
     #[tokio::test]
