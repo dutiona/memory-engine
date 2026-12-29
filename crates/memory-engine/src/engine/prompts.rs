@@ -227,7 +227,7 @@ pub const INDEX_BATCH: usize = 1_000;
 /// The live hooks never deliver that message as a prompt, and today's importer reads it as a
 /// compaction; events of an older import hold it as a prompt.
 pub const CONTINUATION_MARKER: &str =
-    "This session is being continued from a previous conversation";
+    "This session is being continued from a previous conversation that ran out of context";
 
 /// The distinct words below which a prompt says nothing alone ("yes", "2. ok"): the floor of a
 /// final message in the session-start block.
@@ -443,9 +443,12 @@ mod tests {
             Err(NotKept::Continuation),
             "leading space does not hide it"
         );
-        // A person who quotes the sentence further down is still kept.
-        let quoted = format!("why does the summary start with \"{}\"?", &summary[..58]);
+        // A person who quotes the whole sentence further down is still kept, and so is one
+        // whose own sentence only starts as the harness's does.
+        let quoted = format!("why does the summary start with \"{CONTINUATION_MARKER}\"?");
         assert_eq!(searchable(&quoted).as_deref(), Ok(quoted.as_str()));
+        let own = "This session is being continued from a previous conversation, so where were we?";
+        assert_eq!(searchable(own).as_deref(), Ok(own));
     }
 
     #[test]
