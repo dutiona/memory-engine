@@ -9,7 +9,11 @@
 
 use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::inspect::PromptSnapshot;
-use me_types::types::{EmbeddingFailure, NextPrompt, PendingPrompt, PromptQueueStatus, Timestamp};
+use me_types::types::search::RRF_K;
+use me_types::types::{
+    EmbeddingFailure, NextPrompt, PendingPrompt, PromptHit, PromptQueueStatus, PromptSearch,
+    Timestamp,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::facts::content_hash;
@@ -256,6 +260,185 @@ pub fn status(conn: &Connection) -> Result<PromptQueueStatus> {
         },
     )
     .map_err(|e| StorageError::backend(e).into())
+}
+
+/// How deep each channel of a search reads before the two are fused.
+const DEPTH: usize = 50;
+
+/// What a session may be shown of the Homes `?1` (a JSON array), asked from machine `?2`: not a
+/// prompt whose text a tombstone blocks, and not one of a session that has an open segment on
+/// that machine, which is how the calling session's own prompts are left out.
+const VISIBLE: &str = "p.scope_id IN (SELECT value FROM json_each(?1))
+     AND NOT EXISTS (SELECT 1 FROM fact_tombstones t WHERE t.content_hash = p.content_hash)
+     AND NOT EXISTS (SELECT 1 FROM lifecycle_segments s
+                      WHERE s.machine = ?2 AND s.session_id = p.session_id AND s.ended_by IS NULL)";
+
+fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptHit> {
+    let at: String = row.get(4)?;
+    Ok(PromptHit {
+        event_id: row.get(0)?,
+        scope_id: row.get(1)?,
+        machine: row.get(2)?,
+        session_id: row.get(3)?,
+        at: parse_timestamp(&at)?,
+        content: row.get(5)?,
+        text: None,
+        vector: None,
+        score: 0.0,
+    })
+}
+
+/// The prompt `event_id`, when a search of `homes` from `machine` could return it: in one of the
+/// Homes, its text not blocked, its session not open on that machine.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a query failure.
+pub fn get(
+    conn: &Connection,
+    event_id: i64,
+    homes: &[i64],
+    machine: &str,
+) -> Result<Option<PromptHit>> {
+    let homes = serde_json::to_string(homes).map_err(StorageError::backend)?;
+    conn.query_row(
+        &format!(
+            "SELECT p.event_id, p.scope_id, p.machine, p.session_id, p.at, p.content
+               FROM prompts p WHERE p.event_id = ?3 AND {VISIBLE}"
+        ),
+        params![homes, machine, event_id],
+        hit,
+    )
+    .optional()
+    .map_err(|e| StorageError::backend(e).into())
+}
+
+/// The prompts among `ranked` that may still be shown, with their texts: the read after the
+/// ranking, which applies [`VISIBLE`] again, so a forget that commits in between hides its prompt.
+fn shown(conn: &Connection, homes: &str, machine: &str, ranked: &[i64]) -> Result<Vec<PromptHit>> {
+    let wanted = serde_json::to_string(ranked).map_err(StorageError::backend)?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT p.event_id, p.scope_id, p.machine, p.session_id, p.at, p.content
+               FROM prompts p
+              WHERE p.event_id IN (SELECT value FROM json_each(?3)) AND {VISIBLE}"
+        ))
+        .map_err(classify)?;
+    let found = stmt
+        .query_map(params![homes, machine, wanted], hit)
+        .map_err(classify)?;
+    Ok(found.collect::<rusqlite::Result<_>>().map_err(classify)?)
+}
+
+/// The prompts of `search.homes` nearest to the query, at most `limit`, best first.
+///
+/// Two channels, each [`DEPTH`] deep: the full-text index, and the vectors that the query's own
+/// embedding identity made, compared by cosine. They are fused by reciprocal rank as the
+/// memories' are. A text comes once, at its newest date. The texts are fetched after the
+/// ranking by a read that applies [`VISIBLE`] again, so a forget that commits in between hides
+/// its prompt.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a query failure or a vector that is no whole number of `f32`.
+pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>> {
+    let homes = serde_json::to_string(&search.homes).map_err(StorageError::backend)?;
+    let mut text: Vec<(i64, f64)> = Vec::new();
+    if let Some(terms) = &search.terms {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT p.event_id, bm25(prompts_fts) AS score
+                   FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
+                  WHERE prompts_fts MATCH ?3 AND {VISIBLE}
+                  ORDER BY score, p.event_id LIMIT {DEPTH}"
+            ))
+            .map_err(classify)?;
+        text = stmt
+            .query_map(params![homes, search.machine, terms], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(classify)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(classify)?;
+    }
+    let mut vector: Vec<(i64, f32)> = Vec::new();
+    if let Some((query, identity)) = &search.vector {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT p.event_id, p.embedding FROM prompts p
+                  WHERE p.embedded_by = ?3 AND p.embedding IS NOT NULL AND {VISIBLE}"
+            ))
+            .map_err(classify)?;
+        let mut rows = stmt
+            .query(params![homes, search.machine, identity])
+            .map_err(classify)?;
+        while let Some(row) = rows.next().map_err(classify)? {
+            let blob: Vec<u8> = row.get(1).map_err(classify)?;
+            // A vector of another width is not this identity's: it is not compared.
+            if blob.len() == query.len() * 4 {
+                let stored = deserialize_embedding(&blob, query.len())?;
+                let cosine = me_types::math::cosine_similarity(query, &stored);
+                vector.push((row.get(0).map_err(classify)?, cosine));
+            }
+        }
+        vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        vector.truncate(DEPTH);
+    }
+
+    // Reciprocal rank fusion, as `me_query::rrf_merge` does for the memories.
+    let reciprocal = |rank: usize| {
+        1.0 / f64::from(RRF_K.saturating_add(u32::try_from(rank).unwrap_or(u32::MAX)))
+    };
+    let mut fused: std::collections::HashMap<i64, PromptHit> = std::collections::HashMap::new();
+    let mut ranked: Vec<i64> = text
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(vector.iter().map(|(id, _)| *id))
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup();
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    for found in shown(conn, &homes, &search.machine, &ranked)? {
+        fused.insert(found.event_id, found);
+    }
+    for (place, &(id, score)) in text.iter().enumerate() {
+        if let Some(hit) = fused.get_mut(&id) {
+            hit.text = Some((place + 1, score));
+            hit.score += reciprocal(place + 1);
+        }
+    }
+    for (place, &(id, cosine)) in vector.iter().enumerate() {
+        if let Some(hit) = fused.get_mut(&id) {
+            hit.vector = Some((place + 1, cosine));
+            hit.score += reciprocal(place + 1);
+        }
+    }
+    let mut hits: Vec<PromptHit> = fused.into_values().collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.event_id.cmp(&b.event_id))
+    });
+    // A text once, in its best copy's place and at its newest date.
+    let mut once: Vec<PromptHit> = Vec::new();
+    for found in hits {
+        match once.iter_mut().find(|kept| kept.content == found.content) {
+            Some(kept) if found.at > kept.at => {
+                *kept = PromptHit {
+                    text: kept.text,
+                    vector: kept.vector,
+                    score: kept.score,
+                    ..found
+                };
+            }
+            Some(_) => {}
+            None => once.push(found),
+        }
+    }
+    once.truncate(limit);
+    Ok(once)
 }
 
 /// Take prompt `event_id` out of recall for good; `false` when no such prompt is kept.
@@ -779,5 +962,307 @@ mod tests {
             next(&conn, at(1_000), "old").unwrap(),
             NextPrompt::NotBefore(at(5_000))
         );
+    }
+
+    /// A prompt of `session` in scope `scope`, sent at `at(secs)`.
+    fn prompt(conn: &Connection, id: i64, scope: i64, session: &str, secs: i64, text: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO scopes (id, parent_id, label, depth) VALUES (?1, 1, ?2, 1)",
+            params![scope, format!("project:{scope}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (id, timestamp, event_type, payload, source, session_id, scope_id)
+             VALUES (?1, '2026-01-01T00:00:00Z', 'Interaction', '{}', 'lifecycle', ?2, ?3)",
+            params![id, session, scope],
+        )
+        .unwrap();
+        assert!(insert(conn, id, scope, "laptop", session, at(secs), text, at(secs)).unwrap());
+    }
+
+    /// A segment of `session` on `machine`, open unless `ended`.
+    fn segment(conn: &Connection, machine: &str, session: &str, ended: bool) {
+        conn.execute(
+            "INSERT INTO lifecycle_segments
+                 (machine, session_id, number, start_key, last_key, received_at, ended_by, ended_at)
+             VALUES (?1, ?2, 1, 'k', 'k', '2026-01-01T00:00:00Z', ?3, ?4)",
+            params![
+                machine,
+                session,
+                ended.then_some("idle"),
+                ended.then_some("2026-01-01T01:00:00Z")
+            ],
+        )
+        .unwrap();
+    }
+
+    fn asked(homes: &[i64], terms: Option<&str>, vector: Option<(&[f32], &str)>) -> PromptSearch {
+        PromptSearch {
+            homes: homes.to_vec(),
+            terms: terms.map(str::to_owned),
+            vector: vector.map(|(v, identity)| (v.to_vec(), identity.to_owned())),
+            machine: "laptop".to_owned(),
+        }
+    }
+
+    fn found(conn: &Connection, search: &PromptSearch) -> Vec<i64> {
+        super::search(conn, search, 5)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.event_id)
+            .collect()
+    }
+
+    /// #1351: a prompt is found by its words and by the vectors of the query's own identity,
+    /// in the Homes read only, and the two channels are fused.
+    #[test]
+    fn prompts_are_found_by_words_and_by_vectors_of_the_querys_identity() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(
+            &conn,
+            1,
+            2,
+            "s1",
+            1,
+            "why does the heron wade in the shallows",
+        );
+        prompt(
+            &conn,
+            2,
+            2,
+            "s2",
+            2,
+            "where does the kestrel build its nest",
+        );
+        prompt(&conn, 3, 3, "s3", 3, "the heron of another project");
+        complete(&conn, 1, &[1.0, 0.0, 0.0, 0.0], "model", 4).unwrap();
+        complete(&conn, 2, &[0.0, 1.0, 0.0, 0.0], "model", 4).unwrap();
+
+        // Words alone: the Home read, never another.
+        assert_eq!(found(&conn, &asked(&[2], Some("heron"), None)), [1]);
+        assert_eq!(found(&conn, &asked(&[2, 3], Some("heron"), None)), [3, 1]);
+        assert_eq!(
+            found(&conn, &asked(&[2], Some("osprey"), None)),
+            Vec::<i64>::new()
+        );
+        // The vector alone: nearest first, and only what the same identity embedded.
+        let near_two = [0.1, 0.9, 0.0, 0.0];
+        assert_eq!(
+            found(&conn, &asked(&[2], None, Some((&near_two, "model")))),
+            [2, 1]
+        );
+        assert_eq!(
+            found(&conn, &asked(&[2], None, Some((&near_two, "another")))),
+            Vec::<i64>::new()
+        );
+        // Both: a prompt found by both channels ranks before one found by one.
+        let hits = super::search(
+            &conn,
+            &asked(&[2], Some("heron"), Some((&near_two, "model"))),
+            5,
+        )
+        .unwrap();
+        assert_eq!(hits.iter().map(|h| h.event_id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(hits[0].text.map(|(rank, _)| rank), Some(1));
+        assert_eq!(hits[0].vector.map(|(rank, _)| rank), Some(2));
+        assert_eq!(
+            (hits[1].text, hits[1].vector.map(|(rank, _)| rank)),
+            (None, Some(1))
+        );
+        assert!(hits[0].score > hits[1].score);
+        assert_eq!(hits[0].machine, "laptop");
+        assert_eq!((hits[0].session_id.as_str(), hits[0].at), ("s1", at(1)));
+    }
+
+    /// #1351, decisions 4 and 9: not the prompts of a session open on the calling machine, and
+    /// not a text that a tombstone blocks; both by search and by ID.
+    #[test]
+    fn a_blocked_text_and_an_open_session_are_not_shown() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "open", 1, "why does the heron wade");
+        prompt(&conn, 2, 2, "ended", 2, "the heron fishes at dawn");
+        prompt(&conn, 3, 2, "elsewhere", 3, "a heron on the desktop");
+        segment(&conn, "laptop", "open", false);
+        segment(&conn, "laptop", "ended", true);
+        segment(&conn, "desktop", "elsewhere", false);
+        let heron = asked(&[2], Some("heron"), None);
+        assert_eq!(found(&conn, &heron), [2, 3]);
+        assert_eq!(get(&conn, 1, &[2], "laptop").unwrap(), None);
+        assert_eq!(get(&conn, 2, &[2], "laptop").unwrap().unwrap().event_id, 2);
+        assert_eq!(get(&conn, 2, &[3], "laptop").unwrap(), None);
+        // The same session, asked from the machine it is not open on.
+        assert_eq!(get(&conn, 1, &[2], "desktop").unwrap().unwrap().event_id, 1);
+
+        conn.execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at) VALUES (?1, '2026-01-02T00:00:00Z')",
+            [content_hash("the heron fishes at dawn")],
+        )
+        .unwrap();
+        assert_eq!(found(&conn, &heron), [3]);
+        assert_eq!(get(&conn, 2, &[2], "laptop").unwrap(), None);
+        conn.execute("DELETE FROM fact_tombstones", []).unwrap();
+        assert_eq!(found(&conn, &heron), [2, 3]);
+    }
+
+    /// A forget that commits after the ranking and before the texts are read hides its prompt.
+    #[test]
+    fn a_forget_between_the_ranking_and_the_read_hides_the_prompt() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "s1", 1, "why does the heron wade");
+        prompt(&conn, 2, 2, "s2", 2, "the heron fishes at dawn");
+        let ranked = found(&conn, &asked(&[2], Some("heron"), None));
+        assert_eq!(ranked.len(), 2);
+        conn.execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at) VALUES (?1, '2026-01-02T00:00:00Z')",
+            [content_hash("the heron fishes at dawn")],
+        )
+        .unwrap();
+        let read: Vec<i64> = shown(&conn, "[2]", "laptop", &ranked)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.event_id)
+            .collect();
+        assert_eq!(read, [1]);
+    }
+
+    /// A text comes once, at its newest date, and at most `limit` prompts come.
+    #[test]
+    fn a_text_comes_once_at_its_newest_date() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "s1", 10, "run the heron suite again");
+        prompt(&conn, 2, 2, "s2", 30, "run the heron suite again");
+        prompt(&conn, 3, 2, "s3", 20, "run the heron suite again");
+        for id in 4..12 {
+            prompt(&conn, id, 2, "s4", id, &format!("heron note number {id}"));
+        }
+        // Eleven prompts name the heron: five come.
+        let hits = super::search(&conn, &asked(&[2], Some("heron"), None), 5).unwrap();
+        assert_eq!(hits.len(), 5);
+        // Three hold the same text: it comes once, at the date of its newest copy.
+        let hits = super::search(&conn, &asked(&[2], Some("suite"), None), 5).unwrap();
+        let once: Vec<(i64, Timestamp)> = hits.iter().map(|hit| (hit.event_id, hit.at)).collect();
+        assert_eq!(once, [(2, at(30))]);
+    }
+
+    /// #1351, decision 9, each rule in both directions: a prompt's forget hides every prompt of
+    /// its text and is reversed by its own `unforget` and by no other; a memory's forget or an
+    /// erasure of the same text keeps its block.
+    #[test]
+    fn a_prompt_is_forgotten_and_unforgotten_by_the_tombstone_that_names_it() {
+        use me_types::types::ForgetOutcome;
+        let conn = crate::test_util::setup_memory_db();
+        let registry = UpcasterRegistry::new();
+        prompt(&conn, 1, 2, "s1", 1, "run the heron suite again");
+        prompt(&conn, 2, 2, "s2", 2, "run the heron suite again");
+        prompt(&conn, 3, 2, "s3", 3, "the heron fishes at dawn");
+        let heron = asked(&[2], Some("heron"), None);
+        let record = |conn: &Connection| {
+            conn.execute(
+                "INSERT INTO events (timestamp, event_type, payload, source, scope_id)
+                 VALUES ('2026-01-02T00:00:00Z', 'MemoryOp', '{}', 'mcp', 1)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let forget = |conn: &Connection, id: i64, homes: &[i64]| {
+            let record = record(conn);
+            tombstones::forget(conn, id, homes, "typed by mistake", at(50), record)
+                .unwrap()
+                .0
+        };
+        let stones = |conn: &Connection| -> Vec<(Option<i64>, Option<i64>)> {
+            conn.prepare("SELECT prompt_event_id, record_event_id FROM fact_tombstones ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        // A prompt outside the caller's Homes answers as a missing one, and nothing is written.
+        assert_eq!(forget(&conn, -1, &[3]), ForgetOutcome::NotFound);
+        assert_eq!(forget(&conn, -99, &[2]), ForgetOutcome::NotFound);
+        assert_eq!(stones(&conn), []);
+
+        // One tombstone that names the prompt hides both prompts of its text.
+        assert_eq!(forget(&conn, -1, &[2]), ForgetOutcome::Forgotten);
+        assert_eq!(found(&conn, &heron), [3]);
+        assert_eq!(forget(&conn, -2, &[2]), ForgetOutcome::AlreadyForgotten);
+        assert_eq!(forget(&conn, -1, &[2]), ForgetOutcome::AlreadyForgotten);
+        assert_eq!(stones(&conn).len(), 1);
+        assert_eq!(stones(&conn)[0].0, Some(1));
+
+        // `unforget` on the prompt no tombstone names changes nothing; on the named one both
+        // show again.
+        assert_eq!(
+            tombstones::unforget_prompt(&conn, &registry, 2, at(60)).unwrap(),
+            None
+        );
+        assert_eq!(found(&conn, &heron).len(), 1);
+        assert_eq!(
+            tombstones::unforget_prompt(&conn, &registry, 1, at(60)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(stones(&conn), []);
+        let mut back = found(&conn, &heron);
+        back.sort_unstable();
+        assert_eq!(
+            back,
+            [2, 3],
+            "the text once, at its newest copy, and the other prompt"
+        );
+
+        // A forgotten memory of the same text that was then erased left a tombstone with no fact:
+        // with its forget record or without, a prompt's `unforget` never lifts it.
+        for with_record in [true, false] {
+            let kept = with_record.then(|| record(&conn));
+            conn.execute(
+                "INSERT INTO fact_tombstones (content_hash, forgotten_at, record_event_id)
+                 VALUES (?1, '2026-01-03T00:00:00Z', ?2)",
+                params![content_hash("run the heron suite again"), kept],
+            )
+            .unwrap();
+            assert_eq!(found(&conn, &heron), [3]);
+            assert_eq!(forget(&conn, -1, &[2]), ForgetOutcome::AlreadyForgotten);
+            for id in [1, 2] {
+                assert_eq!(
+                    tombstones::unforget_prompt(&conn, &registry, id, at(70)).unwrap(),
+                    None
+                );
+            }
+            assert_eq!(
+                found(&conn, &heron),
+                [3],
+                "the erased memory keeps its block"
+            );
+            conn.execute("DELETE FROM fact_tombstones", []).unwrap();
+        }
+
+        // A prompt's forget, then another block on the same text: `unforget` removes the
+        // prompt's own tombstone and says that the text is still out of recall.
+        assert_eq!(forget(&conn, -3, &[2]), ForgetOutcome::Forgotten);
+        conn.execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at) VALUES (?1, '2026-01-03T00:00:00Z')",
+            [content_hash("the heron fishes at dawn")],
+        )
+        .unwrap();
+        assert_eq!(
+            tombstones::unforget_prompt(&conn, &registry, 3, at(80)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(stones(&conn), [(None, None)]);
+        assert_eq!(found(&conn, &heron).len(), 1);
+
+        // Forgotten, then erased: the name goes with the row, and no `unforget` finds it.
+        conn.execute("DELETE FROM fact_tombstones", []).unwrap();
+        assert_eq!(forget(&conn, -3, &[2]), ForgetOutcome::Forgotten);
+        assert!(erase(&conn, 3, at(90)).unwrap());
+        assert_eq!(
+            tombstones::unforget_prompt(&conn, &registry, 3, at(95)).unwrap(),
+            None
+        );
+        assert!(tombstones::blocks(&conn, "the heron fishes at dawn").unwrap());
+        assert!(stones(&conn).iter().all(|(named, _)| named.is_none()));
     }
 }

@@ -4,7 +4,9 @@
 
 use async_trait::async_trait;
 use me_types::error::Result;
-use me_types::types::{EmbeddingFailure, NextPrompt, PromptQueueStatus, Timestamp};
+use me_types::types::{
+    EmbeddingFailure, NextPrompt, PromptHit, PromptQueueStatus, PromptSearch, Timestamp,
+};
 
 /// The prompts' vectors.
 ///
@@ -52,4 +54,20 @@ pub trait PromptStore: Send + Sync {
 
     /// The prompts kept, those with no vector yet and those the embedder refused.
     async fn prompt_queue_status(&self) -> Result<PromptQueueStatus>;
+
+    /// The prompts of `search.homes` nearest to the query, at most `limit`, best first (#1351).
+    ///
+    /// Never a prompt whose text a tombstone blocks, nor one of a session that has an open
+    /// segment on `search.machine`. A text comes once, at its newest date. Only the vectors
+    /// that the query's own embedding identity made are compared with it.
+    async fn search_prompts(&self, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>>;
+
+    /// The prompt `event_id`, when [`search_prompts`](Self::search_prompts) over `homes` from
+    /// `machine` could return it.
+    async fn get_prompt(
+        &self,
+        event_id: i64,
+        homes: &[i64],
+        machine: &str,
+    ) -> Result<Option<PromptHit>>;
 }

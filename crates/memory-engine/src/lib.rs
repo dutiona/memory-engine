@@ -315,9 +315,9 @@ pub use me_types::types::{
     NewFact, NewFactBuilder, NewLineageRecord, NewSummary, NextEmbedding, NextPrompt, Outcome,
     OutcomeClass, OutcomeCounts, ParseActivityStatusError, PendingEmbedding, PendingPrompt,
     ProjectContext, PromoteOutcome, PromoteRequest, PromotionProvenance, PromotionResult,
-    PromptQueueStatus, RecordActivityRequest, RecordActivityResult, RecordedEmbedding,
-    RelationType, ScopeNode, ScopeQuery, ServedArtifact, SessionCheckpoint, SessionFact, Summary,
-    VisibilityClass,
+    PromptHit, PromptQueueStatus, PromptSearch, RecordActivityRequest, RecordActivityResult,
+    RecordedEmbedding, RelationType, ScopeNode, ScopeQuery, ServedArtifact, SessionCheckpoint,
+    SessionFact, Summary, VisibilityClass,
 };
 
 // Storage port — tight flat re-export of the umbrella + cross-cutting types only.
