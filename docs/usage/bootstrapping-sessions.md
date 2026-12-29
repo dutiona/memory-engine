@@ -110,7 +110,7 @@ Every `.md` file under the folder is taken for a memory, but each `MEMORY.md` in
 `~/.claude/projects`, which can hold other Markdown files.
 
 A log that a hook or a script keeps there is no memory either, and is skipped: a file of which at least half of the lines
-start with a date and a time, as `- [2026-10-05 14:00 UTC] …`. The report names each one. If one of them is a note of yours,
+that are not blank start with a date and a time, as `- [2026-10-05 14:00 UTC] …`. The report names each one. If one of them is a note of yours,
 give it front matter (`---`, `name: decisions`, `---` at its top), and the next run takes it. A log that an earlier release
 imported stays in the store until you forget or erase it. With `--server-url` it is the server that skips them, so an older
 server still takes them.

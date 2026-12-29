@@ -284,7 +284,6 @@ async fn one_refused_text_does_not_stop_the_others_and_is_counted() {
     assert_eq!(setup.count("SELECT COUNT(*) FROM embed_queue"), 1);
 }
 
-/// An embedder that fails one text goes on; one that fails them all is not asked for every text.
 /// Beside a note, an activity log is no memory, and the command names it (#1383).
 #[test]
 fn an_activity_log_is_named_and_not_a_memory() {
@@ -325,6 +324,7 @@ fn an_activity_log_is_named_and_not_a_memory() {
     }
 }
 
+/// An embedder that fails one text goes on; one that fails them all is not asked for every text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_answer_leaves_only_its_memory_waiting() {
     let setup = Setup::new();
