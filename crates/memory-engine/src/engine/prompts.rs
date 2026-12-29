@@ -40,8 +40,9 @@ pub struct IndexReport {
     /// blocks the text), `no_text`, `malformed` (the payload is no JSON), `root_scope`, or
     /// `incomplete` (no machine or no session).
     pub skipped: std::collections::BTreeMap<String, usize>,
-    /// The texts, after redaction, by how they open: `plain`, `comment`, `command`, or
-    /// `tag <name>`. Counted for the events that have a text, a project, a machine and a session.
+    /// The texts, after redaction, by how they open: `plain`, `comment`, `command`, `tag <name>`
+    /// for a tag a harness writes, `tag ide`, or `tag other`. Counted for the events that have a
+    /// text, a project, a machine and a session.
     pub openings: std::collections::BTreeMap<String, usize>,
     /// The same texts by size in bytes: `under 20`, `under 200`, `under 2000`, `under 8000`,
     /// `8000 or more`.
@@ -55,18 +56,38 @@ pub struct IndexReport {
     pub blocks: usize,
     /// Those of them that match no kept prompt and no stored prompt event, under today's
     /// redaction or the event's own. One may be a prompt's block made under older rules, which
-    /// then hides it no longer: look before a run that writes.
+    /// then hides it no longer: look before a run that writes. Zero is no proof: a block is
+    /// matched by any prompt of its text, not only by the one it was made for.
     pub unmatched_blocks: usize,
 }
 
-/// How a stored text opens, for [`IndexReport::openings`]: a label, never the text.
+/// The tags a harness or a tool writes at the start of a prompt: the only names a report shows.
+const KNOWN_TAGS: [&str; 8] = [
+    "agent-message",
+    "cross-session-message",
+    "task-notification",
+    "system-reminder",
+    "command-name",
+    "command-message",
+    "local-command-stdout",
+    "pasted_content",
+];
+
+/// How a text opens, for [`IndexReport::openings`]: a label from a fixed list, never the text.
+/// A tag outside [`KNOWN_TAGS`] is `tag other`, an editor's block `tag ide`: a name that a person
+/// typed after a `<` stays out of the report.
 fn opening(text: &str) -> String {
     let text = text.trim_start();
     if text.starts_with("<!--") {
         "comment".to_owned()
     } else if let Some(name) = tag_name(text) {
-        // A tag's name is markup; a long one is cut, so no sentence passes as a name.
-        format!("tag {}", &name[..name.len().min(32)])
+        if KNOWN_TAGS.contains(&name) {
+            format!("tag {name}")
+        } else if name.starts_with("ide_") {
+            "tag ide".to_owned()
+        } else {
+            "tag other".to_owned()
+        }
     } else if text.starts_with('/') {
         "command".to_owned()
     } else {
@@ -372,6 +393,22 @@ pub fn searchable(redacted: &str) -> Result<String, NotKept> {
 
 #[cfg(test)]
 mod tests {
+    /// The report names a tag only from the fixed list: a name typed after a `<` is not shown.
+    #[test]
+    fn an_opening_is_a_label_from_a_fixed_list() {
+        for (text, label) in [
+            ("why does it fail", "plain"),
+            ("  <!-- a template -->", "comment"),
+            ("/review the diff", "command"),
+            ("<agent-message from=\"x\">hello", "tag agent-message"),
+            ("<ide_selection>code</ide_selection> why", "tag ide"),
+            ("<confidential-project-name> is late", "tag other"),
+            ("<3 this", "plain"),
+        ] {
+            assert_eq!(super::opening(text), label, "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

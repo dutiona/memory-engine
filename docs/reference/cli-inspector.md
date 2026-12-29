@@ -497,11 +497,13 @@ redaction: built-in rules and 3 hidden names
   N, of which M match no stored prompt` (`blocks=` and `unmatched_blocks=`), in a dry run too. A block that names no
   memory is a prompt's, or a forgotten memory's once that memory was erased; the store cannot tell which. One that
   matches no prompt is harmless when it was a memory's. **If M is not 0, find out why before the run that writes.**
+  **M at 0 is no proof:** a block is matched by any prompt of its text, not only by the one it was made for.
 - **Once.** A run that is stopped continues when it is run again, and a second run keeps nothing new. Each run walks
   the events that have no row: those it skipped before are counted again, and a prompt whose block was lifted by
   `unforget` is kept by the next run.
-- **Counts of the redacted text.** How a text opens and its size are counted after redaction, so a hidden name or a
-  secret is in no count's label.
+- **Counts of the redacted text.** How a text opens and its size are counted after redaction, and a tag is named only
+  when it is one a harness writes (`agent-message`, `system-reminder`, `pasted_content`, ...); an editor's block is
+  `tag ide` and any other is `tag other`. So no word a person typed is in a count's label.
 - **Vectors come afterwards.** The command stores the texts and their full-text index, so words find them at once. The
   running server then makes their vectors in the background, memories first
   ([embedding queue](mcp-server.md#embedding-queue)).
