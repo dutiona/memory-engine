@@ -53,7 +53,7 @@ enum Review {
 ///
 /// # Errors
 ///
-/// As [`request`] for a run. For `list` and `show`: no `--db`, `--dry-run`, a store that cannot
+/// No `--db`. As [`request`] for a run. For `list` and `show`: `--dry-run`, a store that cannot
 /// be read or is at another schema, an address that is none, or nothing kept at it.
 pub async fn run(
     args: &NightlyArgs,
@@ -61,7 +61,8 @@ pub async fn run(
     format: OutputFormat,
 ) -> anyhow::Result<()> {
     let Some(review) = &args.review else {
-        return request(args, format).await;
+        let db = db.context("a request to the server needs the key beside its store: give --db")?;
+        return request(args, db, format).await;
     };
     anyhow::ensure!(
         !args.dry_run,
@@ -211,14 +212,28 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
     Ok(())
 }
 
+/// The key the running server published beside `db` (#1396). Only the server's user reads it.
+fn operator_key(db: &Path) -> anyhow::Result<String> {
+    let path = memory_engine::operator_key_path(db)?;
+    let key = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "cannot read the operator key {}: is the nightly job on, and is this the server's user?",
+            path.display()
+        )
+    })?;
+    Ok(key.trim().to_owned())
+}
+
 /// Ask the server on this host for a run and print its report. Opens no store and takes no lock.
 /// Waits as long as the run takes: a first night is long.
 ///
 /// # Errors
 ///
-/// No server answers, a run is in progress, or the server answers anything but a report.
-async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()> {
+/// The key beside `db` cannot be read, no server answers, it refuses the key, a run is in
+/// progress, or the server answers anything but a report.
+async fn request(args: &NightlyArgs, db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let port = args.operator_port;
+    let key = operator_key(db)?;
     let route = if args.dry_run { "dry-run" } else { "run" };
     // Neither a proxy nor a redirect may carry the call off this host.
     let client = Client::builder()
@@ -227,6 +242,7 @@ async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()>
         .build()?;
     let answer = client
         .post(format!("http://{HOST}:{port}/nightly/{route}"))
+        .bearer_auth(key)
         .send()
         .await
         .map_err(|error| {
@@ -239,6 +255,9 @@ async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()>
     match answer.status() {
         StatusCode::OK => {}
         StatusCode::CONFLICT => anyhow::bail!("a run is already in progress"),
+        StatusCode::UNAUTHORIZED => anyhow::bail!(
+            "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
+        ),
         // A failed run answers with the class of its error.
         status => match answer.text().await.unwrap_or_default().trim() {
             "" => anyhow::bail!("the server answered {status}"),

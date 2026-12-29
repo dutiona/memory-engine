@@ -60,7 +60,7 @@ struct Cli {
     nightly_at: Option<nightly::DailyTime>,
 
     /// The port on 127.0.0.1 that asks the running server for a nightly run. Never publish or
-    /// proxy it: it has no token.
+    /// proxy it: its one key lies in a file beside the store, for the server's user alone.
     #[arg(
         long,
         env = "MEMORY_MCP_OPERATOR_PORT",
@@ -195,9 +195,10 @@ async fn run() -> Result<(), BoxError> {
                 "the nightly job is on; its operator listener is bound to {}",
                 listener.local_addr()?
             );
-            let scheduled = nightly::Scheduled::new(&mcp_server, at, listener)
-                .await
-                .map_err(|e| format!("cannot create the owner's scope for the nightly job: {e}"))?;
+            let scheduled =
+                nightly::Scheduled::new(&mcp_server, at, listener, &mcp_config.engine.db_path)
+                    .await
+                    .map_err(|e| format!("cannot prepare the nightly job: {e}"))?;
             Some(scheduled)
         }
         None => None,

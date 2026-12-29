@@ -12,14 +12,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_TYPE, ORIGIN};
-use axum::middleware::{Next, from_fn};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
@@ -444,20 +445,71 @@ pub struct Scheduled {
     job: Nightly,
     at: DailyTime,
     operator: OperatorListener,
+    key: OperatorKey,
+}
+
+/// What a caller of the operator listener must send (#1396): 64 hex digits, drawn at each start
+/// and published in a file of the server's user alone, beside the store. Holding it proves that
+/// the caller could read that file; it says nothing of where a forwarded connection comes from.
+#[derive(Clone)]
+struct OperatorKey(Arc<str>);
+
+impl OperatorKey {
+    /// Draw a key and publish it at [`operator_key_path`](memory_engine::operator_key_path) of
+    /// `db`. Whatever lies at that path goes first, a link included, and the file is created
+    /// anew with mode 0600, so the key is written through no link and into no older file.
+    fn publish(db: &Path) -> std::io::Result<Self> {
+        use std::io::Write as _;
+
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = memory_engine::operator_key_path(db)?;
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        writeln!(file, "{key}")?;
+        Ok(Self(key.into()))
+    }
+
+    /// Whether `request` carries this key as its bearer token, compared in constant time.
+    fn opens(&self, request: &Request) -> bool {
+        use subtle::ConstantTimeEq as _;
+
+        let sent = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        sent.is_some_and(|sent| bool::from(sent.as_bytes().ct_eq(self.0.as_bytes())))
+    }
 }
 
 impl Scheduled {
     /// The job of `server`, run every day at `at` and on request through `operator`. It creates
-    /// the owner's `user:` scope, which a unit's visibility class needs.
+    /// the owner's `user:` scope, which a unit's visibility class needs, and publishes the
+    /// operator key beside the store at `db`. Call it under the store lock: one server owns
+    /// the key file.
     ///
     /// # Errors
     ///
-    /// [`RunError::Failed`] when the scope cannot be created.
+    /// [`RunError::Failed`] when the scope cannot be created or the key cannot be published.
     pub async fn new(
         server: &MemoryMcpServer,
         at: DailyTime,
         operator: OperatorListener,
+        db: &Path,
     ) -> std::result::Result<Self, RunError> {
+        let key = OperatorKey::publish(db).map_err(|error| {
+            tracing::error!(kind = ?error.kind(), "the operator key cannot be published");
+            RunError::Failed("operator_key")
+        })?;
         let user = server
             .engine
             .ensure_scope_path(&Home::User.path(&server.user))
@@ -467,13 +519,14 @@ impl Scheduled {
             job: Nightly::new(server, user),
             at,
             operator,
+            key,
         })
     }
 
     /// Spawn the schedule and the operator listener's server into `tasks`: they stop with it.
     pub(crate) fn spawn(self, tasks: &mut JoinSet<()>) {
         tasks.spawn(schedule(self.job.clone(), self.at));
-        let serving = axum::serve(self.operator.0, operator_router(self.job));
+        let serving = axum::serve(self.operator.0, operator_router(self.job, self.key));
         tasks.spawn(async move {
             // It retries a socket error itself and never returns.
             let _ = serving.await;
@@ -481,10 +534,10 @@ impl Scheduled {
     }
 }
 
-/// The operator listener's two routes (#1289), with no body and no state but the job. No token:
-/// the server keeps only token hashes, and whoever reaches its host's loopback can already open
-/// the database file.
-fn operator_router(job: Nightly) -> Router {
+/// The operator listener's two routes (#1289), with no body and no state but the job. Every
+/// path asks for the [`OperatorKey`] (#1396): with host networking any local process reaches a
+/// loopback port, whatever the store's file allows it. A machine's token opens nothing here.
+fn operator_router(job: Nightly, key: OperatorKey) -> Router {
     Router::new()
         .route(
             "/nightly/run",
@@ -497,13 +550,17 @@ fn operator_router(job: Nightly) -> Router {
         .with_state(job)
         .layer(DefaultBodyLimit::max(0))
         // Last on purpose: it runs before anything else does.
-        .layer(from_fn(refuse_origin))
+        .layer(from_fn_with_state(key, owner_only))
 }
 
-/// A browser names the page that makes it post, so no web page can start a run.
-async fn refuse_origin(request: Request, next: Next) -> Response {
+/// A browser names the page that makes it post, so no web page can start a run; then the
+/// caller must hold the store's key.
+async fn owner_only(State(key): State<OperatorKey>, request: Request, next: Next) -> Response {
     if request.headers().contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !key.opens(&request) {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
 }
