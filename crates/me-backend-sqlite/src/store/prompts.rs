@@ -330,11 +330,81 @@ fn shown(conn: &Connection, homes: &str, machine: &str, ranked: &[i64]) -> Resul
     Ok(found.collect::<rusqlite::Result<_>>().map_err(classify)?)
 }
 
+/// The full-text channel: the [`DEPTH`] best texts for `terms`, each by its newest copy, with
+/// its BM25 score.
+fn by_words(conn: &Connection, homes: &str, machine: &str, terms: &str) -> Result<Vec<(i64, f64)>> {
+    // The copies of a text score alike, so the newest comes first among them.
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT p.event_id, bm25(prompts_fts) AS score, p.content_hash
+               FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
+              WHERE prompts_fts MATCH ?3 AND {VISIBLE}
+              ORDER BY score, p.at DESC, p.event_id DESC"
+        ))
+        .map_err(classify)?;
+    let mut rows = stmt
+        .query(params![homes, machine, terms])
+        .map_err(classify)?;
+    let mut texts = std::collections::HashSet::new();
+    let mut found: Vec<(i64, f64)> = Vec::new();
+    while found.len() < DEPTH {
+        let Some(row) = rows.next().map_err(classify)? else {
+            break;
+        };
+        if texts.insert(row.get::<_, String>(2).map_err(classify)?) {
+            found.push((row.get(0).map_err(classify)?, row.get(1).map_err(classify)?));
+        }
+    }
+    // Equal scores keep the order of arrival.
+    found.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    Ok(found)
+}
+
+/// The vector channel: the [`DEPTH`] texts nearest to `query` among those `identity` embedded,
+/// each by its newest embedded copy, with its cosine.
+fn by_vectors(
+    conn: &Connection,
+    homes: &str,
+    machine: &str,
+    query: &[f32],
+    identity: &str,
+) -> Result<Vec<(i64, f32)>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT p.event_id, p.embedding, p.content_hash FROM prompts p
+              WHERE p.embedded_by = ?3 AND p.embedding IS NOT NULL AND {VISIBLE}
+              ORDER BY p.at DESC, p.event_id DESC"
+        ))
+        .map_err(classify)?;
+    let mut rows = stmt
+        .query(params![homes, machine, identity])
+        .map_err(classify)?;
+    // Newest first: the first copy of a text stands for it, and the others are not compared.
+    let mut texts = std::collections::HashSet::new();
+    let mut found: Vec<(i64, f32)> = Vec::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        if !texts.insert(row.get::<_, String>(2).map_err(classify)?) {
+            continue;
+        }
+        let blob: Vec<u8> = row.get(1).map_err(classify)?;
+        // A vector of another width is not this identity's: it is not compared.
+        if blob.len() == query.len() * 4 {
+            let stored = deserialize_embedding(&blob, query.len())?;
+            let cosine = me_types::math::cosine_similarity(query, &stored);
+            found.push((row.get(0).map_err(classify)?, cosine));
+        }
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    found.truncate(DEPTH);
+    Ok(found)
+}
+
 /// The prompts of `search.homes` nearest to the query, at most `limit`, best first.
 ///
-/// Two channels, each [`DEPTH`] deep: the full-text index, and the vectors that the query's own
-/// embedding identity made, compared by cosine. They are fused by reciprocal rank as the
-/// memories' are. A text comes once, at its newest date. The texts are fetched after the
+/// Two channels, each [`DEPTH`] texts deep: the full-text index, and the vectors that the
+/// query's own embedding identity made, compared by cosine. In each, the newest copy of a text
+/// stands for it, so copies take no other text's place. They are fused by reciprocal rank as
+/// the memories' are. A text comes once, at its newest date. The texts are fetched after the
 /// ranking by a read that applies [`VISIBLE`] again, so a forget that commits in between hides
 /// its prompt.
 ///
@@ -343,48 +413,14 @@ fn shown(conn: &Connection, homes: &str, machine: &str, ranked: &[i64]) -> Resul
 /// `MemoryError::Storage` on a query failure or a vector that is no whole number of `f32`.
 pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>> {
     let homes = serde_json::to_string(&search.homes).map_err(StorageError::backend)?;
-    let text: Vec<(i64, f64)> = match &search.terms {
+    let text = match &search.terms {
         None => Vec::new(),
-        Some(terms) => {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT p.event_id, bm25(prompts_fts) AS score
-                       FROM prompts_fts JOIN prompts p ON p.event_id = prompts_fts.rowid
-                      WHERE prompts_fts MATCH ?3 AND {VISIBLE}
-                      ORDER BY score, p.event_id LIMIT {DEPTH}"
-                ))
-                .map_err(classify)?;
-            stmt.query_map(params![homes, search.machine, terms], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(classify)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(classify)?
-        }
+        Some(terms) => by_words(conn, &homes, &search.machine, terms)?,
     };
-    let mut vector: Vec<(i64, f32)> = Vec::new();
-    if let Some((query, identity)) = &search.vector {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT p.event_id, p.embedding FROM prompts p
-                  WHERE p.embedded_by = ?3 AND p.embedding IS NOT NULL AND {VISIBLE}"
-            ))
-            .map_err(classify)?;
-        let mut rows = stmt
-            .query(params![homes, search.machine, identity])
-            .map_err(classify)?;
-        while let Some(row) = rows.next().map_err(classify)? {
-            let blob: Vec<u8> = row.get(1).map_err(classify)?;
-            // A vector of another width is not this identity's: it is not compared.
-            if blob.len() == query.len() * 4 {
-                let stored = deserialize_embedding(&blob, query.len())?;
-                let cosine = me_types::math::cosine_similarity(query, &stored);
-                vector.push((row.get(0).map_err(classify)?, cosine));
-            }
-        }
-        vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        vector.truncate(DEPTH);
-    }
+    let vector = match &search.vector {
+        None => Vec::new(),
+        Some((query, identity)) => by_vectors(conn, &homes, &search.machine, query, identity)?,
+    };
 
     // Reciprocal rank fusion, as `me_query::rrf_merge` does for the memories.
     let reciprocal = |rank: usize| {
