@@ -732,15 +732,16 @@ fn latest_segment(tx: &Transaction<'_>, machine: &str, session_id: &str) -> Resu
 /// event's time and its payload's sequence and event ID (the pattern of [`LIVE_EVENTS`]), whatever
 /// capture origin wrote them. `session_id` is the key of `idx_events_session`.
 ///
-/// Only the events dated in `[?3, ?4)`: this runs under the write lock, and a long session has tens
-/// of thousands of others (#1398). The outer `CASE` makes sure that no payload is parsed before its
-/// date is tested; the order of terms joined by `AND` is the planner's.
+/// Only the events dated from `?3` to `?4`, both to the second, however the second is spelled: this
+/// runs under the write lock, and a long session has tens of thousands of others (#1398). The outer
+/// `CASE` makes sure that no payload is parsed before its date is tested; the order of terms joined
+/// by `AND` is the planner's.
 const COMPLETED_STOPS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
        FROM events
       WHERE session_id = ?1
-        AND CASE WHEN timestamp >= ?3 AND timestamp < ?4 THEN
+        AND CASE WHEN substr(timestamp, 1, 19) BETWEEN substr(?3, 1, 19) AND substr(?4, 1, 19) THEN
                 CASE WHEN json_valid(payload)
                      THEN json_extract(payload, '$.machine') = ?2
                       AND json_extract(payload, '$.kind') = 'stop'
@@ -796,13 +797,8 @@ fn write_segment_uptake(
     now: &str,
 ) -> Result<()> {
     let mut stmt = tx.prepare_cached(COMPLETED_STOPS).map_err(classify)?;
-    // Compared as text, which the store writes in one form (`to_rfc3339`, UTC). The end is the
-    // second after the last, so that no other spelling of that second is lost: the keys themselves
-    // are compared below.
-    let dated = (
-        range.0.time.to_rfc3339(),
-        (range.1.time + TimeDelta::seconds(1)).to_rfc3339(),
-    );
+    // To the second only: the keys themselves are compared below.
+    let dated = (range.0.time.to_rfc3339(), range.1.time.to_rfc3339());
     let mut rows = stmt
         .query(params![session_id, machine, dated.0, dated.1])
         .map_err(classify)?;
@@ -2311,21 +2307,26 @@ mod tests {
         assert_eq!(uptake(&h), [&late[..], &[pair("z", Some("i0"))]].concat());
     }
 
-    /// A completed stop on the segment's last second whose time is spelled with a `Z`.
+    /// A completed stop on the segment's last second, its time spelled with a `Z`, and one from a
+    /// clock at the last second that four digits can name.
     #[test]
-    fn a_stop_on_the_last_second_is_found_in_another_spelling_of_its_time() {
-        let h = Harness::new();
-        h.deliver("a", "s", 0, Kind::Prompt, |_| {});
-        h.deliver("z", "s", 5, Kind::Stop, stop_as("main", "completed"));
-        let respelled = h.conn.execute(
-            "UPDATE events SET timestamp = replace(timestamp, '+00:00', 'Z')
-              WHERE json_extract(payload, '$.event_id') = 'z'",
-            [],
-        );
-        assert_eq!(respelled.unwrap(), 1);
-        let later = t0() + Duration::days(1);
-        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
-        assert_eq!(uptake(&h), [pair("z", None)]);
+    fn a_stop_on_the_last_second_is_found_however_that_second_is_written() {
+        let last = Timestamp::from_ymd_hms(9999, 12, 31, 23, 59, 59).unwrap();
+        for secs in [5, (last - t0()).whole_seconds()] {
+            let h = Harness::new();
+            h.deliver("z", "s", secs, Kind::Stop, stop_as("main", "completed"));
+            for form in ["+00:00", "Z"] {
+                let sql = "UPDATE events SET timestamp = substr(timestamp, 1, 19) || ?1";
+                h.conn.execute(sql, [form]).unwrap();
+                h.conn.execute("DELETE FROM recall_uptake", []).unwrap();
+                let segment = segment_bounds(&h.conn, 1).unwrap();
+                let tx = h.conn.unchecked_transaction().unwrap();
+                write_segment_uptake(&tx, "laptop", "s", (&segment.start, &segment.last), "now")
+                    .unwrap();
+                tx.commit().unwrap();
+                assert_eq!(uptake(&h), [pair("z", None)], "{secs} s, {form}");
+            }
+        }
     }
 
     /// #1398: the payloads parsed when a segment ends are its own events', however long its
@@ -2339,7 +2340,12 @@ mod tests {
         for segment in 0..20 {
             let secs = segment * 1_000;
             let id = format!("start-{segment}");
-            h.deliver(&id, "s", secs, Kind::SessionStart, |c| c.boundary = true);
+            h.deliver(&id, "s", secs, Kind::SessionStart, |c| {
+                c.boundary = true;
+                c.event.timestamp = c.key.time;
+                c.event.payload =
+                    json!({ "machine": "laptop", "event_id": id, "kind": "session_start" });
+            });
             for n in 1..=5 {
                 let id = format!("stop-{segment}-{n}");
                 let stop = stop_as("main", "completed");
@@ -2351,8 +2357,8 @@ mod tests {
         let read = Arc::new(Mutex::new(BTreeSet::new()));
         let note = |context: &Context<'_>, read: &Mutex<BTreeSet<String>>| {
             let payload: Value = serde_json::from_str(&context.get::<String>(0)?).unwrap();
-            let event = payload["event_id"].as_str().unwrap_or("start");
-            read.lock().unwrap().insert(event.to_owned());
+            let event = payload["event_id"].as_str().unwrap().to_owned();
+            read.lock().unwrap().insert(event);
             rusqlite::Result::Ok(payload)
         };
         // The schema's checks and an index call them, so they must be both.
@@ -2380,7 +2386,8 @@ mod tests {
         let later = t0() + Duration::days(1);
         assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
         assert_eq!(uptake(&h).len(), 100, "five rows for each segment");
-        let own: BTreeSet<String> = (1..=5).map(|n| format!("stop-19-{n}")).collect();
+        let mut own: BTreeSet<String> = (1..=5).map(|n| format!("stop-19-{n}")).collect();
+        own.insert("start-19".to_owned());
         assert_eq!(*read.lock().unwrap(), own);
     }
 
