@@ -249,44 +249,25 @@ where
     Ok((channels, handed))
 }
 
-/// The two lists as one ranking, by `mode`.
-fn fused(mode: SearchMode, fts: &[(i64, f64)], vector: &[(i64, f64)]) -> Vec<(i64, f64)> {
-    match mode {
-        SearchMode::Fts => fts.to_vec(),
-        SearchMode::Vector => vector.to_vec(),
-        SearchMode::Hybrid => {
-            // `rrf_merge` fuses by rank position and ignores the vector score
-            // value, so the placeholder f32 is irrelevant — the vec rank order
-            // (the only thing that matters) is preserved.
-            let vec_pairs: Vec<(i64, f32)> = vector.iter().map(|&(id, _)| (id, 0.0)).collect();
-            rrf_merge(fts, &vec_pairs, RRF_K)
-        }
-    }
-}
-
-/// The full-text matches whose vector landed after the vector channel ran, each with its cosine
-/// (#1392): the row holds a vector near enough for the list, and the list does not hold the fact.
-/// Without them such a fact would read as compared and found far.
-fn landed_since(
+/// Put into the vector list every full-text match whose row holds a vector and that the list does not
+/// hold, with its cosine, in the list's order and cut to its depth (#1392). One whose vector landed after
+/// the vector channel ran takes the place the channel would have given it; one the channel ranked out
+/// is cut again. The channel's score is the same cosine.
+fn place_landed(
     fts: &[(i64, f64)],
-    vector: &[(i64, f64)],
+    vector: &mut Vec<(i64, f64)>,
     depth: usize,
     embedding: &[f32],
     facts: &HashMap<i64, Fact>,
-) -> Vec<(i64, f64)> {
+) {
     let listed: HashSet<i64> = vector.iter().map(|&(id, _)| id).collect();
-    let last = vector.last().filter(|_| vector.len() >= depth);
-    fts.iter()
-        .filter(|(id, _)| !listed.contains(id))
-        .filter_map(|&(id, _)| {
-            let stored = &facts.get(&id)?.embedding;
-            if stored.len() != embedding.len() {
-                return None;
-            }
-            Some((id, f64::from(cosine_similarity(embedding, stored))))
-        })
-        .filter(|&(_, cosine)| last.is_none_or(|&(_, least)| cosine > least))
-        .collect()
+    vector.extend(fts.iter().filter_map(|(id, _)| {
+        let stored = &facts.get(id)?.embedding;
+        (stored.len() == embedding.len() && !listed.contains(id))
+            .then(|| (*id, f64::from(cosine_similarity(embedding, stored))))
+    }));
+    vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    vector.truncate(depth);
 }
 
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
@@ -295,7 +276,7 @@ fn landed_since(
 ///
 /// The best full-text match ranks first while it has no vector (#1240): it cannot be in the vector
 /// list, and that is missing evidence, not a poor match. One that has its vector stays where fusion
-/// ranks it, also when the vector landed after the vector channel ran ([`landed_since`]).
+/// ranks it, also when the vector landed after the vector channel ran ([`place_landed`]).
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
@@ -311,24 +292,34 @@ pub(crate) async fn fuse_and_fetch(
         vector_ms,
         filter,
     } = channels;
+    let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
     let best_text_match = fts.first().map(|&(id, _)| id);
-    let mut ranked = fused(query.mode, &fts, &vector);
 
-    let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
+    let ids: HashSet<i64> = fts.iter().chain(&vector).map(|&(id, _)| id).collect();
     let hydration = FactFilter {
         temporal: valid_time.temporal(),
         ..filter
     };
-    let facts_by_id = storage.get_facts(&ranked_ids, &hydration).await?;
+    let facts_by_id = storage
+        .get_facts(&ids.into_iter().collect::<Vec<_>>(), &hydration)
+        .await?;
     if let (SearchMode::Hybrid, Some(embedding)) = (query.mode, &embedding) {
-        let landed = landed_since(&fts, &vector, depth, embedding, &facts_by_id);
-        if !landed.is_empty() {
-            vector.extend(landed);
-            vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            vector.truncate(depth);
-            ranked = fused(query.mode, &fts, &vector);
-        }
+        place_landed(&fts, &mut vector, depth, embedding, &facts_by_id);
     }
+    let fts_scores = channel_scores(&fts);
+    let vec_scores = channel_scores(&vector);
+
+    let mut ranked: Vec<(i64, f64)> = match query.mode {
+        SearchMode::Fts => fts,
+        SearchMode::Vector => vector,
+        SearchMode::Hybrid => {
+            // `rrf_merge` fuses by rank position and ignores the vector score
+            // value, so the placeholder f32 is irrelevant — the vec rank order
+            // (the only thing that matters) is preserved.
+            let vec_pairs: Vec<(i64, f32)> = vector.iter().map(|&(id, _)| (id, 0.0)).collect();
+            rrf_merge(&fts, &vec_pairs, RRF_K)
+        }
+    };
     // A search with one channel already has its best match first, with that channel's own score.
     if let Some(best) = best_text_match
         && facts_by_id
@@ -343,10 +334,10 @@ pub(crate) async fn fuse_and_fetch(
     let (results, mut diagnostics) = assemble_results(
         query,
         ranked,
-        &channel_scores(&fts),
-        &channel_scores(&vector),
-        fts.len(),
-        vector.len(),
+        &fts_scores,
+        &vec_scores,
+        fts_candidate_count,
+        vec_candidate_count,
         facts_by_id,
     );
     diagnostics.lexical_ms = lexical_ms;
