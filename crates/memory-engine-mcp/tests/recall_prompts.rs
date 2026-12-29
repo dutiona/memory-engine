@@ -235,14 +235,14 @@ async fn memories_answer_as_before() {
         .await;
         end(&server, &format!("n{n}"), &session, n + 1).await;
     }
-    let start = event("session-start-startup", "start", 500, 1)
+    let start = event("session-start-startup", "start", 5_000, 1)
         .json(|v| v["session_id"] = json!("a-new-session"));
     let before = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
     let block_before = server.read_context("laptop", &start, None).await;
     assert_eq!(contents(&before["results"]).len(), 10);
     assert!(before.get("prompts").is_none());
 
-    for n in 0..200 {
+    for n in 0..1_000 {
         let session = format!("asking-{}", n / 50);
         prompt(
             &server,
@@ -253,8 +253,8 @@ async fn memories_answer_as_before() {
         )
         .await;
     }
-    for n in 0..4 {
-        end(&server, &format!("q{n}"), &format!("asking-{n}"), 400 + n).await;
+    for n in 0..20 {
+        end(&server, &format!("q{n}"), &format!("asking-{n}"), 2_000 + n).await;
     }
     let after = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
     assert_eq!(after["prompts"].as_array().unwrap().len(), 5);
@@ -263,7 +263,7 @@ async fn memories_answer_as_before() {
         serde_json::to_string(&before["results"]).unwrap()
     );
     assert_eq!(after["search"], before["search"]);
-    let again = event("session-start-startup", "start-again", 600, 1)
+    let again = event("session-start-startup", "start-again", 6_000, 1)
         .json(|v| v["session_id"] = json!("another-new-session"));
     let block_after = server.read_context("laptop", &again, None).await;
     assert_eq!(block_after.block(), block_before.block());

@@ -194,8 +194,9 @@ seed, so the search started from one text
 ([#1339](https://github.com/dutiona/memory-engine/issues/1339)). The owner asked for searchable prompts (2026-12-28):
 
 - **§6: a third rule-based projection.** A main agent's prompt that passes the keeping rule is kept, redacted, in a
-  table of its own with its own full-text index and vectors. It is not a memory: no fact, no place in the ANN index,
-  the snapshot, consolidation, pruning or the nightly job. Tool events, subagent final messages and stops with outcome
+  table of its own with its own full-text index and vectors. It is not a memory: no fact, no place in the ANN index
+  or its snapshot sidecar, in consolidation, pruning or the nightly job. An export carries the table, and a restore
+  writes it. Tool events, subagent final messages and stops with outcome
   `api_error` still stay in the event log only, and so do the prompts the rule does not keep.
 - **§8: `recall` shows them beside the memories, never among them.** At most five, under `prompts`, each with its date,
   project and machine, labelled `prompt`: the store cannot tell a prompt the user typed from one a program sent, so the
@@ -466,7 +467,7 @@ Some activity is not captured at all, and the promise says nothing about it: a t
 
 #### Relation to ADR-0001
 
-ADR-0001 says: "Facts are consumer-derived via explicit `add_fact()` calls, not auto-projected from events." The two projections above are a narrow exception. They are rule-based, they are the only ones, and delivery forces them: the event and its effects commit in one transaction. ADR-0001 carries an "Amended by" line that points here.
+ADR-0001 says: "Facts are consumer-derived via explicit `add_fact()` calls, not auto-projected from events." The two projections above, and the kept prompts of the #1339 amendment, are a narrow exception. They are rule-based, they are the only ones, and delivery forces them: the event and its effects commit in one transaction. ADR-0001 carries an "Amended by" line that points here.
 
 ### 7. Project key and minimal scope contract
 
