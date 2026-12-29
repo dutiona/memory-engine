@@ -21,6 +21,43 @@
 //! // nomic is symmetric: opt out of ME's default query instruction (ADR 0015 §6).
 //! .with_query_instruction("");
 //! ```
+//!
+//! # In async code
+//!
+//! The client is a blocking one, because [`EmbeddingProvider`](memory_engine::traits::EmbeddingProvider)
+//! is not async. Build it and call it on a thread that may block, such as one of
+//! `tokio::task::spawn_blocking`, never directly in an async function: there a debug build panics
+//! (`Cannot drop a runtime in a context where blocking is not allowed`), and a release build holds
+//! the thread up, with every task that waits for it, until the server answers. The provider cannot
+//! refuse such a call, since it cannot tell it from one on a blocking thread. Drop its last owner on
+//! such a thread too: the drop waits for the client's own thread to end. A `MemoryEngine` takes care
+//! of its own calls: this is for those your program makes.
+//!
+//! ```
+//! use memory_engine::traits::EmbeddingProvider;
+//! use memory_engine_embed::HttpEmbeddingProvider;
+//! use tokio::task::spawn_blocking;
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let url = "http://localhost:11434/v1/embeddings".to_string();
+//! # let server = wiremock::MockServer::start().await;
+//! # let answer = serde_json::json!({ "data": [{ "embedding": [0.1, 0.2, 0.3, 0.4] }] });
+//! # wiremock::Mock::given(wiremock::matchers::method("POST"))
+//! #     .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+//! #     .mount(&server)
+//! #     .await;
+//! # let url = format!("{}/v1/embeddings", server.uri());
+//! let vector = spawn_blocking(move || {
+//!     let provider =
+//!         HttpEmbeddingProvider::new(url, "a-model".into(), "ollama".into(), None, 4, 30)?;
+//!     provider.embed("a text")
+//! })
+//! .await??;
+//! assert_eq!(vector.len(), 4);
+//! # Ok(())
+//! # }
+//! ```
 
 //! This crate also provides [`HttpDeltaProposer`], an HTTP
 //! [`memory_engine::traits::DeltaProposer`] for the pluggable consolidation backend
