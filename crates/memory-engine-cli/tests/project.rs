@@ -163,6 +163,9 @@ fn a_repository_without_remotes_needs_the_dev_root() {
         ("../demo", false),
         ("file:///srv/git/demo.git", false),
         ("ext::sh -c x", false),
+        ("https://example.com", false),
+        ("https://example.com/", false),
+        ("example.com:", false),
         ("example.com:demo.git", true),
         (REMOTE, true),
     ] {

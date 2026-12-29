@@ -183,13 +183,20 @@ fn without_userinfo(url: &str) -> String {
     }
 }
 
-/// Whether a remote names a host, as `https://host/path` and `host:path` do. A local path, a `file:`
-/// URL and a helper's `name::address` name none.
+/// Whether a remote names a host and a repository on it, as `https://host/path` and `host:path` do. A
+/// local path, a `file:` URL and a helper's `name::address` do not. The server has the last word.
 fn names_a_host(url: &str) -> bool {
     let Some((before, after)) = url.split_once(':') else {
         return false;
     };
-    !before.contains('/') && !before.eq_ignore_ascii_case("file") && !after.starts_with(':')
+    let (host, path) = after.strip_prefix("//").map_or((before, after), |rest| {
+        rest.split_once('/').unwrap_or((rest, ""))
+    });
+    !before.contains('/')
+        && !before.eq_ignore_ascii_case("file")
+        && !after.starts_with(':')
+        && !host.is_empty()
+        && !path.trim_matches('/').is_empty()
 }
 
 /// `value` with every byte outside 0x21 to 0x7E, and each of `%`, `"` and `\`, as `%HH`.

@@ -149,7 +149,7 @@ The command reads the folder that the log names and asks `git` there, as the plu
 | The folder today | Where its logs go |
 |---|---|
 | A repository with an `upstream` or `origin` remote | The project of that remote |
-| A folder without a usable remote | Where the plugin files that folder's sessions: pass `--dev-root` with the value of the plugin's `dev_root` option, or `--no-dev-root` if it has none. Without either, nothing is imported |
+| A folder without a usable remote | Where the plugin files that folder's sessions: pass `--dev-root` with the value of the plugin's `dev_root` option, or `--no-dev-root` if it has none. Without either, nothing is imported. When only the server finds a remote unusable, the files of that folder are refused and the others go on |
 | A deleted worktree, under `.worktrees/` or `.claude/worktrees/` of a repository that is still there | That repository's project |
 | Any other folder that is gone | Nowhere: the log is left out and listed with its old folder |
 

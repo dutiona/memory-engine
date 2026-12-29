@@ -513,7 +513,12 @@ async fn a_remote_the_server_cannot_use_is_not_written_without_the_dev_root() {
     let repo = machine.repository("one");
     git(
         &repo,
-        &["remote", "set-url", "origin", "https://example.com"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.com:port/one.git",
+        ],
     );
     machine.log("p1", "s1", &repo, "One.");
     let server = Server::start(&machine, "laptop", &machine.path("server.db")).await;
