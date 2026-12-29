@@ -960,3 +960,37 @@ async fn a_history_longer_than_a_batch_is_walked_whole() {
         0
     );
 }
+
+/// #1394: a harness's continuation summary that an older import stored as a prompt is counted
+/// and not kept, and its event stays as it was.
+#[tokio::test]
+async fn a_continuation_summary_is_not_indexed_and_its_event_stays() {
+    let s = Store::new();
+    s.send("a", 0, prompt("why does the login test fail on main?"))
+        .await;
+    let scope = prompt_rows(&s.db)[0].1;
+    forget_the_rows(&s.db);
+    let summary = "This session is being continued from a previous conversation that ran out of \
+                   context. The summary below covers the earlier portion of the conversation.";
+    let payload =
+        json!({"kind":"prompt","actor":"main","machine":"laptop","prompt":summary}).to_string();
+    let conn = Connection::open(&s.db).unwrap();
+    conn.execute(
+        "INSERT INTO events (timestamp, event_type, payload, source, session_id, scope_id)
+         VALUES ('2026-11-21T09:00:00Z', 'Interaction', ?1, 'backfill', 's', ?2)",
+        rusqlite::params![payload, scope],
+    )
+    .unwrap();
+    let report = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.events, report.kept), (2, 1));
+    assert_eq!(report.skipped["continuation"], 1);
+    assert_eq!(prompt_rows(&s.db).len(), 1);
+    let stored: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE payload = ?1",
+            [&payload],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1, "the event keeps the text");
+}

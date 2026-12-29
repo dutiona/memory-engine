@@ -411,6 +411,25 @@ mod tests {
 
     use super::*;
 
+    /// #1394: what a harness writes when a session goes on after its context ran out is not a
+    /// prompt of the person. The wording is the harness's own and is pinned here.
+    #[test]
+    fn a_harness_continuation_summary_is_not_kept() {
+        let summary = "This session is being continued from a previous conversation that ran out \
+                       of context. The summary below covers the earlier portion of the \
+                       conversation.\n\nSummary:\n1. Primary Request and Intent: the heron suite";
+        assert_eq!(searchable(summary), Err(NotKept::Continuation));
+        assert_eq!(NotKept::Continuation.as_str(), "continuation");
+        assert_eq!(
+            searchable(&format!("  \n{summary}")),
+            Err(NotKept::Continuation),
+            "leading space does not hide it"
+        );
+        // A person who quotes the sentence further down is still kept.
+        let quoted = format!("why does the summary start with \"{}\"?", &summary[..58]);
+        assert_eq!(searchable(&quoted).as_deref(), Ok(quoted.as_str()));
+    }
+
     #[test]
     fn which_prompts_are_kept() {
         let same = |text: &'static str| (text, Ok(text));
