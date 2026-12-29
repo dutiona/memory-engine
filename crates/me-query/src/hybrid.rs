@@ -260,6 +260,8 @@ fn place_landed(
     embedding: &[f32],
     facts: &HashMap<i64, Fact>,
 ) {
+    // A fact dropped since, as a forgotten one, takes no place from another.
+    vector.retain(|(id, _)| facts.contains_key(id));
     let listed: HashSet<i64> = vector.iter().map(|&(id, _)| id).collect();
     vector.extend(fts.iter().filter_map(|(id, _)| {
         let stored = &facts.get(id)?.embedding;
@@ -1202,6 +1204,15 @@ mod tests {
         /// far, and a third stored without a vector, which gets `landed` after the channels ran.
         /// The vector list counts as full at `depth`. Returns each fact's vector rank.
         async fn raced(depth: usize, landed: [f32; 4]) -> [Option<usize>; 3] {
+            raced_with(&[], depth, landed).await
+        }
+
+        /// [`raced`], with `gone` at the head of the vector list: facts no row is left of.
+        async fn raced_with(
+            gone: &[(i64, f64)],
+            depth: usize,
+            landed: [f32; 4],
+        ) -> [Option<usize>; 3] {
             let storage = seeded_storage().await;
             let near = storage
                 .insert_fact(&new_fact("kestrel nests", vec![0.8, 0.6, 0.0, 0.0]))
@@ -1227,6 +1238,7 @@ mod tests {
             .unwrap();
             let listed: Vec<i64> = channels.vector.iter().map(|&(id, _)| id).collect();
             assert_eq!(listed, [near, far], "the third had no vector yet");
+            channels.vector.splice(0..0, gone.iter().copied());
             channels.depth = depth;
 
             let fingerprint = EmbeddingFingerprint::new("test-model", "tei", 4);
@@ -1262,6 +1274,13 @@ mod tests {
             let far = [-1.0, 0.0, 0.0, 0.0];
             assert_eq!(raced(3, far).await, [Some(1), Some(2), Some(3)], "last");
             assert_eq!(raced(2, far).await, [Some(1), Some(2), None], "ranked out");
+        }
+
+        #[tokio::test]
+        async fn a_fact_dropped_since_takes_no_place_from_another() {
+            // The channel ranked a fact first that is gone when the rows are read.
+            let gone = [(i64::MAX, 0.9)];
+            assert_eq!(raced_with(&gone, 2, QUERY).await, [Some(2), None, Some(1)]);
         }
 
         #[tokio::test]
