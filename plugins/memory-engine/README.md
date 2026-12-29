@@ -161,6 +161,14 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
 
+## Upgrading from 0.5.0
+
+`claude plugin update memory-engine@memory-engine` with no session open, before or after the memory-engine server's own
+upgrade, but only once the knowledge base runs v0.2.0-rc.8 or later: the memory skill now revises a text under its own
+name, and an older knowledge base would keep the earlier text current beside it. 0.5.1 also puts aside an event the
+server never answers, so the events behind it are no longer held for good. The options, the token file and the outbox
+are unchanged, and the next event replaces the watcher's stable copy.
+
 ## Upgrading from 0.4.1
 
 `claude plugin update memory-engine@memory-engine` with no session open, once the server runs memory-engine 0.2.0-rc.14 or
