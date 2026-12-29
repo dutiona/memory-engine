@@ -250,3 +250,65 @@ async fn the_key_is_the_servers_alone() {
     let answer = server.operator("/nightly/dry-run").send().await.unwrap();
     assert_eq!(answer.status(), 200);
 }
+
+/// #1396: the owner decides a held proposal by its address, and every answer says which case
+/// it is: done, no such proposal, refused with its sentence, no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_is_asked_by_its_address() {
+    let server = TestServer::start_nightly().await;
+    for text in ["the port is 8080", "The  port is\n8080"] {
+        let captured = json!({ "capture": "final_message" });
+        server.seed(Some(NIGHT_HOME), text, captured).await;
+    }
+    server.backlog(NIGHT_HOME).await;
+    let answer = server.operator("/nightly/run").send().await.unwrap();
+    let report: RunReport = answer.json().await.unwrap();
+    let unit = report
+        .units
+        .iter()
+        .find(|unit| !unit.record.held.is_empty())
+        .expect("the two copies give a held retirement");
+    let id = unit.id.unwrap();
+    let ask = |path: String| async {
+        let answer = server.operator(&path).send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    };
+
+    for none in [
+        format!("/nightly/apply/{id}/7"),
+        format!("/nightly/apply/{}/0", id + 100),
+        format!("/nightly/approve/{id}/0"),
+    ] {
+        assert_eq!(ask(none.clone()).await.0, 404, "{none}");
+    }
+    assert_eq!(ask("/nightly/apply/x/0".into()).await.0, 400);
+    let bare = server.operator_bare(&format!("/nightly/apply/{id}/0"));
+    assert_eq!(bare.send().await.unwrap().status(), 401);
+    assert_eq!(server.number("SELECT COUNT(*) FROM nightly_decisions"), 0);
+
+    let (status, body) = ask(format!("/nightly/apply/{id}/0")).await;
+    assert_eq!(status, 200, "{body}");
+    let decision: memory_engine::types::nightly::Decision = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (decision.unit, decision.position, decision.state()),
+        (id, 0, "applied")
+    );
+    assert_eq!(
+        server.number("SELECT COUNT(*) FROM facts WHERE t_expired IS NOT NULL"),
+        1
+    );
+
+    let again = ask(format!("/nightly/reject/{id}/0")).await;
+    assert_eq!(again, (409, "the proposal is already applied".to_owned()));
+    let (status, body) = ask(format!("/nightly/revert/{id}/0")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        server.number("SELECT COUNT(*) FROM facts WHERE t_expired IS NOT NULL"),
+        0
+    );
+    let closed = ask(format!("/nightly/revert/{id}/0")).await;
+    assert_eq!(
+        closed,
+        (409, "the proposal is reverted, not applied".to_owned())
+    );
+}

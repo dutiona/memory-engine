@@ -17,16 +17,17 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
-use memory_engine::error::{MemoryError, Result};
+use memory_engine::error::{CycleError, MemoryError, Result};
 use memory_engine::types::nightly::{
-    HomeSignal, NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
+    Decision, HomeSignal, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, RunNames, RunReport,
+    RunUnit, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -326,6 +327,32 @@ impl Nightly {
         }
     }
 
+    /// The owner's decision on one held proposal (#1396), as a writing step: begun while no
+    /// session start is being read, never interrupted, under the shutdown fence. It keeps the
+    /// engine's own error, which the route answers by kind, and does not wait for a run: a unit
+    /// that rescores a memory retired meanwhile fails alone and is run again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR-0022 §9: the operator route, the server's one caller of a decision"
+    )]
+    async fn decide(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+    ) -> std::result::Result<Result<Decision>, RunError> {
+        self.starts.quiet().await;
+        let fence = Arc::clone(&self.in_flight)
+            .try_read_owned()
+            .map_err(|_| RunError::Stopping)?;
+        let engine = Arc::clone(&self.engine);
+        let task = tokio::spawn(async move {
+            let _fence = fence;
+            engine.decide_proposal(unit, position, act).await
+        });
+        task.await.map_err(|_| RunError::Failed("panic"))
+    }
+
     /// One writing step: begun while no session start is being read, and never interrupted. Its
     /// task holds the shutdown fence, so a stop waits for it.
     async fn write<T, F>(
@@ -547,6 +574,7 @@ fn operator_router(job: Nightly, key: OperatorKey) -> Router {
             "/nightly/dry-run",
             post(|State(job), _: Bytes| requested(job, true)),
         )
+        .route("/nightly/{act}/{unit}/{position}", post(decided))
         .with_state(job)
         .layer(DefaultBodyLimit::max(0))
         // Last on purpose: it runs before anything else does.
@@ -563,6 +591,41 @@ async fn owner_only(State(key): State<OperatorKey>, request: Request, next: Next
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
+}
+
+/// The owner's decision on the proposal at `unit`/`position` (#1396): `apply`, `reject` or
+/// `revert`. 200 with the decision; 404 for another word or an empty address; 409 with the
+/// refusal's sentence, which holds IDs and fixed words only; 503 while stopping; 500 with the
+/// class of any other error. After a 500 of class `index_inconsistent` the decision is kept.
+async fn decided(
+    State(job): State<Nightly>,
+    UrlPath((act, unit, position)): UrlPath<(String, i64, usize)>,
+    _: Bytes,
+) -> Response {
+    let act = match act.as_str() {
+        "apply" => ProposalAct::Apply,
+        "reject" => ProposalAct::Reject,
+        "revert" => ProposalAct::Revert,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match job.decide(unit, position, act).await {
+        Ok(Ok(decision)) => serde_json::to_string(&decision).map_or_else(
+            |_| StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            |body| ([(CONTENT_TYPE, "application/json")], body).into_response(),
+        ),
+        Ok(Err(MemoryError::NotFound(_))) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(MemoryError::Cycle(CycleError::Proposal(refusal)))) => {
+            (StatusCode::CONFLICT, refusal.to_string()).into_response()
+        }
+        Ok(Err(MemoryError::IndexInconsistent { .. })) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_inconsistent: the decision is recorded; the vector index needs a rebuild",
+        )
+            .into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, error_class(&error)).into_response(),
+        Err(RunError::Stopping) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(RunError::Failed(class)) => (StatusCode::INTERNAL_SERVER_ERROR, class).into_response(),
+    }
 }
 
 /// Run the job as asked and answer with its report. The run is a task of its own: a caller that

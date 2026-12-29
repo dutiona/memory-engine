@@ -47,6 +47,37 @@ enum Review {
         /// A run's key, or a proposal's address `<unit>/<position>`
         what: String,
     },
+    /// Apply one held proposal: asked of the running server, which checks it against the store
+    /// as it is now
+    Apply {
+        /// The proposal's address `<unit>/<position>`, as `show` prints it
+        proposal: String,
+    },
+    /// Refuse one held proposal: the same change is not held again
+    Reject {
+        /// The proposal's address `<unit>/<position>`
+        proposal: String,
+    },
+    /// Undo one applied proposal, while what it wrote still stands as written
+    Revert {
+        /// The proposal's address `<unit>/<position>`
+        proposal: String,
+    },
+}
+
+/// A proposal's address, `<unit>/<position>`.
+fn address(what: &str) -> anyhow::Result<(i64, usize)> {
+    let wrong = || {
+        format!(
+            "a proposal's address is <unit>/<position>, two whole numbers: {}",
+            escape_controls(what)
+        )
+    };
+    let (unit, position) = what.split_once('/').with_context(wrong)?;
+    Ok((
+        unit.parse().ok().with_context(wrong)?,
+        position.parse().ok().with_context(wrong)?,
+    ))
 }
 
 /// Ask the server for a run, or read the store's kept runs for `list` and `show`.
@@ -68,31 +99,30 @@ pub async fn run(
         !args.dry_run,
         "--dry-run goes with a run request, not with `list` or `show`"
     );
-    let db = db.context("`nightly list` and `nightly show` read the store: give --db")?;
-    crate::db::ensure_store_exists(db)?;
-    match review {
-        Review::List => print_runs(&memory_engine::read_nightly_runs(db)?, format),
-        Review::Show { what } => match what.split_once('/') {
-            None => {
+    let db = db.context("every `nightly` command needs the store: give --db")?;
+    let (act, proposal) = match review {
+        Review::Apply { proposal } => ("apply", proposal),
+        Review::Reject { proposal } => ("reject", proposal),
+        Review::Revert { proposal } => ("revert", proposal),
+        Review::List => {
+            crate::db::ensure_store_exists(db)?;
+            return print_runs(&memory_engine::read_nightly_runs(db)?, format);
+        }
+        Review::Show { what } => {
+            crate::db::ensure_store_exists(db)?;
+            if !what.contains('/') {
                 let kept = memory_engine::read_nightly_run(db, what)?
                     .with_context(|| format!("no kept run {}", escape_controls(what)))?;
-                print_kept(&kept, format)
+                return print_kept(&kept, format);
             }
-            Some((unit, position)) => {
-                let address = || {
-                    format!(
-                        "a proposal's address is <unit>/<position>, two whole numbers: {}",
-                        escape_controls(what)
-                    )
-                };
-                let unit: i64 = unit.parse().ok().with_context(address)?;
-                let position: usize = position.parse().ok().with_context(address)?;
-                let proposal = memory_engine::read_nightly_proposal(db, unit, position)?
-                    .with_context(|| format!("no proposal at {unit}/{position}"))?;
-                print_proposal(&proposal, format)
-            }
-        },
-    }
+            let (unit, position) = address(what)?;
+            let proposal = memory_engine::read_nightly_proposal(db, unit, position)?
+                .with_context(|| format!("no proposal at {unit}/{position}"))?;
+            return print_proposal(&proposal, format);
+        }
+    };
+    let (unit, position) = address(proposal)?;
+    decide(args, db, act, unit, position, format).await
 }
 
 /// `nightly list`: one line per kept run.
@@ -255,6 +285,70 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
                 println!("{key}.content={}", escape_controls(&found.content));
             }
         }
+    }
+    Ok(())
+}
+
+/// Ask the server on this host to apply, reject or revert the proposal at `unit`/`position`
+/// (#1396), and print its decision. Opens no store and takes no lock.
+///
+/// # Errors
+///
+/// The key beside `db` cannot be read, no server answers, it refuses the key, there is no such
+/// proposal, or the server refuses the decision: its sentence is the error.
+async fn decide(
+    args: &NightlyArgs,
+    db: &Path,
+    act: &str,
+    unit: i64,
+    position: usize,
+    format: OutputFormat,
+) -> anyhow::Result<()> {
+    let port = args.operator_port;
+    let key = operator_key(db)?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .build()?;
+    let answer = client
+        .post(format!(
+            "http://{HOST}:{port}/nightly/{act}/{unit}/{position}"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_connect() {
+                anyhow::anyhow!("no server answers on {HOST}:{port}: is the nightly job on?")
+            } else {
+                error.into()
+            }
+        })?;
+    match answer.status() {
+        StatusCode::OK => {}
+        StatusCode::NOT_FOUND => anyhow::bail!("no proposal at {unit}/{position}"),
+        StatusCode::UNAUTHORIZED => anyhow::bail!(
+            "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
+        ),
+        // A refusal answers with its sentence, any other failure with the class of its error.
+        status => match answer.text().await.unwrap_or_default().trim() {
+            "" => anyhow::bail!("the server answered {status}"),
+            said if status == StatusCode::CONFLICT => anyhow::bail!("{}", escape_controls(said)),
+            said => anyhow::bail!("the server answered {status}: {}", escape_controls(said)),
+        },
+    }
+    let decision: Decision = serde_json::from_slice(&answer.bytes().await?)
+        .context("the server's answer is not a decision")?;
+    match format {
+        OutputFormat::Json => output::print_json(&decision)?,
+        OutputFormat::Table => println!("{}", decided(&decision)),
+        OutputFormat::Plain => println!(
+            "decision={}/{} state={} at={}",
+            decision.unit,
+            decision.position,
+            decision.state(),
+            decided_at(&decision).to_rfc3339()
+        ),
     }
     Ok(())
 }

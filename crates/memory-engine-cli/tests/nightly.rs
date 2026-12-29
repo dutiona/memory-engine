@@ -745,3 +745,77 @@ async fn a_request_carries_the_stores_key() {
         "the store with no key asked nothing"
     );
 }
+
+/// #1396: `apply`, `reject` and `revert` ask the server by the proposal's address, print its
+/// decision, and give its refusal as the error. A bad address asks nothing.
+#[tokio::test]
+async fn a_decision_is_asked_of_the_server() {
+    let decision = serde_json::json!({
+        "unit": 17, "position": 1, "change": "retire", "fact_id": 77, "decision": "applied",
+        "decided_at": "2026-12-29T10:00:00Z", "made": 5, "reverted_at": null,
+        "trace": { "ground": "identical text", "checks": [] }
+    });
+    let answer = ResponseTemplate::new(200).set_body_json(&decision);
+    let server = listener("/nightly/apply/17/1", answer).await;
+    Mock::given(method("POST"))
+        .and(path("/nightly/revert/17/1"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_string("the proposal is held, not applied"),
+        )
+        .mount(&server)
+        .await;
+    let port = server.address().port().to_string();
+    let ask = |words: &[&str]| {
+        let mut cmd = asking();
+        cmd.args(["nightly", "--operator-port", &port]).args(words);
+        cmd.assert()
+    };
+
+    ask(&["apply", "17/1"])
+        .success()
+        .stdout("applied 17/1 (2026-12-29T10:00:00Z)\n");
+    let mut plain = asking();
+    plain
+        .args([
+            "--format",
+            "plain",
+            "nightly",
+            "--operator-port",
+            &port,
+            "apply",
+            "17/1",
+        ])
+        .assert()
+        .success()
+        .stdout("decision=17/1 state=applied at=2026-12-29T10:00:00Z\n");
+    ask(&["revert", "17/1"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "the proposal is held, not applied",
+        ));
+    // No such proposal: the mock answers 404 for any other address.
+    ask(&["reject", "17/2"])
+        .failure()
+        .stderr(predicate::str::contains("no proposal at 17/2"));
+    let before = asked(&server).await.len();
+    for wrong in ["17", "17/x", "a/1"] {
+        ask(&["apply", wrong])
+            .failure()
+            .stderr(predicate::str::contains("<unit>/<position>"));
+    }
+    assert_eq!(
+        asked(&server).await.len(),
+        before,
+        "a bad address asks nothing"
+    );
+    assert_eq!(
+        asked(&server).await,
+        [
+            "/nightly/apply/17/1",
+            "/nightly/apply/17/1",
+            "/nightly/revert/17/1",
+            "/nightly/reject/17/2"
+        ]
+    );
+}
