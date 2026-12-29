@@ -314,7 +314,7 @@ fn apply_one(
 
 /// The live events of one session and machine; the payload reads are guarded by `json_valid`,
 /// and `session_id` is the key of `idx_events_session`. It reads the whole session, as
-/// [`OTHER_IMPORTS`] does: an upload runs each once per session, never per event.
+/// [`OTHER_IMPORTS`] does: an upload runs each once for a session, never for an event.
 const LIVE_EVENTS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
@@ -732,19 +732,21 @@ fn latest_segment(tx: &Transaction<'_>, machine: &str, session_id: &str) -> Resu
 /// event's time and its payload's sequence and event ID (the pattern of [`LIVE_EVENTS`]), whatever
 /// capture origin wrote them. `session_id` is the key of `idx_events_session`.
 ///
-/// Only the events dated in `[?3, ?4]`, tested before their payload is parsed: this runs under the
-/// write lock, and a long session has tens of thousands of others (#1398). The `+` keeps the planner
-/// off `idx_events_timestamp`, which would read every session's events of that time.
+/// Only the events dated in `[?3, ?4)`: this runs under the write lock, and a long session has tens
+/// of thousands of others (#1398). The outer `CASE` makes sure that no payload is parsed before its
+/// date is tested; the order of terms joined by `AND` is the planner's.
 const COMPLETED_STOPS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
        FROM events
       WHERE session_id = ?1
-        AND +timestamp BETWEEN ?3 AND ?4
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.machine') END = ?2
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind') END = 'stop'
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.actor') END = 'main'
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.outcome') END = 'completed'";
+        AND CASE WHEN timestamp >= ?3 AND timestamp < ?4 THEN
+                CASE WHEN json_valid(payload)
+                     THEN json_extract(payload, '$.machine') = ?2
+                      AND json_extract(payload, '$.kind') = 'stop'
+                      AND json_extract(payload, '$.actor') = 'main'
+                      AND json_extract(payload, '$.outcome') = 'completed' END
+            END";
 
 /// The uptake row of one main-agent completed stop (ADR-0020 section 9): the injection of its
 /// session whose session start has the greatest order key below the stop's, among those held now,
@@ -794,8 +796,13 @@ fn write_segment_uptake(
     now: &str,
 ) -> Result<()> {
     let mut stmt = tx.prepare_cached(COMPLETED_STOPS).map_err(classify)?;
-    // The bounds in seconds; the keys themselves are compared below.
-    let dated = (range.0.time.to_rfc3339(), range.1.time.to_rfc3339());
+    // Compared as text, which the store writes in one form (`to_rfc3339`, UTC). The end is the
+    // second after the last, so that no other spelling of that second is lost: the keys themselves
+    // are compared below.
+    let dated = (
+        range.0.time.to_rfc3339(),
+        (range.1.time + TimeDelta::seconds(1)).to_rfc3339(),
+    );
     let mut rows = stmt
         .query(params![session_id, machine, dated.0, dated.1])
         .map_err(classify)?;
@@ -2304,56 +2311,77 @@ mod tests {
         assert_eq!(uptake(&h), [&late[..], &[pair("z", Some("i0"))]].concat());
     }
 
+    /// A completed stop on the segment's last second whose time is spelled with a `Z`.
+    #[test]
+    fn a_stop_on_the_last_second_is_found_in_another_spelling_of_its_time() {
+        let h = Harness::new();
+        h.deliver("a", "s", 0, Kind::Prompt, |_| {});
+        h.deliver("z", "s", 5, Kind::Stop, stop_as("main", "completed"));
+        let respelled = h.conn.execute(
+            "UPDATE events SET timestamp = replace(timestamp, '+00:00', 'Z')
+              WHERE json_extract(payload, '$.event_id') = 'z'",
+            [],
+        );
+        assert_eq!(respelled.unwrap(), 1);
+        let later = t0() + Duration::days(1);
+        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
+        assert_eq!(uptake(&h), [pair("z", None)]);
+    }
+
     /// #1398: the payloads parsed when a segment ends are its own events', however long its
     /// session is.
     #[test]
     fn ending_a_segment_parses_no_other_segments_payloads() {
-        use rusqlite::functions::FunctionFlags;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rusqlite::functions::{Context, FunctionFlags};
+        use std::sync::{Arc, Mutex};
 
-        // The payloads parsed when the last of `segments` segments, five stops each, ends idle.
-        let parsed = |segments: i64| {
-            let h = Harness::new();
-            for segment in 0..segments {
-                let secs = segment * 1_000;
-                let id = format!("start-{segment}");
-                h.deliver(&id, "s", secs, Kind::SessionStart, |c| {
-                    c.boundary = true;
-                    c.event.timestamp = c.key.time;
-                });
-                for n in 1..=5 {
-                    let id = format!("stop-{segment}-{n}");
-                    let stop = stop_as("main", "completed");
-                    h.deliver(&id, "s", secs + n, Kind::Stop, stop);
-                }
+        let h = Harness::new();
+        for segment in 0..20 {
+            let secs = segment * 1_000;
+            let id = format!("start-{segment}");
+            h.deliver(&id, "s", secs, Kind::SessionStart, |c| c.boundary = true);
+            for n in 1..=5 {
+                let id = format!("stop-{segment}-{n}");
+                let stop = stop_as("main", "completed");
+                h.deliver(&id, "s", secs + n, Kind::Stop, stop);
             }
-            let calls = Arc::new(AtomicUsize::new(0));
-            let counter = Arc::clone(&calls);
-            h.conn
-                .create_scalar_function(
-                    "json_valid",
-                    1,
-                    // An index and the table checks call it, so it must be both.
-                    FunctionFlags::SQLITE_UTF8
-                        | FunctionFlags::SQLITE_DETERMINISTIC
-                        | FunctionFlags::SQLITE_INNOCUOUS,
-                    move |context| {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        let text = context.get::<String>(0)?;
-                        Ok(serde_json::from_str::<Value>(&text).is_ok())
-                    },
-                )
-                .unwrap();
-            let later = t0() + Duration::days(1);
-            assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
-            let written = i64::try_from(uptake(&h).len()).unwrap();
-            assert_eq!(written, 5 * segments);
-            calls.load(Ordering::Relaxed)
+        }
+
+        // SQLite's two JSON functions, noting the event whose payload each call reads.
+        let read = Arc::new(Mutex::new(BTreeSet::new()));
+        let note = |context: &Context<'_>, read: &Mutex<BTreeSet<String>>| {
+            let payload: Value = serde_json::from_str(&context.get::<String>(0)?).unwrap();
+            let event = payload["event_id"].as_str().unwrap_or("start");
+            read.lock().unwrap().insert(event.to_owned());
+            rusqlite::Result::Ok(payload)
         };
-        let alone = parsed(1);
-        assert!(alone > 0, "the counter is in place");
-        assert_eq!(parsed(20), alone);
+        // The schema's checks and an index call them, so they must be both.
+        let flags = FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS;
+        let seen = Arc::clone(&read);
+        h.conn
+            .create_scalar_function("json_valid", 1, flags, move |c| {
+                note(c, &seen).map(|_| true)
+            })
+            .unwrap();
+        let seen = Arc::clone(&read);
+        h.conn
+            .create_scalar_function("json_extract", 2, flags, move |c| {
+                let path = c.get::<String>(1)?;
+                Ok(match &note(c, &seen)?[path.trim_start_matches("$.")] {
+                    Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+                    Value::Number(n) => rusqlite::types::Value::Integer(n.as_i64().unwrap()),
+                    _ => rusqlite::types::Value::Null,
+                })
+            })
+            .unwrap();
+
+        let later = t0() + Duration::days(1);
+        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
+        assert_eq!(uptake(&h).len(), 100, "five rows for each segment");
+        let own: BTreeSet<String> = (1..=5).map(|n| format!("stop-19-{n}")).collect();
+        assert_eq!(*read.lock().unwrap(), own);
     }
 
     #[test]
