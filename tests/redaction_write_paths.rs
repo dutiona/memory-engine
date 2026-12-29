@@ -1631,28 +1631,19 @@ async fn an_oversized_cycle_label_is_a_marker() {
     assert!(history.contains(&marker), "{history}");
 }
 
-#[tokio::test]
-async fn cycle_history_and_oversized_deltas() {
-    let c = Canaries::new();
-    let store = Store::new();
-    let recorder = Arc::new(Recorder::default());
-    two_facts(&store, &recorder).await;
-    let facts = store.engine.list_active_facts(None).await.unwrap();
-    let (kept, promoted) = (facts[0].id, facts[1].id);
-    // The same text in two Homes; a forget in one keeps the other active, but its text is
-    // tombstoned, so a promotion of the other is blocked (#1023).
-    let embedder =
-        || Arc::new(RecordingEmbedder(Arc::clone(&recorder))) as Arc<dyn EmbeddingProvider>;
+/// The same text in two Homes; a forget in one keeps the other active, but its text is tombstoned, so
+/// a promotion of the other, whose ID this gives, is blocked (#1023).
+async fn copy_of_a_forgotten_text(store: &Store, embedder: Arc<dyn EmbeddingProvider>) -> i64 {
     let mut there = request("shared words".into(), json!({}));
     there.scope = Some("unscoped:desktop".into());
     let copy = store
         .engine
-        .add_fact(&there, embedder(), None)
+        .add_fact(&there, Arc::clone(&embedder), None)
         .await
         .unwrap();
     let here = store
         .engine
-        .add_fact(&request("shared words".into(), json!({})), embedder(), None)
+        .add_fact(&request("shared words".into(), json!({})), embedder, None)
         .await
         .unwrap();
     store
@@ -1666,7 +1657,20 @@ async fn cycle_history_and_oversized_deltas() {
         )
         .await
         .unwrap();
-    let gone = copy;
+    copy
+}
+
+#[tokio::test]
+async fn cycle_history_and_oversized_deltas() {
+    let c = Canaries::new();
+    let store = Store::new();
+    let recorder = Arc::new(Recorder::default());
+    two_facts(&store, &recorder).await;
+    let facts = store.engine.list_active_facts(None).await.unwrap();
+    let (kept, promoted) = (facts[0].id, facts[1].id);
+    let embedder =
+        || Arc::new(RecordingEmbedder(Arc::clone(&recorder))) as Arc<dyn EmbeddingProvider>;
+    let gone = copy_of_a_forgotten_text(&store, embedder()).await;
     // A quarantine whose reason fits, but not beside the fact's own metadata once merged.
     let half = me_types::limits::MAX_PAYLOAD_BYTES * 6 / 10;
     let heavy = store
