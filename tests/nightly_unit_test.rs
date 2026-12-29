@@ -963,8 +963,15 @@ async fn a_reverted_retirement_is_active_again_and_its_edge_expired() {
     // The same after a reopen: the store, not a mirror, holds it.
     drop(store.engine);
     let engine = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
-    let found = engine.storage().get_fact(copy).await.unwrap();
-    assert_eq!(found.t_expired, None);
+    let active: bool = Connection::open(&store.db)
+        .unwrap()
+        .query_row(
+            "SELECT t_expired IS NULL FROM facts WHERE id = ?1",
+            [copy],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(active);
 
     // A reverted proposal is closed.
     for (act, state) in [
