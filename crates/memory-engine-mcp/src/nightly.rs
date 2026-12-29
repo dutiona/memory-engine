@@ -25,7 +25,7 @@ use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
 use memory_engine::error::Result;
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
+    HomeSignal, NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -87,7 +87,7 @@ impl Nightly {
     /// Run the job once; `None`, at once, when a run is in progress.
     ///
     /// The run takes the Homes of the ended segments it has not marked, and those whose last
-    /// unit was full or failed, one unit each. A segment with a memory that waits for its vector
+    /// unit was full or failed, one unit each, in the order of [`ordered`]. A segment with a memory that waits for its vector
     /// is left for later and counted. A segment is marked with the last of its Homes, once all
     /// of them have run. A unit that errors or panics fails alone: its record says so, and the
     /// next run takes its Home again. A `dry_run` writes nothing: its units have no ID.
@@ -135,13 +135,24 @@ impl Nightly {
                 .await?,
         );
 
-        let mut units = Vec::with_capacity(homes.len());
+        let homes: Vec<i64> = homes.into_iter().collect();
+        let signals = self
+            .read(|engine| {
+                let homes = homes.clone();
+                async move { engine.nightly_signals(&homes).await }
+            })
+            .await?;
+        let order = ordered(&signals, &segments);
+
+        let mut units = Vec::with_capacity(order.len());
         let mut failed = HashSet::new();
-        // In scope ID order, the order of a segment's own Homes.
-        for home in homes {
+        for (place, &home) in order.iter().enumerate() {
+            // A segment is finished by the last of its Homes in this order, once all have run.
+            let later = &order[place + 1..];
             let finished = segments
                 .iter()
-                .filter(|s| s.homes.last() == Some(&home))
+                .filter(|s| s.homes.contains(&home))
+                .filter(|s| !s.homes.iter().any(|h| later.contains(h)))
                 .filter(|s| !s.homes.iter().any(|h| failed.contains(h)))
                 .map(|s| (s.segment, s.no_summary))
                 .collect();
@@ -469,6 +480,34 @@ async fn requested(job: Nightly, dry_run: bool) -> Response {
         Err(RunError::Stopping) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(RunError::Failed(class)) => (StatusCode::INTERNAL_SERVER_ERROR, class).into_response(),
     }
+}
+
+/// The order a run takes its Homes in (ADR-0022 §7), which matters when it cannot finish.
+///
+/// First the Homes whose memories a session start was served most recently, those never served
+/// last; then the Home with the oldest segment of this run, by the segment's start key, a Home
+/// that is here only for its backlog last; then a Home that holds a how-to note still to read;
+/// then the scope ID, so the order is total.
+fn ordered(signals: &[HomeSignal], segments: &[SegmentWork]) -> Vec<i64> {
+    let oldest = |home: i64| {
+        segments
+            .iter()
+            .filter(|s| s.homes.contains(&home))
+            .map(|s| s.start.as_str())
+            .min()
+    };
+    let mut homes: Vec<&HomeSignal> = signals.iter().collect();
+    homes.sort_by(|a, b| {
+        b.served_at
+            .cmp(&a.served_at)
+            .then_with(|| match (oldest(a.home), oldest(b.home)) {
+                (Some(a), Some(b)) => a.cmp(b),
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            })
+            .then_with(|| b.how_to.cmp(&a.how_to))
+            .then_with(|| a.home.cmp(&b.home))
+    });
+    homes.iter().map(|signal| signal.home).collect()
 }
 
 /// A step's result, its error reduced to its class. The run begins a step it dropped again, so
@@ -811,6 +850,119 @@ mod tests {
         let report = store.run().await;
         assert_eq!(unit(&report, user).record.segments, [0_i64; 0]);
         assert_eq!(unit(&report, p).record.segments, segment);
+        assert_eq!(store.pending().await, [0_i64; 0]);
+    }
+
+    /// #1366: the four keys of the order, each told apart from the next.
+    #[test]
+    fn the_homes_of_a_run_are_ordered() {
+        use memory_engine::types::lifecycle::OrderKey;
+
+        let at = |day: u8| Some(Timestamp::from_ymd_hms(2026, 12, day, 8, 0, 0).unwrap());
+        let signal = |home, served_at, how_to| HomeSignal {
+            home,
+            served_at,
+            how_to,
+        };
+        // A segment's ID is no age: segment 1 started after segment 2, and the keys differ
+        // where text and number would not agree (seq 10 after seq 9).
+        let key = |seq| {
+            OrderKey {
+                time: Timestamp::from_ymd_hms(2026, 11, 21, 9, 0, 0).unwrap(),
+                seq,
+                event_id: "e".into(),
+            }
+            .to_text()
+        };
+        let segment = |segment, start: String, homes: &[i64]| SegmentWork {
+            segment,
+            start,
+            homes: homes.to_vec(),
+            waiting: false,
+            no_summary: None,
+        };
+        let segments = [segment(1, key(10), &[14, 15]), segment(2, key(9), &[13])];
+        let signals = [
+            signal(10, at(1), false),
+            signal(11, at(2), false),
+            signal(12, None, true),
+            signal(13, None, false),
+            signal(14, None, false),
+            signal(15, None, true),
+            signal(16, None, false),
+            signal(17, None, true),
+        ];
+        // Served last first; then the oldest segment; among the Homes of one segment the
+        // how-to note; the Homes here only for their backlog last, the how-to note first.
+        assert_eq!(
+            ordered(&signals, &segments),
+            [11, 10, 13, 15, 14, 12, 17, 16]
+        );
+    }
+
+    /// A session start served a memory of `home` at `day` of December.
+    fn serve(store: &Store, fact: i64, day: u8) {
+        store.sql(&format!(
+            "INSERT INTO recall_injections
+                 (machine, event_id, session_id, start_key, read_at, duration_ms, settings,
+                  candidates, items, block_bytes, status)
+             VALUES ('laptop', 'start-{fact}-{day}', 's', 'k', '2026-12-{day:02}T08:00:00.000000Z',
+                     1, '{{}}', '[]', json_array(json_object('fact', {fact})), 0, 'memory: OK')"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_takes_the_home_served_last_first() {
+        let store = Store::new().await;
+        store.worked(USER).await;
+        let p = store.add(P, "a note of p").await;
+        let q = store.add(Q, "a note of q").await;
+        store.prompt(P, "in-p", 0).await;
+        store.prompt(Q, "in-q", 0).await;
+        store.end_sessions().await;
+        serve(&store, p, 1);
+        serve(&store, q, 2);
+        serve(&store, p, 3);
+
+        let report = store.run().await;
+        let (user, p, q) = (store.scope(USER), store.scope(P), store.scope(Q));
+        assert_eq!(
+            outcomes(&report),
+            [(p, None), (q, None), (user, None)],
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_segment_of_two_homes_is_marked_by_the_later_one_in_the_run_order() {
+        let store = Store::new().await;
+        store.prompt(P, "s", 0).await;
+        store.prompt(USER, "s", 60).await;
+        let segment = store.end_sessions().await;
+        assert_eq!(segment.len(), 1);
+        let note = store.add(P, "a note of p").await;
+        serve(&store, note, 1);
+        let (user, p) = (store.scope(USER), store.scope(P));
+        assert!(user < p, "the scope order is the other way");
+
+        for failing in [user, p] {
+            store.refuse_commit(failing);
+            let report = store.run().await;
+            assert_eq!(outcomes(&report).len(), 2);
+            assert!(
+                report.units.iter().all(|u| u.record.segments == [0_i64; 0]),
+                "{report:?}"
+            );
+            assert_eq!(store.pending().await, segment);
+            store.sql("DROP TRIGGER refuse_unit");
+        }
+
+        // P was served, so it runs first, and the user's Home, the later one, marks the segment.
+        let report = store.run().await;
+        let order: Vec<i64> = report.units.iter().map(|u| u.record.home).collect();
+        assert_eq!(order, [p, user]);
+        assert_eq!(unit(&report, p).record.segments, [0_i64; 0]);
+        assert_eq!(unit(&report, user).record.segments, segment);
         assert_eq!(store.pending().await, [0_i64; 0]);
     }
 

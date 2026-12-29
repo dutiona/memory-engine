@@ -10,8 +10,8 @@ use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory, ReportedDelta, RunLine,
-    RunNames, RunReport, RunUnit, SegmentWork, UnitRecord,
+    HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory,
+    ReportedDelta, RunLine, RunNames, RunReport, RunUnit, SegmentWork, UnitRecord,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -339,6 +339,27 @@ impl MemoryEngine {
     /// ```
     pub async fn segment_work(&self, id: i64) -> Result<SegmentWork> {
         self.storage.segment_work(id).await
+    }
+
+    /// What the nightly job orders `homes` by (#1366), one entry per Home in the order given:
+    /// when a session start was last served one of its memories, and whether it holds a how-to
+    /// note that no unit has read yet.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let signals = engine.nightly_signals(&[1]).await.unwrap();
+    /// assert_eq!((signals[0].home, signals[0].served_at, signals[0].how_to), (1, None, false));
+    /// # });
+    /// ```
+    pub async fn nightly_signals(&self, homes: &[i64]) -> Result<Vec<HomeSignal>> {
+        self.storage.nightly_signals(homes).await
     }
 
     /// The scope IDs of the Homes whose latest kept unit was full or failed, in ID order.

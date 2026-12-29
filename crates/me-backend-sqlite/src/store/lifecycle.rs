@@ -1224,6 +1224,7 @@ pub(crate) fn segment_work(conn: &rusqlite::Connection, id: i64) -> Result<Segme
     }
     Ok(SegmentWork {
         segment: id,
+        start: segment.start.to_text(),
         homes: homes.into_iter().collect(),
         waiting: !embed_queue::waiting_among(conn, &memories)?.is_empty(),
         no_summary: last_turn.and_then(|(_, verdict)| verdict),

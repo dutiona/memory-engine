@@ -1140,6 +1140,17 @@ the held proposals and the rescorings stay. Going back to an older image is a sc
 A run takes the Homes of the ended segments it has not marked, and the Homes whose latest unit was full or failed. A
 segment's Homes are the scopes of its events and the current scopes of the active memories made from them.
 
+The Homes run in the order that matters when a run cannot finish:
+
+1. the Homes whose memories a session start was served most recently, by the [recall log](#recall-log); a Home never
+   served comes after them;
+2. then the Home with the oldest segment of this run, by the time of the segment's first event; a Home that is here
+   only because its last unit was full or failed comes after them;
+3. then a Home that holds an imported how-to note no unit has read yet;
+4. then the scope ID.
+
+A segment is marked by the unit of its Home that runs last, once all of them ran.
+
 A unit reads at most **256 memories** of its Home that no cycle has processed, most important first. The rest is the
 backlog: the next run takes it, and `nightly` on demand takes the next share at once. The report says `more to read`.
 The unit then lists the near pairs of the memories it read, with each other and with those an earlier unit processed.
@@ -1153,6 +1164,7 @@ What a unit does with what it found:
 |---|---|
 | Rescoring, outcome tag | applied |
 | Promotion (a memory standing for a dense cluster) | held as a proposal |
+| An imported how-to note (a memory whose `concepts` hold `problem-solution`, `pattern` or `gotcha`) | its promotion held as a proposal, whatever the memories around it weigh |
 | A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
 | Any other near pair, an identical copy the user wrote included | observed |
 | 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
@@ -1209,7 +1221,8 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 - **Rescoring has no input.** The server records no outcome signal; only `memory-engine-cli record-outcome` does, with the
   server stopped. A unit reads a memory once, so a signal recorded after that rescores nothing.
 - **Expect many promotions.** Where the memories a unit read have equal importance, as captured ones mostly do, every
-  dense cluster passes the 75th-percentile gate.
+  dense cluster passes the 75th-percentile gate. Every imported how-to note is proposed too, one proposal each.
+- **The order reads the whole recall log once per run:** no index serves a search by served memory.
 - A segment with a memory still in the [embedding queue](#embedding-queue) waits, and the run counts it (`waiting`). A
   server with no embedder never drains the queue, so such a segment waits for good.
 - A memory the embedder refused for good is never read by a unit.

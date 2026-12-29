@@ -8,7 +8,7 @@ use me_types::error::Result;
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
 };
-use me_types::types::nightly::SegmentWork;
+use me_types::types::nightly::{HomeSignal, SegmentWork};
 
 /// Idempotent delivery of harness events.
 ///
@@ -107,6 +107,18 @@ pub trait Lifecycle: Send + Sync {
     /// [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when no segment has
     /// this ID.
     async fn segment_work(&self, id: i64) -> Result<SegmentWork>;
+
+    /// What the nightly job orders `homes` by (#1366), one entry per Home, in the order given.
+    ///
+    /// `served_at` is the latest read of a session start whose served items name a memory of
+    /// the Home: an item names its memory under `fact`, an item with no integer there is
+    /// ignored, and the candidates are never read. `how_to` says whether the Home holds an
+    /// active memory with a how-to tag and no `dream_cycle` mark.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a backend failure.
+    async fn nightly_signals(&self, homes: &[i64]) -> Result<Vec<HomeSignal>>;
 
     /// Record what a session-start read served (ADR-0020 section 9), once per
     /// `(machine, event_id)`: `Ok(true)` when it is written, `Ok(false)` when the key is held and

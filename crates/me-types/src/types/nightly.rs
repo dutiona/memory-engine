@@ -13,6 +13,9 @@ use crate::types::{FactId, Timestamp};
 pub struct SegmentWork {
     /// The segment's row ID.
     pub segment: i64,
+    /// The key of its first event, as the store's text whose byte order is the key's order: the
+    /// segment's age. Its row ID is no age: an older session that arrives later has the larger.
+    pub start: String,
     /// The scopes of its events and the current scopes of the active memories made from them,
     /// sorted, each once.
     pub homes: Vec<i64>,
@@ -20,6 +23,17 @@ pub struct SegmentWork {
     pub waiting: bool,
     /// How the segment ended without a summary; `None` when it has one or calls for none.
     pub no_summary: Option<NoSummary>,
+}
+
+/// What the order of a nightly run reads of one Home (#1366, ADR-0022 §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSignal {
+    /// The Home's scope ID.
+    pub home: i64,
+    /// When a session start was last served a memory of the Home; `None` when none ever was.
+    pub served_at: Option<Timestamp>,
+    /// Whether the Home holds an active how-to note that no unit has read yet.
+    pub how_to: bool,
 }
 
 /// How a segment ended without a summary.

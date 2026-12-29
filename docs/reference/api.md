@@ -169,7 +169,8 @@ The record types are in `types::nightly` (namespaced, never flat).
 | `failed_unit` | `(home: i64, run: Timestamp, class_of_error: &'static str) -> UnitRecord` | The record of a unit that failed, unwritten; it holds the class of the error, never a message. |
 | `fail_unit` | `async (&self, home: i64, run: Timestamp, class_of_error: &'static str) -> Result<RunUnit>` | Keep that record, so that the next run takes the Home again. |
 | `pending_segments` | `async (&self) -> Result<Vec<i64>>` | The IDs of the ended lifecycle segments the job has not marked. |
-| `segment_work` | `async (&self, id: i64) -> Result<SegmentWork>` | What an ended segment asks of the job: its Homes, whether a memory of it waits for its vector, and whether it ended without a summary. `NotFound` when no segment has this ID. |
+| `segment_work` | `async (&self, id: i64) -> Result<SegmentWork>` | What an ended segment asks of the job: its Homes, the key of its first event, whether a memory of it waits for its vector, and whether it ended without a summary. `NotFound` when no segment has this ID. |
+| `nightly_signals` | `async (&self, homes: &[i64]) -> Result<Vec<HomeSignal>>` | What a run orders its Homes by (#1366), one entry per Home: when a session start was last served one of its memories, and whether it holds a how-to note that no unit has read yet. |
 | `nightly_backlog` | `async (&self) -> Result<Vec<i64>>` | The Homes whose latest kept unit was full or failed. |
 | `keep_nightly_run` | `async (&self, run: &NightlyRun) -> Result<()>` | Keep `run` as the job's last run, in place of the one before. |
 | `nightly_names` | `async (&self, units: &[RunUnit]) -> Result<RunNames>` | The names a report gives what `units` point at: each Home's scope path and the session of each segment without a summary. |

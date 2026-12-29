@@ -335,6 +335,7 @@ pub async fn an_ended_segment_is_pending_with_its_work<F: ConformanceBackend>(f:
         be.segment_work(pending[0]).await.unwrap(),
         SegmentWork {
             segment: pending[0],
+            start: key(0, 1, "e1").to_text(),
             homes: vec![chain[0].id],
             waiting: true,
             no_summary: Some(NoSummary::WentOn),
