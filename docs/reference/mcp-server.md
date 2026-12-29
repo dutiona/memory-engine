@@ -1059,8 +1059,12 @@ and the nightly job never read the table.
   typed meanwhile included. `forget` on a prompt hides it and every prompt of its text; a text that is blocked already
   answers `already forgotten`. `memory-engine-cli unforget <negative id>` reverses that forget and no other, and says
   `still out of recall` when another forget or an erasure blocks the text.
-- **What changes for a secret.** A secret that redaction missed in a prompt can now come back in an answer, where
-  before it lay in the store ([redaction](redaction.md)).
+- **A listed name is never shown.** A prompt is redacted with the author denylist of the day it is stored, so one
+  stored before a name was listed still holds it. `recall` redacts each prompt again with the list as it is when it
+  answers, in a search and in a read by ID, before the passage is cut. The stored row and its full-text index keep the
+  name: a search for its neighbours still finds the prompt, shown redacted, until `forget` or `erase` takes it.
+- **What changes for a secret.** A secret that redaction missed in a prompt, and that is on no list, can now come back
+  in an answer, where before it lay in the store ([redaction](redaction.md)).
 
 One rule decides what is kept, on the text as stored, after redaction:
 

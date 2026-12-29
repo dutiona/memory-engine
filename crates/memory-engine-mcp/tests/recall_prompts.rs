@@ -273,3 +273,66 @@ async fn memories_answer_as_before() {
             .is_some_and(|block| block.contains("kestrel"))
     );
 }
+
+/// #1371 with #1351: a listed name never appears in a prompt that `recall` answers, a prompt
+/// stored before the name was listed included. The stored row keeps the name: the answer is
+/// redacted again with the list as it is when `recall` answers.
+#[tokio::test]
+async fn a_listed_name_is_not_shown_in_a_prompt_stored_before_it_was_listed() {
+    let mut server = TestServer::start_with_denylist(&[]).await;
+    prompt(
+        &server,
+        "a",
+        "before",
+        0,
+        "ask merlincorp why the kestrel survey is late",
+    )
+    .await;
+    end(&server, "b", "before", 10).await;
+    let found = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
+    assert_eq!(
+        contents(&found["prompts"]),
+        ["ask merlincorp why the kestrel survey is late"]
+    );
+    let id = found["prompts"][0]["id"].as_i64().unwrap();
+
+    server
+        .restart_with_denylist(Some(vec!["merlincorp".to_owned()]))
+        .await;
+    prompt(
+        &server,
+        "c",
+        "after",
+        20,
+        "tell merlincorp the kestrel count is done",
+    )
+    .await;
+    end(&server, "d", "after", 30).await;
+
+    let found = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
+    let mut shown = contents(&found["prompts"]);
+    shown.sort_unstable();
+    assert_eq!(
+        shown,
+        [
+            "ask [REDACTED:denylist] why the kestrel survey is late",
+            "tell [REDACTED:denylist] the kestrel count is done",
+        ]
+    );
+    assert!(!found.to_string().contains("merlincorp"), "{found}");
+    let read = recall(&server, "laptop", true, json!({ "id": id })).await;
+    assert_eq!(
+        contents(&read["prompts"]),
+        ["ask [REDACTED:denylist] why the kestrel survey is late"]
+    );
+    // The row stored before the name was listed still holds it: only the answer is redacted.
+    let stored: i64 = rusqlite::Connection::open(server.db())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM prompts WHERE content LIKE '%merlincorp%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1);
+}

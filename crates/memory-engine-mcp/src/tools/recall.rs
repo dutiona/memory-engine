@@ -407,7 +407,16 @@ async fn prompts(
     };
     let mut shown = Vec::with_capacity(found.len());
     let mut log = Vec::with_capacity(found.len());
-    for (place, hit) in found.iter().enumerate() {
+    for (place, hit) in found.into_iter().enumerate() {
+        let id = hit.event_id;
+        let hit = match as_listed_now(ctx, hit) {
+            Ok(hit) => hit,
+            Err(error) => {
+                tracing::warn!(prompt = -id, %error, "a prompt did not settle redaction and is not shown");
+                continue;
+            }
+        };
+        let hit = &hit;
         let bytes = passage::passage(&hit.content, query, PROMPT_BYTES);
         log.push(json!({
             "id": -hit.event_id,
@@ -421,6 +430,19 @@ async fn prompts(
         shown.push(shape_prompt(ctx, hit, homes, bytes, Some(next)));
     }
     (shown, Value::Array(log))
+}
+
+/// `hit` with its text redacted again by the author denylist as it is now (#1371).
+///
+/// A prompt is redacted with the list of the day it is stored, so one stored before a name was
+/// listed still holds the name. No answer may show it: the list is applied again at the time
+/// `recall` answers, before the passage is cut. The stored row and its full-text index are not
+/// changed, so a search for the name's neighbours still finds the prompt, shown redacted.
+fn as_listed_now(ctx: &CallContext<'_>, hit: PromptHit) -> Result<PromptHit, String> {
+    let denylist = ctx.engine.denylist().unwrap_or_default();
+    let (content, _) =
+        memory_engine::redact::scrub_with(&hit.content, denylist).map_err(|e| e.to_string())?;
+    Ok(PromptHit { content, ..hit })
 }
 
 /// One prompt as an answer shows it: `kind` is `prompt`, never "the user said", since a program
@@ -476,6 +498,7 @@ async fn read_prompt(
         detail.insert("read".to_owned(), json!({ "id": id, "from": from }));
         return Ok((NOT_FOUND.to_owned(), detail));
     };
+    let hit = as_listed_now(ctx, hit)?;
     let size = hit.content.len();
     if from > 0 && from >= size {
         return Err(format!(
