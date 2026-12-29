@@ -10,6 +10,9 @@ pub enum NotKept {
     Comment,
     /// It opens with a markup tag: a harness or another agent wrote it.
     Markup,
+    /// It opens with the sentence a harness writes when a session goes on after its context ran
+    /// out ([`CONTINUATION_MARKER`]): the harness's summary, not a prompt of the person.
+    Continuation,
     /// Fewer than [`MIN_WORDS`] distinct words of the user's own.
     TooShort,
 }
@@ -22,6 +25,7 @@ impl NotKept {
             Self::Empty => "empty",
             Self::Comment => "comment",
             Self::Markup => "markup",
+            Self::Continuation => "continuation",
             Self::TooShort => "too_short",
         }
     }
@@ -216,6 +220,15 @@ impl super::MemoryEngine {
 /// The events one transaction of [`MemoryEngine::index_stored_prompts`](super::MemoryEngine::index_stored_prompts) takes.
 pub const INDEX_BATCH: usize = 1_000;
 
+/// How Claude Code opens the message it writes itself when a session goes on after its context
+/// ran out (#1394).
+///
+/// Its spelling is the harness's own, pinned by `a_harness_continuation_summary_is_not_kept`.
+/// The live hooks never deliver that message as a prompt, and today's importer reads it as a
+/// compaction; events of an older import hold it as a prompt.
+pub const CONTINUATION_MARKER: &str =
+    "This session is being continued from a previous conversation that ran out of context";
+
 /// The distinct words below which a prompt says nothing alone ("yes", "2. ok"): the floor of a
 /// final message in the session-start block.
 pub const MIN_WORDS: usize = 4;
@@ -366,6 +379,8 @@ fn shortened(text: String) -> String {
 ///
 /// assert_eq!(searchable("2. ok"), Err(NotKept::TooShort));
 /// assert_eq!(searchable("<task-notification>done</task-notification>"), Err(NotKept::Markup));
+/// let summary = "This session is being continued from a previous conversation that ran out of context.";
+/// assert_eq!(searchable(summary), Err(NotKept::Continuation));
 /// let asked = "why does the login test fail on main?";
 /// assert_eq!(searchable(asked).as_deref(), Ok(asked));
 /// ```
@@ -383,6 +398,9 @@ pub fn searchable(redacted: &str) -> Result<String, NotKept> {
     }
     if tag_name(text).is_some_and(|name| !is_block(name)) {
         return Err(NotKept::Markup);
+    }
+    if text.starts_with(CONTINUATION_MARKER) {
+        return Err(NotKept::Continuation);
     }
     let text = without_blocks(text).trim().to_owned();
     if own_words(&text) < MIN_WORDS {
@@ -410,6 +428,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// #1394: what a harness writes when a session goes on after its context ran out is not a
+    /// prompt of the person. The wording is the harness's own and is pinned here.
+    #[test]
+    fn a_harness_continuation_summary_is_not_kept() {
+        let summary = "This session is being continued from a previous conversation that ran out \
+                       of context. The summary below covers the earlier portion of the \
+                       conversation.\n\nSummary:\n1. Primary Request and Intent: the heron suite";
+        assert_eq!(searchable(summary), Err(NotKept::Continuation));
+        assert_eq!(NotKept::Continuation.as_str(), "continuation");
+        assert_eq!(
+            searchable(&format!("  \n{summary}")),
+            Err(NotKept::Continuation),
+            "leading space does not hide it"
+        );
+        // A person who quotes the whole sentence further down is still kept, and so is one
+        // whose own sentence only starts as the harness's does.
+        let quoted = format!("why does the summary start with \"{CONTINUATION_MARKER}\"?");
+        assert_eq!(searchable(&quoted).as_deref(), Ok(quoted.as_str()));
+        let own = "This session is being continued from a previous conversation, so where were we?";
+        assert_eq!(searchable(own).as_deref(), Ok(own));
+    }
 
     #[test]
     fn which_prompts_are_kept() {

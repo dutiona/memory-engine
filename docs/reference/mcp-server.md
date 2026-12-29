@@ -1081,6 +1081,7 @@ One rule decides what is kept, on the text as stored, after redaction:
 |---|---|
 | A subagent's; an empty one | No |
 | It opens with a markup tag (`<task-notification>`, `<command-name>`, `<local-command-stdout>`, `<agent-message>`, `<cross-session-message>`, …) or with an HTML comment (`<!--`) | No: a harness, another agent or a template wrote it |
+| It opens with "This session is being continued from a previous conversation that ran out of context": the summary a harness writes when a session goes on after its context ran out, which an older import stored as a prompt | No: the harness wrote it. The event keeps it |
 | It holds an editor block (`<ide_…>`) or a paste (`<pasted_content id="1">…</pasted_content id="1">`) | Yes, with each block replaced by `[pasted text left out]`, up to the end of its closing tag or, when it never closes, to the end |
 | Fewer than 4 distinct words of the user's own, a slash command's name and `[REDACTED:…]` not counted | No ("yes", "2. ok", `/compact`) |
 | Over 8,000 bytes | Yes, as its first and last 4,000 bytes, with a line between that says how much is missing; no character is split. The event keeps the whole |

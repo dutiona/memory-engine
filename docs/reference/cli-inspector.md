@@ -484,7 +484,7 @@ redaction: built-in rules and 3 hidden names
 
 - **No text.** Every format prints counts: the events walked, the prompts kept, the others by reason (`blocked`: a
   forget or an erasure blocks the text; `no_text`; `malformed`: the payload is no JSON; `root_scope`; `incomplete`: no
-  machine or no session; `empty`, `comment`, `markup`, `too_short`: the keeping rule), by how they open, by size and by
+  machine or no session; `empty`, `comment`, `markup`, `continuation`, `too_short`: the keeping rule), by how they open, by size and by
   source. `--format plain` prints `events=`, `kept=`, `bytes=`, then `skipped.<reason>=`, `opens.<kind>=`,
   `size.<bucket>=` and `source.<name>=`; `--format json` prints the same counts as one object.
 - **Redacted again.** Each text is redacted with today's rules and the [author denylist](redaction.md), loaded as
