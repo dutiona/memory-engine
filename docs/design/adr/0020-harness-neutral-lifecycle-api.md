@@ -244,6 +244,23 @@ it dies on. #1362 was the first case.
 - **Accepted:** a store that hangs for about ten minutes while the server is up sets a good event aside. It is kept whole, the next
   session start counts it as parked, and it can be sent again.
 
+### The #1382 amendment
+
+A session that compacts or resumes gets the block again, and in a session at work the Home's newest memories are mostly
+its own last messages. In the starts counted, half of what they were shown was their own words, which their context
+already held.
+
+- **§10: a session is not shown what it said itself.** A memory that names the asking session as its own, a captured
+  message or an imported note of it, is not offered to it, on whatever machine the session goes on. It still seeds the
+  search, since it says best what the session is working on. What `remember` stores names no session and is offered
+  whoever stored it, and `recall` is unchanged.
+- **After a compaction or a resume its memories are not searched either.** Both searches leave them out before they rank,
+  as the general one does compaction summaries: a long session has more messages than that search reads, and would hide
+  every other session's. One that still reaches the choice, the seed's at the deadline for one, is logged as
+  `own session`, unless another reason stands first.
+- **Who shares a search (#1237):** the starts of new sessions in one Home, as before. A session that goes on searches
+  for itself.
+
 ## Decision
 
 ### 1. Layers
@@ -652,6 +669,9 @@ vector search, the evidence is a cosine at or above the vector floor, or a full-
 was still to come when the search read it; one the embedder refused for good has no such exception. In a read without a
 vector, a full-text match is the evidence. The seed's own memories and a listing are exempt.
 
+What the asking session said itself is never offered to it, though it may seed the search. After a compaction or a
+resume both searches leave it out before they rank (the #1382 amendment).
+
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.
 
@@ -672,7 +692,7 @@ age   = N ( "m" / "h" / "d" )
 - The waiting part appears when the embedding queue is not empty. `OK` never takes it.
 - Degraded means that this read fell back to full-text search, that the embedding queue is paused, or that a context read served what was ready at its build deadline. It never means merely that items wait.
 - `context lexical fallback`: a context read that reached its build deadline before its fused answer and served what was ready: both searches' full-text answers, else the seed's memories. Either keeps every validity, supersession and scope filter of a full read, and every served memory is checked again just before the answer. With nothing ready, or a memory gone stale, the block holds no memory, under `context timed out`.
-- `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`); never on a timed-out read.
+- `nothing relevant`: a context read that finished and offered no memory, because none had evidence of relevance (§9's `evidence`) or each was left out for another reason (`left_out`); never on a timed-out read.
 - `age` uses the largest whole unit.
 - `showing memories of`: the client had no usable answer and shows its kept block (§12). `time` is the UTC time of the start that got the block, `YYYY-MM-DDTHH:MM:SSZ`.
 - **The last four states are made by the client**, when it has no answer to print (§3). The Claude Code client then prints a JSON object with `systemMessage` only, or `systemMessage` and the kept block. It picks a fixed template and substitutes only the status, the counts and a time it wrote itself, so it never has to escape a string.

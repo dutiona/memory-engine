@@ -12,6 +12,10 @@
 //! full-text query ORs every word of the seed, so in a vector read a lexical match alone is no
 //! evidence. The seed's own memories and a listing are exempt.
 //!
+//! A message the asking session said itself is not shown to it (#1382), though it may seed the
+//! search: after a compaction or a resume, the session's context already holds it. The searches of
+//! such a start leave those messages out before they rank; this rule takes what still comes.
+//!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.
 
@@ -57,7 +61,14 @@ pub(super) struct Evidence<'e> {
     pub waiting: &'e HashSet<i64>,
 }
 
-/// Why the block may not show this memory, or `None` when it may.
+/// What a session may be shown: every memory but what it said itself, which its summary or its
+/// restored conversation already holds (#1382). A capture names its session, on whatever machine
+/// the session goes on; what `remember` stores names none.
+pub(super) fn not_said_by(session: &str) -> MetadataPredicate {
+    MetadataPredicate::KeyNotEquals("session_id".into(), json!(session))
+}
+
+/// Why the block may not show this memory to any session, or `None` when it may.
 pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
     match MemoryKind::of(fact) {
         MemoryKind::CompactionSummary => Some("compaction summary"),
@@ -102,9 +113,10 @@ pub struct Selection<'a> {
 
 /// Apply the rule to the retrieved `results`: the durable lane's `durable` first, then the
 /// general lane's, of which the offer takes the first `general_slots` texts the block may show. A
-/// candidate is offered only on its evidence, and a text once ([`offer`]). Every result stays a
-/// logged candidate with its verdict.
+/// candidate is offered only on its evidence, never to the session that said it, and a text once
+/// ([`offer`]). Every result stays a logged candidate with its verdict.
 pub(super) fn select<'a>(
+    session: &str,
     results: &'a [SearchResult],
     durable: usize,
     general_slots: usize,
@@ -114,7 +126,7 @@ pub(super) fn select<'a>(
     let proofs: Vec<_> = results.iter().map(|r| proof(r, evidence)).collect();
     let entries = candidates.as_array_mut().into_iter().flatten();
     for ((entry, result), proof) in entries.zip(results).zip(&proofs) {
-        annotate(entry, &result.fact);
+        annotate(entry, &result.fact, session);
         entry["evidence"] = json!(proof.ok());
         if entry["left_out"].is_null() {
             entry["left_out"] = json!(proof.err());
@@ -150,7 +162,7 @@ fn proof(result: &SearchResult, e: &Evidence<'_>) -> Proof {
 
 /// Apply the rule to the seed's memories, served when the searches missed the build deadline.
 /// Their candidates keep [`results_log`]'s keys, with no score, in the lane `seed`.
-pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
+pub(super) fn select_seed<'a>(session: &str, facts: &'a [Fact]) -> Selection<'a> {
     let candidates = facts
         .iter()
         .enumerate()
@@ -163,7 +175,7 @@ pub(super) fn select_seed(facts: &[Fact]) -> Selection<'_> {
                 "vector": null,
                 "lanes": ["seed"],
             });
-            annotate(&mut entry, fact);
+            annotate(&mut entry, fact, session);
             entry["evidence"] = json!("seed");
             entry
         })
@@ -238,10 +250,11 @@ fn folded(text: &str) -> String {
 }
 
 /// A candidate's kind, word count and why the block may not show it.
-fn annotate(entry: &mut Value, fact: &Fact) {
+fn annotate(entry: &mut Value, fact: &Fact, session: &str) {
+    let own = (!not_said_by(session).holds(&fact.metadata)).then_some("own session");
     entry["kind"] = json!(MemoryKind::of(fact).label());
     entry["words"] = json!(words(&fact.content).count());
-    entry["left_out"] = json!(left_out(fact));
+    entry["left_out"] = json!(left_out(fact).or(own));
 }
 
 #[cfg(test)]
@@ -252,6 +265,9 @@ mod tests {
     use memory_engine::types::{FactType, NewFact};
 
     use super::*;
+
+    /// A session that said none of the tests' memories.
+    const ANOTHER: &str = "another";
 
     fn result(id: i64, content: &str, capture: Option<&str>, fact_type: FactType) -> SearchResult {
         let mut new = NewFact::builder(content, Vec::new(), fact_type)
@@ -359,6 +375,7 @@ mod tests {
             final_message(4, "ok"),
         ];
         let selection = select(
+            ANOTHER,
             &results,
             0,
             usize::MAX,
@@ -388,6 +405,7 @@ mod tests {
             remembered(4, "never tag on a Friday"),
         ];
         let selection = select(
+            ANOTHER,
             &results,
             0,
             usize::MAX,
@@ -411,7 +429,7 @@ mod tests {
             final_message(1, "Fixed the stale lock file today.").fact,
             remembered(2, "the kestrel nests on the cliff").fact,
         ];
-        let selection = select_seed(&seed);
+        let selection = select_seed(ANOTHER, &seed);
         let offered: Vec<i64> = selection.offer.iter().map(|f| f.id).collect();
         assert_eq!(offered, [2, 1], "remembered first");
         let candidates = selection.candidates.as_array().unwrap();
@@ -457,6 +475,7 @@ mod tests {
             .collect();
         let seed = seeded(&results);
         let selection = select(
+            ANOTHER,
             &results,
             1,
             2,
@@ -474,7 +493,7 @@ mod tests {
     /// One candidate's verdict: its `evidence` and `left_out` log keys, and whether it is offered.
     fn verdict(result: SearchResult, e: &Evidence<'_>) -> (Value, Value, bool) {
         let results = [result];
-        let selection = select(&results, 0, usize::MAX, e);
+        let selection = select(ANOTHER, &results, 0, usize::MAX, e);
         let entry = &selection.candidates[0];
         (
             entry["evidence"].clone(),
@@ -546,6 +565,7 @@ mod tests {
             scored(long(3), true, Some(0.8)),
         ];
         let selection = select(
+            ANOTHER,
             &results,
             0,
             1,
@@ -558,7 +578,7 @@ mod tests {
     #[test]
     fn a_seed_fallback_logs_its_memories_as_seed_evidence() {
         let seed = [remembered(2, "the kestrel nests on the cliff").fact];
-        let selection = select_seed(&seed);
+        let selection = select_seed(ANOTHER, &seed);
         assert_eq!(selection.candidates[0]["evidence"], "seed");
         assert_eq!(selection.candidates[0]["left_out"], Value::Null);
     }
@@ -574,6 +594,7 @@ mod tests {
         let seed = seeded(results);
         let none = HashSet::new();
         let selection = select(
+            ANOTHER,
             results,
             durable,
             slots,
@@ -600,6 +621,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_session_is_not_offered_what_it_said_itself() {
+        let said_by = |session: &str, mut result: SearchResult| {
+            result.fact.metadata["session_id"] = json!(session);
+            result
+        };
+        let text = "the kestrel nests on the cliff";
+        let results = [
+            said_by("asking", final_message(1, text)),
+            said_by("other", final_message(2, "the osprey migrates south")),
+            // An imported note of the same session, which carries no capture marker.
+            said_by("asking", remembered(3, "the falcon hunts at dawn")),
+            remembered(4, "never tag on a Friday"),
+            // The same words from another session are news of that session.
+            said_by("other", final_message(5, text)),
+        ];
+        let (seed, none) = (seeded(&results), HashSet::new());
+        let searched = select(
+            "asking",
+            &results,
+            0,
+            usize::MAX,
+            &evidence(ReadKind::Vector, &seed, &none),
+        );
+        let facts = results.clone().map(|r| r.fact);
+        for selection in [searched, select_seed("asking", &facts)] {
+            assert_eq!(ids(&selection.offer), [4, 2, 5]);
+            let log = verdicts(&selection.candidates);
+            let own = Some("own session");
+            let left_out: Vec<_> = log.iter().map(|v| v.1).collect();
+            assert_eq!(left_out, [own, None, own, None, None]);
+        }
     }
 
     #[test]
@@ -678,7 +733,7 @@ mod tests {
             filed(2, remembered(2, text)).fact,
             filed(1, remembered(3, "never tag on a Friday")).fact,
         ];
-        let selection = select_seed(&seed);
+        let selection = select_seed(ANOTHER, &seed);
         assert_eq!(ids(&selection.offer), [2, 3]);
         assert_eq!(
             verdicts(&selection.candidates),
@@ -708,6 +763,7 @@ mod tests {
         ];
         let none = HashSet::new();
         let selection = select(
+            ANOTHER,
             &results,
             1,
             usize::MAX,

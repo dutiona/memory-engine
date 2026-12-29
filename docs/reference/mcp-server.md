@@ -644,8 +644,8 @@ available within 2,000 ms (an absolute deadline that ends every HTTP attempt and
 the same embedding. At
 most one query embed call is outstanding on the server: a read or a `recall` that finds it taken answers
 `embedder slow` at once and sends nothing. A start whose seed text and embedding space match its Home's last ones
-reuses that vector (`settings.embed` `cached`). Concurrent starts of one Home share one retrieval; each writes its own
-row (a joiner's says `coalesced: true`). Each search's full-text channel runs
+reuses that vector (`settings.embed` `cached`). Concurrent starts of new sessions in one Home share one retrieval; each
+writes its own row (a joiner's says `coalesced: true`). Each search's full-text channel runs
 while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both searches.
 With neither text terms nor a vector, both list by importance. The combined candidates start with the durable results,
 followed by general results not already included. The block offers eligible remembered memories first, then eligible
@@ -654,6 +654,12 @@ offered only on evidence of relevance to the seed: in a read that ran its vector
 floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding was still to come when the search
 read it (not one the embedder refused for good); in a read without a vector, a full-text match. The full-text query ORs every seed word,
 so in a vector read a lexical match alone is no evidence. The seed's own memories and a listing are exempt.
+
+**A session is shown nothing that names it as its own, on whatever machine it goes on; what you ask to `remember` names no
+session and is always shown** (#1382). Its own messages may still seed the search. After a compaction or a resume, both
+searches leave out what names the session before they rank, so the block holds what other sessions found, and says
+`nothing relevant` when they found nothing close. One that still reaches the choice, as the seed does at the deadline,
+takes no place and is logged as `own session`.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
@@ -736,9 +742,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   `words`, `evidence`, `left_out` and, for a copy left out as `same text`, `same_as`: the ID of the candidate that stands
   for it, which is itself in `items` only when the slots and the block had room for it. The evidence is `seed`,
   `listing`, `vector`, `pending`, `full text` or null; the exclusion reason is `compaction summary`, `below floor`,
-  `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds the injected
-  `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an empty
-  candidate array.
+  `own session`, `below vector floor`, `no evidence`, `same text`, `outside the two Homes` or null. The row also holds the
+  injected `items` (fact ID, position, bytes), the block's size and the status line. A timed-out row has no seed and an
+  empty candidate array.
 - `recall_uptake`: one row per main-agent completed stop, written in the transaction that ends its segment (or when a late stop
   is applied), naming the injection of its session whose session start has the greatest order key below the stop's, or none. A
   row is never rewritten; a stop that ended before any injection was logged names none.

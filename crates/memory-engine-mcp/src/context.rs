@@ -15,8 +15,8 @@ pub mod select;
 pub mod warm;
 use select::{Evidence, ReadKind};
 
-use flight::Boarded;
 pub use flight::Shared;
+use flight::{Boarded, Route};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -593,12 +593,12 @@ async fn beside<Q, R>(
     (queue.ok(), retrieval)
 }
 
-/// Run `retrieval` for `homes` until `deadline`, publishing on `progress` as it goes and how it
+/// Run `retrieval` for `route` until `deadline`, publishing on `progress` as it goes and how it
 /// ended last. A boarded flight leaves the board before it ends, so no read joins a finished
 /// one, and holds its own fence until then.
 async fn fly(
     retrieval: Retrieval,
-    homes: (String, String),
+    route: Route,
     deadline: Instant,
     progress: watch::Sender<Progress>,
     board: Option<(
@@ -610,11 +610,11 @@ async fn fly(
     let found = tokio::time::timeout_at(
         deadline,
         // Boxed: the retrieval's future is too large to keep inline.
-        Box::pin(retrieval.find(&homes.0, &homes.1, &progress)),
+        Box::pin(retrieval.find(&route, &progress)),
     )
     .await;
     if let Some((shared, flight, _fence)) = &board {
-        shared.land(&homes, flight);
+        shared.land(&route, flight);
     }
     let done = match found {
         Ok(Ok(found)) => Done::Found(Arc::new(found)),
@@ -885,12 +885,17 @@ impl Read {
             server: self.server.clone(),
             marks: Arc::clone(&self.marks),
         };
-        let homes = (own_path.clone(), user_path.clone());
-        // Starts of one Home share one flight; a stopping server (no fence to take) runs the
+        let going_on = matches!(self.source.as_deref(), Some("resume" | "compact"));
+        let route = Route {
+            own: own_path.clone(),
+            user: user_path.clone(),
+            going_on: going_on.then(|| self.session_id.clone()),
+        };
+        // New sessions of one Home share one flight; a stopping server (no fence to take) runs the
         // retrieval inline, alone.
         let (mut progress, coalesced, inline) =
             if let Ok(fence) = Arc::clone(&self.server.in_flight).try_read_owned() {
-                match self.server.context.board(homes.clone()) {
+                match self.server.context.board(route.clone()) {
                     Boarded::Joined(rx) => {
                         // The read's own fence is the request's; this one is a flight's.
                         drop(fence);
@@ -899,13 +904,13 @@ impl Read {
                     Boarded::Leads(flight, tx) => {
                         let rx = tx.subscribe();
                         let board = Some((Arc::clone(&self.server.context), flight, fence));
-                        tokio::spawn(fly(retrieval, homes, deadline, tx, board));
+                        tokio::spawn(fly(retrieval, route, deadline, tx, board));
                         (rx, false, None)
                     }
                 }
             } else {
                 let (tx, rx) = watch::channel(Progress::default());
-                (rx, false, Some(fly(retrieval, homes, deadline, tx, None)))
+                (rx, false, Some(fly(retrieval, route, deadline, tx, None)))
             };
         let done = async {
             // The flight's end, or its sender dropped: either way nothing more comes.
@@ -924,9 +929,11 @@ impl Read {
         let queue = queue.transpose()?;
         let (served, cause) = settle(progress, &self.marks)?;
 
+        let session = self.session_id.as_str();
         let selection = served.as_ref().map(|served| match served {
             Served::Search(found) => {
                 let mut selection = select::select(
+                    session,
                     &found.results,
                     found.durable_count,
                     CANDIDATES,
@@ -935,7 +942,7 @@ impl Read {
                 found.log_lanes(&mut selection.candidates);
                 selection
             }
-            Served::Seed(facts) => select::select_seed(facts),
+            Served::Seed(facts) => select::select_seed(session, facts),
         });
         let denylist = engine.denylist().unwrap_or_default();
         let (own_id, user_id) = (
@@ -1157,15 +1164,19 @@ impl Retrieval {
     /// source and each lane's full-text answer.
     async fn find(
         &self,
-        own_path: &str,
-        user_path: &str,
+        route: &Route,
         progress: &watch::Sender<Progress>,
     ) -> Result<Found, MemoryError> {
         let engine = &self.server.engine;
+        let (own_path, user_path) = (route.own.as_str(), route.user.as_str());
         let (seed, seed_ids) = self.seed(own_path, progress).await?;
 
         let terms = fts_terms(&seed);
         let mut query = general_query(own_path, user_path);
+        // Left out before the ranking: the messages of a long session would fill all that is read.
+        if let Some(session) = &route.going_on {
+            query = query.metadata(select::not_said_by(session));
+        }
         if let Some(terms) = &terms {
             query = query.text(terms.clone());
         }
@@ -1647,6 +1658,7 @@ mod tests {
             .map(result)
             .collect();
         let mut candidates = select::select(
+            "s",
             &results,
             results.len(),
             CANDIDATES,
