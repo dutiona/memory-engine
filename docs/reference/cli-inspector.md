@@ -43,7 +43,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
 ```
 
 - **Take the lock** (writable): `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `erase`, `import` (its new
-  target), `migrate` (when it applies migrations), `prune`, `record-outcome`, `relane`, `unforget`. Stop the server first.
+  target), `index-prompts` (its dry run too), `migrate` (when it applies migrations), `prune`, `record-outcome`,
+  `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
   and a run request of `nightly`, which opens no store: the running server does its writing.
@@ -389,7 +390,7 @@ Bulk-ingests facts from a JSONL file (or stdin with `--file -`). Each line is a 
 | `--embed-dim`     | —                                          | Required with `--create`             |
 | `--scope`         | —                                          | Default scope for all facts          |
 
-**Hidden names:** `add-fact`, `batch-ingest`, `bootstrap`, `consolidate` and `relane` redact what they store with the names of `ME_REDACT_DENYLIST_FILE` ([redaction](redaction.md#the-denylists-reach)), and say on stderr how many are in effect. Name the server's own file, or a name it hides is stored by these. Without the variable there is no list; a file that cannot be read refuses the run. No other command reads it.
+**Hidden names:** `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `index-prompts` and `relane` redact what they store with the names of `ME_REDACT_DENYLIST_FILE` ([redaction](redaction.md#the-denylists-reach)), and say on stderr how many are in effect. Name the server's own file, or a name it hides is stored by these. Without the variable there is no list; a file that cannot be read refuses the run. No other command reads it.
 
 **Input first:** the input (`--file`, or `bootstrap`'s directories; the denylist for each command above) is checked before the store lock, so a run refused for its input leaves an older store unmigrated and creates no store; a bad input against a held store reports the input, not the lock.
 
@@ -453,6 +454,60 @@ the store is opened. Pinned facts and the decay-exempt types (Semantic and Proce
 MCP `remember` tool stores) are never pruned. Output: `expired N of M facts evaluated`, `{"facts_expired":N,"facts_evaluated":M}`
 or `facts_expired=N` / `facts_evaluated=M`. It writes the store, so it takes the store lock: stop the server first.
 Pruning is never the model's (ADR-0020 §8).
+
+#### `index-prompts [--dry-run]` — Keep the Prompts Already Stored
+
+```bash
+memory-engine-cli index-prompts --dry-run
+memory-engine-cli index-prompts
+```
+
+The server keeps a prompt for `recall` when it stores the prompt's event ([the prompts of past sessions](mcp-server.md#the-prompts-of-past-sessions)). A store
+written by a release before that holds its prompts as events only. `index-prompts` walks those events once, with the
+server stopped, and keeps the ones a live prompt's rule keeps: a main agent's prompt, of a project, that says something
+by itself.
+
+**The dry run takes the store lock too:** beside a running server it is refused like the write, so that its counts are
+those of the write that follows. It writes nothing, so it does not migrate a store from an older schema either: it
+refuses it and names `migrate`, which the write would do by itself.
+
+```text
+redaction: built-in rules and 3 hidden names
+2559 prompt events without a row: would keep 1884, skipped 675
+  skipped: comment 107, markup 518, too_short 50
+  opens: command 50, comment 107, plain 1884, tag agent-message 518
+  size: under 20 130, under 200 1502, under 2000 880, under 8000 27, 8000 or more 20
+  source: lifecycle 2559
+  blocks that name no memory: 2, of which 0 match no stored prompt
+  about 1100 kB of text to store and index, and 1884 vectors for the server to make
+```
+
+- **No text.** Every format prints counts: the events walked, the prompts kept, the others by reason (`blocked`: a
+  forget or an erasure blocks the text; `no_text`; `malformed`: the payload is no JSON; `root_scope`; `incomplete`: no
+  machine or no session; `empty`, `comment`, `markup`, `too_short`: the keeping rule), by how they open, by size and by
+  source. `--format plain` prints `events=`, `kept=`, `bytes=`, then `skipped.<reason>=`, `opens.<kind>=`,
+  `size.<bucket>=` and `source.<name>=`; `--format json` prints the same counts as one object.
+- **Redacted again.** Each text is redacted with today's rules and the [author denylist](redaction.md), loaded as
+  `bootstrap` loads it. No list, or an empty one, is normal. A list that is named and cannot be read stops the run
+  before the store is opened.
+- **Nothing comes back.** A text that a forget or an erasure blocks is skipped, so a prompt forgotten or erased before
+  the run stays out. The block is looked up for the text as it is kept today and as the event's stored text gave it,
+  so a name listed since does not lift it. A block made under redaction rules older than the stored event's is not
+  found, and its prompt would come back. **The report counts what could be such a case:** `blocks that name no memory:
+  N, of which M match no stored prompt` (`blocks=` and `unmatched_blocks=`), in a dry run too. A block that names no
+  memory is a prompt's, or a forgotten memory's once that memory was erased; the store cannot tell which. One that
+  matches no prompt is harmless when it was a memory's. **If M is not 0, find out why before the run that writes.**
+  **M at 0 is no proof:** a block is matched by any prompt of its text, not only by the one it was made for.
+- **Once.** A run that is stopped continues when it is run again, and a second run keeps nothing new. Each run walks
+  the events that have no row: those it skipped before are counted again, and a prompt whose block was lifted by
+  `unforget` is kept by the next run.
+- **Counts of the redacted text.** How a text opens and its size are counted after redaction, and a tag is named only
+  when it is one a harness writes (`agent-message`, `system-reminder`, `pasted_content`, ...); an editor's block is
+  `tag ide` and any other is `tag other`. So no word a person typed is in a count's label.
+- **Vectors come afterwards.** The command stores the texts and their full-text index, so words find them at once. The
+  running server then makes their vectors in the background, memories first
+  ([embedding queue](mcp-server.md#embedding-queue)).
+- A store that records no embedding dimension (it holds no memory) is refused.
 
 #### `unforget <id>` — Reverse a Forget
 

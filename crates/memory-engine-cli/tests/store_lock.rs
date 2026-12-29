@@ -118,6 +118,7 @@ async fn every_writable_command_refuses_while_the_store_is_held() {
             .args(embed),
     );
     refuses_as_held(cli(&db).args(["unforget", "1"]));
+    refuses_as_held(cli(&db).args(["index-prompts"]));
     refuses_as_held(cli(&db).args(["erase", "--fact", "1"]));
     refuses_as_held(cli(&db).args(["erase", "--machine", "laptop"]));
     refuses_as_held(cli(&db).args([

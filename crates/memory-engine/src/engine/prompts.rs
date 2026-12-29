@@ -27,6 +27,195 @@ impl NotKept {
     }
 }
 
+/// What the first pass over the stored prompts found (#1352): counts only, never a text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct IndexReport {
+    /// Whether nothing was written.
+    pub dry_run: bool,
+    /// The stored events walked: a main agent's prompts that had no row.
+    pub events: usize,
+    /// The prompts kept, or in a dry run those that would be.
+    pub kept: usize,
+    /// The events not kept, by reason: a [`NotKept`] label, `blocked` (a forget or an erasure
+    /// blocks the text), `no_text`, `malformed` (the payload is no JSON), `root_scope`, or
+    /// `incomplete` (no machine or no session).
+    pub skipped: std::collections::BTreeMap<String, usize>,
+    /// The texts, after redaction, by how they open: `plain`, `comment`, `command`, `tag <name>`
+    /// for a tag a harness writes, `tag ide`, or `tag other`. Counted for the events that have a
+    /// text, a project, a machine and a session.
+    pub openings: std::collections::BTreeMap<String, usize>,
+    /// The same texts by size in bytes: `under 20`, `under 200`, `under 2000`, `under 8000`,
+    /// `8000 or more`.
+    pub sizes: std::collections::BTreeMap<String, usize>,
+    /// The events by where they came from.
+    pub sources: std::collections::BTreeMap<String, usize>,
+    /// The bytes of the texts kept.
+    pub bytes: usize,
+    /// The blocks that name no memory: a forget or an erasure of a prompt leaves one, and so
+    /// does a forgotten memory once it is erased.
+    pub blocks: usize,
+    /// Those of them that match no kept prompt and no stored prompt event, under today's
+    /// redaction or the event's own. One may be a prompt's block made under older rules, which
+    /// then hides it no longer: look before a run that writes. Zero is no proof: a block is
+    /// matched by any prompt of its text, not only by the one it was made for.
+    pub unmatched_blocks: usize,
+}
+
+/// The tags a harness or a tool writes at the start of a prompt: the only names a report shows.
+const KNOWN_TAGS: [&str; 8] = [
+    "agent-message",
+    "cross-session-message",
+    "task-notification",
+    "system-reminder",
+    "command-name",
+    "command-message",
+    "local-command-stdout",
+    "pasted_content",
+];
+
+/// How a text opens, for [`IndexReport::openings`]: a label from a fixed list, never the text.
+/// A tag outside [`KNOWN_TAGS`] is `tag other`, an editor's block `tag ide`: a name that a person
+/// typed after a `<` stays out of the report.
+fn opening(text: &str) -> String {
+    let text = text.trim_start();
+    if text.starts_with("<!--") {
+        "comment".to_owned()
+    } else if let Some(name) = tag_name(text) {
+        if KNOWN_TAGS.contains(&name) {
+            format!("tag {name}")
+        } else if name.starts_with("ide_") {
+            "tag ide".to_owned()
+        } else {
+            "tag other".to_owned()
+        }
+    } else if text.starts_with('/') {
+        "command".to_owned()
+    } else {
+        "plain".to_owned()
+    }
+}
+
+const fn size(bytes: usize) -> &'static str {
+    match bytes {
+        0..20 => "under 20",
+        20..200 => "under 200",
+        200..2_000 => "under 2000",
+        2_000..8_000 => "under 8000",
+        _ => "8000 or more",
+    }
+}
+
+impl super::MemoryEngine {
+    /// Keep the prompts the store already holds as events (#1352), once: every main agent's
+    /// prompt event that has no row, under the rule of [`searchable`], in batches of
+    /// [`INDEX_BATCH`].
+    ///
+    /// Each text is redacted again with today's rules and this engine's author denylist. A
+    /// text that a forget or an erasure blocks is left out, whether the block names the text as
+    /// it is kept today or as the event's stored text gave it. An event with a malformed payload,
+    /// no text, no machine, no session or the root scope is counted and skipped. A run that
+    /// stops continues when it is run again, since the rows are its record, and a second run
+    /// adds nothing. A `dry_run` counts the same and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::ReadOnly` on a read-only engine, `MemoryError::Storage` on a backend
+    /// failure, and the redaction's error when a text cannot be redacted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let report = engine.index_stored_prompts(true).await.unwrap();
+    /// assert_eq!((report.events, report.kept), (0, 0));
+    /// # });
+    /// ```
+    pub async fn index_stored_prompts(&self, dry_run: bool) -> crate::error::Result<IndexReport> {
+        use crate::types::{NewPrompt, Timestamp};
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        let denylist = self.denylist().unwrap_or_default();
+        let now = Timestamp::now();
+        let mut report = IndexReport {
+            dry_run,
+            ..IndexReport::default()
+        };
+        let skip = |report: &mut IndexReport, reason: &str| {
+            *report.skipped.entry(reason.to_owned()).or_default() += 1;
+        };
+        // Every text a block could name: as kept today, and as the stored event gave it.
+        let mut texts: Vec<String> = Vec::new();
+        let mut after = 0;
+        loop {
+            let batch = self.storage.stored_prompts(after, INDEX_BATCH).await?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after = last.event_id;
+            let mut keep = Vec::new();
+            for event in batch {
+                report.events += 1;
+                *report.sources.entry(event.source).or_default() += 1;
+                if event.malformed {
+                    skip(&mut report, "malformed");
+                    continue;
+                }
+                let Some(text) = event.text else {
+                    skip(&mut report, "no_text");
+                    continue;
+                };
+                if event.scope_id == 1 {
+                    skip(&mut report, "root_scope");
+                    continue;
+                }
+                let (Some(machine), Some(session_id)) = (event.machine, event.session_id) else {
+                    skip(&mut report, "incomplete");
+                    continue;
+                };
+                // Counted from the redacted text: nothing of the stored one reaches the report.
+                let (redacted, _) = crate::redact::scrub_with(&text, denylist)?;
+                *report.openings.entry(opening(&redacted)).or_default() += 1;
+                *report
+                    .sizes
+                    .entry(size(redacted.len()).to_owned())
+                    .or_default() += 1;
+                // What a forget or an erasure made before today's rules would name.
+                let earlier = searchable(&text).ok();
+                texts.extend(earlier.clone());
+                match searchable(&redacted) {
+                    Err(why) => skip(&mut report, why.as_str()),
+                    Ok(kept) => {
+                        let earlier_text = earlier.filter(|earlier| *earlier != kept);
+                        texts.push(kept.clone());
+                        keep.push(NewPrompt {
+                            event_id: event.event_id,
+                            scope_id: event.scope_id,
+                            machine,
+                            session_id,
+                            at: event.at,
+                            text: kept,
+                            earlier_text,
+                        });
+                    }
+                }
+            }
+            let added = self.storage.add_prompts(&keep, now, dry_run).await?;
+            report.kept += added.added;
+            report.bytes += added.bytes;
+            if added.blocked > 0 {
+                *report.skipped.entry("blocked".to_owned()).or_default() += added.blocked;
+            }
+        }
+        (report.blocks, report.unmatched_blocks) =
+            self.storage.unmatched_prompt_blocks(&texts).await?;
+        Ok(report)
+    }
+}
+
+/// The events one transaction of [`MemoryEngine::index_stored_prompts`](super::MemoryEngine::index_stored_prompts) takes.
+pub const INDEX_BATCH: usize = 1_000;
+
 /// The distinct words below which a prompt says nothing alone ("yes", "2. ok"): the floor of a
 /// final message in the session-start block.
 pub const MIN_WORDS: usize = 4;
@@ -204,6 +393,22 @@ pub fn searchable(redacted: &str) -> Result<String, NotKept> {
 
 #[cfg(test)]
 mod tests {
+    /// The report names a tag only from the fixed list: a name typed after a `<` is not shown.
+    #[test]
+    fn an_opening_is_a_label_from_a_fixed_list() {
+        for (text, label) in [
+            ("why does it fail", "plain"),
+            ("  <!-- a template -->", "comment"),
+            ("/review the diff", "command"),
+            ("<agent-message from=\"x\">hello", "tag agent-message"),
+            ("<ide_selection>code</ide_selection> why", "tag ide"),
+            ("<confidential-project-name> is late", "tag other"),
+            ("<3 this", "plain"),
+        ] {
+            assert_eq!(super::opening(text), label, "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

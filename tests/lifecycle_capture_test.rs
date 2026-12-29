@@ -650,3 +650,313 @@ async fn chrono_era_prompt_receipt() {
         "11865059207980545b9849e21628a8cbc85b958cdf894f3f51942e54284737aa"
     );
 }
+
+// ── The first pass over the stored prompts (#1352) ──────────────────────────
+
+/// The kept prompts as rows: event, scope, machine, session, date, text.
+fn prompt_rows(db: &std::path::Path) -> Vec<(i64, i64, String, String, String, String)> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT event_id, scope_id, machine, session_id, at, content FROM prompts ORDER BY event_id")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// As an older release left the store: the events, and no kept prompt.
+fn forget_the_rows(db: &std::path::Path) {
+    Connection::open(db)
+        .unwrap()
+        .execute("DELETE FROM prompts", [])
+        .unwrap();
+}
+
+/// The history is indexed once: the rows are those a live capture made, a second run adds
+/// nothing, and a dry run counts what the write then writes.
+#[tokio::test]
+async fn the_history_is_indexed_once() {
+    let s = Store::new();
+    s.send("a", 0, prompt("why does the login test fail on main?"))
+        .await;
+    s.send("b", 1, prompt("yes")).await;
+    s.send(
+        "c",
+        2,
+        prompt("<!-- a template wrote this prompt, not a person -->"),
+    )
+    .await;
+    s.send_as(
+        "d",
+        3,
+        subagent(),
+        prompt("a subagent's start is never a kept prompt"),
+    )
+    .await;
+    s.send(
+        "e",
+        4,
+        prompt("please rerun the heron suite and tell me what fails"),
+    )
+    .await;
+    let live = prompt_rows(&s.db);
+    assert_eq!(live.len(), 2);
+    forget_the_rows(&s.db);
+
+    let dry = s.engine.index_stored_prompts(true).await.unwrap();
+    assert_eq!((dry.events, dry.kept, dry.dry_run), (4, 2, true));
+    assert_eq!(prompt_rows(&s.db).len(), 0);
+    let written = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!(
+        (
+            written.events,
+            written.kept,
+            &written.skipped,
+            &written.openings
+        ),
+        (dry.events, dry.kept, &dry.skipped, &dry.openings)
+    );
+    assert_eq!(written.skipped["too_short"], 1);
+    assert_eq!(written.skipped["comment"], 1);
+    assert_eq!(written.openings["comment"], 1);
+    assert_eq!(written.sources["lifecycle"], 4);
+    assert_eq!(prompt_rows(&s.db), live);
+
+    // A second run walks only what has no row, and adds nothing.
+    let again = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((again.events, again.kept), (2, 0));
+    assert_eq!(prompt_rows(&s.db), live);
+}
+
+/// A run that stopped after some rows continues: the result is the uninterrupted one.
+#[tokio::test]
+async fn a_stopped_index_run_continues() {
+    let s = Store::new();
+    for n in 0..5 {
+        let text = format!("please look at the heron case number {n} again");
+        s.send(&format!("p{n}"), n, prompt(&text)).await;
+    }
+    let live = prompt_rows(&s.db);
+    assert_eq!(live.len(), 5);
+    // As a run stopped after the first two events: their rows are there, the others are not.
+    Connection::open(&s.db)
+        .unwrap()
+        .execute("DELETE FROM prompts WHERE event_id > ?1", [live[1].0])
+        .unwrap();
+    let report = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.events, report.kept), (3, 3));
+    assert_eq!(prompt_rows(&s.db), live);
+}
+
+/// A prompt stored before a name was listed is kept with the name hidden; the event is not
+/// changed.
+#[tokio::test]
+async fn a_stored_prompt_is_redacted_again_with_todays_list() {
+    let s = Store::new();
+    s.send(
+        "a",
+        0,
+        prompt("ask merlincorp why the kestrel survey is late"),
+    )
+    .await;
+    forget_the_rows(&s.db);
+    let (dir, db) = s.close().await;
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["merlincorp".to_owned()])
+        .build()
+        .unwrap();
+    let report = engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!(report.kept, 1);
+    let rows = prompt_rows(&db);
+    assert_eq!(
+        rows[0].5,
+        "ask [REDACTED:denylist] why the kestrel survey is late"
+    );
+    let stored: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT payload FROM events WHERE id = ?1",
+            [rows[0].0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        stored.contains("merlincorp"),
+        "the event keeps what it held"
+    );
+    drop(dir);
+}
+
+/// An event with a malformed payload, no text, or the root scope is counted and skipped.
+#[tokio::test]
+async fn malformed_textless_and_root_events_are_counted_and_skipped() {
+    let s = Store::new();
+    s.send("a", 0, prompt("why does the login test fail on main?"))
+        .await;
+    forget_the_rows(&s.db);
+    let conn = Connection::open(&s.db).unwrap();
+    let add = |payload: &str, scope: i64| {
+        conn.execute(
+            "INSERT INTO events (timestamp, event_type, payload, source, session_id, scope_id)
+             VALUES ('2026-11-21T09:00:00Z', 'Interaction', ?1, 'lifecycle', 's', ?2)",
+            rusqlite::params![payload, scope],
+        )
+        .unwrap();
+    };
+    let text = "this prompt has words enough to be kept";
+    add("not json", 2);
+    add(r#"{"kind":"prompt","actor":"main","machine":"laptop"}"#, 2);
+    add(
+        &json!({"kind":"prompt","actor":"main","machine":"laptop","prompt":text}).to_string(),
+        1,
+    );
+    add(
+        &json!({"kind":"prompt","actor":"main","prompt":text}).to_string(),
+        2,
+    );
+    drop(conn);
+
+    let report = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.events, report.kept), (5, 1));
+    let skipped: Vec<(&str, usize)> = report
+        .skipped
+        .iter()
+        .map(|(k, n)| (k.as_str(), *n))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("incomplete", 1),
+            ("malformed", 1),
+            ("no_text", 1),
+            ("root_scope", 1)
+        ]
+    );
+    assert_eq!(prompt_rows(&s.db).len(), 1);
+}
+
+/// A prompt forgotten or erased before the pass stays out of it.
+#[tokio::test]
+async fn a_forgotten_or_erased_prompt_stays_out_of_the_index() {
+    let s = Store::new();
+    s.send("a", 0, prompt("a prompt typed by mistake, to forget"))
+        .await;
+    s.send("b", 1, prompt("a prompt to take out for good"))
+        .await;
+    s.send("c", 2, prompt("a prompt that nobody blocked at all"))
+        .await;
+    let live = prompt_rows(&s.db);
+    let conn = Connection::open(&s.db).unwrap();
+    // What a forget and an erasure leave: a tombstone on the text. The rows are gone, as after
+    // an older release's export.
+    for row in &live[..2] {
+        conn.execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+             SELECT content_hash, '2026-11-22T00:00:00Z' FROM prompts WHERE event_id = ?1",
+            [row.0],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    forget_the_rows(&s.db);
+
+    let report = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.kept, report.skipped["blocked"]), (1, 2));
+    assert_eq!(prompt_rows(&s.db), live[2..]);
+}
+
+/// A prompt erased before its name was listed stays out: the erasure names the text as it was
+/// kept then, and today's redaction gives another.
+#[tokio::test]
+async fn a_prompt_erased_before_its_name_was_listed_stays_out() {
+    let s = Store::new();
+    s.send(
+        "a",
+        0,
+        prompt("ask merlincorp why the kestrel survey is late"),
+    )
+    .await;
+    s.send("b", 1, prompt("tell merlincorp the kestrel count is done"))
+        .await;
+    let live = prompt_rows(&s.db);
+    s.engine
+        .erase(&memory_engine::types::EraseTarget::Prompt(live[0].0))
+        .await
+        .unwrap();
+    forget_the_rows(&s.db);
+    let (dir, db) = s.close().await;
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["merlincorp".to_owned()])
+        .build()
+        .unwrap();
+    let report = engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.kept, report.skipped["blocked"]), (1, 1));
+    let rows = prompt_rows(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].5,
+        "tell [REDACTED:denylist] the kestrel count is done"
+    );
+    // The erasure's block is matched by the event's own text: nothing is unaccounted for.
+    assert_eq!((report.blocks, report.unmatched_blocks), (1, 0));
+    // A block whose text no stored prompt gives is counted, in a dry run too.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+             VALUES ('0123456789abcdef0123456789abcdef', '2026-11-22T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let dry = engine.index_stored_prompts(true).await.unwrap();
+    assert_eq!((dry.blocks, dry.unmatched_blocks), (2, 1));
+    drop(dir);
+}
+
+/// A history longer than one batch is walked whole, every event once.
+#[tokio::test]
+async fn a_history_longer_than_a_batch_is_walked_whole() {
+    let s = Store::new();
+    s.send("a", 0, prompt("why does the login test fail on main?"))
+        .await;
+    let scope = prompt_rows(&s.db)[0].1;
+    forget_the_rows(&s.db);
+    let conn = Connection::open(&s.db).unwrap();
+    let more = 2 * memory_engine::prompts::INDEX_BATCH + 50;
+    for n in 0..more {
+        let text = format!("please look at the heron case number {n} again");
+        let payload =
+            json!({"kind":"prompt","actor":"main","machine":"laptop","prompt":text}).to_string();
+        conn.execute(
+            "INSERT INTO events (timestamp, event_type, payload, source, session_id, scope_id)
+             VALUES ('2026-11-21T09:00:00Z', 'Interaction', ?1, 'lifecycle', 's', ?2)",
+            rusqlite::params![payload, scope],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let dry = s.engine.index_stored_prompts(true).await.unwrap();
+    assert_eq!((dry.events, dry.kept), (more + 1, more + 1));
+    let written = s.engine.index_stored_prompts(false).await.unwrap();
+    assert_eq!(
+        (written.events, written.kept, written.bytes),
+        (dry.events, dry.kept, dry.bytes)
+    );
+    assert_eq!(prompt_rows(&s.db).len(), more + 1);
+    assert_eq!(
+        s.engine.index_stored_prompts(false).await.unwrap().events,
+        0
+    );
+}

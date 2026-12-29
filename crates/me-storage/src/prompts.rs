@@ -5,7 +5,8 @@
 use async_trait::async_trait;
 use me_types::error::Result;
 use me_types::types::{
-    EmbeddingFailure, NextPrompt, PromptHit, PromptQueueStatus, PromptSearch, Timestamp,
+    AddedPrompts, EmbeddingFailure, NewPrompt, NextPrompt, PromptHit, PromptQueueStatus,
+    PromptSearch, StoredPrompt, Timestamp,
 };
 
 /// The prompts' vectors.
@@ -70,4 +71,26 @@ pub trait PromptStore: Send + Sync {
         homes: &[i64],
         machine: &str,
     ) -> Result<Option<PromptHit>>;
+
+    /// The stored events after row `after` that may be a main agent's prompt and have no row
+    /// among the kept prompts, in row order, at most `limit` (#1352): a main agent's prompt
+    /// event, and an interaction event whose payload is no JSON.
+    async fn stored_prompts(&self, after: i64, limit: usize) -> Result<Vec<StoredPrompt>>;
+
+    /// Keep `prompts`, of distinct events, due for their vectors at `now`, in one transaction
+    /// (#1352). A prompt whose text, or whose earlier text, a forget or an erasure blocks is
+    /// left out and counted, and an event that already has its row adds nothing. A `dry_run`
+    /// decides the same and writes nothing.
+    async fn add_prompts(
+        &self,
+        prompts: &[NewPrompt],
+        now: Timestamp,
+        dry_run: bool,
+    ) -> Result<AddedPrompts>;
+
+    /// The blocks that name no memory (#1352): how many there are, and how many of them match
+    /// neither a kept prompt nor one of `texts`. A forget or an erasure of a prompt leaves such
+    /// a block, and so does a forgotten memory once it is erased. One that matches nothing may
+    /// be a prompt's block made under older redaction rules, which then no longer hides it.
+    async fn unmatched_prompt_blocks(&self, texts: &[String]) -> Result<(usize, usize)>;
 }

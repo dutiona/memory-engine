@@ -251,6 +251,7 @@ async fn an_unreadable_list_refuses_the_commands_that_store_a_text_alone() {
         vec!["consolidate"],
         llm,
         relane.to_vec(),
+        vec!["index-prompts"],
     ];
     for args in refused {
         cli(&db, &absent)

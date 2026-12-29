@@ -66,6 +66,10 @@ const GATED: &[(&str, &str)] = &[
         "relane_redacts_its_reason_and_refuses_a_secret_actor",
     ),
     ("record_injection", "an_injection_redacts_every_free_value"),
+    (
+        "index_stored_prompts",
+        "a_stored_prompt_is_redacted_again_with_todays_list (tests/lifecycle_capture_test.rs)",
+    ),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
         "import_backfill_from",

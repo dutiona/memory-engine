@@ -1037,7 +1037,8 @@ podman exec <container> memory-engine-cli --db <db> status
 The server keeps each prompt of a main agent that says something by itself in a table of its own, `prompts` (schema
 v23, #1339), one row per prompt event, with a full-text index and a vector. The row commits with its event, live or
 imported, and a repeated delivery adds none. `recall` shows them beside the memories (below); the session-start block
-and the nightly job never read the table.
+and the nightly job never read the table. The prompts stored as events by a release before schema v23 come in once, with
+`memory-engine-cli index-prompts` ([CLI reference](cli-inspector.md)).
 
 **In `recall`.** A search answers with its memories, unchanged, and with at most five prompts under `prompts`:
 
@@ -1069,7 +1070,8 @@ and the nightly job never read the table.
 - **A listed name is never shown.** A prompt is redacted with the author denylist of the day it is stored, so one
   stored before a name was listed still holds it. `recall` redacts each prompt again with the list as it is when it
   answers, in a search and in a read by ID, before the passage is cut. The stored row and its full-text index keep the
-  name: a search for its neighbours still finds the prompt, shown redacted, until `forget` or `erase` takes it.
+  name: a search for its neighbours still finds the prompt, shown redacted, until `forget` or `erase` takes it. A row
+  that `index-prompts` wrote was redacted with the list of that day.
 - **What changes for a secret.** A secret that redaction missed in a prompt, and that is on no list, can now come back
   in an answer, where before it lay in the store ([redaction](redaction.md)).
 

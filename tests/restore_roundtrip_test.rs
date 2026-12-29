@@ -868,3 +868,114 @@ async fn chrono_era_snapshot_roundtrip() {
         .as_slice()
     );
 }
+
+/// One main-agent prompt of project `p`, delivered from the laptop.
+async fn typed(engine: &MemoryEngine, id: &str, text: &str) {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: id.into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: *blake3::hash(id.as_bytes()).as_bytes(),
+        body_size: 42,
+        received_at: now,
+        home: PROMPT_HOME.into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record = NeutralRecord {
+        session_id: "s".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some(text.into()),
+        },
+    };
+    engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+}
+
+const PROMPT_HOME: &str = "user:u/project:p";
+
+/// The prompts a search of the project shows another machine for `heron`.
+async fn herons(engine: &MemoryEngine) -> Vec<String> {
+    let mut shown: Vec<String> = engine
+        .search_prompts(
+            &[PROMPT_HOME.to_owned()],
+            Some("heron".into()),
+            None,
+            "desk",
+            5,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.content)
+        .collect();
+    shown.sort();
+    shown
+}
+
+/// #1352: an older release's export holds no kept prompt and no name on a tombstone. After its
+/// restore the first pass brings the rows back, and a forgotten text stays out.
+#[tokio::test]
+async fn after_an_older_exports_restore_the_prompts_are_indexed_again() {
+    let engine = make_engine().await;
+    typed(&engine, "a", "why does the heron wade in the shallows").await;
+    typed(&engine, "b", "the heron prompt that was typed by mistake").await;
+    let mistaken = engine
+        .search_prompts(
+            &[PROMPT_HOME.to_owned()],
+            Some("mistake".into()),
+            None,
+            "desk",
+            5,
+        )
+        .await
+        .unwrap()[0]
+        .event_id;
+    engine
+        .forget_fact(
+            -mistaken,
+            &[PROMPT_HOME.into()],
+            "typed by mistake",
+            "unscoped:desk",
+            &forget_record(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        herons(&engine).await,
+        ["why does the heron wade in the shallows"]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let json_path = dir.path().join("dump.json");
+    engine
+        .dump_state(&DumpFormat::Json(json_path.clone()))
+        .await
+        .unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    // As the older release wrote it.
+    assert!(value.as_object_mut().unwrap().remove("prompts").is_some());
+    for tombstone in value["tombstones"].as_array_mut().unwrap() {
+        tombstone.as_object_mut().unwrap().remove("prompt_event_id");
+    }
+    std::fs::write(&json_path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let restored = MemoryEngine::restore_json_memory(&json_path).unwrap();
+    assert_eq!(herons(&restored).await, [""; 0]);
+    let report = restored.index_stored_prompts(false).await.unwrap();
+    assert_eq!((report.kept, report.skipped["blocked"]), (1, 1));
+    assert_eq!(
+        herons(&restored).await,
+        ["why does the heron wade in the shallows"]
+    );
+}

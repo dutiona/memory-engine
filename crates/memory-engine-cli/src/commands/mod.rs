@@ -8,6 +8,7 @@ pub mod erase;
 pub mod explain;
 pub mod export;
 pub mod import;
+pub mod index_prompts;
 pub mod inspect;
 pub mod migrate;
 pub mod nightly;
