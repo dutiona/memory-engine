@@ -1067,17 +1067,15 @@ async fn a_decided_proposal_is_not_held_again() {
     let third = store.add("the port  is 8080", E2, remembered()).await;
     let record = store.unit(run(3)).await;
     assert!(record.held.is_empty(), "{:?}", record.held);
-    let refused: Vec<_> = record.refused.iter().map(|r| &r.delta).collect();
-    assert!(
-        refused.contains(&&CycleDelta::Supersede {
-            old_id: first,
-            new_id: own
-        }) || refused.contains(&&CycleDelta::Supersede {
-            old_id: first,
-            new_id: third
-        }),
-        "{refused:?}"
-    );
+    assert!(!record.refused.is_empty());
+    for refused in &record.refused {
+        let CycleDelta::Supersede { old_id, .. } = refused.delta else {
+            panic!("{refused:?}");
+        };
+        assert!([first, copy].contains(&old_id), "{refused:?}");
+        assert_eq!(refused.ground, "the owner has already decided this change");
+    }
+    let _ = third;
 }
 
 /// A unit prepared before a decision may hold the same change at another address: the decision
@@ -1085,27 +1083,16 @@ async fn a_decided_proposal_is_not_held_again() {
 #[tokio::test]
 async fn a_change_rejected_at_one_address_is_not_applied_at_another() {
     let store = Store::new().await;
-    let first = store.add("the port is 8080", E2, captured()).await;
-    let copy = store.add("The  port is\n8080", E2, captured()).await;
-    let early = store.prepare(run(1)).await;
-    let late = store.prepare(run(2)).await;
-    let early = store.engine.commit_unit(&early, &[]).await.unwrap();
-    let late = store.engine.commit_unit(&late, &[]).await;
-    // The second unit read nothing new: it holds the pair only if it was prepared before the
-    // first was kept, which is this test's case.
-    let Ok(late) = late else {
-        panic!("the second unit could not be kept: {late:?}");
-    };
-    assert_eq!(early.record.held, [held(copy, first)]);
-    if late.record.held != [held(copy, first)] {
-        return;
-    }
-    store
-        .decide(early.id.unwrap(), 0, ProposalAct::Reject)
-        .await
-        .unwrap();
+    let (unit, copy, _) = store.held_retirement().await;
+    // A second kept unit with the same proposal: what a unit prepared before the decision keeps.
+    store.sql(&format!(
+        "INSERT INTO nightly_units (run, home, report)
+         SELECT '2026-12-26T02:15:00Z', home, report FROM nightly_units WHERE id = {unit}"
+    ));
+    let late = unit + 1;
+    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
     let before = store.state();
-    let refused = refusal(store.decide(late.id.unwrap(), 0, ProposalAct::Apply).await);
+    let refused = refusal(store.decide(late, 0, ProposalAct::Apply).await);
     assert_eq!(refused, ProposalRefusal::SameChange(copy));
     assert_eq!(store.state(), before);
 }

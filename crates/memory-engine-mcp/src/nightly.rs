@@ -462,7 +462,7 @@ impl OperatorKey {
         use std::io::Write as _;
 
         let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
         let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let path = memory_engine::operator_key_path(db)?;
         match std::fs::remove_file(&path) {
