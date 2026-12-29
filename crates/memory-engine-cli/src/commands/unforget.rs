@@ -20,11 +20,29 @@ pub async fn run(db: &Path, id: i64, format: OutputFormat) -> anyhow::Result<()>
         .err()
         .map(|e| format!("; closing the store then failed: {e}"))
         .unwrap_or_default();
+    // A negative ID is a prompt's (#1339).
+    let what = if id < 0 { "prompt" } else { "fact" };
     let facts = match outcome {
         UnforgetOutcome::Restored { facts } => facts,
-        UnforgetOutcome::NotForgotten => anyhow::bail!("fact {id} is not forgotten{then}"),
-        UnforgetOutcome::NotFound => anyhow::bail!("fact {id} not found{then}"),
+        UnforgetOutcome::NotForgotten => anyhow::bail!("{what} {id} is not forgotten{then}"),
+        UnforgetOutcome::NotFound => anyhow::bail!("{what} {id} not found{then}"),
     };
+    if id < 0 {
+        let shown = facts.first().is_some_and(|(_, shown)| *shown);
+        match format {
+            OutputFormat::Json => crate::output::print_json(&serde_json::json!({
+                "restored": [{ "prompt_id": id, "active": shown }],
+            }))?,
+            OutputFormat::Table if shown => println!("unforgot prompt {id}: back in recall"),
+            OutputFormat::Table => println!(
+                "unforgot prompt {id}: still out of recall (another forget or an erasure blocks \
+                 its text)"
+            ),
+            OutputFormat::Plain => println!("prompt_id={id} active={shown}"),
+        }
+        closed?;
+        return Ok(());
+    }
     match format {
         OutputFormat::Json => crate::output::print_json(&serde_json::json!({
             "restored": facts

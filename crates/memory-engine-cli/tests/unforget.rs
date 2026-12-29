@@ -267,3 +267,210 @@ async fn a_store_whose_facts_all_wait_serves_every_maintenance_command() {
         .stdout(predicate::str::contains("facts=1"));
     assert_eq!(recorded(&db), (0, Some("4".into())), "erase stamps nothing");
 }
+
+// --- a prompt's forget (#1339, #1351): by its negative ID ---
+
+const PROJECT: &str = "user:alice/project:p";
+
+/// Deliver a prompt of an ended session of the project, as its hook would; its ID in `recall`.
+async fn typed(engine: &memory_engine::MemoryEngine, id: &str, session: &str, text: &str) -> i64 {
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: id.into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: [0; 32],
+        body_size: 42,
+        received_at: now,
+        home: PROJECT.into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record = NeutralRecord {
+        session_id: session.into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some(text.into()),
+        },
+    };
+    engine
+        .record_lifecycle_event(&delivery, Ok(record), &[])
+        .await
+        .unwrap();
+    // Its session is over: a prompt of an open session is never shown on its own machine.
+    let later = now + memory_engine::types::Duration::seconds(7_200);
+    engine.end_idle_segments(later).await.unwrap();
+    let found = shown(engine, "kestrel").await;
+    -found
+        .iter()
+        .find(|hit| hit.content == text)
+        .map(|hit| hit.event_id)
+        .unwrap_or_else(|| panic!("the prompt is searchable: {found:?}"))
+}
+
+/// The prompts a search of the project shows for `word`.
+async fn shown(
+    engine: &memory_engine::MemoryEngine,
+    word: &str,
+) -> Vec<memory_engine::types::PromptHit> {
+    engine
+        .search_prompts(
+            &[PROJECT.to_owned()],
+            Some(word.to_owned()),
+            None,
+            "laptop",
+            5,
+        )
+        .await
+        .unwrap()
+}
+
+fn open(db: &Path) -> memory_engine::MemoryEngine {
+    memory_engine::MemoryEngine::builder(4)
+        .path(db.to_path_buf())
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unforget_returns_a_forgotten_prompt_to_recall() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut engine = open(&db);
+    let text = "why does the kestrel nest in the tower";
+    let first = typed(&engine, "e1", "s1", text).await;
+    let again = typed(&engine, "e2", "s2", text).await;
+    assert!(first < 0 && again < 0);
+    let forgotten = engine
+        .forget_fact(
+            again,
+            &[PROJECT.into()],
+            "typed by mistake",
+            PROJECT,
+            &record(),
+        )
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(forgotten, memory_engine::types::ForgetOutcome::Forgotten);
+    // The forget hides every prompt of its text.
+    assert_eq!(shown(&engine, "kestrel").await, []);
+    engine.close().await.unwrap();
+
+    // The prompt that no forget names, and a number that names no prompt.
+    let other = if first == again { first - 1 } else { first };
+    cli(&db)
+        .args(["unforget", &other.to_string()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "prompt {other} is not forgotten"
+        )));
+    cli(&db)
+        .args(["unforget", "-9999"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("prompt -9999 not found"));
+
+    cli(&db)
+        .args(["unforget", &again.to_string()])
+        .assert()
+        .success()
+        .stdout(format!("unforgot prompt {again}: back in recall\n"));
+    let mut engine = open(&db);
+    assert_eq!(shown(&engine, "kestrel").await.len(), 1);
+    engine.close().await.unwrap();
+}
+
+/// A forgotten memory hides the prompts of exactly its text, those typed meanwhile included,
+/// and `unforget` on the memory shows them again. A prompt's own forget, with the memory's
+/// still there, is said to be still out of recall when it is reversed.
+#[tokio::test]
+async fn a_forgotten_memory_hides_the_prompts_of_its_text_until_it_is_unforgotten() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut engine = open(&db);
+    let text = "the kestrel nests in the north tower";
+    let fingerprint = memory_engine::EmbeddingFingerprint::new("mock", "test", 4);
+    let memory = engine
+        .add_fact_precomputed(
+            &AddFactRequest {
+                content: text.into(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some(PROJECT.into()),
+                opts: None,
+            },
+            vec![0.1, 0.2, 0.3, 0.4],
+            &fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+    let before = typed(&engine, "e1", "s1", text).await;
+    engine
+        .forget_fact(memory, &[PROJECT.into()], "it moved", PROJECT, &record())
+        .await
+        .unwrap();
+    assert_eq!(shown(&engine, "kestrel").await, []);
+    // Typed while the memory is forgotten: kept, and hidden with the other.
+    use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
+    let now = memory_engine::types::Timestamp::now();
+    let delivery = Delivery {
+        machine: "laptop".into(),
+        event_id: "e2".into(),
+        time: now,
+        seq: 1,
+        harness: "claude-code".into(),
+        client_version: "1.0.0".into(),
+        body_sha256: [0; 32],
+        body_size: 42,
+        received_at: now,
+        home: PROJECT.into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+    };
+    let record_meanwhile = NeutralRecord {
+        session_id: "s2".into(),
+        actor: Actor::Main,
+        cwd: None,
+        harness_version: None,
+        content: Content::Prompt {
+            text: Some(text.into()),
+        },
+    };
+    engine
+        .record_lifecycle_event(&delivery, Ok(record_meanwhile), &[])
+        .await
+        .unwrap();
+    let later = now + memory_engine::types::Duration::seconds(7_200);
+    engine.end_idle_segments(later).await.unwrap();
+    assert_eq!(shown(&engine, "kestrel").await, []);
+    // The text is blocked already: a prompt's forget adds nothing.
+    let again = engine
+        .forget_fact(before, &[PROJECT.into()], "again", PROJECT, &record())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(again, memory_engine::types::ForgetOutcome::AlreadyForgotten);
+    engine.close().await.unwrap();
+
+    cli(&db)
+        .args(["unforget", &before.to_string()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not forgotten"));
+    cli(&db)
+        .args(["unforget", &memory.to_string()])
+        .assert()
+        .success();
+    let mut engine = open(&db);
+    let back = shown(&engine, "kestrel").await;
+    assert_eq!(back.len(), 1, "one text, once: {back:?}");
+    assert_ne!(-back[0].event_id, before, "at its newest date");
+    engine.close().await.unwrap();
+}

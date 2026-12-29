@@ -49,6 +49,13 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
         Ok(args) => args,
         Err(e) => return refuse(e.to_string()).await,
     };
+    // A prompt stays in the project it was typed in (#1339): its negative ID is refused.
+    if id < 0 {
+        return refuse(format!(
+            "{id} is a prompt's id: a prompt stays in its project and has no level to set"
+        ))
+        .await;
+    }
     // A memory of another Home, a forgotten one and a missing id all answer the same, as a
     // normal answer like forget's (#1095): not found is not a failure.
     let (fact, held) = match super::fact_in(ctx, id, [ctx.own_home(), Home::User]).await {

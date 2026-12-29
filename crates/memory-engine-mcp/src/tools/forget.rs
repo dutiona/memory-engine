@@ -22,11 +22,12 @@ pub fn definition() -> Tool {
         "forget",
         "Retract one of this session's memories or the user level's so it does not come up again: \
          it and any identical copy among them leave recall, and later imports and promotions keep \
-         its text out. Answers forgotten, already forgotten or not found.",
+         its text out. Answers forgotten, already forgotten or not found. With a prompt's negative \
+         id, it takes that prompt and every prompt of the same text out of recall.",
         json!({
             "type": "object",
             "properties": {
-                "id": { "type": "integer", "description": "The memory's id, as remember or recall gave it." },
+                "id": { "type": "integer", "description": "The memory's id, as remember or recall gave it, or a prompt's negative id." },
                 "reason": { "type": "string", "minLength": 1, "description": "Why it should not come up again." }
             },
             "required": ["id", "reason"],
@@ -51,8 +52,14 @@ pub async fn run(ctx: &CallContext<'_>, call: &str, args: Value) -> Result<Strin
         .iter()
         .map(|home| home.path(ctx.user))
         .collect();
+    // A negative ID is a prompt's (#1339): its record keeps it apart from the memories'.
     let mut detail = serde_json::Map::new();
-    detail.insert("fact_ids".to_owned(), json!([id]));
+    if id < 0 {
+        detail.insert("fact_ids".to_owned(), json!([]));
+        detail.insert("prompt_ids".to_owned(), json!([id]));
+    } else {
+        detail.insert("fact_ids".to_owned(), json!([id]));
+    }
     let record = super::call_record(ctx, call, "forget", detail);
     let bucket = ctx.bucket().path(ctx.user);
     // The tombstone keeps ADR-0020 §6's excerpt: redacted, then cut.

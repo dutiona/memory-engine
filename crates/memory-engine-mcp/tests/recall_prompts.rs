@@ -1,0 +1,275 @@
+//! `recall` shows the prompts of past sessions beside the memories (#1339, #1351): at most five,
+//! under their own key, from their own table and index, so the memories answer as before.
+
+mod common;
+
+use common::{TestServer, event};
+use serde_json::{Value, json};
+
+const KEY: &str = "example.com/example/proj";
+
+/// The headers of a session in the checked-in fixture's repository.
+fn project() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("ME-Project-Root", b"/work/fixture-home/dev/proj".to_vec()),
+        ("ME-Project-Dev-Root", b"/work/fixture-home/dev".to_vec()),
+        (
+            "ME-Project-Origin-Url",
+            b"https://example.com/example/proj.git".to_vec(),
+        ),
+    ]
+}
+
+async fn stored(server: &TestServer, fixture: &common::Fixture) {
+    let posted = server.post_event("laptop", fixture).await;
+    assert!(
+        posted.is(204, Some("stored")),
+        "{}: {posted:?}",
+        fixture.id()
+    );
+}
+
+/// A prompt of `session`, typed `secs` into the client's clock.
+async fn prompt(server: &TestServer, id: &str, session: &str, secs: i64, text: &str) {
+    let fixture = event("user-prompt-submit", id, secs, 1).json(|v| {
+        v["session_id"] = json!(session);
+        v["prompt"] = json!(text);
+    });
+    stored(server, &fixture).await;
+}
+
+/// The final message of `session`, which becomes a memory.
+async fn answer(server: &TestServer, id: &str, session: &str, secs: i64, text: &str) {
+    let fixture = event("stop", id, secs, 1).json(|v| {
+        v["session_id"] = json!(session);
+        v["last_assistant_message"] = json!(text);
+    });
+    stored(server, &fixture).await;
+}
+
+async fn end(server: &TestServer, id: &str, session: &str, secs: i64) {
+    let fixture = event("session-end", id, secs, 1).json(|v| v["session_id"] = json!(session));
+    stored(server, &fixture).await;
+}
+
+/// `recall` from `machine`, in the fixture's project when `inside`.
+async fn recall(server: &TestServer, machine: &str, inside: bool, args: Value) -> Value {
+    let facts = if inside { project() } else { Vec::new() };
+    let borrowed: Vec<(&str, &[u8])> = facts.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+    let reply = server.tool_with(machine, &borrowed, "recall", args).await;
+    assert!(!reply.is_error, "{reply:?}");
+    reply.json()
+}
+
+fn contents(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item["content"].as_str().unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One ended session that asked about the kestrel and was answered, and one that is still open.
+async fn two_sessions(server: &TestServer) {
+    prompt(
+        server,
+        "a",
+        "ended",
+        0,
+        "why does the kestrel nest in the tower",
+    )
+    .await;
+    answer(
+        server,
+        "b",
+        "ended",
+        10,
+        "the kestrel nests in the tower for the wind",
+    )
+    .await;
+    end(server, "c", "ended", 20).await;
+    prompt(
+        server,
+        "d",
+        "open",
+        30,
+        "where does the kestrel hunt at dusk",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn prompts_come_beside_the_memories() {
+    let server = TestServer::start_without_embedder().await;
+    two_sessions(&server).await;
+
+    let found = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
+    assert_eq!(
+        contents(&found["results"]),
+        ["the kestrel nests in the tower for the wind"]
+    );
+    // The ended session's prompt; not the one of the session still open on this machine.
+    let prompts = found["prompts"].as_array().unwrap();
+    assert_eq!(
+        contents(&found["prompts"]),
+        ["why does the kestrel nest in the tower"]
+    );
+    let shown = &prompts[0];
+    let id = shown["id"].as_i64().unwrap();
+    assert!(id < 0, "{shown}");
+    assert_eq!(shown["kind"], "prompt");
+    assert_eq!(shown["scope"], KEY);
+    assert_eq!(shown["machine"], "laptop");
+    assert_eq!(shown["date"], common::at(0));
+    assert!(shown.get("truncated").is_none(), "{shown}");
+
+    // The call record keeps the prompts apart from the memories.
+    let record = server.records().pop().unwrap().1;
+    assert_eq!(record["prompts"][0]["id"], id);
+    assert_eq!(record["prompts"][0]["rank"], 1);
+    assert_eq!(record["prompts"][0]["fts"]["rank"], 1);
+    assert!(record["prompts"][0]["vec"].is_null(), "{record}");
+    assert_eq!(record["prompts"][0]["bytes"], 38);
+    assert_eq!(record["fact_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(record["results"].as_array().unwrap().len(), 1);
+
+    // No key when no prompt is found.
+    let none = recall(&server, "laptop", true, json!({ "query": "wind" })).await;
+    assert!(none.get("prompts").is_none(), "{none}");
+    assert_eq!(contents(&none["results"]).len(), 1);
+
+    // The session that is open on the laptop is not open on the desktop.
+    let elsewhere = recall(&server, "desktop", true, json!({ "query": "kestrel" })).await;
+    assert_eq!(
+        contents(&elsewhere["prompts"]),
+        [
+            "where does the kestrel hunt at dusk",
+            "why does the kestrel nest in the tower"
+        ]
+    );
+
+    // Outside the project no prompt of it comes, unless `project` names it.
+    let outside = recall(&server, "laptop", false, json!({ "query": "kestrel" })).await;
+    assert!(outside.get("prompts").is_none(), "{outside}");
+    let named = recall(
+        &server,
+        "laptop",
+        false,
+        json!({ "query": "kestrel", "project": KEY }),
+    )
+    .await;
+    assert_eq!(
+        contents(&named["prompts"]),
+        ["why does the kestrel nest in the tower"]
+    );
+    assert_eq!(
+        named["prompts"][0]["scope"], KEY,
+        "a prompt stays in its project"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_is_read_by_its_id_or_not_found() {
+    let server = TestServer::start_without_embedder().await;
+    two_sessions(&server).await;
+    let long = format!(
+        "explain the kestrel survey {}",
+        "and its method ".repeat(200)
+    );
+    prompt(&server, "e", "ended-too", 40, &long).await;
+    end(&server, "f", "ended-too", 50).await;
+
+    let found = recall(&server, "laptop", true, json!({ "query": "survey" })).await;
+    let shown = &found["prompts"][0];
+    let id = shown["id"].as_i64().unwrap();
+    // Cut to 1,000 bytes, with the call that reads it whole.
+    assert_eq!(shown["truncated"]["size"], long.trim().len());
+    assert_eq!(shown["truncated"]["to"], 1_000);
+    assert_eq!(shown["truncated"]["recall"], json!({ "id": id }));
+
+    let read = recall(&server, "laptop", true, json!({ "id": id })).await;
+    assert_eq!(contents(&read["prompts"]), [long.trim()]);
+    assert!(read.get("results").is_none(), "{read}");
+    let record = server.records().pop().unwrap().1;
+    assert_eq!(record["prompt_ids"], json!([id]));
+    assert_eq!(record["fact_ids"], json!([]));
+
+    // What a search could not return is not found: the open session's prompt, a prompt read
+    // from outside its project, and a number that names none.
+    let facts = project();
+    let borrowed: Vec<(&str, &[u8])> = facts.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+    let open: i64 = rusqlite::Connection::open(server.db())
+        .unwrap()
+        .query_row(
+            "SELECT -event_id FROM prompts WHERE session_id = 'open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for (inside, id) in [(true, open), (false, id), (true, -9_999)] {
+        let facts: &[(&str, &[u8])] = if inside { &borrowed } else { &[] };
+        let reply = server
+            .tool_with("laptop", facts, "recall", json!({ "id": id }))
+            .await;
+        assert_eq!(reply.body, "not found", "{id}");
+    }
+}
+
+/// The memories' answer is the same bytes with and without prompts nearer to the query than
+/// any memory, and so is a session start.
+#[tokio::test]
+async fn memories_answer_as_before() {
+    let server = TestServer::start_without_embedder().await;
+    for n in 0..12 {
+        let session = format!("answered-{n}");
+        answer(
+            &server,
+            &format!("m{n}"),
+            &session,
+            n,
+            &format!("the kestrel was seen {n} times over the north cliff this week"),
+        )
+        .await;
+        end(&server, &format!("n{n}"), &session, n + 1).await;
+    }
+    let start = event("session-start-startup", "start", 500, 1)
+        .json(|v| v["session_id"] = json!("a-new-session"));
+    let before = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
+    let block_before = server.read_context("laptop", &start, None).await;
+    assert_eq!(contents(&before["results"]).len(), 10);
+    assert!(before.get("prompts").is_none());
+
+    for n in 0..200 {
+        let session = format!("asking-{}", n / 50);
+        prompt(
+            &server,
+            &format!("p{n}"),
+            &session,
+            100 + n,
+            &format!("count the kestrel pairs again, run {n}"),
+        )
+        .await;
+    }
+    for n in 0..4 {
+        end(&server, &format!("q{n}"), &format!("asking-{n}"), 400 + n).await;
+    }
+    let after = recall(&server, "laptop", true, json!({ "query": "kestrel" })).await;
+    assert_eq!(after["prompts"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        serde_json::to_string(&after["results"]).unwrap(),
+        serde_json::to_string(&before["results"]).unwrap()
+    );
+    assert_eq!(after["search"], before["search"]);
+    let again = event("session-start-startup", "start-again", 600, 1)
+        .json(|v| v["session_id"] = json!("another-new-session"));
+    let block_after = server.read_context("laptop", &again, None).await;
+    assert_eq!(block_after.block(), block_before.block());
+    assert!(
+        block_before
+            .block()
+            .is_some_and(|block| block.contains("kestrel"))
+    );
+}
