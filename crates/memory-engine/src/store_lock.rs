@@ -109,9 +109,10 @@ fn lock_path(db: &Path) -> io::Result<PathBuf> {
     resolved(db).map(with_suffix)
 }
 
-/// Where a server whose nightly job is on publishes its operator key (#1396): `db`, with its
-/// symlinks resolved as the store lock resolves them, plus `.operator-key`. The server writes
-/// the file; `memory-engine-cli nightly` reads it.
+/// Where a server whose nightly job is on publishes its operator key (#1396).
+///
+/// It is `db`, with its symlinks resolved as the store lock resolves them, plus
+/// `.operator-key`. The server writes the file; `memory-engine-cli nightly` reads it.
 ///
 /// # Errors
 ///
