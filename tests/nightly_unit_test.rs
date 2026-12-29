@@ -650,3 +650,62 @@ async fn a_promotion_is_read_with_its_one_memory() {
     assert_eq!(memory.id, fact_id);
     assert!(memory.found.as_ref().unwrap().active);
 }
+
+// ── How-to notes (#1366) ─────────────────────────────────────────────────────
+
+/// `opts`, with an imported how-to tag among its concepts.
+fn how_to(opts: AddFactOptions) -> AddFactOptions {
+    let mut metadata = opts.metadata.unwrap_or_else(|| json!({}));
+    metadata["concepts"] = json!(["what-changed", "gotcha"]);
+    AddFactOptions {
+        metadata: Some(metadata),
+        ..opts
+    }
+}
+
+/// The promotions a record holds: the memory and the ground.
+fn promotions(record: &UnitRecord) -> Vec<(i64, &str)> {
+    record
+        .held
+        .iter()
+        .filter_map(|held| match held.delta {
+            CycleDelta::Promote { fact_id, .. } => Some((fact_id, held.ground.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ADR-0022 §7: an imported how-to note is held for promotion by itself, with its own ground.
+#[tokio::test]
+async fn a_how_to_note_is_held_with_its_ground() {
+    let store = Store::new().await;
+    let note = store
+        .add("flush before the fork", E2, how_to(captured()))
+        .await;
+    store.add("the port is 8080", E3, captured()).await;
+
+    let record = store.unit(run(1)).await;
+    assert_eq!(promotions(&record), [(note, "an imported how-to note")]);
+    assert_eq!(record.held.len(), 1, "{:?}", record.held);
+}
+
+/// The tag is read on any memory: one the user wrote is proposed too, and is still never the
+/// copy retired.
+#[tokio::test]
+async fn a_tagged_user_memory_is_not_treated_otherwise() {
+    let store = Store::new().await;
+    let copy = store.add("flush before the fork", E2, captured()).await;
+    let theirs = store
+        .add("flush before the fork", E2, how_to(remembered()))
+        .await;
+
+    let record = store.unit(run(1)).await;
+    assert_eq!(promotions(&record), [(theirs, "an imported how-to note")]);
+    let retirements: Vec<&ReportedDelta> = record
+        .held
+        .iter()
+        .filter(|h| matches!(h.delta, CycleDelta::Supersede { .. }))
+        .collect();
+    assert_eq!(retirements, [&held(copy, theirs)]);
+    assert_eq!(record.refused, []);
+}

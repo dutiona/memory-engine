@@ -160,7 +160,7 @@ impl TestEngine {
     }
 
     /// The shared insert primitive behind [`Self::add`] / [`Self::add_typed`] /
-    /// [`Self::add_scoped`].
+    /// [`Self::add_scoped`]: every fact holds the same vector.
     async fn add_at(
         &self,
         content: &str,
@@ -168,12 +168,45 @@ impl TestEngine {
         base_importance: f64,
         scope_id: i64,
     ) -> i64 {
+        self.add_with(
+            content,
+            fact_type,
+            base_importance,
+            scope_id,
+            vec![0.1; self.embed_dim],
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Insert an Episodic fact of the root scope with its own vector and metadata.
+    pub async fn add_episodic(
+        &self,
+        content: &str,
+        base_importance: f64,
+        embedding: Vec<f32>,
+        metadata: serde_json::Value,
+    ) -> i64 {
+        let episodic = me_types::types::FactType::Episodic;
+        self.add_with(content, episodic, base_importance, 1, embedding, metadata)
+            .await
+    }
+
+    async fn add_with(
+        &self,
+        content: &str,
+        fact_type: me_types::types::FactType,
+        base_importance: f64,
+        scope_id: i64,
+        embedding: Vec<f32>,
+        metadata: serde_json::Value,
+    ) -> i64 {
         let now = me_types::types::Timestamp::now();
         self.storage
             .insert_fact(&NewFact {
                 content: content.to_owned(),
                 content_hash: String::new(),
-                embedding: vec![0.1; self.embed_dim],
+                embedding,
                 fact_type,
                 t_created: now,
                 t_expired: None,
@@ -183,7 +216,7 @@ impl TestEngine {
                 base_importance,
                 access_count: 0,
                 last_accessed: now,
-                metadata: serde_json::json!({}),
+                metadata,
                 scope_id,
                 is_pinned: false,
             })

@@ -28,6 +28,7 @@ const USER_WROTE_IT: &str = "it names a memory the user wrote";
 const RECORDED_OUTCOMES: &str = "recorded outcomes";
 const NO_GROUND_TO_RETIRE: &str =
     "3 or more negative outcomes, no positive one; no accepted ground to retire";
+const HOW_TO_NOTE: &str = "an imported how-to note";
 const IDENTICAL: &str = "identical text";
 const SIMILAR: &str = "similar, not identical";
 
@@ -152,10 +153,15 @@ impl MemoryEngine {
                     .applied
                     .push(reported(delta.clone(), RECORDED_OUTCOMES)),
                 CycleDelta::Promote { provenance, .. } => {
-                    let ground = format!(
-                        "the most important of {} similar memories",
-                        provenance.source_count
-                    );
+                    let ground =
+                        if provenance.method_version == DefaultDreamCycle::HOW_TO_METHOD_VERSION {
+                            HOW_TO_NOTE.to_owned()
+                        } else {
+                            format!(
+                                "the most important of {} similar memories",
+                                provenance.source_count
+                            )
+                        };
                     record.held.push(reported(delta.clone(), ground));
                 }
                 CycleDelta::Quarantine { fact_id, .. } => record.observed.push(Observation {
