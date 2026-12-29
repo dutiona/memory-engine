@@ -10,9 +10,10 @@
 //! deleted for the same reason — `port_hybrid_search` ranks its `(id, score)` pairs
 //! inline and never called it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
+use me_types::math::cosine_similarity;
 use me_types::types::Timestamp;
 
 use me_storage::{FactFilter, SearchIndex, StorageBackend, TemporalFilter};
@@ -121,8 +122,10 @@ fn assemble_results(
 pub(crate) struct Channels {
     pub(crate) fts: Vec<(i64, f64)>,
     pub(crate) vector: Vec<(i64, f64)>,
-    /// The vector channel had an embedding to search with.
-    pub(crate) embedded: bool,
+    /// What the vector channel searched with; `None` when it had no embedding.
+    pub(crate) embedding: Option<Vec<f32>>,
+    /// How many facts each channel ranked at most.
+    pub(crate) depth: usize,
     /// Milliseconds the lexical channel's own call took; `None` when it did not run.
     pub(crate) lexical_ms: Option<u64>,
     /// Milliseconds the vector channel's own call took after the embedding arrived,
@@ -227,22 +230,46 @@ where
             Some(embedding) => {
                 let started = std::time::Instant::now();
                 let vector = index.vector_search(&embedding, filter, k).await?;
-                Ok((vector, Some(millis_since(started)), true))
+                Ok((vector, Some(millis_since(started)), Some(embedding)))
             }
-            None => Result::Ok((vec![], None, false)),
+            None => Result::Ok((vec![], None, None)),
         }
     };
-    let ((fts, lexical_ms, handed), (vector, vector_ms, embedded)) =
+    let ((fts, lexical_ms, handed), (vector, vector_ms, embedding)) =
         tokio::try_join!(lexical, vector)?;
     let channels = Channels {
         fts,
         vector,
-        embedded,
+        embedding,
+        depth: k,
         lexical_ms,
         vector_ms,
         filter: filter.clone(),
     };
     Ok((channels, handed))
+}
+
+/// Put into the vector list every full-text match whose row holds a vector and that the list does not
+/// hold, with its cosine, in the list's order and cut to its depth (#1392). One whose vector landed after
+/// the vector channel ran takes the place the channel would have given it; one the channel ranked out
+/// is cut again. The channel's score is the same cosine.
+fn place_landed(
+    fts: &[(i64, f64)],
+    vector: &mut Vec<(i64, f64)>,
+    depth: usize,
+    embedding: &[f32],
+    facts: &HashMap<i64, Fact>,
+) {
+    // A fact dropped since, as a forgotten one, takes no place from another.
+    vector.retain(|(id, _)| facts.contains_key(id));
+    let listed: HashSet<i64> = vector.iter().map(|&(id, _)| id).collect();
+    vector.extend(fts.iter().filter_map(|(id, _)| {
+        let stored = &facts.get(id)?.embedding;
+        (stored.len() == embedding.len() && !listed.contains(id))
+            .then(|| (*id, f64::from(cosine_similarity(embedding, stored))))
+    }));
+    vector.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    vector.truncate(depth);
 }
 
 /// Fuse `channels` by `query.mode` (the caller's resolved mode), fetch the ranked facts under
@@ -251,7 +278,7 @@ where
 ///
 /// The best full-text match ranks first while it has no vector (#1240): it cannot be in the vector
 /// list, and that is missing evidence, not a poor match. One that has its vector stays where fusion
-/// ranks it.
+/// ranks it, also when the vector landed after the vector channel ran ([`place_landed`]).
 pub(crate) async fn fuse_and_fetch(
     storage: &dyn StorageBackend,
     query: &SearchQuery,
@@ -260,17 +287,29 @@ pub(crate) async fn fuse_and_fetch(
 ) -> Result<(Vec<SearchResult>, QueryDiagnostics)> {
     let Channels {
         fts,
-        vector,
+        mut vector,
+        embedding,
+        depth,
         lexical_ms,
         vector_ms,
         filter,
-        ..
     } = channels;
     let (fts_candidate_count, vec_candidate_count) = (fts.len(), vector.len());
+    let best_text_match = fts.first().map(|&(id, _)| id);
+
+    let ids: HashSet<i64> = fts.iter().chain(&vector).map(|&(id, _)| id).collect();
+    let hydration = FactFilter {
+        temporal: valid_time.temporal(),
+        ..filter
+    };
+    let facts_by_id = storage
+        .get_facts(&ids.into_iter().collect::<Vec<_>>(), &hydration)
+        .await?;
+    if let (SearchMode::Hybrid, Some(embedding)) = (query.mode, &embedding) {
+        place_landed(&fts, &mut vector, depth, embedding, &facts_by_id);
+    }
     let fts_scores = channel_scores(&fts);
     let vec_scores = channel_scores(&vector);
-
-    let best_text_match = fts.first().map(|&(id, _)| id);
 
     let mut ranked: Vec<(i64, f64)> = match query.mode {
         SearchMode::Fts => fts,
@@ -283,19 +322,12 @@ pub(crate) async fn fuse_and_fetch(
             rrf_merge(&fts, &vec_pairs, RRF_K)
         }
     };
-
-    let ranked_ids: Vec<i64> = ranked.iter().map(|&(id, _)| id).collect();
-    let hydration = FactFilter {
-        temporal: valid_time.temporal(),
-        ..filter
-    };
-    let facts_by_id = storage.get_facts(&ranked_ids, &hydration).await?;
     // A search with one channel already has its best match first, with that channel's own score.
     if let Some(best) = best_text_match
         && facts_by_id
             .get(&best)
             .is_some_and(|fact| fact.embedding.is_empty())
-        && let Some(place @ 1..) = ranked_ids.iter().position(|&id| id == best)
+        && let Some(place @ 1..) = ranked.iter().position(|&(id, _)| id == best)
     {
         // First in both lists: above the most any other fact can score, 1/(k+1) + 1/(k+2).
         ranked[place].1 = 2.0 / f64::from(RRF_K + 1);
@@ -1153,6 +1185,136 @@ mod tests {
             assert_eq!(outcome, ForgetOutcome::Forgotten);
             let control = raced.control;
             assert_eq!(served(raced).await, vec![control]);
+        }
+    }
+
+    // --- A vector stored between the vector channel and the fact read (#1392) ---
+
+    mod landing {
+        use me_types::types::search::{SearchMode, SearchQuery, SearchResult};
+        use me_types::types::{EmbeddingFingerprint, Timestamp};
+
+        use super::super::{ValidTime, fuse_and_fetch, search_channels};
+        use super::{new_fact, seeded_storage};
+        use me_storage::{FactFilter, TemporalFilter};
+
+        const QUERY: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+
+        /// A search for `kestrel` over two embedded facts, the first near the query and the second
+        /// far, and a third stored without a vector, which gets `landed` after the channels ran.
+        /// The vector list counts as full at `depth`. Returns each fact's vector rank.
+        async fn raced(depth: usize, landed: [f32; 4]) -> [Option<usize>; 3] {
+            raced_with(&[], depth, landed).await
+        }
+
+        /// [`raced`], with `gone` at the head of the vector list: facts no row is left of.
+        async fn raced_with(
+            gone: &[(i64, f64)],
+            depth: usize,
+            landed: [f32; 4],
+        ) -> [Option<usize>; 3] {
+            let storage = seeded_storage().await;
+            let near = storage
+                .insert_fact(&new_fact("kestrel nests", vec![0.8, 0.6, 0.0, 0.0]))
+                .await
+                .unwrap();
+            let far = storage
+                .insert_fact(&new_fact("kestrel eggs", vec![0.0, 1.0, 0.0, 0.0]))
+                .await
+                .unwrap();
+            let late = storage
+                .insert_fact_deferred(&new_fact("kestrel hunts", vec![]), Timestamp::now())
+                .await
+                .unwrap();
+            let filter = FactFilter::new().temporal(TemporalFilter::AsOf(Timestamp::now()));
+            let mut channels = search_channels(
+                &*storage,
+                Some("kestrel"),
+                std::future::ready(Some(QUERY.to_vec())),
+                &filter,
+                3,
+            )
+            .await
+            .unwrap();
+            let listed: Vec<i64> = channels.vector.iter().map(|&(id, _)| id).collect();
+            assert_eq!(listed, [near, far], "the third had no vector yet");
+            channels.vector.splice(0..0, gone.iter().copied());
+            channels.depth = depth;
+
+            let fingerprint = EmbeddingFingerprint::new("test-model", "tei", 4);
+            storage
+                .complete_embedding(late, &landed, &fingerprint, 4, Timestamp::now())
+                .await
+                .unwrap();
+            let query = SearchQuery::new(SearchMode::Hybrid, 10)
+                .text("kestrel")
+                .embedding(QUERY.to_vec());
+            let (results, _) = fuse_and_fetch(&*storage, &query, channels, ValidTime::Now)
+                .await
+                .unwrap();
+            let rank = |id| {
+                let of = |r: &&SearchResult| r.fact.id == id;
+                results.iter().find(of).unwrap().vector.map(|v| v.rank)
+            };
+            [near, far, late].map(rank)
+        }
+
+        #[tokio::test]
+        async fn a_vector_landed_since_takes_its_place_in_the_list() {
+            assert_eq!(raced(3, QUERY).await, [Some(2), Some(3), Some(1)]);
+            assert_eq!(
+                raced(2, QUERY).await,
+                [Some(2), None, Some(1)],
+                "a full list stays as deep"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_vector_landed_far_from_the_query_gains_nothing() {
+            let far = [-1.0, 0.0, 0.0, 0.0];
+            assert_eq!(raced(3, far).await, [Some(1), Some(2), Some(3)], "last");
+            assert_eq!(raced(2, far).await, [Some(1), Some(2), None], "ranked out");
+        }
+
+        #[tokio::test]
+        async fn a_fact_dropped_since_takes_no_place_from_another() {
+            // The channel ranked a fact first that is gone when the rows are read.
+            let gone = [(i64::MAX, 0.9)];
+            assert_eq!(raced_with(&gone, 2, QUERY).await, [Some(2), None, Some(1)]);
+        }
+
+        #[tokio::test]
+        async fn a_fact_that_a_full_list_ranked_out_gets_no_score() {
+            // One place deep: `kestrel nests` takes it, and nobody else comes near enough.
+            let storage = seeded_storage().await;
+            let near = storage
+                .insert_fact(&new_fact("kestrel nests", vec![0.8, 0.6, 0.0, 0.0]))
+                .await
+                .unwrap();
+            let far = storage
+                .insert_fact(&new_fact("kestrel", vec![0.0, 1.0, 0.0, 0.0]))
+                .await
+                .unwrap();
+            let filter = FactFilter::new().temporal(TemporalFilter::AsOf(Timestamp::now()));
+            let mut channels = search_channels(
+                &*storage,
+                Some("kestrel"),
+                std::future::ready(Some(QUERY.to_vec())),
+                &filter,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(channels.vector.len(), 1);
+            channels.fts = vec![(far, -2.0), (near, -1.0)];
+            let query = SearchQuery::new(SearchMode::Hybrid, 10)
+                .text("kestrel")
+                .embedding(QUERY.to_vec());
+            let (results, _) = fuse_and_fetch(&*storage, &query, channels, ValidTime::Now)
+                .await
+                .unwrap();
+            let far = results.iter().find(|r| r.fact.id == far).unwrap();
+            assert!(far.vector.is_none(), "it was compared, and ranked out");
         }
     }
 
