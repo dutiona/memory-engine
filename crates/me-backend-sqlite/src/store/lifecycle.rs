@@ -2233,6 +2233,137 @@ mod tests {
         );
     }
 
+    /// Three segments of one session, ended by the next start, by a gap and by the session's end,
+    /// each with a stop on its first and on its last second.
+    #[test]
+    fn each_end_writes_the_rows_of_its_own_segment() {
+        let h = Harness::new();
+        let stop = |id: &str, secs: i64| {
+            h.deliver(id, "s", secs, Kind::Stop, stop_as("main", "completed"));
+        };
+        let start = |id: &str, secs: i64| {
+            h.deliver(id, "s", secs, Kind::SessionStart, |c| c.boundary = true);
+        };
+        held_injection(&h, -5, "i0", "s");
+        start("a", 0);
+        stop("a-first", 0);
+        stop("a-last", 90);
+        start("b", 100);
+        let first = [pair("a-first", Some("i0")), pair("a-last", Some("i0"))];
+        assert_eq!(uptake(&h), first, "ended by the next start");
+
+        held_injection(&h, 95, "i1", "s");
+        stop("b-first", 100);
+        stop("b-last", 200);
+        let gap = 200 + 100_000;
+        h.deliver("c", "s", gap, Kind::Prompt, |_| {});
+        let second = [pair("b-first", Some("i1")), pair("b-last", Some("i1"))];
+        assert_eq!(uptake(&h), [&first[..], &second[..]].concat(), "by a gap");
+
+        stop("c-first", gap);
+        stop("c-last", gap + 50);
+        h.deliver("d", "s", gap + 50, Kind::SessionEnd, |_| {});
+        let third = [pair("c-first", Some("i1")), pair("c-last", Some("i1"))];
+        assert_eq!(
+            uptake(&h),
+            [&first[..], &second[..], &third[..]].concat(),
+            "by the session's end"
+        );
+    }
+
+    /// A stop whose clock was behind: delivered inside the open segment, dated before its start,
+    /// a day or within the same second. It is a late event, whose row is written when it arrives
+    /// and is not written again when the segment ends.
+    #[test]
+    fn a_stop_dated_before_the_segment_it_arrives_in_has_one_row() {
+        let h = Harness::new();
+        held_injection(&h, 90, "i0", "s");
+        h.deliver("m", "s", 100, Kind::Prompt, |_| {});
+        h.deliver("a", "s", 100, Kind::Stop, stop_as("main", "completed"));
+        h.deliver(
+            "old",
+            "s",
+            -86_400,
+            Kind::Stop,
+            stop_as("main", "completed"),
+        );
+        let late = [pair("old", None), pair("a", Some("i0"))];
+        assert_eq!(uptake(&h), late);
+        h.deliver("z", "s", 150, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("end", "s", 200, Kind::SessionEnd, |_| {});
+        assert_eq!(uptake(&h), [&late[..], &[pair("z", Some("i0"))]].concat());
+    }
+
+    /// #1398: the payloads parsed when a segment ends are its own events', however long its
+    /// session is.
+    #[test]
+    fn ending_a_segment_parses_no_other_segments_payloads() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The payloads parsed when the last of `segments` segments, five stops each, ends idle.
+        let parsed = |segments: i64| {
+            let h = Harness::new();
+            for segment in 0..segments {
+                let secs = segment * 1_000;
+                let id = format!("start-{segment}");
+                h.deliver(&id, "s", secs, Kind::SessionStart, |c| {
+                    c.boundary = true;
+                    c.event.timestamp = c.key.time;
+                });
+                for n in 1..=5 {
+                    let id = format!("stop-{segment}-{n}");
+                    let stop = stop_as("main", "completed");
+                    h.deliver(&id, "s", secs + n, Kind::Stop, stop);
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            h.conn
+                .create_scalar_function(
+                    "json_valid",
+                    1,
+                    // An index and the table checks call it, so it must be both.
+                    FunctionFlags::SQLITE_UTF8
+                        | FunctionFlags::SQLITE_DETERMINISTIC
+                        | FunctionFlags::SQLITE_INNOCUOUS,
+                    move |context| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        let text = context.get::<String>(0)?;
+                        Ok(serde_json::from_str::<Value>(&text).is_ok())
+                    },
+                )
+                .unwrap();
+            let later = t0() + Duration::days(1);
+            assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
+            let written = i64::try_from(uptake(&h).len()).unwrap();
+            assert_eq!(written, 5 * segments);
+            calls.load(Ordering::Relaxed)
+        };
+        let alone = parsed(1);
+        assert!(alone > 0, "the counter is in place");
+        assert_eq!(parsed(20), alone);
+    }
+
+    #[test]
+    fn the_stop_lookup_reads_the_session_index() {
+        let conn = crate::test_util::setup_memory_db();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {COMPLETED_STOPS}"))
+            .unwrap();
+        let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.contains("idx_events_session")),
+            "{plan:?}"
+        );
+    }
+
     /// The payload the engine writes for `actor`'s event, beside its kind's `content`, stamped
     /// with the client's time so the order key can be rebuilt.
     fn as_engine(

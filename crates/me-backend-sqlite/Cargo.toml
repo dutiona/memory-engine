@@ -73,8 +73,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # `trace`: additive, zero-runtime-cost rusqlite feature (compiles in `Connection::trace_v2`);
 # used ONLY by the ANN batched-fetch round-trip count test (#288/#362, search::ann). Cargo
 # feature-unifies this dev entry into the test build only, so the shipped library never
-# enables `trace`.
-rusqlite = { version = "0.43", features = ["trace"] }
+# enables `trace`. `functions`, on the same terms: a test counts the payloads that the end of a
+# segment parses (#1398, store::lifecycle).
+rusqlite = { version = "0.43", features = ["functions", "trace"] }
 
 [features]
 # Gates `store/archive_manifest.rs` (the `.pak` manifest table) and (sub-PR 2b)
