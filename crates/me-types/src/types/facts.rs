@@ -267,11 +267,23 @@ impl MemoryKind {
     /// that nothing retires.
     #[must_use]
     pub fn of(fact: &Fact) -> Self {
-        match fact
-            .metadata
-            .get("capture")
-            .and_then(serde_json::Value::as_str)
-        {
+        Self::of_metadata(&fact.metadata)
+    }
+
+    /// The kind a fact's `metadata` says: the rule of [`of`](Self::of), for a reader that holds
+    /// no whole [`Fact`].
+    ///
+    /// ```
+    /// use me_types::types::MemoryKind;
+    /// use serde_json::json;
+    ///
+    /// let captured = json!({ "capture": "final_message" });
+    /// assert_eq!(MemoryKind::of_metadata(&captured), MemoryKind::FinalMessage);
+    /// assert_eq!(MemoryKind::of_metadata(&json!({})), MemoryKind::Remembered);
+    /// ```
+    #[must_use]
+    pub fn of_metadata(metadata: &serde_json::Value) -> Self {
+        match metadata.get("capture").and_then(serde_json::Value::as_str) {
             Some("final_message") => Self::FinalMessage,
             Some("compaction_summary") => Self::CompactionSummary,
             _ => Self::Remembered,

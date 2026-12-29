@@ -10,8 +10,8 @@ use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    NightlyRun, NoSummary, Observation, ReportedDelta, RunNames, RunReport, RunUnit, SegmentWork,
-    UnitRecord,
+    KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory, ReportedDelta, RunLine,
+    RunNames, RunReport, RunUnit, SegmentWork, UnitRecord,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -457,13 +457,119 @@ pub fn read_last_nightly(db: &Path) -> Result<Option<RunReport>> {
         .unchecked_transaction()
         .map_err(StorageError::backend)?;
     crate::store::schema::validate_schema_version(&tx)?;
-    let Some(value) = crate::store::schema::get_config(&tx, LAST_RUN_KEY)? else {
+    let Some(run) = last_run(&tx)? else {
         return Ok(None);
     };
-    let run: NightlyRun = serde_json::from_str(&value)?;
     let units = crate::store::nightly::latest_units(&tx, &run_name(run.run))?;
     let names = crate::store::nightly::names(&tx, &units)?;
     Ok(Some(RunReport { run, units, names }))
+}
+
+/// The job's last run as the store keeps it, read inside `tx`.
+fn last_run(tx: &rusqlite::Transaction<'_>) -> Result<Option<NightlyRun>> {
+    crate::store::schema::get_config(tx, LAST_RUN_KEY)?
+        .map(|value| Ok(serde_json::from_str(&value)?))
+        .transpose()
+}
+
+/// Every kept run of the store at `db`, newest first (#1365), read as [`read_last_nightly`]
+/// reads the last one: read-only, never migrating, beside a running server.
+///
+/// A run is kept through its units. The last run is listed also while it holds none, because
+/// it found nothing to do or has not committed its first unit; an older run with no unit left
+/// no trace.
+///
+/// # Errors
+///
+/// As [`read_last_nightly`].
+pub fn read_nightly_runs(db: &Path) -> Result<Vec<RunLine>> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    let mut lines = crate::store::nightly::runs(&tx)?;
+    if let Some(last) = last_run(&tx)? {
+        let run = run_name(last.run);
+        if !lines.iter().any(|line| line.run == run) {
+            lines.push(RunLine {
+                run,
+                units: 0,
+                failed: 0,
+                held: 0,
+                observed: 0,
+            });
+            lines.sort_by(|a, b| b.run.cmp(&a.run));
+        }
+    }
+    Ok(lines)
+}
+
+/// The kept run named `run`, as [`read_nightly_runs`] lists it, with its units and their names,
+/// all from one read transaction; `None` when no such run is kept.
+///
+/// # Errors
+///
+/// As [`read_last_nightly`].
+pub fn read_nightly_run(db: &Path, run: &str) -> Result<Option<KeptRun>> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    let units = crate::store::nightly::units_of(&tx, run)?;
+    let last = last_run(&tx)?.filter(|last| run_name(last.run) == run);
+    if units.is_empty() && last.is_none() {
+        return Ok(None);
+    }
+    let names = crate::store::nightly::names(&tx, &units)?;
+    Ok(Some(KeptRun {
+        run: run.to_owned(),
+        last,
+        units,
+        names,
+    }))
+}
+
+/// The proposal at `position` (from 0) in the `held` of the kept unit `unit`, with the memories
+/// it names as the store holds them now.
+///
+/// All from one read transaction; `None` when the unit is not kept or holds nothing there.
+///
+/// # Errors
+///
+/// As [`read_last_nightly`].
+pub fn read_nightly_proposal(db: &Path, unit: i64, position: usize) -> Result<Option<Proposal>> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    let Some(held) = crate::store::nightly::unit(&tx, unit)?
+        .and_then(|kept| kept.record.held.into_iter().nth(position))
+    else {
+        return Ok(None);
+    };
+    let named = match &held.delta {
+        CycleDelta::Promote { fact_id, .. } => vec![*fact_id],
+        CycleDelta::Supersede { old_id, new_id } => vec![*old_id, *new_id],
+        _ => Vec::new(),
+    };
+    let memories = named
+        .into_iter()
+        .map(|id| {
+            Ok(ProposalMemory {
+                id,
+                found: crate::store::nightly::found_memory(&tx, id)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(Proposal {
+        unit,
+        position,
+        held,
+        memories,
+    }))
 }
 
 /// How a run is named in its units' rows.

@@ -2,8 +2,8 @@
 //! (`lifecycle_segments.dreamt_at`) and one row per unit (`nightly_units`).
 
 use me_types::error::{MemoryError, Result};
-use me_types::types::Timestamp;
-use me_types::types::nightly::{RunNames, RunUnit, SegmentName, UnitRecord};
+use me_types::types::nightly::{FoundMemory, RunLine, RunNames, RunUnit, SegmentName, UnitRecord};
+use me_types::types::{FactId, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{ScopeStore, classify};
@@ -70,6 +70,127 @@ pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<RunUnit>> {
     Ok(units)
 }
 
+/// Every kept run, newest first, with what its units hold (#1365). A run that kept no unit has
+/// no row here.
+///
+/// # Errors
+///
+/// `Storage` on a SQL failure.
+pub fn runs(conn: &Connection) -> Result<Vec<RunLine>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT run, COUNT(*),
+                    COALESCE(SUM(json_extract(report, '$.failed') IS NOT NULL), 0),
+                    COALESCE(SUM(json_array_length(report, '$.held')), 0),
+                    COALESCE(SUM(json_extract(report, '$.observed_total')), 0)
+               FROM nightly_units GROUP BY run ORDER BY run DESC",
+        )
+        .map_err(classify)?;
+    let count = |row: &rusqlite::Row<'_>, n: usize| row.get::<_, i64>(n).map(i64::unsigned_abs);
+    let lines = stmt
+        .query_map([], |row| {
+            Ok(RunLine {
+                run: row.get(0)?,
+                units: count(row, 1)?,
+                failed: count(row, 2)?,
+                held: count(row, 3)?,
+                observed: count(row, 4)?,
+            })
+        })
+        .map_err(classify)?;
+    Ok(lines.collect::<rusqlite::Result<_>>().map_err(classify)?)
+}
+
+/// The units of the run named `run`, in the order they were kept: any kept run, where
+/// [`latest_units`] reads the last one only.
+///
+/// # Errors
+///
+/// `Serialization` when a row is not a record, `Storage` on a SQL failure.
+pub fn units_of(conn: &Connection, run: &str) -> Result<Vec<RunUnit>> {
+    let mut stmt = conn
+        .prepare("SELECT id, report FROM nightly_units WHERE run = ?1 ORDER BY id")
+        .map_err(classify)?;
+    let mut rows = stmt.query([run]).map_err(classify)?;
+    let mut units = Vec::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        let report: String = row.get(1).map_err(classify)?;
+        units.push(RunUnit {
+            id: Some(row.get(0).map_err(classify)?),
+            record: serde_json::from_str(&report)?,
+        });
+    }
+    Ok(units)
+}
+
+/// The kept unit `id`, if any.
+///
+/// # Errors
+///
+/// `Serialization` when the row is not a record, `Storage` on a SQL failure.
+pub fn unit(conn: &Connection, id: i64) -> Result<Option<RunUnit>> {
+    let report: Option<String> = conn
+        .query_row(
+            "SELECT report FROM nightly_units WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(classify)?;
+    report
+        .map(|report| {
+            Ok(RunUnit {
+                id: Some(id),
+                record: serde_json::from_str(&report)?,
+            })
+        })
+        .transpose()
+}
+
+/// The scope path of scope `id`, while the scope exists.
+fn scope_path(conn: &Connection, id: i64) -> Result<Option<String>> {
+    match ScopeStore::new(conn).chain(id) {
+        Ok(chain) => {
+            let labels: Vec<&str> = chain.iter().rev().map(|n| n.label.as_str()).collect();
+            // The chain stops below the root, which the engine writes "/".
+            Ok(Some(if labels.is_empty() {
+                "/".to_owned()
+            } else {
+                labels.join("/")
+            }))
+        }
+        Err(MemoryError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The memory `id` as a proposal shows it (#1365), `None` once it was erased. One projection of
+/// `facts`, so a reader with no embedding dimension can make it.
+///
+/// # Errors
+///
+/// `Serialization` when its metadata is no JSON, `Storage` on a SQL failure.
+pub fn found_memory(conn: &Connection, id: FactId) -> Result<Option<FoundMemory>> {
+    let row: Option<(String, String, i64, bool)> = conn
+        .query_row(
+            "SELECT content, metadata, scope_id, t_expired IS NULL FROM facts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(classify)?;
+    let Some((content, metadata, scope, active)) = row else {
+        return Ok(None);
+    };
+    let kind = MemoryKind::of_metadata(&serde_json::from_str(&metadata)?);
+    Ok(Some(FoundMemory {
+        content,
+        kind: kind.label().to_owned(),
+        home: scope_path(conn, scope)?.unwrap_or_else(|| format!("scope {scope}")),
+        active,
+    }))
+}
+
 /// The names of what `units` point at: each Home's scope path and the session of each segment
 /// without a summary. An ID whose row is gone has no entry.
 ///
@@ -79,19 +200,8 @@ pub fn latest_units(conn: &Connection, run: &str) -> Result<Vec<RunUnit>> {
 pub fn names(conn: &Connection, units: &[RunUnit]) -> Result<RunNames> {
     let mut names = RunNames::default();
     for RunUnit { record, .. } in units {
-        match ScopeStore::new(conn).chain(record.home) {
-            Ok(chain) => {
-                let labels: Vec<&str> = chain.iter().rev().map(|n| n.label.as_str()).collect();
-                // The chain stops below the root, which the engine writes "/".
-                let path = if labels.is_empty() {
-                    "/".to_owned()
-                } else {
-                    labels.join("/")
-                };
-                names.homes.insert(record.home, path);
-            }
-            Err(MemoryError::NotFound(_)) => {}
-            Err(error) => return Err(error),
+        if let Some(path) = scope_path(conn, record.home)? {
+            names.homes.insert(record.home, path);
         }
         for &(id, _) in &record.no_summary {
             let name = conn
@@ -131,4 +241,125 @@ pub(crate) fn backlog(conn: &Connection) -> Result<Vec<i64>> {
         .map_err(classify)?;
     let homes = stmt.query_map([], |r| r.get(0)).map_err(classify)?;
     Ok(homes.collect::<rusqlite::Result<_>>().map_err(classify)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use me_types::types::cycle_report::CycleDelta;
+    use me_types::types::nightly::{Observation, ReportedDelta};
+
+    use super::*;
+
+    fn record(run: &str, home: i64) -> UnitRecord {
+        let at = Timestamp::from_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        UnitRecord {
+            run: run.to_owned(),
+            home,
+            backend: "deterministic".into(),
+            started_at: at,
+            ended_at: at,
+            failed: None,
+            read: Vec::new(),
+            more: false,
+            segments: Vec::new(),
+            no_summary: Vec::new(),
+            applied: Vec::new(),
+            held: Vec::new(),
+            refused: Vec::new(),
+            observed: Vec::new(),
+            observed_total: 0,
+            pairs_complete: true,
+        }
+    }
+
+    fn held(fact_id: i64) -> ReportedDelta {
+        ReportedDelta {
+            delta: CycleDelta::Supersede {
+                old_id: fact_id,
+                new_id: fact_id + 1,
+            },
+            ground: "identical text".into(),
+            before: None,
+        }
+    }
+
+    /// Three runs of two, one and one units, kept in that order.
+    fn store() -> Connection {
+        let conn = crate::test_util::setup_memory_db();
+        let first = "2026-01-01T03:00:00.000000Z";
+        let second = "2026-01-02T03:00:00.000000Z";
+        let third = "2026-01-03T03:00:00.000000Z";
+        insert_unit(&conn, &record(first, 2)).unwrap();
+        insert_unit(
+            &conn,
+            &UnitRecord {
+                failed: Some("conflict".into()),
+                ..record(first, 3)
+            },
+        )
+        .unwrap();
+        insert_unit(
+            &conn,
+            &UnitRecord {
+                held: vec![held(10), held(20)],
+                ..record(second, 2)
+            },
+        )
+        .unwrap();
+        // Seven observations, of which the list keeps one.
+        insert_unit(
+            &conn,
+            &UnitRecord {
+                observed: vec![Observation {
+                    facts: vec![1, 2],
+                    similarity: Some(0.9),
+                    ground: "similar".into(),
+                }],
+                observed_total: 7,
+                ..record(third, 2)
+            },
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn the_runs_are_listed_newest_first_with_their_counts() {
+        let conn = store();
+        let line = |run: &str, units, failed, held, observed| RunLine {
+            run: run.to_owned(),
+            units,
+            failed,
+            held,
+            observed,
+        };
+        assert_eq!(
+            runs(&conn).unwrap(),
+            [
+                line("2026-01-03T03:00:00.000000Z", 1, 0, 0, 7),
+                line("2026-01-02T03:00:00.000000Z", 1, 0, 2, 0),
+                line("2026-01-01T03:00:00.000000Z", 2, 1, 0, 0),
+            ]
+        );
+        assert_eq!(runs(&crate::test_util::setup_memory_db()).unwrap(), []);
+    }
+
+    /// An older run is read whole, which `latest_units` cannot do: it stops at the first row of
+    /// another run.
+    #[test]
+    fn the_units_of_an_older_run_are_read() {
+        let conn = store();
+        let first = "2026-01-01T03:00:00.000000Z";
+        assert_eq!(latest_units(&conn, first).unwrap(), []);
+        let units = units_of(&conn, first).unwrap();
+        let homes: Vec<(Option<i64>, i64)> = units.iter().map(|u| (u.id, u.record.home)).collect();
+        assert_eq!(homes, [(Some(1), 2), (Some(2), 3)]);
+        assert_eq!(units_of(&conn, "2026-01-09T03:00:00.000000Z").unwrap(), []);
+
+        assert_eq!(
+            unit(&conn, 3).unwrap().unwrap().record.held,
+            [held(10), held(20)]
+        );
+        assert_eq!(unit(&conn, 9).unwrap(), None);
+    }
 }

@@ -176,6 +176,9 @@ it. The decisions above stand; this note records how they were read and what is 
   proposed.
 - §4: `AddFact` is not applied yet. No backend of this slice makes one and nothing checks its provenance, so the unit's
   write refuses every delta but `AdjustScore` and `TagOutcome`.
+- §9 (#1365, 2026-12-28): `nightly list` and `nightly show` read the store's file, read-only and without the lock, as
+  `status` does. They do not go through the operator route: it is for what writes, and its authentication is settled
+  with `apply` and `reject`.
 
 ## Evidence
 

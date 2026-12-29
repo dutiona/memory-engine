@@ -198,7 +198,9 @@ pub use engine::embed_queue::{
 };
 pub use engine::lane_corrections::Relaned;
 pub use engine::lifecycle::{check_injection_identifiers, read_capture_skips, read_quarantined};
-pub use engine::nightly::{PreparedUnit, read_last_nightly};
+pub use engine::nightly::{
+    PreparedUnit, read_last_nightly, read_nightly_proposal, read_nightly_run, read_nightly_runs,
+};
 pub use engine::prompts;
 pub use engine::read_recorded_embedding;
 pub use engine::redaction_counts::read_redaction_counts;

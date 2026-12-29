@@ -15,6 +15,7 @@ use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
     AddFactOptions, AddFactRequest, CycleDelta, EmbeddingFingerprint, EventType, FactType,
     MemoryEngine, NewEvent, Outcome, PreparedUnit, VisibilityClass, read_last_nightly,
+    read_nightly_proposal, read_nightly_run, read_nightly_runs,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -534,4 +535,118 @@ async fn the_last_run_is_read_with_the_names_of_its_homes_and_segments() {
             segments: BTreeMap::from([(segment, laptop)]),
         }
     );
+}
+
+/// #1365: every kept run is listed, the last one also before its first unit; an older run is read
+/// without its own record; a proposal is read with the memories it names, an erased one named
+/// and not found.
+#[tokio::test]
+async fn the_kept_runs_and_a_proposal_are_read_without_an_engine() {
+    use memory_engine::types::nightly::{FoundMemory, ProposalMemory, RunLine};
+
+    let store = Store::new().await;
+    assert_eq!(read_nightly_runs(&store.db).unwrap(), []);
+    let first = store.add("the port is 8080", E2, remembered()).await;
+    let again = store.add("The  port is\n8080", E2, captured()).await;
+    let record = store.unit(run(1)).await;
+    assert_eq!(record.held, [held(again, first)]);
+    // The last run has started and kept no unit yet.
+    store
+        .engine
+        .keep_nightly_run(&nightly_run(run(2)))
+        .await
+        .unwrap();
+
+    let line = |run: &str, units, held| RunLine {
+        run: run.to_owned(),
+        units,
+        failed: 0,
+        held,
+        observed: 0,
+    };
+    let (older, last) = ("2026-12-26T01:15:00.000000Z", "2026-12-26T02:15:00.000000Z");
+    assert_eq!(
+        read_nightly_runs(&store.db).unwrap(),
+        [line(last, 0, 0), line(older, 1, 1)]
+    );
+
+    let kept = read_nightly_run(&store.db, older).unwrap().unwrap();
+    assert_eq!((kept.run.as_str(), kept.last.as_ref()), (older, None));
+    assert_eq!(kept.units.len(), 1);
+    assert_eq!(kept.names.homes.values().collect::<Vec<_>>(), [P]);
+    let started = read_nightly_run(&store.db, last).unwrap().unwrap();
+    assert_eq!(started.last, Some(nightly_run(run(2))));
+    assert_eq!(started.units.len(), 0);
+    assert_eq!(
+        read_nightly_run(&store.db, "2026-12-26T03:15:00.000000Z").unwrap(),
+        None
+    );
+
+    let unit = kept.units[0].id.unwrap();
+    let found = |content: &str, kind: &str| {
+        Some(FoundMemory {
+            content: content.to_owned(),
+            kind: kind.to_owned(),
+            home: P.to_owned(),
+            active: true,
+        })
+    };
+    let proposal = read_nightly_proposal(&store.db, unit, 0).unwrap().unwrap();
+    assert_eq!((proposal.unit, proposal.position), (unit, 0));
+    assert_eq!(proposal.held, held(again, first));
+    // The copy to retire, then the one it is retired for.
+    assert_eq!(
+        proposal.memories,
+        [
+            ProposalMemory {
+                id: again,
+                found: found("The  port is\n8080", "final message"),
+            },
+            ProposalMemory {
+                id: first,
+                found: found("the port is 8080", "remembered"),
+            },
+        ]
+    );
+    assert_eq!(read_nightly_proposal(&store.db, unit, 1).unwrap(), None);
+    assert_eq!(read_nightly_proposal(&store.db, unit + 9, 0).unwrap(), None);
+
+    // An expired memory is still found, and no longer active; an erased one is only named.
+    Connection::open(&store.db)
+        .unwrap()
+        .execute(
+            "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = ?1",
+            [first],
+        )
+        .unwrap();
+    store
+        .engine
+        .erase(&memory_engine::types::EraseTarget::Fact(again))
+        .await
+        .unwrap();
+    let proposal = read_nightly_proposal(&store.db, unit, 0).unwrap().unwrap();
+    assert_eq!(proposal.memories[0].found, None);
+    assert!(!proposal.memories[1].found.as_ref().unwrap().active);
+}
+
+/// #1365: a held promotion is read with its one memory.
+#[tokio::test]
+async fn a_promotion_is_read_with_its_one_memory() {
+    let store = Store::new().await;
+    corpus(&store).await;
+    let record = store.unit(run(1)).await;
+    let CycleDelta::Promote { fact_id, .. } = record.held[0].delta else {
+        panic!("{:?}", record.held);
+    };
+    let kept = read_nightly_run(&store.db, "2026-12-26T01:15:00.000000Z")
+        .unwrap()
+        .unwrap();
+    let unit = kept.units[0].id.unwrap();
+    let proposal = read_nightly_proposal(&store.db, unit, 0).unwrap().unwrap();
+    assert_eq!(proposal.held, record.held[0]);
+    let [memory] = &proposal.memories[..] else {
+        panic!("{:?}", proposal.memories);
+    };
+    assert_eq!(memory.id, fact_id);
+    assert!(memory.found.as_ref().unwrap().active);
 }

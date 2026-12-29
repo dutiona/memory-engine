@@ -24,7 +24,8 @@ cargo build -p memory-engine-cli --release
 
 ### Usage
 
-Every command but `nightly` and `bootstrap --server-url` (below) requires `--db <path>` (or set `MEMORY_ENGINE_DB` env
+Every command but a run request of `nightly` and `bootstrap --server-url` (below) requires `--db <path>` (or set
+`MEMORY_ENGINE_DB` env
 var):
 
 ```bash
@@ -44,8 +45,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
 - **Take the lock** (writable): `add-fact`, `batch-ingest`, `bootstrap`, `consolidate`, `erase`, `import` (its new
   target), `migrate` (when it applies migrations), `prune`, `record-outcome`, `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
-  `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, and `nightly`, which opens no store:
-  the running server does its writing.
+  `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
+  and a run request of `nightly`, which opens no store: the running server does its writing.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
 processes and containers on one host that share the store's volume, never across hosts or on a network filesystem.
@@ -179,7 +180,7 @@ supplies one (`add-fact`, `batch-ingest --embed-dim`, `bootstrap --embed-dim`) m
 it holds no fact, not even one waiting for its vector …`): `export`, for one, would stamp the runtime dimension in its
 snapshot, and an `import` of that snapshot would record it. The first fact gives the store its dimension.
 
-#### `nightly` — Ask the Server for a Run
+#### `nightly` — Ask the Server for a Run, Read the Kept Runs
 
 ```bash
 memory-engine-cli nightly --dry-run
@@ -231,29 +232,56 @@ nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segme
 the unit's ID, its Home and the Home's path, the counts of the table format, `more`, `pairs_complete` and `failed`, one
 `.held.<position>` per proposal and one `.no_summary.<segment row id>` per segment without a summary.
 
-`status` shows the last run only. The held proposals of every run stay in the `nightly_units` table, and until a command
-reads them this query lists them, read-only, beside a running server:
-
-```sql
-SELECT u.id || '/' || h.key AS proposal,
-       u.run,
-       s.label AS home,
-       CASE WHEN json_type(h.value, '$.delta.Promote') IS NULL THEN 'retire' ELSE 'promote' END AS change,
-       COALESCE(json_extract(h.value, '$.delta.Promote.fact_id'),
-                json_extract(h.value, '$.delta.Supersede.old_id')) AS memory,
-       json_extract(h.value, '$.delta.Supersede.new_id') AS kept,
-       json_extract(h.value, '$.ground') AS ground
-  FROM nightly_units AS u
-  LEFT JOIN scopes AS s ON s.id = u.home,
-       json_each(u.report, '$.held') AS h
- ORDER BY u.id, h.key;
-```
+##### `nightly list` and `nightly show` — Read the Kept Runs
 
 ```bash
-podman exec -i <container> sqlite3 -readonly -header -cmd '.timeout 5000' <db> < held.sql
+memory-engine-cli --db <db> nightly list
+memory-engine-cli --db <db> nightly show 2026-12-25T01:15:00.000000Z
+memory-engine-cli --db <db> nightly show 17/0
 ```
 
-A proposal stays listed whatever became of its memories since: one may have been forgotten or erased.
+`status` shows the last run only; the store keeps the units of every run. These two read them from the store's file, as
+`status` does: they need `--db`, take no lock, never migrate, and ask the server nothing, so they also work when it is
+stopped. A store at another schema is refused. `--dry-run` goes with a run request only: a dry run keeps nothing to
+read. `--operator-port` is ignored: the server's container sets it in the environment.
+
+`list` prints one line per kept run, newest first, or `nightly job: no run kept`:
+
+```text
+2026-12-26T01:15:00.000000Z: 1 units, 1 failed, 0 held, 0 observed
+2026-12-25T01:15:00.000000Z: 1 units, 0 failed, 1 held, 0 observed
+```
+
+The first value is the run's key: its start, to the microsecond. `--format plain` prints
+`run=<key> units=<n> failed=<n> held=<n> observed=<n>` per run, `--format json` a list of
+`{run, units, failed, held, observed}`.
+
+`show <key>` prints one run with its units, in the formats of a run request above. The store keeps a run's trigger, its
+end and its waiting count for the last run only. So an older run starts with
+`nightly job: run <key>; <n> units, <n> failed`, and its plain format has no `nightly.trigger`, `nightly.ended_at`,
+`nightly.segments` or `nightly.waiting` line. In plain, `nightly.run` is the key for any run, the last
+included. The JSON is `{run, last, units, names}`: `last` is the `run` member of a
+report for the last run, and `null` for an older one.
+
+`show <unit>/<position>` prints one held proposal, then each memory it names as the store holds it now: a promotion's
+one memory; a retirement's copy, then the memory kept.
+
+```text
+held 17/1: retire memory 77 for memory 45: identical text
+  #77 [final message, user:alice/project:p, active] the port is 8080
+  #45 [remembered, user:alice/project:p, active] the port is 8080
+```
+
+- Between brackets: the memory's kind as `recall` labels it, its Home's scope path, and `active` or `gone` (expired:
+  retired or forgotten since). An erased memory reads `#77 [erased]`. A proposal stays listed whatever became of its
+  memories.
+- `--format plain`: `proposal=`, `change=`, then `memory.<n>.id`, `.state` (`active`, `gone` or `erased`), `.kind`,
+  `.home` and `.content`. `--format json`: `{unit, position, held, memories: [{id, found}]}`, `found` being
+  `{content, kind, home, active}` or `null` once erased.
+- Control characters of a text are escaped in the table and plain formats; JSON holds the text as stored.
+
+Both exit 1 with one line for a key that no kept run has (`no kept run <key>`), an address that holds no proposal
+(`no proposal at <unit>/<position>`), or an address that is not two whole numbers. Nothing acts on a proposal yet.
 
 #### `export -o <path>` — Export State
 

@@ -1125,7 +1125,8 @@ First use:
 2. `memory-engine-cli nightly --dry-run`, on the server's host or in its container, and read it. The answer is the only
    copy of a dry run's report.
 3. `memory-engine-cli nightly`.
-4. Leave the schedule on, and read `memory-engine-cli status` after the first night.
+4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly list`
+   lists every kept run, and `nightly show` prints one of them or one held proposal with the memories it names.
 
 The first run reads the events of every ended segment once. On a host with a slow disk, compare session starts during a
 run with a baseline before leaving the schedule on ([Recall log](#recall-log)).
@@ -1158,7 +1159,8 @@ What a unit does with what it found:
 | The same on a memory the user wrote | refused, and listed |
 
 No memory is expired, superseded, merged or pinned. No command applies a held proposal: `status` shows the last run's,
-and a query of the [CLI reference](cli-inspector.md) (under `nightly`) lists those of every run.
+and `memory-engine-cli nightly list` and `nightly show` read those of every run ([CLI reference](cli-inspector.md),
+under `nightly`).
 
 A unit writes once, in one transaction: what it applies, a `dream_cycle` mark on every memory it read, the mark of each
 segment it finishes, and its report. A segment is marked once all its Homes have run. A late event does not clear the

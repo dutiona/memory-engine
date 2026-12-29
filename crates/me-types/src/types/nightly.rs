@@ -103,6 +103,70 @@ pub struct NightlyRun {
     pub waiting: usize,
 }
 
+/// One kept run as `nightly list` shows it (#1365): its key and what its units hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLine {
+    /// The run's key, as every unit of it holds it: its start, to the microsecond.
+    pub run: String,
+    /// The units kept.
+    pub units: u64,
+    /// The units that failed.
+    pub failed: u64,
+    /// The proposals that wait for the owner.
+    pub held: u64,
+    /// The observations, every one counted, also those a unit's list left out.
+    pub observed: u64,
+}
+
+/// One kept run as `nightly show` reads it (#1365): any run, where a [`RunReport`] is the last.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptRun {
+    /// The run's key, as [`RunLine::run`].
+    pub run: String,
+    /// The run's own record (its trigger, its end, its waiting count), which the store keeps
+    /// for the last run only.
+    pub last: Option<NightlyRun>,
+    /// Its units, in the order they were kept.
+    pub units: Vec<RunUnit>,
+    /// The names of what the records point at by ID.
+    pub names: RunNames,
+}
+
+/// One held proposal with the memories it names (#1365), addressed as `<unit>/<position>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    /// The ID of the unit that holds it.
+    pub unit: i64,
+    /// Its position in the unit's `held`, from 0.
+    pub position: usize,
+    /// The proposal as the unit keeps it.
+    pub held: ReportedDelta,
+    /// The memories it names: a promotion's one memory; a retirement's old one, then its new
+    /// one; none for any other change.
+    pub memories: Vec<ProposalMemory>,
+}
+
+/// A memory that a proposal names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalMemory {
+    pub id: FactId,
+    /// The memory as the store holds it now; `None` once it was erased.
+    pub found: Option<FoundMemory>,
+}
+
+/// What the store holds of a memory that a proposal names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundMemory {
+    /// Its text.
+    pub content: String,
+    /// Its kind, as `recall` labels it.
+    pub kind: String,
+    /// The scope path of its Home.
+    pub home: String,
+    /// Whether it is still active: not expired.
+    pub active: bool,
+}
+
 /// What one run of the job answers with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunReport {
