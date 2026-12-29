@@ -11,8 +11,8 @@ use me_types::error::{MemoryError, Result, StorageError};
 use me_types::types::inspect::PromptSnapshot;
 use me_types::types::search::RRF_K;
 use me_types::types::{
-    EmbeddingFailure, NextPrompt, PendingPrompt, PromptHit, PromptQueueStatus, PromptSearch,
-    Timestamp,
+    AddedPrompts, EmbeddingFailure, NewPrompt, NextPrompt, PendingPrompt, PromptHit,
+    PromptQueueStatus, PromptSearch, StoredPrompt, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -481,6 +481,107 @@ pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<
     });
     hits.truncate(limit);
     Ok(hits)
+}
+
+/// The stored events after row `after` that may be a main agent's prompt and have no row among
+/// the kept prompts, in row order, at most `limit` (#1352).
+///
+/// A main agent's prompt event comes with its text, or with none when its payload holds none.
+/// An interaction event whose payload is no JSON comes too, marked: it cannot be told from a
+/// prompt.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a query failure.
+pub fn stored(conn: &Connection, after: i64, limit: usize) -> Result<Vec<StoredPrompt>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT e.id, e.scope_id, e.session_id, e.timestamp, e.source, json_valid(e.payload),
+                    CASE WHEN json_valid(e.payload) AND json_type(e.payload, '$.machine') = 'text'
+                         THEN json_extract(e.payload, '$.machine') END,
+                    CASE WHEN json_valid(e.payload) AND json_type(e.payload, '$.prompt') = 'text'
+                         THEN json_extract(e.payload, '$.prompt') END
+               FROM events e
+              WHERE e.id > ?1 AND e.event_type = 'Interaction'
+                AND CASE WHEN json_valid(e.payload)
+                         THEN json_extract(e.payload, '$.kind') = 'prompt'
+                              AND json_extract(e.payload, '$.actor') = 'main'
+                         ELSE 1 END
+                AND NOT EXISTS (SELECT 1 FROM prompts p WHERE p.event_id = e.id)
+              ORDER BY e.id LIMIT ?2",
+        )
+        .map_err(classify)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let found = stmt
+        .query_map(params![after, limit], |r| {
+            let at: String = r.get(3)?;
+            Ok(StoredPrompt {
+                event_id: r.get(0)?,
+                scope_id: r.get(1)?,
+                session_id: r.get(2)?,
+                at: parse_timestamp(&at)?,
+                source: r.get(4)?,
+                malformed: !r.get::<_, bool>(5)?,
+                machine: r.get(6)?,
+                text: r.get(7)?,
+            })
+        })
+        .map_err(classify)?;
+    Ok(found.collect::<rusqlite::Result<_>>().map_err(classify)?)
+}
+
+/// Keep `prompts`, due for their vectors at `now`, in one transaction (#1352).
+///
+/// A text that a tombstone blocks is left out and counted, so a forgotten or erased prompt
+/// stays so. An event that already has its row adds nothing. A `dry_run` decides the same and
+/// writes nothing.
+///
+/// # Errors
+///
+/// `MemoryError::Storage` on a write failure.
+pub fn add(
+    conn: &Connection,
+    prompts: &[NewPrompt],
+    now: Timestamp,
+    dry_run: bool,
+) -> Result<AddedPrompts> {
+    let tx = conn.unchecked_transaction().map_err(classify)?;
+    let mut outcome = AddedPrompts::default();
+    for prompt in prompts {
+        let blocked: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM fact_tombstones WHERE content_hash = ?1)",
+                [content_hash(&prompt.text)],
+                |r| r.get(0),
+            )
+            .map_err(classify)?;
+        if blocked {
+            outcome.blocked += 1;
+            continue;
+        }
+        let added = if dry_run {
+            !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM prompts WHERE event_id = ?1)",
+                [prompt.event_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(classify)?
+        } else {
+            insert(
+                &tx,
+                prompt.event_id,
+                prompt.scope_id,
+                &prompt.machine,
+                &prompt.session_id,
+                prompt.at,
+                &prompt.text,
+                now,
+            )?
+        };
+        outcome.added += usize::from(added);
+    }
+    tx.commit().map_err(classify)?;
+    Ok(outcome)
 }
 
 /// Take prompt `event_id` out of recall for good; `false` when no such prompt is kept.
@@ -1244,6 +1345,218 @@ mod tests {
             .map(|hit| (hit.event_id, hit.text.map(|t| t.0), hit.vector.map(|v| v.0)))
             .collect();
         assert_eq!(ranks, [(2, Some(1), Some(1))]);
+    }
+
+    /// A stored event of scope 2 and session `s`, with `payload` as written.
+    fn stored_event(conn: &Connection, id: i64, event_type: &str, payload: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO scopes (id, parent_id, label, depth) VALUES (2, 1, 'project:2', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (id, timestamp, event_type, payload, source, session_id, scope_id)
+             VALUES (?1, '2026-01-01T00:00:07Z', ?2, ?3, 'lifecycle', 's', 2)",
+            params![id, event_type, payload],
+        )
+        .unwrap();
+    }
+
+    fn main_prompt(text: &str) -> String {
+        serde_json::json!({ "kind": "prompt", "actor": "main", "machine": "laptop", "prompt": text })
+            .to_string()
+    }
+
+    fn new_prompt(event_id: i64, text: &str) -> NewPrompt {
+        NewPrompt {
+            event_id,
+            scope_id: 2,
+            machine: "laptop".into(),
+            session_id: "s".into(),
+            at: at(7),
+            text: text.into(),
+        }
+    }
+
+    /// #1352: the walk returns the main agent's prompt events that have no row, in row order,
+    /// and an interaction event whose payload is no JSON; nothing else.
+    #[test]
+    fn stored_prompt_events_are_those_without_a_row() {
+        let conn = crate::test_util::setup_memory_db();
+        prompt(&conn, 1, 2, "s", 1, "this one already has its row");
+        stored_event(
+            &conn,
+            2,
+            "Interaction",
+            &main_prompt("why does the heron wade"),
+        );
+        let subagent = r#"{"kind":"prompt","actor":"subagent","machine":"laptop","prompt":"x"}"#;
+        stored_event(&conn, 3, "Interaction", subagent);
+        let stop = r#"{"kind":"stop","actor":"main","machine":"laptop","message":"done"}"#;
+        stored_event(&conn, 4, "Interaction", stop);
+        stored_event(
+            &conn,
+            5,
+            "ToolCall",
+            &main_prompt("a tool event is never a prompt"),
+        );
+        stored_event(
+            &conn,
+            6,
+            "Interaction",
+            r#"{"kind":"prompt","actor":"main"}"#,
+        );
+        stored_event(&conn, 7, "Interaction", "not json");
+        stored_event(
+            &conn,
+            8,
+            "Interaction",
+            &main_prompt("the heron fishes at dawn"),
+        );
+
+        let found = stored(&conn, 0, 10).unwrap();
+        let read: Vec<_> = found
+            .iter()
+            .map(|p| {
+                (
+                    p.event_id,
+                    p.text.as_deref(),
+                    p.machine.as_deref(),
+                    p.malformed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (2, Some("why does the heron wade"), Some("laptop"), false),
+                (6, None, None, false),
+                (7, None, None, true),
+                (8, Some("the heron fishes at dawn"), Some("laptop"), false),
+            ]
+        );
+        assert_eq!(
+            (
+                found[0].scope_id,
+                found[0].session_id.as_deref(),
+                found[0].at
+            ),
+            (2, Some("s"), at(7))
+        );
+        assert_eq!(found[0].source, "lifecycle");
+        // After a row, and at most the limit.
+        let next: Vec<i64> = stored(&conn, 2, 2)
+            .unwrap()
+            .iter()
+            .map(|p| p.event_id)
+            .collect();
+        assert_eq!(next, [6, 7]);
+    }
+
+    /// #1352: a text that a forget or an erasure blocks is not added, and is counted.
+    #[test]
+    fn a_blocked_text_is_not_added() {
+        let conn = crate::test_util::setup_memory_db();
+        for (id, text) in [
+            (1, "forgotten heron text here"),
+            (2, "erased heron text here"),
+        ] {
+            prompt(&conn, id, 2, "s", id, text);
+        }
+        tombstones::forget(&conn, -1, &[2], "typed by mistake", at(50), {
+            conn.execute(
+                "INSERT INTO events (timestamp, event_type, payload, source, scope_id)
+                 VALUES ('2026-01-02T00:00:00Z', 'MemoryOp', '{}', 'mcp', 1)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        })
+        .unwrap();
+        assert!(super::erase(&conn, 2, at(60)).unwrap());
+        stored_event(
+            &conn,
+            10,
+            "Interaction",
+            &main_prompt("forgotten heron text here"),
+        );
+        stored_event(
+            &conn,
+            11,
+            "Interaction",
+            &main_prompt("erased heron text here"),
+        );
+        stored_event(
+            &conn,
+            12,
+            "Interaction",
+            &main_prompt("a heron text nobody blocked"),
+        );
+        let batch = [
+            new_prompt(10, "forgotten heron text here"),
+            new_prompt(11, "erased heron text here"),
+            new_prompt(12, "a heron text nobody blocked"),
+        ];
+
+        let outcome = add(&conn, &batch, at(100), false).unwrap();
+        assert_eq!(
+            outcome,
+            AddedPrompts {
+                added: 1,
+                blocked: 2
+            }
+        );
+        let rows: Vec<i64> = list_all(&conn).iter().map(|p| p.event_id).collect();
+        assert_eq!(rows, [1, 12]);
+        // A second run adds nothing: the event has its row.
+        let again = add(&conn, &batch, at(100), false).unwrap();
+        assert_eq!(
+            again,
+            AddedPrompts {
+                added: 0,
+                blocked: 2
+            }
+        );
+    }
+
+    /// #1352: a dry run decides as the write does and writes nothing; the row it would write is
+    /// the one a live capture writes.
+    #[test]
+    fn a_dry_add_writes_nothing_and_counts_the_same() {
+        let conn = crate::test_util::setup_memory_db();
+        stored_event(
+            &conn,
+            1,
+            "Interaction",
+            &main_prompt("why does the heron wade"),
+        );
+        let batch = [new_prompt(1, "why does the heron wade")];
+        let dry = add(&conn, &batch, at(100), true).unwrap();
+        assert_eq!(
+            dry,
+            AddedPrompts {
+                added: 1,
+                blocked: 0
+            }
+        );
+        assert_eq!(list_all(&conn).len(), 0);
+        assert_eq!(add(&conn, &batch, at(100), false).unwrap(), dry);
+        let rows = list_all(&conn);
+        assert_eq!(
+            (
+                rows[0].event_id,
+                rows[0].scope_id,
+                rows[0].content.as_str(),
+                rows[0].at
+            ),
+            (1, 2, "why does the heron wade", at(7))
+        );
+        assert_eq!(
+            (rows[0].machine.as_str(), rows[0].session_id.as_str()),
+            ("laptop", "s")
+        );
+        // Due for its vector, and found by its words at once.
+        assert_eq!(found(&conn, &asked(&[2], Some("heron"), None)), [1]);
     }
 
     /// #1351, decision 9, each rule in both directions: a prompt's forget hides every prompt of

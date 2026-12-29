@@ -97,6 +97,55 @@ pub struct PromptHit {
     pub score: f64,
 }
 
+/// A stored event that may be a main agent's prompt and has no row among the kept prompts
+/// (#1352): what `index-prompts` walks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPrompt {
+    /// The event's row.
+    pub event_id: i64,
+    /// The scope the event is filed under; 1 is the root.
+    pub scope_id: i64,
+    /// The machine its payload names, when it names one.
+    pub machine: Option<String>,
+    /// The session the event belongs to, when it has one.
+    pub session_id: Option<String>,
+    /// The event's own time.
+    pub at: Timestamp,
+    /// Where the event came from: the live capture, an import, ...
+    pub source: String,
+    /// The prompt's text as stored, redacted when it was stored; `None` when the payload
+    /// holds no text.
+    pub text: Option<String>,
+    /// Whether the payload is no JSON: such an event cannot be told from a prompt.
+    pub malformed: bool,
+}
+
+/// A prompt to keep for an event already stored (#1352).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPrompt {
+    /// The event's row.
+    pub event_id: i64,
+    /// The scope it is filed under.
+    pub scope_id: i64,
+    /// The machine the session ran on.
+    pub machine: String,
+    /// The session's identifier.
+    pub session_id: String,
+    /// When it was sent.
+    pub at: Timestamp,
+    /// Its searchable text.
+    pub text: String,
+}
+
+/// What became of a batch of [`NewPrompt`]s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddedPrompts {
+    /// Kept, or in a dry run those that would be.
+    pub added: usize,
+    /// Left out because a forget or an erasure blocks their text.
+    pub blocked: usize,
+}
+
 /// How a failed embedding attempt changes the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingFailure {

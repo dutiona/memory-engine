@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use me_storage::prompts::PromptStore;
 use me_types::error::Result;
 use me_types::types::{
-    EmbeddingFailure, NextPrompt, PromptHit, PromptQueueStatus, PromptSearch, Timestamp,
+    AddedPrompts, EmbeddingFailure, NewPrompt, NextPrompt, PromptHit, PromptQueueStatus,
+    PromptSearch, StoredPrompt, Timestamp,
 };
 
 use super::SqliteBackend;
@@ -74,6 +75,24 @@ impl PromptStore for SqliteBackend {
         let homes = homes.to_vec();
         let machine = machine.to_owned();
         self.block_read(move |c| prompts::get(c, event_id, &homes, &machine))
+            .await
+    }
+
+    // READ
+    async fn stored_prompts(&self, after: i64, limit: usize) -> Result<Vec<StoredPrompt>> {
+        self.block_read(move |c| prompts::stored(c, after, limit))
+            .await
+    }
+
+    // WRITE
+    async fn add_prompts(
+        &self,
+        new: &[NewPrompt],
+        now: Timestamp,
+        dry_run: bool,
+    ) -> Result<AddedPrompts> {
+        let new = new.to_vec();
+        self.block_write(move |c| prompts::add(c, &new, now, dry_run))
             .await
     }
 }

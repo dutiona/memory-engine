@@ -5,7 +5,8 @@
 use async_trait::async_trait;
 use me_types::error::Result;
 use me_types::types::{
-    EmbeddingFailure, NextPrompt, PromptHit, PromptQueueStatus, PromptSearch, Timestamp,
+    AddedPrompts, EmbeddingFailure, NewPrompt, NextPrompt, PromptHit, PromptQueueStatus,
+    PromptSearch, StoredPrompt, Timestamp,
 };
 
 /// The prompts' vectors.
@@ -70,4 +71,19 @@ pub trait PromptStore: Send + Sync {
         homes: &[i64],
         machine: &str,
     ) -> Result<Option<PromptHit>>;
+
+    /// The stored events after row `after` that may be a main agent's prompt and have no row
+    /// among the kept prompts, in row order, at most `limit` (#1352): a main agent's prompt
+    /// event, and an interaction event whose payload is no JSON.
+    async fn stored_prompts(&self, after: i64, limit: usize) -> Result<Vec<StoredPrompt>>;
+
+    /// Keep `prompts`, due for their vectors at `now`, in one transaction (#1352). A text that
+    /// a forget or an erasure blocks is left out and counted, and an event that already has
+    /// its row adds nothing. A `dry_run` decides the same and writes nothing.
+    async fn add_prompts(
+        &self,
+        prompts: &[NewPrompt],
+        now: Timestamp,
+        dry_run: bool,
+    ) -> Result<AddedPrompts>;
 }
