@@ -1259,8 +1259,19 @@ fn session_work_by(
         let event: i64 = row.get(3).map_err(classify)?;
         let home: i64 = row.get(4).map_err(classify)?;
         let kind: Option<String> = row.get(5).map_err(classify)?;
+        // The outcome and the message are read only for a turn that is the last so far of one
+        // of its segments, as before: an older turn's may hold anything.
+        let latest = |segment: &Gathered| {
+            within(segment)
+                && segment
+                    .last_turn
+                    .as_ref()
+                    .is_none_or(|(last, _)| *last < key)
+        };
         let turn = match kind.as_deref() {
-            Some(kind @ ("prompt" | "tool_use" | "stop" | "compact")) => {
+            Some(kind @ ("prompt" | "tool_use" | "stop" | "compact"))
+                if segments.iter().any(latest) =>
+            {
                 let outcome: Option<String> = row.get(6).map_err(classify)?;
                 let message: Option<bool> = row.get(7).map_err(classify)?;
                 Some(no_summary(kind, outcome.as_deref(), message == Some(true)))
@@ -2422,11 +2433,28 @@ mod tests {
         let [desktop] = theirs.as_slice() else {
             panic!("one segment on the desktop: {segments:?}");
         };
-        assert_eq!(work(&h, *desktop).start, key(5, "b").to_text());
-        let third = work(&h, ours[2]);
-        assert_eq!(third.start, key(100, "m").to_text());
-        assert_eq!(third.no_summary, None, "a completed stop with its message");
-        assert!(third.waiting && queued > 0, "its memory waits for a vector");
+        assert_eq!(
+            work(&h, *desktop),
+            SegmentWork {
+                segment: *desktop,
+                start: key(5, "b").to_text(),
+                homes: homes_of(&h, &["desktop"]),
+                waiting: false,
+                no_summary: Some(NoSummary::WentOn),
+            }
+        );
+        assert!(queued > 0);
+        assert_eq!(
+            work(&h, ours[2]),
+            SegmentWork {
+                segment: ours[2],
+                start: key(100, "m").to_text(),
+                homes: homes_of(&h, &["p"]),
+                // Its memory waits for a vector; a completed stop with its message is a summary.
+                waiting: true,
+                no_summary: None,
+            }
+        );
         // Read together, the listed segments answer as each does alone.
         let together = session_work(&h.conn, ours[0], &segments).unwrap();
         assert_eq!(
