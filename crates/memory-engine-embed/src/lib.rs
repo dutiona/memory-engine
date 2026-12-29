@@ -29,8 +29,9 @@
 //! `tokio::task::spawn_blocking`, never directly in an async function: there a debug build panics
 //! (`Cannot drop a runtime in a context where blocking is not allowed`), and a release build holds
 //! the thread up, with every task that waits for it, until the server answers. The provider cannot
-//! refuse such a call, since it cannot tell it from one on a blocking thread. A `MemoryEngine` takes
-//! care of its own calls: this is for those your program makes.
+//! refuse such a call, since it cannot tell it from one on a blocking thread. Drop its last owner on
+//! such a thread too: the drop waits for the client's own thread to end. A `MemoryEngine` takes care
+//! of its own calls: this is for those your program makes.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -48,6 +49,7 @@
 //! #     .mount(&server)
 //! #     .await;
 //! # let url = format!("{}/v1/embeddings", server.uri());
+//! // `url` is the server's, such as "http://localhost:11434/v1/embeddings".to_string()
 //! let provider = spawn_blocking(move || {
 //!     HttpEmbeddingProvider::new(url, "a-model".into(), "ollama".into(), None, 4, 30)
 //! })
@@ -57,6 +59,8 @@
 //! let shared = Arc::clone(&provider);
 //! let vector = spawn_blocking(move || shared.embed("a text")).await??;
 //! assert_eq!(vector.len(), 4);
+//!
+//! spawn_blocking(move || drop(provider)).await?;
 //! # Ok(())
 //! # }
 //! ```
