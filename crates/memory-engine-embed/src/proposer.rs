@@ -47,6 +47,8 @@ pub struct HttpDeltaProposer {
 
 impl HttpDeltaProposer {
     /// Build a proposer targeting `endpoint` (the full Ollama `/api/generate` URL).
+    /// In async code, build it and call it on a thread that may block: see [the crate's
+    /// page](crate#in-async-code).
     ///
     /// # Errors
     ///

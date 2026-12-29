@@ -191,7 +191,8 @@ pub struct HttpEmbeddingProvider {
 }
 
 impl HttpEmbeddingProvider {
-    /// Build an HTTP embedding provider.
+    /// Build an HTTP embedding provider. In async code, build it and call it on a thread that may
+    /// block: see [the crate's page](crate#in-async-code).
     ///
     /// `provider` is the operator-declared serving backend (e.g. `"ollama"`, `"tei"`,
     /// `"openai"`). It **cannot** be sniffed from the endpoint — Ollama and TEI both
