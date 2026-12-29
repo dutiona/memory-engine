@@ -313,7 +313,8 @@ fn apply_one(
 }
 
 /// The live events of one session and machine; the payload reads are guarded by `json_valid`,
-/// and `session_id` is the key of `idx_events_session`.
+/// and `session_id` is the key of `idx_events_session`. It reads the whole session, as
+/// [`OTHER_IMPORTS`] does: an upload runs each once per session, never per event.
 const LIVE_EVENTS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
@@ -730,11 +731,16 @@ fn latest_segment(tx: &Transaction<'_>, machine: &str, session_id: &str) -> Resu
 /// The main-agent completed stops of `session` on `machine`: their order keys, rebuilt from the
 /// event's time and its payload's sequence and event ID (the pattern of [`LIVE_EVENTS`]), whatever
 /// capture origin wrote them. `session_id` is the key of `idx_events_session`.
+///
+/// Only the events dated in `[?3, ?4]`, tested before their payload is parsed: this runs under the
+/// write lock, and a long session has tens of thousands of others (#1398). The `+` keeps the planner
+/// off `idx_events_timestamp`, which would read every session's events of that time.
 const COMPLETED_STOPS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
        FROM events
       WHERE session_id = ?1
+        AND +timestamp BETWEEN ?3 AND ?4
         AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.machine') END = ?2
         AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind') END = 'stop'
         AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.actor') END = 'main'
@@ -788,7 +794,11 @@ fn write_segment_uptake(
     now: &str,
 ) -> Result<()> {
     let mut stmt = tx.prepare_cached(COMPLETED_STOPS).map_err(classify)?;
-    let mut rows = stmt.query(params![session_id, machine]).map_err(classify)?;
+    // The bounds in seconds; the keys themselves are compared below.
+    let dated = (range.0.time.to_rfc3339(), range.1.time.to_rfc3339());
+    let mut rows = stmt
+        .query(params![session_id, machine, dated.0, dated.1])
+        .map_err(classify)?;
     let mut stops = Vec::new();
     while let Some(row) = rows.next().map_err(classify)? {
         let stop = rebuilt_key(row)?;
