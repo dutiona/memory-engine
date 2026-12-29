@@ -184,14 +184,7 @@ async fn run() -> Result<(), BoxError> {
     })?;
     let engine = Arc::new(engine);
 
-    // `status` reads the store, not this server: say there what became of the list.
-    let record = memory_engine::DenylistAtStart {
-        denylist: denylist_state,
-        started_at: memory_engine::types::Timestamp::now(),
-    };
-    if let Err(error) = engine.record_denylist_state(&record).await {
-        tracing::warn!(%error, "status will not show the state of the author denylist");
-    }
+    record_denylist(&engine, denylist_state).await;
 
     // 6. Construct and serve.
     let mcp_server = server::MemoryMcpServer::new(engine, embedder, cli.user.clone());
@@ -272,6 +265,18 @@ fn load_denylist() -> (Option<Vec<String>>, memory_engine::DenylistState) {
             );
             (None, DenylistState::Unreadable)
         }
+    }
+}
+
+/// Leave in the store what became of the list: `status` reads the store, not this server. A write that
+/// fails stops nothing.
+async fn record_denylist(engine: &MemoryEngine, denylist: memory_engine::DenylistState) {
+    let record = memory_engine::DenylistAtStart {
+        denylist,
+        started_at: memory_engine::types::Timestamp::now(),
+    };
+    if let Err(error) = engine.record_denylist_state(&record).await {
+        tracing::warn!(%error, "status will not show the state of the author denylist");
     }
 }
 

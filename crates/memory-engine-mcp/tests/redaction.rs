@@ -389,7 +389,7 @@ async fn a_listed_name_is_replaced_whichever_tool_brings_it() {
     assert_eq!(counts.redacted, 4, "each replacement once");
     server.wait_drained().await;
     let bodies = embedder_bodies(&server).await;
-    assert!(!bodies.is_empty());
+    assert_ne!(bodies.len(), 0);
     for body in bodies {
         assert!(!body.contains(name), "the embedder saw it: {body}");
     }

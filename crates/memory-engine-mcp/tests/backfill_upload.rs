@@ -2389,7 +2389,7 @@ fn each_start_records_what_became_of_the_list() {
         (Some(dir.path().to_path_buf()), unreadable),
         (Some(dir.path().join("absent")), unreadable),
     ];
-    let mut last = None;
+    let mut previous = None;
     for (file, expected) in cases {
         let env: Vec<(&str, &str)> = file
             .iter()
@@ -2405,8 +2405,8 @@ fn each_start_records_what_became_of_the_list() {
         );
         let record = memory_engine::read_denylist_state(&db).unwrap().unwrap();
         assert_eq!(record.denylist, expected, "{log}");
-        assert!(last < Some(record.started_at), "{expected:?}");
-        last = Some(record.started_at);
+        assert!(previous < Some(record.started_at), "{expected:?}");
+        previous = Some(record.started_at);
         let upload = Upload::memory("feedback_tests_first.md", "2026-03-20T08:00:00Z");
         let refused = matches!(expected, DenylistState::NotSet | DenylistState::Unreadable);
         let status = post_to(&server, "laptop", &upload).status();
