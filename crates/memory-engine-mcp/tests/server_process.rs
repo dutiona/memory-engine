@@ -810,10 +810,14 @@ fn without_the_setting_nothing_listens_and_nothing_runs() {
         ],
     );
     assert!(server.wait_ready().is_ok(), "stderr:\n{}", server.stderr());
-    let answer = reqwest::blocking::Client::new()
-        .post(format!("http://127.0.0.1:{port}/nightly/dry-run"))
-        .send()
-        .unwrap();
+    let ask = || {
+        reqwest::blocking::Client::new().post(format!("http://127.0.0.1:{port}/nightly/dry-run"))
+    };
+    // #1396: the listener asks for the key the server published beside its store.
+    assert_eq!(ask().send().unwrap().status(), 401);
+    let key = memory_engine::operator_key_path(&on.path().join("memory.db")).unwrap();
+    let key = std::fs::read_to_string(key).unwrap();
+    let answer = ask().bearer_auth(key.trim()).send().unwrap();
     assert_eq!(answer.status(), 200);
     assert_eq!(answer.json::<Value>().unwrap()["units"], json!([]));
     assert!(server.terminate().success(), "stderr:\n{}", server.stderr());

@@ -88,6 +88,7 @@ The two steps of a deferred-embedding drain (#1021); the drain loop is the consu
 | ---------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `StoreLock::acquire`         | `(db: &Path) -> Result<Self, StoreLockError>`      | Take the exclusive advisory lock `<db>.store-lock` without waiting. `Held` when another process holds it, `Io` when it cannot be opened. Released on drop. |
 | `StoreLock::path`            | `(&self) -> &Path`                                      | The lock file.                                                                                                                                          |
+| `operator_key_path`          | `(db: &Path) -> io::Result<PathBuf>`                    | Where a server whose nightly job is on publishes its operator key: `<db>.operator-key`, symlinks resolved as for the lock. `memory-engine-cli nightly` reads it. |
 
 ### Query
 
