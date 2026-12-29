@@ -139,6 +139,11 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
             units: kept.units.clone(),
             names: kept.names.clone(),
         };
+        // Plain names the run by its key, which `show` takes back; `status` prints its start.
+        if matches!(format, OutputFormat::Plain) {
+            print_plain(&report, &kept.run);
+            return Ok(());
+        }
         return print(Some(&report), false, format);
     }
     let failed = kept
@@ -261,7 +266,7 @@ pub fn print(
         (OutputFormat::Table, None) => println!("nightly job: never ran"),
         (OutputFormat::Table, Some(report)) => print_table(report, dry_run),
         (OutputFormat::Plain, None) => println!("nightly.run="),
-        (OutputFormat::Plain, Some(report)) => print_plain(report),
+        (OutputFormat::Plain, Some(report)) => print_plain(report, &report.run.run.to_rfc3339()),
     }
     Ok(())
 }
@@ -334,10 +339,10 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
     }
 }
 
-fn print_plain(report: &RunReport) {
+fn print_plain(report: &RunReport, name: &str) {
     let run = &report.run;
     let (marked, failed) = totals(report);
-    println!("nightly.run={}", run.run.to_rfc3339());
+    println!("nightly.run={}", escape_controls(name));
     println!("nightly.trigger={}", trigger(run.trigger));
     println!(
         "nightly.ended_at={}",

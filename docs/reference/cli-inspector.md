@@ -243,7 +243,7 @@ memory-engine-cli --db <db> nightly show 17/0
 `status` shows the last run only; the store keeps the units of every run. These two read them from the store's file, as
 `status` does: they need `--db`, take no lock, never migrate, and ask the server nothing, so they also work when it is
 stopped. A store at another schema is refused. `--dry-run` goes with a run request only: a dry run keeps nothing to
-read.
+read. `--operator-port` is ignored: the server's container sets it in the environment.
 
 `list` prints one line per kept run, newest first, or `nightly job: no run kept`:
 
@@ -259,7 +259,8 @@ The first value is the run's key: its start, to the microsecond. `--format plain
 `show <key>` prints one run with its units, in the formats of a run request above. The store keeps a run's trigger, its
 end and its waiting count for the last run only. So an older run starts with
 `nightly job: run <key>; <n> units, <n> failed`, and its plain format has no `nightly.trigger`, `nightly.ended_at`,
-`nightly.segments` or `nightly.waiting` line. The JSON is `{run, last, units, names}`: `last` is the `run` member of a
+`nightly.segments` or `nightly.waiting` line. In plain, `nightly.run` is the key for any run, the last
+included. The JSON is `{run, last, units, names}`: `last` is the `run` member of a
 report for the last run, and `null` for an older one.
 
 `show <unit>/<position>` prints one held proposal, then each memory it names as the store holds it now: a promotion's

@@ -503,6 +503,12 @@ async fn show_prints_a_run_as_status_prints_the_last() {
     let json: serde_json::Value =
         serde_json::from_str(&read(&kept.db, "json", &["show", LAST])).unwrap();
     assert_eq!(json["last"]["trigger"], "request");
+    // The last run in plain: named by the key that `show` takes, with its own record's lines.
+    let plain = read(&kept.db, "plain", &["show", LAST]);
+    assert!(
+        plain.starts_with(&format!("nightly.run={LAST}\nnightly.trigger=request\n")),
+        "{plain}"
+    );
 }
 
 #[tokio::test]

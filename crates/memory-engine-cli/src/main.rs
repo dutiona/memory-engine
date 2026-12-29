@@ -23,7 +23,8 @@ use output::OutputFormat;
     after_help = "Set MEMORY_ENGINE_DB to avoid passing --db on every invocation."
 )]
 struct Cli {
-    /// Path to the memory-engine `SQLite` database; every command but `nightly` and `bootstrap --server-url` needs it
+    /// Path to the memory-engine `SQLite` database; every command needs it but `bootstrap --server-url`
+    /// and `nightly` asking for a run (`nightly list` and `nightly show` read it)
     #[arg(long, env = "MEMORY_ENGINE_DB")]
     db: Option<PathBuf>,
 
