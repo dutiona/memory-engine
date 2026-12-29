@@ -14,6 +14,7 @@ use reqwest::{Client, StatusCode, redirect};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::bootstrap::{SKIPPED_LOG, skipped_as_log};
 use super::status::escape_controls;
 use crate::output::{OutputFormat, print_json};
 use crate::project::{Facts, Place, encoded, facts_of};
@@ -554,6 +555,8 @@ fn print_table(files: &[FileReport], sums: &Totals, request: &Request<'_>) {
                         n("redaction", "found"),
                         escape_controls(home)
                     );
+                } else if skipped_as_log(&report["census"]) {
+                    println!("{name}: {SKIPPED_LOG}");
                 }
             }
             Outcome::LeftOut { cwd: Some(cwd), .. } => gone.entry(cwd).or_default().push(name),

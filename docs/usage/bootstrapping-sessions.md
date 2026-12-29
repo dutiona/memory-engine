@@ -109,6 +109,12 @@ memory-engine-cli --db memory.db bootstrap --memory-dir ~/.claude/projects/-home
 Every `.md` file under the folder is taken for a memory, but each `MEMORY.md` index, so name the `memory/` folder and not
 `~/.claude/projects`, which can hold other Markdown files.
 
+A log that a hook or a script keeps there is no memory either, and is skipped: a file of which at least half of the lines
+that are not blank start with a date and a time, as `- [2026-10-05 14:00 UTC] …`. The report names each one. If one of them is a note of yours,
+give it front matter (`---`, `name: decisions`, `---` at its top), and the next run takes it. A log that an earlier release
+imported stays in the store until you forget or erase it. With `--server-url` it is the server that skips them, so an older
+server still takes them.
+
 ## What is kept
 
 | In the log | In the store |
@@ -118,7 +124,7 @@ Every `.md` file under the folder is taken for a memory, but each `MEMORY.md` in
 | Your prompts | The event log, and a [table of their own](../reference/mcp-server.md#the-prompts-of-past-sessions) for those that say something by themselves |
 | Tool calls and their results | The event log, each text cut to 512 bytes; a call that touches a sensitive path keeps no text |
 | Thinking, meta entries, task notifications, interrupted turns | Nothing |
-| A memory file | One memory, typed by its frontmatter and dated by it, else by its name, else by its modification time |
+| A memory file | One memory, typed by its frontmatter and dated by it, else by its name, else by its modification time; nothing for the index or an activity log |
 
 A memory from a log is episodic, with an importance of 0.5. `--scope project:my-app` files a run under a scope of its own,
 which `query --scope` can then search alone; without it, everything is at the root.

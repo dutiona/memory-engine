@@ -415,7 +415,7 @@ memory-engine-cli --db memory.db bootstrap --jsonl-dir ~/.claude/projects --dry-
 | Argument | Default | Description |
 | -------- | ------- | ----------- |
 | `--jsonl-dir` | — | Directory of session logs, walked at any depth but for `subagents/`. This or `--memory-dir`, or both |
-| `--memory-dir` | — | Directory of memory files (`.md`) |
+| `--memory-dir` | — | Directory of memory files (`.md`), but for each `MEMORY.md` index and each activity log |
 | `--dry-run` | false | Report what would be stored, and store nothing. Needs no embedder; without a store at `--db`, previews a new one. An existing one must be at this binary's schema |
 | `--scope` | the root | Scope path of every memory |
 | `--reprocess` | false | Also import the logs an older release bootstrapped by keywords |

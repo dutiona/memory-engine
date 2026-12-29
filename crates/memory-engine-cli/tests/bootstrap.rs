@@ -284,6 +284,46 @@ async fn one_refused_text_does_not_stop_the_others_and_is_counted() {
     assert_eq!(setup.count("SELECT COUNT(*) FROM embed_queue"), 1);
 }
 
+/// Beside a note, an activity log is no memory, and the command names it (#1383).
+#[test]
+fn an_activity_log_is_named_and_not_a_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = "- [2026-03-19 10:00 UTC] (5c0b84dc) Created a.md in b\n";
+    std::fs::write(dir.path().join("rule.md"), "Tabs, not spaces.\n").unwrap();
+    std::fs::write(
+        dir.path().join("activity.md"),
+        format!("# activity\n\n{entry}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("decisions.md"),
+        format!("---\nname: decisions\n---\n{entry}"),
+    )
+    .unwrap();
+    let output = cli()
+        .arg("--db")
+        .arg(dir.path().join("memory.db"))
+        .args([
+            "--format",
+            "table",
+            "bootstrap",
+            "--dry-run",
+            "--memory-dir",
+        ])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "activity.md: skipped, a log of dated entries",
+        "decisions.md: 1 memories",
+        "rule.md: 1 memories",
+        "memories: 2 created",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}{}", stderr(&output));
+    }
+}
+
 /// An embedder that fails one text goes on; one that fails them all is not asked for every text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_answer_leaves_only_its_memory_waiting() {

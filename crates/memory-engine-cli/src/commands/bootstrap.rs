@@ -2,7 +2,7 @@
 //!
 //! Two kinds of source, either or both in one run:
 //!   - `--jsonl-dir`: session transcripts, such as `~/.claude/projects`;
-//!   - `--memory-dir`: native `.md` memory files (each `MEMORY.md` index is left out).
+//!   - `--memory-dir`: native `.md` memory files (each `MEMORY.md` index and activity log is left out).
 //!
 //! Both go through the reader and the import of the server's backfill route (#1172), so everything
 //! is redacted before it is written, a second run adds only what is new, and `--dry-run` shows what
@@ -37,7 +37,7 @@ pub struct BootstrapArgs {
     jsonl_dir: Option<PathBuf>,
 
     /// Directory of Claude Code memory files, such as one project's `memory/`: every `.md` at any
-    /// depth. Each `MEMORY.md` index is left out
+    /// depth. Each `MEMORY.md` index is left out, and each log of dated entries
     #[arg(long)]
     memory_dir: Option<PathBuf>,
 
@@ -352,6 +352,15 @@ async fn preview(
     print_report(&report, true, format)
 }
 
+/// What both reports say of an activity log (#1383): among the files with nothing new, a note taken
+/// for a log would go unseen.
+pub const SKIPPED_LOG: &str = "skipped, a log of dated entries";
+
+/// Whether the reader of a file, by its `census`, took it for an activity log.
+pub fn skipped_as_log(census: &serde_json::Value) -> bool {
+    !census["skipped"]["log"].is_null()
+}
+
 /// The report: each file that adds something or was left out, and the sums. The texts of the memories
 /// and the sample of the events are in the JSON only, where no control character of a log reaches the
 /// terminal.
@@ -371,6 +380,9 @@ fn print_report(
             for file in &report.files {
                 let name = escape_controls(&file.file);
                 match file.outcome {
+                    FileOutcome::Imported if skipped_as_log(&file.census) => {
+                        println!("{name}: {SKIPPED_LOG}");
+                    }
                     FileOutcome::Imported if file.events == 0 => {}
                     FileOutcome::Imported => println!(
                         "{name}: {} memories, {} events, {} redacted",

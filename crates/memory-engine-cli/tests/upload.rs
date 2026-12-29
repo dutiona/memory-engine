@@ -102,6 +102,10 @@ impl Machine {
     }
 
     fn send(&self, url: &str, args: &[&str]) -> Output {
+        self.send_as("json", url, args)
+    }
+
+    fn send_as(&self, format: &str, url: &str, args: &[&str]) -> Output {
         let mut cmd = Command::cargo_bin("memory-engine-cli").unwrap();
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("MEMORY_ENGINE_") {
@@ -109,7 +113,7 @@ impl Machine {
             }
         }
         cmd.env("HOME", self.dir.path())
-            .args(["--format", "json", "bootstrap", "--server-url", url])
+            .args(["--format", format, "bootstrap", "--server-url", url])
             .arg("--jsonl-dir")
             .arg(self.path("logs"))
             .args(args)
@@ -606,6 +610,43 @@ async fn a_plain_folder_needs_the_dev_root() {
     assert_eq!(
         sent.last().unwrap().headers["ME-Project-Dev-Root"],
         "/home/alice/dev"
+    );
+}
+
+/// The server skips an activity log, and the command names it (#1383).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_log_is_named_and_not_stored() {
+    let machine = Machine::new();
+    machine.log("p1", "s1", &machine.repository("one"), "One.");
+    let memory = machine.path("logs/p1/memory");
+    std::fs::create_dir(&memory).unwrap();
+    std::fs::write(memory.join("rule.md"), "Tabs, not spaces.\n").unwrap();
+    std::fs::write(
+        memory.join("activity.md"),
+        "# activity\n\n- [2026-03-19 10:00 UTC] (5c0b84dc) Created a.md in b\n",
+    )
+    .unwrap();
+    let server = Server::start(&machine, "laptop", &machine.path("server.db")).await;
+    let args = ["--memory-dir", memory.to_str().unwrap()];
+    let run = machine.send_as("table", &server.url, &args);
+    let shown = String::from_utf8_lossy(&run.stdout);
+    let named = "activity.md: skipped, a log of dated entries";
+    assert!(shown.contains(named), "{shown}{}", said(&run));
+    let stored: Vec<String> = server
+        .engine
+        .list_active_facts(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|fact| fact.content)
+        .collect();
+    assert!(
+        stored.iter().any(|text| text == "Tabs, not spaces."),
+        "{stored:?}"
+    );
+    assert!(
+        !stored.iter().any(|text| text.contains("Created a.md")),
+        "{stored:?}"
     );
 }
 

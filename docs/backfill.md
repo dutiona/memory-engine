@@ -75,7 +75,8 @@ proxy cannot upload.
 
 A memory file is `ME-Backfill-Kind: memory-file` and carries the copy's modification time, which dates a memory with
 no frontmatter date and no date in its name: `-H "ME-Backfill-Mtime: $(date -u -r <file> +%Y-%m-%dT%H:%M:%SZ)"` with
-GNU `date`.
+GNU `date`. The index, an empty stub and an activity log bring nothing: the dry run's `census.skipped` says `index`, `empty`
+or `log`.
 
 **The project facts.** One set per upload, from the harvest's `projects.manifest.tsv`: the row whose `project_root` is
 the longest prefix, at a `/` boundary, of the transcript's first `cwd` (for a memory file, of its project's), sends
