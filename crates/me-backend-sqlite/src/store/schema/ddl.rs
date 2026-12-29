@@ -267,6 +267,21 @@ CREATE TABLE IF NOT EXISTS nightly_units (
     home   INTEGER NOT NULL,
     report TEXT    NOT NULL CHECK(json_valid(report))
 );
+
+CREATE TABLE IF NOT EXISTS nightly_decisions (
+    unit        INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    change      TEXT    NOT NULL CHECK(change IN ('promote', 'retire')),
+    fact_id     INTEGER NOT NULL,
+    decision    TEXT    NOT NULL CHECK(decision IN ('applied', 'rejected')),
+    decided_at  TEXT    NOT NULL,
+    made        INTEGER,
+    reverted_at TEXT,
+    trace       TEXT    NOT NULL CHECK(json_valid(trace)),
+    PRIMARY KEY (unit, position),
+    CHECK((decision = 'applied') = (made IS NOT NULL)),
+    CHECK(reverted_at IS NULL OR decision = 'applied')
+) WITHOUT ROWID;
 ";
 
 pub(super) const SCOPES_DDL: &str = "
