@@ -118,6 +118,33 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     v[idx]
 }
 
+/// One memory for each text of `bucket`, in the order the texts first appear (#1403).
+///
+/// A group counts texts, not memories: copies of one text, folded as the retirement rule folds
+/// them, are one point, carried by the most important of them (the smallest ID on a tie). The
+/// order is the bucket's, never a hash map's, so the clusters stay deterministic.
+fn one_for_each_text<'a>(bucket: &[&'a Fact]) -> Vec<&'a Fact> {
+    let mut texts: HashMap<String, usize> = HashMap::new();
+    let mut carriers: Vec<&Fact> = Vec::new();
+    for &fact in bucket {
+        let place = *texts.entry(folded(&fact.content)).or_insert(carriers.len());
+        match carriers.get_mut(place) {
+            None => carriers.push(fact),
+            Some(carrier) => {
+                let better = fact
+                    .base_importance
+                    .total_cmp(&carrier.base_importance)
+                    .then(carrier.id.cmp(&fact.id))
+                    .is_gt();
+                if better {
+                    *carrier = fact;
+                }
+            }
+        }
+    }
+    carriers
+}
+
 /// Build a promotion provenance envelope describing a cluster.
 fn cluster_provenance(cluster: &[FactId], by_id: &HashMap<FactId, &Fact>) -> PromotionProvenance {
     let members: Vec<&Fact> = cluster
@@ -191,28 +218,7 @@ impl DreamCycle for DefaultDreamCycle {
             let importances: Vec<f64> = bucket.iter().map(|f| f.base_importance).collect();
             let p75 = percentile(&importances, self.config.promotion_percentile);
 
-            // A group counts texts, not memories (#1403): copies of one text, folded as the
-            // retirement rule folds them, are one point, carried by the most important of
-            // them (the smallest ID on a tie). The points keep the order in which their
-            // texts first appear, so the clusters stay deterministic.
-            let mut texts: HashMap<String, usize> = HashMap::new();
-            let mut carriers: Vec<&Fact> = Vec::new();
-            for &fact in &bucket {
-                let place = *texts.entry(folded(&fact.content)).or_insert(carriers.len());
-                match carriers.get_mut(place) {
-                    None => carriers.push(fact),
-                    Some(carrier) => {
-                        let better = fact
-                            .base_importance
-                            .total_cmp(&carrier.base_importance)
-                            .then(carrier.id.cmp(&fact.id))
-                            .is_gt();
-                        if better {
-                            *carrier = fact;
-                        }
-                    }
-                }
-            }
+            let carriers = one_for_each_text(&bucket);
             let points: Vec<(FactId, &[f32])> = carriers
                 .iter()
                 .map(|f| (f.id, f.embedding.as_slice()))
