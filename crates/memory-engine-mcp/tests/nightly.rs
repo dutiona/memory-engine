@@ -269,7 +269,7 @@ async fn a_decision_is_asked_by_its_address() {
         .find(|unit| !unit.record.held.is_empty())
         .expect("the two copies give a held retirement");
     let id = unit.id.unwrap();
-    let ask = |path: String| async {
+    let ask = |path: String| async move {
         let answer = server.operator(&path).send().await.unwrap();
         (answer.status().as_u16(), answer.text().await.unwrap())
     };

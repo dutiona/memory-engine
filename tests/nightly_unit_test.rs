@@ -1059,14 +1059,22 @@ async fn a_promotion_whose_text_redaction_now_changes_is_refused() {
     let store = Store::new().await;
     let (unit, note) = store.held_promotion().await;
     // The denylist grew after the capture: the same store, opened with it.
-    let Store { _dir, db, engine } = store;
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
     drop(engine);
     let engine = MemoryEngine::builder(DIM)
         .path(&db)
         .denylist(vec!["rebase".into()])
         .build()
         .unwrap();
-    let store = Store { _dir, db, engine };
+    let store = Store {
+        _dir: dir,
+        db,
+        engine,
+    };
     let before = store.state();
 
     let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
@@ -1210,7 +1218,7 @@ async fn a_decided_proposal_is_not_held_again() {
         ground: "the owner has already decided this change".into(),
         ..held(copy, own)
     };
-    assert_eq!(dry.record().refused, [again.clone()]);
+    assert_eq!(dry.record().refused, std::slice::from_ref(&again));
     let kept = store.engine.commit_unit(&dry, &[]).await.unwrap();
     assert_eq!(kept.record.refused, [again]);
 
@@ -1220,8 +1228,8 @@ async fn a_decided_proposal_is_not_held_again() {
     store.decide(second, 0, ProposalAct::Revert).await.unwrap();
     let third = store.add("the port  is 8080", E2, remembered()).await;
     let record = store.unit(run(3)).await;
-    assert!(record.held.is_empty(), "{:?}", record.held);
-    assert!(!record.refused.is_empty());
+    assert_eq!(record.held, []);
+    assert_ne!(record.refused, []);
     for refused in &record.refused {
         let CycleDelta::Supersede { old_id, .. } = refused.delta else {
             panic!("{refused:?}");
@@ -1263,5 +1271,5 @@ async fn an_erased_memory_takes_its_refusal_with_it() {
     let again = store.add("The  port is\n8080", E2, captured()).await;
     let record = store.unit(run(2)).await;
     assert_eq!(record.held, [held(again, first)]);
-    assert!(record.refused.is_empty());
+    assert_eq!(record.refused, []);
 }

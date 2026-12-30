@@ -486,11 +486,16 @@ impl OperatorKey {
     /// `db`. Whatever lies at that path goes first, a link included, and the file is created
     /// anew with mode 0600, so the key is written through no link and into no older file.
     fn publish(db: &Path) -> std::io::Result<Self> {
+        use std::fmt::Write as _;
         use std::io::Write as _;
 
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
-        let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut key = String::with_capacity(64);
+        for byte in bytes {
+            // Writing to a `String` cannot fail.
+            let _ = write!(key, "{byte:02x}");
+        }
         let path = memory_engine::operator_key_path(db)?;
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
