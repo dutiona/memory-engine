@@ -540,6 +540,64 @@ async fn show_prints_a_run_as_status_prints_the_last() {
     );
 }
 
+/// #1396: once the owner has decided, `list` and `show` say the state in place of `held`, and
+/// `held` counts what still waits.
+#[tokio::test]
+async fn list_and_show_say_what_was_decided_and_when() {
+    use memory_engine::types::nightly::ProposalAct;
+
+    let kept = kept().await;
+    let engine = MemoryEngine::builder(4)
+        .path(kept.db.clone())
+        .build()
+        .unwrap();
+    let decision = engine
+        .decide_proposal(kept.unit, 0, ProposalAct::Reject)
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    let at = decision.decided_at.to_utc_seconds();
+    let (unit, copy, original) = (kept.unit, kept.copy, kept.original);
+    let change = format!("retire memory {copy} for memory {original}: identical text");
+
+    assert_eq!(
+        read(&kept.db, "table", &["list"]),
+        format!(
+            "{LAST}: 1 units, 1 failed, 0 held, 0 observed\n\
+             {OLDER}: 1 units, 0 failed, 0 held, 0 observed\n  rejected {unit}/0 ({at})\n"
+        )
+    );
+    assert!(read(&kept.db, "plain", &["list"]).ends_with(&format!(
+        "run={OLDER} units=1 failed=0 held=0 observed=0\n\
+             decision={unit}/0 run={OLDER} state=rejected at={at}\n"
+    )));
+    assert_eq!(
+        read(&kept.db, "table", &["show", OLDER]),
+        format!(
+            "nightly job: run {OLDER}; 1 units, 0 failed\n  \
+             user:alice/project:p: 2 read, 0 applied, 0 held, 0 refused, 0 observed\n    \
+             rejected {unit}/0 ({at}): {change}\n"
+        )
+    );
+    let plain = read(&kept.db, "plain", &["show", OLDER]);
+    assert!(plain.contains("nightly.unit.0.held=0\n"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "nightly.unit.0.rejected.0={change}\nnightly.unit.0.rejected.0.at={at}\n"
+        )),
+        "{plain}"
+    );
+    assert!(!plain.contains(".held.0="), "{plain}");
+    let address = format!("{unit}/0");
+    assert!(
+        read(&kept.db, "table", &["show", &address])
+            .starts_with(&format!("rejected {address} ({at}): {change}\n"))
+    );
+    assert!(
+        read(&kept.db, "plain", &["show", &address]).contains(&format!("decision=rejected {at}\n"))
+    );
+}
+
 #[tokio::test]
 async fn show_prints_a_proposal_with_its_memories() {
     let kept = kept().await;

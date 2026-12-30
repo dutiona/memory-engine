@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::cognitive::{CycleDelta, DefaultDreamCycle};
-use crate::error::{CycleError, Result, StorageError};
+use crate::error::{CycleError, MemoryError, Result, StorageError};
 use crate::graph::EdgeData;
 use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
@@ -239,6 +239,9 @@ impl MemoryEngine {
     ) -> Result<Decision> {
         self.ensure_open()?;
         self.ensure_writable()?;
+        // An apply and its revert told the index and the graph in the other order would leave
+        // a restored memory out of both.
+        let _one_at_a_time = self.deciding.lock().await;
         if act == ProposalAct::Apply {
             self.require_a_clean_promotion(unit, position).await?;
         }
@@ -281,13 +284,22 @@ impl MemoryEngine {
 
     /// What follows a kept decision: the graph, then the index's word. For a retirement,
     /// applied or reverted, the retired memory's edges in the graph become what a reopen would
-    /// load: dropped, then its active ones added back from the store.
+    /// load: dropped, then its active ones added back from the store. The decision is kept
+    /// whatever happens here: a graph that could not be read again is said as the index's
+    /// failure is, never as a refusal.
     async fn settle_decision(&self, decided: Decided) -> Result<Decision> {
         let Decided { decision, index } = decided;
         if decision.change == ProposalChange::Retire && decision.made.is_some() {
             let id = decision.fact_id;
-            let mut edges = self.storage.list_active_edges_by_source(id).await?;
-            edges.extend(self.storage.list_active_edges_by_target(id).await?);
+            let edges = async {
+                let mut edges = self.storage.list_active_edges_by_source(id).await?;
+                edges.extend(self.storage.list_active_edges_by_target(id).await?);
+                Ok::<_, MemoryError>(edges)
+            };
+            let edges = edges.await.map_err(|_| MemoryError::IndexInconsistent {
+                fact_id: id,
+                detail: "the decision is kept; the graph was not read again".into(),
+            })?;
             let mut graph = self.graph.write();
             graph.remove_edges_by_fact(id);
             for edge in edges {
@@ -832,4 +844,54 @@ fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<Fac
                 ground: ground.into(),
             }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use me_types::types::nightly::Verdict;
+
+    use super::*;
+
+    /// A kept decision whose index notice failed still reaches the graph, and the failure is
+    /// what the caller gets (#1396).
+    #[tokio::test]
+    async fn a_kept_decision_whose_index_notice_failed_still_reaches_the_graph() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        // The graph still has the edge of a memory the store holds no active edge for.
+        let stale = EdgeData {
+            edge_id: 1,
+            relation_type: crate::types::RelationType::Supersedes,
+            weight: 1.0,
+        };
+        engine.graph.write().add_edge(8, 7, stale);
+        assert_eq!(engine.graph_neighbors(7), [8]);
+        let decided = Decided {
+            decision: Decision {
+                unit: 1,
+                position: 0,
+                change: ProposalChange::Retire,
+                fact_id: 7,
+                decision: Verdict::Applied,
+                decided_at: Timestamp::now(),
+                made: Some(1),
+                reverted_at: Some(Timestamp::now()),
+                trace: serde_json::Value::Null,
+            },
+            index: Err(MemoryError::IndexInconsistent {
+                fact_id: 7,
+                detail: "told by hand".into(),
+            }),
+        };
+
+        let settled = engine.settle_decision(decided).await;
+
+        assert!(
+            matches!(
+                settled,
+                Err(MemoryError::IndexInconsistent { fact_id: 7, .. })
+            ),
+            "{settled:?}"
+        );
+        assert!(engine.graph_neighbors(7).is_empty(), "as a reopen loads it");
+    }
 }

@@ -284,10 +284,12 @@ held 17/1: retire memory 77 for memory 45: identical text
 Both exit 1 with one line for a key that no kept run has (`no kept run <key>`), an address that holds no proposal
 (`no proposal at <unit>/<position>`), or an address that is not two whole numbers.
 
-Once the owner has decided a proposal, `list` prints one indented line for it under its run and `show` says it in the
-proposal's first words: `applied 17/1 (<when>)`, `rejected 17/1 (<when>)` or `reverted 17/1 (<when>, applied <when>)`.
-In the plain format it is a `decision=` line; as JSON, the run's line has `decided` and a proposal has `decision`.
-`held` counts what still waits.
+Once the owner has decided a proposal, `list` prints one indented line for it under its run, and `show`, of a run or
+of a proposal, says it in the proposal's first words in place of `held`: `applied 17/1 (<when>)`, `rejected 17/1 (<when>)`
+or `reverted 17/1 (<when>, applied <when>)`. In the plain format `list` and `show <unit>/<position>` print a `decision=`
+line, and `show <run>` prints the proposal under its state (`nightly.unit.0.applied.1=…`) with its time
+(`nightly.unit.0.applied.1.at=`). As JSON, a run has `decided` and a proposal has `decision`. `held` counts what still
+waits, in `list` and in a unit's line.
 
 ##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
 

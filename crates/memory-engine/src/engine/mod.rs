@@ -256,6 +256,9 @@ pub struct MemoryEngine {
     /// The author denylist ([`MemoryEngineBuilder::denylist`], #1356), which every write gate
     /// applies. `None`: never given.
     denylist: Option<Box<[String]>>,
+    /// One decision on a held proposal at a time (#1396): its change, then the graph and the
+    /// vector index are told, before the next one starts.
+    deciding: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for MemoryEngine {
@@ -418,6 +421,7 @@ impl MemoryEngine {
             embed_work: tokio::sync::Notify::new(),
             machines: Box::default(),
             denylist: None,
+            deciding: tokio::sync::Mutex::new(()),
         })
     }
 

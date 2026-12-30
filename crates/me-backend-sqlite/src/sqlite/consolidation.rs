@@ -317,10 +317,12 @@ fn decide(
             CycleDelta::Promote { fact_id, .. } => {
                 // The text must not lose its last memory: the source still stands.
                 standing(&facts, fact_id, home, now)?;
-                let copy = facts.get(made).ok().filter(|copy| {
-                    copy.t_expired.is_none() && copy.is_pinned && copy.scope_id == home
-                });
-                if copy.is_none() {
+                // The pinned copy stands as the decision wrote it, or the revert is refused.
+                let copy = standing(&facts, made, home, now).ok();
+                let Some(copy) = copy.filter(|copy| copy.is_pinned) else {
+                    return refused(ProposalRefusal::AppliedChanged("memory", made));
+                };
+                if tombstones::blocks(conn, &copy.content)? {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 }
                 facts.expire(made, now)?;

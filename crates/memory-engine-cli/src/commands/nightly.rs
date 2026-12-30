@@ -2,6 +2,7 @@
 //! as `status` shows the last run. `nightly list` and `nightly show` read what the store keeps of
 //! every run (#1365), read-only, as `status` does.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -15,6 +16,9 @@ use reqwest::{Client, StatusCode, redirect};
 
 use super::status::escape_controls;
 use crate::output::{self, OutputFormat};
+
+/// The owner's decisions on a run's proposals, by address (`<unit>/<position>`).
+type Decisions = BTreeMap<String, Decision>;
 
 /// The server's operator listener is on loopback only.
 const HOST: &str = "127.0.0.1";
@@ -185,10 +189,11 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
         };
         // Plain names the run by its key, which `show` takes back; `status` prints its start.
         if matches!(format, OutputFormat::Plain) {
-            print_plain(&report, &kept.run);
-            return Ok(());
+            print_plain(&report, &kept.run, &kept.decided);
+        } else {
+            print_table(&report, false, &kept.decided);
         }
-        return print(Some(&report), false, format);
+        return Ok(());
     }
     let failed = kept
         .units
@@ -201,15 +206,12 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
             escape_controls(&kept.run),
             kept.units.len()
         );
-        print_units(&kept.units, &kept.names);
-        for decision in kept.decided.values() {
-            println!("  {}", decided(decision));
-        }
+        print_units(&kept.units, &kept.names, &kept.decided);
     } else {
         println!("nightly.run={}", escape_controls(&kept.run));
         println!("nightly.units={}", kept.units.len());
         println!("nightly.failed={failed}");
-        print_plain_units(&kept.units, &kept.names);
+        print_plain_units(&kept.units, &kept.names, &kept.decided);
     }
     Ok(())
 }
@@ -424,14 +426,16 @@ pub fn print(
     match (format, report) {
         (OutputFormat::Json, _) => output::print_json(&report)?,
         (OutputFormat::Table, None) => println!("nightly job: never ran"),
-        (OutputFormat::Table, Some(report)) => print_table(report, dry_run),
+        (OutputFormat::Table, Some(report)) => print_table(report, dry_run, &Decisions::new()),
         (OutputFormat::Plain, None) => println!("nightly.run="),
-        (OutputFormat::Plain, Some(report)) => print_plain(report, &report.run.run.to_rfc3339()),
+        (OutputFormat::Plain, Some(report)) => {
+            print_plain(report, &report.run.run.to_rfc3339(), &Decisions::new());
+        }
     }
     Ok(())
 }
 
-fn print_table(report: &RunReport, dry_run: bool) {
+fn print_table(report: &RunReport, dry_run: bool, decided: &Decisions) {
     let run = &report.run;
     let started = run.run.to_utc_seconds();
     let ended = run.ended_at.map_or_else(
@@ -457,11 +461,19 @@ fn print_table(report: &RunReport, dry_run: bool) {
         run.waiting,
         report.units.len(),
     );
-    print_units(&report.units, &report.names);
+    print_units(&report.units, &report.names, decided);
 }
 
 /// One line per unit, then its held proposals and its segments without a summary.
-fn print_units(units: &[RunUnit], names: &RunNames) {
+/// A unit's proposals with the owner's decision on each: `held` counts what still waits.
+fn decisions_of<'a>(unit: &RunUnit, decided: &'a Decisions) -> Vec<Option<&'a Decision>> {
+    let id = unit.id.map(|id| id.to_string());
+    (0..unit.record.held.len())
+        .map(|position| decided.get(&format!("{}/{position}", id.as_deref()?)))
+        .collect()
+}
+
+fn print_units(units: &[RunUnit], names: &RunNames, decided: &Decisions) {
     for unit in units {
         let record = &unit.record;
         let home = home_path(names, record.home).unwrap_or_else(|| format!("home {}", record.home));
@@ -469,11 +481,12 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
             println!("  {home}: failed: {}", escape_controls(class));
             continue;
         }
+        let decisions = decisions_of(unit, decided);
         println!(
             "  {home}: {} read, {} applied, {} held, {} refused, {} observed{}{}",
             record.read.len(),
             record.applied.len(),
-            record.held.len(),
+            decisions.iter().filter(|d| d.is_none()).count(),
             record.refused.len(),
             record.observed_total,
             if record.more { "; more to read" } else { "" },
@@ -486,8 +499,11 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
         let id = unit
             .id
             .map_or_else(|| "dry".to_owned(), |id| id.to_string());
-        for (position, held) in record.held.iter().enumerate() {
-            println!("    held {id}/{position}: {}", proposal(held));
+        for (position, (held, decision)) in record.held.iter().zip(&decisions).enumerate() {
+            match decision {
+                None => println!("    held {id}/{position}: {}", proposal(held)),
+                Some(decision) => println!("    {}: {}", self::decided(decision), proposal(held)),
+            }
         }
         for &(segment, how) in &record.no_summary {
             let how = match how {
@@ -499,7 +515,7 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
     }
 }
 
-fn print_plain(report: &RunReport, name: &str) {
+fn print_plain(report: &RunReport, name: &str, decided: &Decisions) {
     let run = &report.run;
     let (marked, failed) = totals(report);
     println!("nightly.run={}", escape_controls(name));
@@ -515,11 +531,11 @@ fn print_plain(report: &RunReport, name: &str) {
     println!("nightly.waiting={}", run.waiting);
     println!("nightly.units={}", report.units.len());
     println!("nightly.failed={failed}");
-    print_plain_units(&report.units, &report.names);
+    print_plain_units(&report.units, &report.names, decided);
 }
 
 /// The `nightly.unit.<n>.*` lines of each unit.
-fn print_plain_units(units: &[RunUnit], names: &RunNames) {
+fn print_plain_units(units: &[RunUnit], names: &RunNames, decided: &Decisions) {
     for (n, unit) in units.iter().enumerate() {
         let record = &unit.record;
         let key = format!("nightly.unit.{n}");
@@ -530,15 +546,23 @@ fn print_plain_units(units: &[RunUnit], names: &RunNames) {
         println!("{key}.home_path={path}");
         println!("{key}.read={}", record.read.len());
         println!("{key}.applied={}", record.applied.len());
-        println!("{key}.held={}", record.held.len());
+        let decisions = decisions_of(unit, decided);
+        let waiting = decisions.iter().filter(|d| d.is_none()).count();
+        println!("{key}.held={waiting}");
         println!("{key}.refused={}", record.refused.len());
         println!("{key}.observed={}", record.observed_total);
         println!("{key}.more={}", record.more);
         println!("{key}.pairs_complete={}", record.pairs_complete);
         let class = record.failed.as_deref().map(escape_controls);
         println!("{key}.failed={}", class.unwrap_or_default());
-        for (position, held) in record.held.iter().enumerate() {
-            println!("{key}.held.{position}={}", proposal(held));
+        for (position, (held, decision)) in record.held.iter().zip(&decisions).enumerate() {
+            // A decided proposal is under its state, with the time it took it.
+            let state = decision.map_or("held", Decision::state);
+            println!("{key}.{state}.{position}={}", proposal(held));
+            if let Some(decision) = decision {
+                let at = decided_at(decision).to_utc_seconds();
+                println!("{key}.{state}.{position}.at={at}");
+            }
         }
         for &(segment, how) in &record.no_summary {
             let how = match how {
