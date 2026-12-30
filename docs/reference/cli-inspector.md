@@ -159,7 +159,8 @@ nightly job: never ran
 `--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","prompts","redacted","stubbed","quarantined","skipped","hidden_names","nightly","nightly_decided"}`,
 `skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each), `nightly` the last run's report or
 `null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
-run), each absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
+run), `nightly_decided` the owner's decisions on that run by address, `{}` when there is none (plain: under each
+unit's lines), each other absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
 texts come from the embedder, so their control characters are escaped in the table and plain formats. `status` exits 0
 in every queue state; the alarm is in the output.
 
