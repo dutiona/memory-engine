@@ -1232,7 +1232,8 @@ caller that hangs up cancels nothing.
 **Every route asks for the operator key. Never publish the port or put it behind a proxy.** At each start, with the
 job on, the server draws 64 hex digits and writes them to `<db>.operator-key`, a file of its own user alone (mode 0600)
 beside the store; a caller sends them as `Authorization: Bearer <key>`, and `memory-engine-cli nightly` reads the file,
-so every `nightly` command needs `--db` and runs as the server's user (inside its container, where it has one). A
+so a run request and the three decisions need `--db` and run as the server's user (inside its container, where it
+has one). A
 machine's token opens nothing here. The key proves that the caller could read that file; it does not prove where a
 forwarded connection comes from. With host networking every local user and process of the host reaches the port, and
 only those that can read the file are served.
@@ -1248,7 +1249,7 @@ address (`nightly show` prints it). The change and the record of the decision ar
 | 400 | The address is not two whole numbers |
 | 404 | No proposal is held at that address, or the word is none of the three |
 | 409 | Refused, with one sentence that holds IDs and fixed words only: already decided, the same change decided at another address, a memory changed since the report, not applied, what was applied changed since, or a text that today's redaction would change. Nothing was written |
-| 500 | Another error, by its class. `index_inconsistent` comes after the decision was kept: the vector index could not follow |
+| 500 | Another error, by its class. `index_inconsistent` comes after the decision was kept: the vector index or the graph could not follow, and a restart loads both again |
 | 503 | The server is stopping |
 
 - **Apply** checks the proposal against the store as it is now. A retirement expires the copy and writes the

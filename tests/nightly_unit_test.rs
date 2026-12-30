@@ -1273,11 +1273,13 @@ async fn the_graph_and_the_index_follow_an_apply_and_its_revert() {
 
     store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
     assert_eq!(store.engine.graph_degree(copy), 0);
+    let live = store.engine.graph_stats();
+    assert!(!store.engine.graph_has_node(copy) && !store.engine.graph_has_node(first));
     assert_eq!(found(&store.engine).await, [first, copy], "found again");
 
     drop(store.engine);
     let reopened = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
-    assert_eq!(reopened.graph_degree(copy), 0);
+    assert_eq!(reopened.graph_stats(), live);
     assert_eq!(found(&reopened).await, [first, copy]);
 }
 

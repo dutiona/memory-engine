@@ -214,8 +214,11 @@ impl MemoryEngine {
     /// # Errors
     ///
     /// Nothing is written on an error but one: `MemoryError::IndexInconsistent` comes after
-    /// the decision was kept and the graph updated, when the vector index could not follow;
-    /// asking again is then refused by the kept decision. Otherwise: `MemoryError::NotFound`
+    /// the decision was kept, when the vector index or the in-memory graph could not follow.
+    /// Reopening the engine loads both again from the store; asking again is refused by the
+    /// kept decision. A caller that drops the call once the write has begun leaves the same
+    /// state behind, as for every write that tells the index after its commit: drive it to
+    /// its end, as the server's route does in a task of its own. Otherwise: `MemoryError::NotFound`
     /// when the unit holds no proposal there; [`CycleError::Proposal`] with the refusal;
     /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Storage`.
     ///
@@ -304,6 +307,8 @@ impl MemoryEngine {
                 detail: "the decision is kept; the graph was not read again".into(),
             })?;
             let mut graph = self.graph.write();
+            let mut touched = graph.neighbors_undirected(id);
+            touched.push(id);
             graph.remove_edges_by_fact(id);
             for edge in edges {
                 graph.add_edge(
@@ -315,6 +320,12 @@ impl MemoryEngine {
                         weight: edge.weight,
                     },
                 );
+            }
+            // A reopen loads edges only: a memory left with none is no node of the graph.
+            for node in touched {
+                if graph.degree(node) == 0 {
+                    graph.remove_node(node);
+                }
             }
         }
         index.map(|()| decision)
@@ -896,5 +907,6 @@ mod tests {
             "{settled:?}"
         );
         assert_eq!(engine.graph_degree(7), 0, "as a reopen loads it");
+        assert!(!engine.graph_has_node(7) && !engine.graph_has_node(8));
     }
 }

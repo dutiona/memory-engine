@@ -625,7 +625,8 @@ async fn decided(
         }
         Ok(Err(MemoryError::IndexInconsistent { .. })) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "index_inconsistent: the decision is recorded; the vector index needs a rebuild",
+            "index_inconsistent: the decision is recorded; the vector index or the graph did not \
+             follow: restart the server, which loads both again",
         )
             .into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, error_class(&error)).into_response(),

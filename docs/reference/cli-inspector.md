@@ -47,7 +47,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
   `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
-  and a run request of `nightly`, which opens no store: the running server does its writing.
+  and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`), which opens no store: the running
+  server does its writing.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
 processes and containers on one host that share the store's volume, never across hosts or on a network filesystem.
@@ -306,8 +307,9 @@ undoes an applied proposal while what it wrote still stands as written. Each pri
 (`applied 17/1 (<when>)`; the whole record with `--format json`). A refusal exits 1 with the server's sentence, such as
 `memory 77 changed since the report` or `the proposal is already applied`.
 
-Every `nightly` command, a run request included, needs `--db`: it reads the operator key that the server publishes
-beside its store, a file of the server's user alone. Where the server runs in a container, run the command inside it.
+Every `nightly` command needs `--db`. `list` and `show` read the store and ask the server nothing. A run request and
+the three decisions read the operator key that the server publishes beside its store, a file of the server's user
+alone: where the server runs in a container, run them inside it.
 
 #### `export -o <path>` — Export State
 
