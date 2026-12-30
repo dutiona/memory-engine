@@ -1,5 +1,5 @@
 //! The lifecycle delivery contract (#1025, #1026, #1289): `Lifecycle::{record_delivery,
-//! record_deliveries, end_idle_segments, pending_segments, segment_work}`, as far as the port
+//! record_deliveries, end_idle_segments, pending_segments, session_work}`, as far as the port
 //! shows it. Segment rows and call links are a backend's own tables, asserted in that backend's
 //! tests.
 
@@ -332,17 +332,17 @@ pub async fn an_ended_segment_is_pending_with_its_work<F: ConformanceBackend>(f:
     let pending = be.pending_segments().await.unwrap();
     assert_eq!(pending.len(), 1, "[{name}] ended");
     assert_eq!(
-        be.segment_work(pending[0]).await.unwrap(),
-        SegmentWork {
+        be.session_work(pending[0], &pending).await.unwrap(),
+        [SegmentWork {
             segment: pending[0],
             start: key(0, 1, "e1").to_text(),
             homes: vec![chain[0].id],
             waiting: true,
             no_summary: Some(NoSummary::WentOn),
-        },
+        }],
         "[{name}]"
     );
-    let absent = be.segment_work(pending[0] + 1).await;
+    let absent = be.session_work(pending[0] + 1, &pending).await;
     assert!(
         matches!(absent, Err(MemoryError::NotFound(_))),
         "[{name}] {absent:?}"

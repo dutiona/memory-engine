@@ -1179,56 +1179,142 @@ fn no_summary(kind: &str, outcome: Option<&str>, has_message: bool) -> Option<No
     }
 }
 
-/// What segment `id` asks of the nightly job (see
-/// [`me_storage::lifecycle::Lifecycle::segment_work`]).
+/// The segments of `?3` (a JSON array of IDs) that belong to one machine's session, in ID order.
+const SESSION_SEGMENTS: &str = "SELECT id FROM lifecycle_segments
+      WHERE machine = ?1 AND session_id = ?2
+        AND id IN (SELECT value FROM json_each(?3))
+      ORDER BY id";
+
+/// What the segments of `listed` that belong to the session of segment `id` ask of the nightly
+/// job (see [`me_storage::lifecycle::Lifecycle::session_work`]).
 ///
 /// # Errors
 ///
 /// `NotFound` when no segment has this ID; `Storage(Unavailable)` when the store is busy,
 /// `Storage(Backend)` for any other SQL failure.
-pub(crate) fn segment_work(conn: &rusqlite::Connection, id: i64) -> Result<SegmentWork> {
-    let segment = segment_bounds(conn, id)?;
-    let mut events = Vec::new();
-    let mut homes = BTreeSet::new();
-    let mut last_turn: Option<(OrderKey, Option<NoSummary>)> = None;
+pub(crate) fn session_work(
+    conn: &rusqlite::Connection,
+    id: i64,
+    listed: &[i64],
+) -> Result<Vec<SegmentWork>> {
+    session_work_by(conn, id, listed, rebuilt_key)
+}
+
+/// One segment's share of its session's events, as the one pass gathers it.
+struct Gathered {
+    id: i64,
+    bounds: Bounds,
+    events: Vec<i64>,
+    homes: BTreeSet<i64>,
+    last_turn: Option<(OrderKey, Option<NoSummary>)>,
+}
+
+/// [`session_work`] over the reader of an event's key, called once for each event row read: a
+/// test counts it (#1397). The session's events are read once, whatever the number of its
+/// segments; a row goes to every segment whose bounds hold its key.
+fn session_work_by(
+    conn: &rusqlite::Connection,
+    id: i64,
+    listed: &[i64],
+    mut key_of: impl FnMut(&rusqlite::Row<'_>) -> Result<OrderKey>,
+) -> Result<Vec<SegmentWork>> {
+    let session = segment_bounds(conn, id)?;
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare_cached(SESSION_SEGMENTS).map_err(classify)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    session.machine,
+                    session.session_id,
+                    serde_json::to_string(listed)?
+                ],
+                |r| r.get(0),
+            )
+            .map_err(classify)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(classify)?
+    };
+    let mut segments = Vec::with_capacity(ids.len());
+    for id in ids {
+        segments.push(Gathered {
+            id,
+            bounds: segment_bounds(conn, id)?,
+            events: Vec::new(),
+            homes: BTreeSet::new(),
+            last_turn: None,
+        });
+    }
+
     let mut stmt = conn.prepare_cached(SEGMENT_EVENTS).map_err(classify)?;
     let mut rows = stmt
-        .query(params![segment.session_id, segment.machine])
+        .query(params![session.session_id, session.machine])
         .map_err(classify)?;
     while let Some(row) = rows.next().map_err(classify)? {
-        let key = rebuilt_key(row)?;
-        if key < segment.start || segment.last < key {
+        let key = key_of(row)?;
+        let within = |segment: &Gathered| segment.bounds.start <= key && key <= segment.bounds.last;
+        // An event of no listed segment is not read further, as before: its other fields may
+        // hold anything.
+        if !segments.iter().any(within) {
             continue;
         }
-        events.push(row.get::<_, i64>(3).map_err(classify)?);
-        homes.insert(row.get::<_, i64>(4).map_err(classify)?);
+        let event: i64 = row.get(3).map_err(classify)?;
+        let home: i64 = row.get(4).map_err(classify)?;
         let kind: Option<String> = row.get(5).map_err(classify)?;
-        if let Some(kind @ ("prompt" | "tool_use" | "stop" | "compact")) = kind.as_deref()
-            && last_turn.as_ref().is_none_or(|(last, _)| *last < key)
-        {
-            let outcome: Option<String> = row.get(6).map_err(classify)?;
-            let message: Option<bool> = row.get(7).map_err(classify)?;
-            let verdict = no_summary(kind, outcome.as_deref(), message == Some(true));
-            last_turn = Some((key, verdict));
+        // The outcome and the message are read only for a turn that is the last so far of one
+        // of its segments, as before: an older turn's may hold anything.
+        let latest = |segment: &Gathered| {
+            within(segment)
+                && segment
+                    .last_turn
+                    .as_ref()
+                    .is_none_or(|(last, _)| *last < key)
+        };
+        let turn = match kind.as_deref() {
+            Some(kind @ ("prompt" | "tool_use" | "stop" | "compact"))
+                if segments.iter().any(latest) =>
+            {
+                let outcome: Option<String> = row.get(6).map_err(classify)?;
+                let message: Option<bool> = row.get(7).map_err(classify)?;
+                Some(no_summary(kind, outcome.as_deref(), message == Some(true)))
+            }
+            _ => None,
+        };
+        for segment in &mut segments {
+            if key < segment.bounds.start || segment.bounds.last < key {
+                continue;
+            }
+            segment.events.push(event);
+            segment.homes.insert(home);
+            if let Some(verdict) = turn
+                && segment
+                    .last_turn
+                    .as_ref()
+                    .is_none_or(|(last, _)| *last < key)
+            {
+                segment.last_turn = Some((key.clone(), verdict));
+            }
         }
     }
 
-    let mut memories = Vec::new();
     let mut stmt = conn.prepare_cached(SEGMENT_MEMORIES).map_err(classify)?;
-    let mut rows = stmt
-        .query(params![serde_json::to_string(&events)?])
-        .map_err(classify)?;
-    while let Some(row) = rows.next().map_err(classify)? {
-        memories.push(row.get(0).map_err(classify)?);
-        homes.insert(row.get(1).map_err(classify)?);
+    let mut works = Vec::with_capacity(segments.len());
+    for mut segment in segments {
+        let mut memories = Vec::new();
+        let mut rows = stmt
+            .query(params![serde_json::to_string(&segment.events)?])
+            .map_err(classify)?;
+        while let Some(row) = rows.next().map_err(classify)? {
+            memories.push(row.get(0).map_err(classify)?);
+            segment.homes.insert(row.get(1).map_err(classify)?);
+        }
+        works.push(SegmentWork {
+            segment: segment.id,
+            start: segment.bounds.start.to_text(),
+            homes: segment.homes.into_iter().collect(),
+            waiting: !embed_queue::waiting_among(conn, &memories)?.is_empty(),
+            no_summary: segment.last_turn.and_then(|(_, verdict)| verdict),
+        });
     }
-    Ok(SegmentWork {
-        segment: id,
-        start: segment.start.to_text(),
-        homes: homes.into_iter().collect(),
-        waiting: !embed_queue::waiting_among(conn, &memories)?.is_empty(),
-        no_summary: last_turn.and_then(|(_, verdict)| verdict),
-    })
+    Ok(works)
 }
 
 #[cfg(test)]
@@ -1975,6 +2061,12 @@ mod tests {
                 .any(|step| step.contains("idx_facts_source_event")),
             "{plan:?}"
         );
+        // The receipts are looked up by their event too: a scan would be paid once a segment.
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_lifecycle_receipts_event")),
+            "{plan:?}"
+        );
     }
 
     /// A stop as the engine writes it: its payload names the machine, the event, the key's
@@ -2201,8 +2293,196 @@ mod tests {
         homes
     }
 
+    /// The work of `segment`, read with its session's.
     fn work(h: &Harness, segment: i64) -> SegmentWork {
-        segment_work(&h.conn, segment).unwrap()
+        let works = session_work(&h.conn, segment, &[segment]).unwrap();
+        let [work] = works.as_slice() else {
+            panic!("one segment listed: {works:?}");
+        };
+        work.clone()
+    }
+
+    /// #1397: a session's events are read once for all its segments: e rows for n segments.
+    #[test]
+    fn a_sessions_events_are_read_once_for_all_its_segments() {
+        let h = Harness::new();
+        for n in 0..5_i64 {
+            for (step, kind) in [Kind::Prompt, Kind::ToolUse, Kind::Stop, Kind::SessionEnd]
+                .into_iter()
+                .enumerate()
+            {
+                let secs = n * 100 + i64::try_from(step).unwrap();
+                event_in(&h, &format!("e{n}-{step}"), "s", secs, kind, "p");
+            }
+        }
+        let segments = segment_ids(&h, "s");
+        assert_eq!(segments.len(), 5);
+        let read = Cell::new(0);
+        let works = session_work_by(&h.conn, segments[0], &segments, |row| {
+            read.set(read.get() + 1);
+            rebuilt_key(row)
+        })
+        .unwrap();
+        assert_eq!(
+            read.get(),
+            20,
+            "each of the 20 events once, not once a segment"
+        );
+        assert_eq!(
+            works.iter().map(|work| work.segment).collect::<Vec<_>>(),
+            segments
+        );
+        for (work, &segment) in works.iter().zip(&segments) {
+            assert_eq!(work, &self::work(&h, segment), "the same answer alone");
+            assert_eq!(work.homes, homes_of(&h, &["p"]));
+        }
+    }
+
+    /// #1397: a run takes exactly the segments it listed: one marked since is still read, and
+    /// one of the session that it did not list is not.
+    #[test]
+    fn a_session_read_takes_the_listed_segments_alone() {
+        let h = Harness::new();
+        for n in 0..3_i64 {
+            event_in(&h, &format!("p{n}"), "s", n * 100, Kind::Prompt, "p");
+            event_in(
+                &h,
+                &format!("end{n}"),
+                "s",
+                n * 100 + 10,
+                Kind::SessionEnd,
+                "p",
+            );
+        }
+        let segments = segment_ids(&h, "s");
+        let listed = &segments[..2];
+        h.conn
+            .execute(
+                "UPDATE lifecycle_segments SET dreamt_at = ?1 WHERE id = ?2",
+                params![text(t0()), segments[1]],
+            )
+            .unwrap();
+
+        let works = session_work(&h.conn, segments[0], listed).unwrap();
+
+        assert_eq!(
+            works.iter().map(|work| work.segment).collect::<Vec<_>>(),
+            listed
+        );
+        // Asked by any of its segments, the session answers the same.
+        assert_eq!(session_work(&h.conn, segments[2], listed).unwrap(), works);
+    }
+
+    #[test]
+    fn the_session_reads_use_their_indexes() {
+        let h = Harness::new();
+        let plan = |sql: &str| -> String {
+            h.conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params!["s", "laptop", "[1]"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let events = h
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SEGMENT_EVENTS}"))
+            .unwrap()
+            .query_map(params!["s", "laptop"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(events.contains("idx_events_session"), "{events}");
+        let segments = plan(SESSION_SEGMENTS);
+        assert!(segments.contains("SEARCH lifecycle_segments"), "{segments}");
+    }
+
+    /// #1397: the answers of two segments of one session, pinned before their read changes: each
+    /// keeps its own start, Homes and verdict, a late event and another machine's included.
+    #[test]
+    fn the_segments_of_a_session_keep_their_own_work() {
+        let h = Harness::new();
+        event_in(&h, "a", "s", 0, Kind::Prompt, "p");
+        event_in(&h, "end1", "s", 10, Kind::SessionEnd, "p");
+        event_in(&h, "c", "s", 40, Kind::Prompt, "next");
+        h.deliver("err", "s", 50, Kind::Stop, stop_as("main", "api_error"));
+        event_in(&h, "end2", "s", 60, Kind::SessionEnd, "next");
+        // The same session ID on another machine, and a late event inside the first bounds.
+        h.deliver_as("desktop", "b", "s", 5, Kind::Prompt, |c| {
+            as_engine("desktop", "main", json!({}))(c);
+            "desktop".clone_into(&mut c.home);
+        });
+        event_in(&h, "late", "s", 5, Kind::Prompt, "late");
+        // A third segment: a queued memory, and a completed stop with its message.
+        let queued = fact_of(&h.deliver("m", "s", 100, Kind::Stop, |c| {
+            stop_as("main", "completed")(c);
+            c.event.payload["message"] = json!("done");
+            c.fact = Some(vectorless("queued"));
+        }));
+        event_in(&h, "end3", "s", 110, Kind::SessionEnd, "p");
+        let segments = segment_ids(&h, "s");
+        let (theirs, ours): (Vec<i64>, Vec<i64>) = segments
+            .iter()
+            .copied()
+            .partition(|&id| work(&h, id).homes == homes_of(&h, &["desktop"]));
+        assert_eq!(ours.len(), 3, "three segments on the laptop: {segments:?}");
+        // The other machine's segment of the same session ID has its own event alone.
+        let [desktop] = theirs.as_slice() else {
+            panic!("one segment on the desktop: {segments:?}");
+        };
+        assert_eq!(
+            work(&h, *desktop),
+            SegmentWork {
+                segment: *desktop,
+                start: key(5, "b").to_text(),
+                homes: homes_of(&h, &["desktop"]),
+                waiting: false,
+                no_summary: Some(NoSummary::WentOn),
+            }
+        );
+        assert!(queued > 0);
+        assert_eq!(
+            work(&h, ours[2]),
+            SegmentWork {
+                segment: ours[2],
+                start: key(100, "m").to_text(),
+                homes: homes_of(&h, &["p"]),
+                // Its memory waits for a vector; a completed stop with its message is a summary.
+                waiting: true,
+                no_summary: None,
+            }
+        );
+        // Read together, the listed segments answer as each does alone.
+        let together = session_work(&h.conn, ours[0], &segments).unwrap();
+        assert_eq!(
+            together,
+            ours.iter().map(|&id| work(&h, id)).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            work(&h, ours[0]),
+            SegmentWork {
+                segment: ours[0],
+                start: key(0, "a").to_text(),
+                homes: homes_of(&h, &["p", "late"]),
+                waiting: false,
+                no_summary: Some(NoSummary::WentOn),
+            }
+        );
+        assert_eq!(
+            work(&h, ours[1]),
+            SegmentWork {
+                segment: ours[1],
+                start: key(40, "c").to_text(),
+                // The stop was delivered under the harness's default Home.
+                homes: homes_of(&h, &["p", "next"]),
+                waiting: false,
+                no_summary: Some(NoSummary::Error),
+            }
+        );
     }
 
     #[test]
@@ -2332,7 +2612,7 @@ mod tests {
         event_in(&h, "late", "s", 25, Kind::Prompt, "late");
         assert_eq!(work(&h, segment).homes, homes_of(&h, &["p", "late"]));
         assert!(matches!(
-            segment_work(&h.conn, 9_999),
+            session_work(&h.conn, 9_999, &[9_999]),
             Err(MemoryError::NotFound(_))
         ));
     }

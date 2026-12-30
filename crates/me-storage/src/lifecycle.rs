@@ -94,19 +94,24 @@ pub trait Lifecycle: Send + Sync {
     /// [`MemoryError::Storage`](me_types::error::MemoryError::Storage) on a backend failure.
     async fn pending_segments(&self) -> Result<Vec<i64>>;
 
-    /// What segment `id` asks of the nightly job (#1289): the Homes of its events and of the
-    /// active memories made from them, whether one of those memories still waits for its vector,
-    /// and whether it ended without a summary.
+    /// What the segments of `listed` that belong to the session and machine of segment `id` ask
+    /// of the nightly job (#1289, #1397), in ID order: for each, the Homes of its events and of
+    /// the active memories made from them, whether one of those memories still waits for its
+    /// vector, and whether it ended without a summary.
     ///
-    /// Its events are those of its session and machine whose order key lies within its bounds,
-    /// a late one included. A memory is made from one of them when it names the event, or the
-    /// call record the event's receipt links.
+    /// The session's events are read once, whatever the number of its segments. `listed` is the
+    /// caller's one reading of [`pending_segments`](Self::pending_segments): a segment's mark is
+    /// not looked at again, so a run takes exactly what it listed.
+    ///
+    /// A segment's events are those of its session and machine whose order key lies within its
+    /// bounds, a late one included. A memory is made from one of them when it names the event,
+    /// or the call record the event's receipt links.
     ///
     /// # Errors
     ///
     /// [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when no segment has
-    /// this ID.
-    async fn segment_work(&self, id: i64) -> Result<SegmentWork>;
+    /// the ID `id`.
+    async fn session_work(&self, id: i64, listed: &[i64]) -> Result<Vec<SegmentWork>>;
 
     /// What the nightly job orders `homes` by (#1366), one entry per Home, in the order given.
     ///

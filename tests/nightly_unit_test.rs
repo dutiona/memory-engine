@@ -221,7 +221,14 @@ async fn a_night_expires_supersedes_and_pins_nothing() {
     let store = Store::new().await;
     corpus(&store).await;
     let segment = store.ended_segment().await;
-    let work = store.engine.segment_work(segment).await.unwrap();
+    let work = store
+        .engine
+        .session_work(segment, &[segment])
+        .await
+        .unwrap();
+    let [work] = work.as_slice() else {
+        panic!("one segment listed: {work:?}");
+    };
     let facts = "SELECT id, t_expired, t_invalid, is_pinned, content FROM facts ORDER BY id";
     let counts = "SELECT (SELECT COUNT(*) FROM facts), (SELECT COUNT(*) FROM edges),
                          (SELECT COUNT(*) FROM lineage)";
