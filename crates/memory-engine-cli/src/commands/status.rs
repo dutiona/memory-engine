@@ -37,6 +37,8 @@ struct StatusReport {
     hidden_names: Option<DenylistAtStart>,
     /// The nightly job's last run with the units it kept; `null` before the first (#1289).
     nightly: Option<RunReport>,
+    /// What the owner decided on that run's proposals, by address (`<unit>/<position>`, #1396).
+    nightly_decided: nightly::Decisions,
 }
 
 /// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
@@ -55,6 +57,13 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let skipped = memory_engine::read_capture_skips(db)?;
     let hidden_names = memory_engine::read_denylist_state(db)?;
     let nightly = memory_engine::read_last_nightly(db)?;
+    // A decided proposal is no longer held: the last run is shown as `nightly show` shows it.
+    let nightly_decided = match &nightly {
+        None => nightly::Decisions::new(),
+        Some(last) => memory_engine::read_nightly_run(db, &last.run.run.to_rfc3339())?
+            .map(|kept| kept.decided)
+            .unwrap_or_default(),
+    };
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,
@@ -74,13 +83,19 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         skipped,
         hidden_names,
         nightly,
+        nightly_decided,
     };
 
     match format {
         OutputFormat::Json => output::print_json(&report)?,
         OutputFormat::Table => {
             print_table(&report);
-            nightly::print(report.nightly.as_ref(), false, format)?;
+            nightly::print(
+                report.nightly.as_ref(),
+                false,
+                format,
+                &report.nightly_decided,
+            )?;
         }
         OutputFormat::Plain => {
             let value = |v: Option<&str>| v.map(escape_controls).unwrap_or_default();
@@ -127,7 +142,12 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             for (reason, total) in &report.skipped {
                 println!("skipped.{reason}={total}");
             }
-            nightly::print(report.nightly.as_ref(), false, format)?;
+            nightly::print(
+                report.nightly.as_ref(),
+                false,
+                format,
+                &report.nightly_decided,
+            )?;
         }
     }
     Ok(())

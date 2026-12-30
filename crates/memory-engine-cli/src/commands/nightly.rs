@@ -18,7 +18,7 @@ use super::status::escape_controls;
 use crate::output::{self, OutputFormat};
 
 /// The owner's decisions on a run's proposals, by address (`<unit>/<position>`).
-type Decisions = BTreeMap<String, Decision>;
+pub type Decisions = BTreeMap<String, Decision>;
 
 /// The server's operator listener is on loopback only.
 const HOST: &str = "127.0.0.1";
@@ -409,7 +409,8 @@ async fn request(args: &NightlyArgs, db: &Path, format: OutputFormat) -> anyhow:
     }
     let report: RunReport = serde_json::from_slice(&answer.bytes().await?)
         .context("the server's answer is not a run report")?;
-    print(Some(&report), args.dry_run, format)
+    // A run just made has no decision yet.
+    print(Some(&report), args.dry_run, format, &Decisions::new())
 }
 
 /// Print a run, or that there was none. As JSON it is the report itself, which `status` puts in
@@ -422,14 +423,15 @@ pub fn print(
     report: Option<&RunReport>,
     dry_run: bool,
     format: OutputFormat,
+    decided: &Decisions,
 ) -> anyhow::Result<()> {
     match (format, report) {
         (OutputFormat::Json, _) => output::print_json(&report)?,
         (OutputFormat::Table, None) => println!("nightly job: never ran"),
-        (OutputFormat::Table, Some(report)) => print_table(report, dry_run, &Decisions::new()),
+        (OutputFormat::Table, Some(report)) => print_table(report, dry_run, decided),
         (OutputFormat::Plain, None) => println!("nightly.run="),
         (OutputFormat::Plain, Some(report)) => {
-            print_plain(report, &report.run.run.to_rfc3339(), &Decisions::new());
+            print_plain(report, &report.run.run.to_rfc3339(), decided);
         }
     }
     Ok(())
