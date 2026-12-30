@@ -21,7 +21,8 @@ const BUDGET_MS: u64 = 3_000;
 /// The context build's own query embed limit; `recall` keeps 500 ms.
 const CONTEXT_EMBED_MS: u64 = 2_000;
 const BUILD_MS: u64 = 2_500;
-/// How long a start waits for its first read, whether its event has a row already.
+/// The server's `REPEAT_QUEUE_WAIT`, at which it cuts a start's first read: a read that ends sooner
+/// ended by itself.
 const HELD_MS: u64 = 300;
 const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
@@ -2068,8 +2069,8 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
     let forgotten = server
         .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
         .await;
-    // The query's embedding is held back until the fact is forgotten, so the flight cannot end first,
-    // however late this machine runs either step (#1409).
+    // The query's embedding is held back until the fact is forgotten, so the flight does not end
+    // before that, short of the embed's own limit (#1409).
     let asked = std::sync::Arc::new(tokio::sync::Notify::new());
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (arrived, held) = (std::sync::Arc::clone(&asked), std::sync::Mutex::new(held));
@@ -2082,7 +2083,8 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
     let leader = start().header("ME-Event-Id", "leader");
     let joiner = start().header("ME-Event-Id", "joiner");
     let forget = async {
-        // Time for the joiner to board, well inside the embed's own limit.
+        // Time for the search to read the fact and for the joiner to board; neither can be seen from
+        // here. The embed's limit leaves as much again for the rest.
         tokio::time::sleep(Duration::from_millis(CONTEXT_EMBED_MS / 2)).await;
         server.sql(&format!(
             "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
@@ -2119,8 +2121,10 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
 /// One read connection, held by start A's slow scans past its deadline: once A has answered,
 /// start B finds the connection free, because A's cut build stopped its SQL (#1266).
 ///
-/// Three tries, each on a store of its own: a busy machine can be late to give the connection back
-/// (#1409), while A's scan, had it gone on, would hold it in every one.
+/// Three tries, each on a store of its own (#1409). On a busy machine the 500 ms between the build
+/// deadline and the answer, and the time B's first read may take, are too short now and then: that
+/// says nothing of the connection. One prompt return does, since A's scan, had it gone on, would
+/// still hold it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
     let mut late = Vec::new();
@@ -2164,8 +2168,8 @@ async fn connection_after_a_cut_build() -> Result<(), String> {
     let rows = injections(&server, 2).await;
     let a = rows.iter().find(|r| r.event_id == "start-a").unwrap();
     let b = rows.iter().find(|r| r.event_id == "start-b").unwrap();
-    // The tripwire: A had read its seed, so its scan ran, and was cut at its deadline. Were it not, a
-    // synchronous call would be blocking the build, not the late polling #1266 fixes.
+    // The tripwire: A had read its seed, which the scan follows, and was cut at its deadline. Were it
+    // not, a synchronous call would be blocking the build, not the late polling #1266 fixes.
     let ended = &a.settings["ended_ms"];
     let cut = ended["seed"].is_u64() && ended["build"].is_null() && a.duration_ms < BUDGET_MS;
     let held = b.settings["ended_ms"]["held"].as_u64().unwrap();
