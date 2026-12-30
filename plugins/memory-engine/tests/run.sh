@@ -253,14 +253,14 @@ os.makedirs(os.path.join(sys.argv[1], "cut", "a"), exist_ok=True)
 	for m; do [ ! -e "$m" ] || fail "a helper ran code from a path: $m"; done
 }
 
-# The skill and the README name exactly the tools of the manifest's servers, judge_query included, which
-# knowledge-base serves since 0.2.0-rc.4.
+# The skill and the README name exactly the tools of the manifest's servers, with those that knowledge-base added since the
+# plugin began: judge_query in its 0.2.0-rc.4, related_papers in its 0.2.0-rc.9.
 t_skill() {
 	py '
 import json, re, sys
 plugin, skill_path, readme = sys.argv[1:4]
 servers = json.load(open(plugin))["mcpServers"]
-approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "judge_query", "ingest_text", "ingest_url")}
+approved = {"me": ("recall", "remember", "forget", "set_level"), "kb": ("search_index", "judge_query", "related_papers", "ingest_text", "ingest_url")}
 assert set(servers) == set(approved), sorted(servers)
 tools = {"mcp__plugin_memory-engine_%s__%s" % (k, t) for k, names in approved.items() for t in names}
 skill = open(skill_path).read()
@@ -274,7 +274,7 @@ assert "Pruning and deletion are never yours" in skill
 names = set(re.findall(r"mcp__plugin_memory-engine_[a-z]+__[a-z_]+", open(readme).read()))
 assert names == tools, sorted(names ^ tools)
 ' "$PLUGIN/.claude-plugin/plugin.json" "$PLUGIN/skills/memory/SKILL.md" "$PLUGIN/README.md" ||
-		fail "the skill or the README names a tool the servers do not serve"
+		fail "the skill or the README does not name exactly the tools the servers serve"
 }
 
 # ---------------------------------------------------------------- item 2: enqueue
