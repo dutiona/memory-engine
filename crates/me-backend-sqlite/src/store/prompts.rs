@@ -422,11 +422,11 @@ fn by_vectors(
 
 /// The prompts of `search.homes` nearest to the query, at most `limit`, best first.
 ///
-/// Two channels, each [`DEPTH`] texts deep: the full-text index, and the vectors that the
+/// Two channels, each `DEPTH` texts deep: the full-text index, and the vectors that the
 /// query's own embedding identity made, compared by cosine. Both rank texts, not rows, so the
 /// copies of a text take no other text's place. They are fused by reciprocal rank as the
 /// memories' are. A text comes once, as its newest copy. The texts are fetched after the
-/// ranking by a read that applies [`VISIBLE`] again, so a forget that commits in between hides
+/// ranking by a read that applies `VISIBLE` again, so a forget that commits in between hides
 /// its prompt.
 ///
 /// # Errors
