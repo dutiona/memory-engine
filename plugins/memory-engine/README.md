@@ -100,14 +100,15 @@ The plugin declares two HTTP MCP servers: `me` (memory-engine, at `<me_url>/mcp`
 `<kb_url>/mcp`). Claude Code shows them as `plugin:memory-engine:me` and `plugin:memory-engine:kb`. The skill
 `skills/memory/SKILL.md` tells the model when to use them.
 
-The model gets seven tools, and two more once the knowledge base serves them: `judge_query` (since its 0.2.0-rc.4) and
-`related_papers` (since its 0.2.0-rc.9):
+The model gets seven tools, and three more once the knowledge base serves them: `judge_query` (since its 0.2.0-rc.4),
+`related_papers` (since its 0.2.0-rc.9) and `read_on` (since its 0.2.0-rc.12):
 
 - `mcp__plugin_memory-engine_me__recall`
 - `mcp__plugin_memory-engine_me__remember`
 - `mcp__plugin_memory-engine_me__forget`
 - `mcp__plugin_memory-engine_me__set_level`
 - `mcp__plugin_memory-engine_kb__search_index`
+- `mcp__plugin_memory-engine_kb__read_on`
 - `mcp__plugin_memory-engine_kb__judge_query`
 - `mcp__plugin_memory-engine_kb__related_papers`
 - `mcp__plugin_memory-engine_kb__ingest_text`
@@ -165,6 +166,12 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
+
+## Upgrading from 0.5.2
+
+`claude plugin update memory-engine@memory-engine` with no session open, before or after either server's own upgrade. Only
+texts changed: the memory skill names two more tools of the knowledge base, `related_papers` and `read_on`, and says to go
+on without them where an older one lacks them. The hooks, the options, the token file and the outbox are unchanged.
 
 ## Upgrading from 0.5.1
 
