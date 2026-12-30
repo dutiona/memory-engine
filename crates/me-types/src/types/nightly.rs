@@ -237,19 +237,6 @@ pub enum NightlyTrigger {
     Request,
 }
 
-<<<<<<< HEAD
-/// A text without its layout and case: what two copies of one memory share (ADR-0022 §5).
-///
-/// Runs of whitespace become one space and the case is lowered. The nightly job's retirement
-/// rule and its group rule both read "the same text" through it.
-///
-/// ```
-/// use me_types::types::nightly::folded;
-///
-/// assert_eq!(folded("Use  Ninja\n"), folded("use ninja"));
-/// assert_ne!(folded("use ninja"), folded("use make"));
-/// ```
-=======
 /// What the owner asks of one held proposal (#1396).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -379,9 +366,17 @@ pub enum ProposalRefusal {
     NotClean(FactId),
 }
 
-/// A text with its runs of whitespace folded to one space and its case lowered: what makes two
-/// memories "identical" for a retirement (ADR-0022 §5).
->>>>>>> 0d3319f7d8 (feat(engine): apply, reject or revert a held nightly proposal)
+/// A text without its layout and case: what two copies of one memory share (ADR-0022 §5).
+///
+/// Runs of whitespace become one space and the case is lowered. The nightly job's retirement
+/// rule and its group rule both read "the same text" through it.
+///
+/// ```
+/// use me_types::types::nightly::folded;
+///
+/// assert_eq!(folded("Use  Ninja\n"), folded("use ninja"));
+/// assert_ne!(folded("use ninja"), folded("use make"));
+/// ```
 #[must_use]
 pub fn folded(text: &str) -> String {
     text.split_whitespace()
