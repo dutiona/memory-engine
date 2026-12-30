@@ -18,7 +18,7 @@ name: CI
 on:
   workflow_dispatch:
 
-# Each action is pinned to a full commit, its version beside it. To renew one: read its release notes, then
+# A tag can be moved to other code, a commit cannot: so each action is pinned to a full commit, its version beside it. To renew one: read its release notes, then
 # `gh api repos/<owner>/<action>/commits/<version tag> --jq .sha`.
 # rust-toolchain takes its toolchain as an input: only commits of its master branch stay, not those of `stable` or `nightly`.
 
