@@ -441,11 +441,14 @@ async fn a_session_without_a_project_is_offered_no_final_message() {
     // One that somebody moved to the user level goes with them outside a project, and only there.
     let moved = server
         .seed(
-            Some("user:alice"),
+            Some(BUCKET),
             "the kestrel left the north cliff, moved up",
             captured("final_message"),
         )
         .await;
+    let to_user = json!({ "id": moved, "level": "user" });
+    let reply = server.tool("laptop", "set_level", to_user).await;
+    assert!(!reply.is_error, "{reply:?}");
 
     for (n, name) in ["startup", "resume", "compact"].into_iter().enumerate() {
         let start = in_session(fixture(&format!("session-start-{name}")), "a-new-session");
