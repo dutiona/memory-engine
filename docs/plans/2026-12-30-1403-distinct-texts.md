@@ -33,7 +33,9 @@ proposed by its tag as before.
     one of them three times: no promotion). `cargo test -p me-cognitive --all-features default_impl` fails on the first and third (a
     promotion today) and on the second's count (4 today).
   - Change, in step 2b of `run`: within a fact type's bucket, the memories are first grouped by `folded` text; each text is one point,
-    carried by its most important memory (ties: the smallest ID), with that memory's vector. DBSCAN runs on those points, so `MIN_PTS`
+    carried by its most important memory (ties: the smallest ID), with that memory's vector. The points keep the order in
+    which their texts first appear in the bucket, never a hash map's: the clusters, the representative and `representative_ids` stay
+    deterministic (`run_is_deterministic_on_deltas`). DBSCAN runs on those points, so `MIN_PTS`
     counts texts. The 75th percentile stays computed over the bucket's memories, as today: the gate does not move with the copies. The
     representative of a cluster and `cluster_provenance` work on the points, so `source_count`, `confidence`, the dates and
     `representative_ids` are those of the distinct texts. The how-to step (2a) and the rescoring step (3) do not change.
@@ -60,3 +62,11 @@ many promotions a real first night then holds; the dry run on a copy says it (12
 `cargo test -p me-types -p me-cognitive -p memory-engine -p memory-engine-mcp --all-features --no-fail-fast`, clippy on the workspace
 with all features and with default features, Sphinx. One crate's rule and a moved private function: the whole matrix once, on the
 landing tree, before READY, as the repository's floor asks for a change of a crate that others depend on.
+
+## Resolution
+
+One independent clean-slate reading, agy (`gemini-4-hydrogen-medium`), 2026-12-30.
+
+1. **Medium, the points' order.** Accepted: grouping by text through a hash map would make the order of the points, and so the clusters
+   and `representative_ids`, vary between runs; item 2 now says the points keep the order in which their texts first appear.
+
