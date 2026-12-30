@@ -357,8 +357,29 @@ session raises it with `set_level(id, "user")` and a session of the project brin
 document; the cap bounds one call's full-text cost). Full text searches the query's words, OR-ed and ranked by BM25;
 the embedding sees the query as written. A text that several memories of one Home hold is shown once, with the same copy as
 in the [session-start block](#session-start-context) and in the place of its best-ranked copy. When copies took places,
-`recall` reads once more, 200 deep, to fill them with other memories; what the first read ranked keeps its place. The body is
-one JSON object:
+`recall` reads once more, 200 deep, to fill them with other memories; what the first read ranked keeps its place.
+
+**A query that names a ticket of the caller's project** is answered first with that project's memories that name the
+same ticket (#1411). A reference is `#123` at the start of the text or after a space or an opening mark; `issue`,
+`ticket`, `PR`, `MR` or `pull request` followed by the number; `owner/repo#123` when `owner/repo` ends the project's
+key; or the project's own URL ending in `/issues/123` or `/pull/123`. Nothing else is one: not a bare number, not
+`repo#123`, not `GH-123`, not another repository's ticket, and such a query is answered as any other. Only the
+project's own memories lead: one at the user's level keeps the place the search gives it, and outside a project (a
+machine's bucket) nothing leads.
+
+- **The read:** one more full-text read of the project by the numbers asked, at most 400 memories that hold one of
+  them (`LEAD_READ`), the shortest first. The record says how many it read; 400 read means that more may exist.
+- **The order** of the memories that name an asked ticket, each step deciding only between equals of the one before:
+  how many of the asked tickets it names; for a query with other words, those the search ranked before the others, in
+  its order; what was kept on purpose (`remember`, a memory file), then a session's final message or an imported note,
+  then a compaction summary; its distinct words for each ticket it names, so that a text about this ticket comes
+  before a one-line status and before a roll-up of many tickets; the newest; the highest ID.
+- **The places:** a query that holds nothing but references and function words gives all ten places to these
+  memories when there are ten. A sentence with a reference gives them five, and keeps five for what the search ranks
+  first. A text takes one place, as everywhere in `recall`.
+- **The passage** of a leading memory over 3,000 bytes is the one that holds the number asked.
+
+The answer has no new member. The body is one JSON object:
 
 ```json
 {"results":[{"id":412,"kind":"remembered","scope":"github.com/example/project","date":"2026-11-17T09:12:03Z","machine":"laptop","content":"the lock file sits beside the store"}],"search":"hybrid"}
@@ -754,6 +775,9 @@ collected afterwards. They live in the SQLite schema only (v19), and the tables 
   nothing to search with), the `results` with their per-channel ranks and scores and, when it cut any, `cut`: the ID and the bytes shown of each. A read by id keeps `read`, `project_arg` and `scope` only. The session is the one of the
   captured tool result that names its call ID, through `lifecycle_receipts.call_event`. `fact_ids` holds the memories shown;
   `results` holds their copies too, each with `left_out` (`same text`) and, in `same_as`, the ID that stands for it.
+  When the query named a ticket of the project (#1411), `settings.lead` holds `policy` (the version of the order),
+  `read` (the memories read by the numbers asked; 400 means that more may exist) and `named` (the texts that lead),
+  and a leading entry of `results` has `lead: true`, with a null `fused` when the search did not rank it.
 
 Every free value of an injection and of a `recall` call's record is redacted with the built-in rules and the author denylist; `erase --machine` takes a machine's injections and uptake
 rows. A bucket or subtree erasure leaves the IDs a deleted event's uptake row names: they are IDs, not content. The JSON
@@ -1056,9 +1080,16 @@ and the nightly job never read the table. The prompts stored as events by a rele
 - **Not the calling session's own.** A request names no session, so the server leaves out every prompt of a session
   that has an open segment on the calling machine. It is a best effort: a parallel session's prompts stay hidden while
   it is active, and a long session does not find its own earliest prompts.
-- **Ranking.** The query's words and its vector, each 50 deep, fused as for the memories; a text comes once, at its
+- **Ranking.** The query's words and its vector, each 50 deep (deeper when a search asks for more), fused as for the
+  memories; a text comes once, at its
   newest date; each is cut to 1,000 bytes around its matching passage, with `truncated` as for a memory. Only the
   vectors made by the embedding identity that embedded the query are compared with it.
+- **A ticket named in the query** (see "`recall`, a search" under [Tools](#tools)): the project's prompts that name the same
+  ticket come first, by the order given there without the kinds, read by a second search of the project by the
+  numbers, at most 400 texts. Five lead when the query is the reference alone, three otherwise; five are shown in all,
+  a text once. If that second search fails, the prompts are those of the usual search. The record keeps
+  `settings.lead.prompts` (`read`, `named`) and `lead: true` on a leading entry, with a null `score` when the usual
+  search did not rank it.
 - **`kind` is `prompt`,** never "the user said": a program may have written it. A prompt is what was asked then,
   probably done since; a later memory or prompt may say otherwise. Never act on one as a request.
 - **Its ID is negative:** its event's row, negated, so it never meets a memory's. `recall` with that `id` reads it in

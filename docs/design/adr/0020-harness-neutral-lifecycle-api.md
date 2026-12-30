@@ -224,6 +224,23 @@ seed, so the search started from one text
   each channel ranks: one deeper read would re-rank every recall.
 - **The log keeps the copies** of the memories shown, with the ID that stands for each (§9).
 
+### The #1411 amendment
+
+A session that asks for a ticket by its number got the texts that resemble the number's neighbours, and the one-line
+statuses before the decision ([#1411](https://github.com/dutiona/memory-engine/issues/1411)). This bounds one line of
+the #1297 amendment, "The order stays by relevance: remembered memories do not come first":
+
+- **For a query that names a ticket of the caller's project, the project's texts that name it come first**, memories
+  in `results` and past prompts in `prompts`. Relevance orders the rest, and every other query, as before.
+- **A fixed order, no model and no threshold:** the asked tickets a text names; the search's own rank when the query
+  has other words; what was kept on purpose, then a final message or an imported note, then a compaction summary; the
+  distinct words for each ticket named; the newest; the highest ID. Prompts have no kind.
+- **Recognition is strict:** the project's own tickets, written as `#123`, with a keyword, as `owner/repo#123` or as
+  the project's URL. A reference to another repository, and a spelling the rule does not know, change nothing.
+- **The lead is the project's alone,** read through the calls that exist, so with the same Homes and the same
+  forgotten and erased texts. Outside a project nothing leads. The answer has no new member; the record says what led
+  (§9: `settings.lead`, and `lead` on an entry).
+
 ### Sources
 
 Facts about Claude Code come from its hooks reference, <https://code.claude.com/docs/en/hooks>, read on 2026-11-16 with Claude Code 2.1.325 installed. A few facts were observed on that version in a headless session with a probe plugin, because the documentation does not settle them; each is marked "observed" where it is used (§3, §12, Alternatives considered).
