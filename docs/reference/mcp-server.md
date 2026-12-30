@@ -174,7 +174,8 @@ The server answers MCP only as rmcp's streamable-HTTP service on `POST /mcp`, in
 every call is an independent request, so an idle client or a server restart needs no session recovery.
 
 Every request to `--listen` must carry exactly one `Authorization: Bearer <token>` header whose token belongs to a
-machine in the token-hash file. The nightly job's [operator listener](#the-nightly-job) is apart and takes no token.
+machine in the token-hash file. The nightly job's [operator listener](#the-nightly-job) is apart: it asks for a key of
+its own, which no machine holds.
 The file's format, the token's shape and the fail-closed rules are those of
 [ADR-0020 §4](../design/adr/0020-harness-neutral-lifecycle-api.md#4-machine-tokens): one `<machine> <sha256-hex>`
 line per machine, read at startup only, and any malformed or repeated line refuses to start. Mint a line without
@@ -1132,9 +1133,10 @@ that finds a run in progress is skipped.
 First use:
 
 1. Set `MEMORY_MCP_NIGHTLY_AT` and restart.
-2. `memory-engine-cli nightly --dry-run`, on the server's host or in its container, and read it. The answer is the only
+2. `memory-engine-cli --db <db> nightly --dry-run`, on the server's host or in its container, as the server's user, and
+   read it. The answer is the only
    copy of a dry run's report.
-3. `memory-engine-cli nightly`.
+3. `memory-engine-cli --db <db> nightly`.
 4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly list`
    lists every kept run, and `nightly show` prints one of them or one held proposal with the memories it names.
 
@@ -1185,9 +1187,10 @@ What a unit does with what it found:
 | 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
 | The same on a memory the user wrote | refused, and listed |
 
-No memory is expired, superseded, merged or pinned. No command applies a held proposal: `status` shows the last run's,
-and `memory-engine-cli nightly list` and `nightly show` read those of every run ([CLI reference](cli-inspector.md),
-under `nightly`).
+A run expires, supersedes, merges and pins nothing. The owner decides each held proposal: `memory-engine-cli nightly
+apply`, `reject` and `revert` ask the server ([deciding a proposal](#deciding-a-held-proposal)); `status` shows the last
+run's proposals, and `nightly list` and `nightly show` read those of every run with what was decided
+([CLI reference](cli-inspector.md), under `nightly`).
 
 A unit writes once, in one transaction: what it applies, a `dream_cycle` mark on every memory it read, the mark of each
 segment it finishes, and its report. A segment is marked once all its Homes have run. A late event does not clear the
@@ -1211,24 +1214,51 @@ the blocking pool runs to its end, on the processor only. Starts that overlap wi
 
 #### The operator listener
 
-The job has its own listener, bound to `127.0.0.1` and to no other address, with two routes and no request body:
-`POST /nightly/run` and `POST /nightly/dry-run`. `memory-engine-cli nightly` calls them
-([CLI reference](cli-inspector.md), under `nightly`). The run is the server's: a caller that hangs up cancels nothing.
+The job has its own listener, bound to `127.0.0.1` and to no other address, with no request body: `POST /nightly/run`
+and `POST /nightly/dry-run`, and the three routes that [decide a held proposal](#deciding-a-held-proposal).
+`memory-engine-cli nightly` calls them ([CLI reference](cli-inspector.md), under `nightly`). The run is the server's: a
+caller that hangs up cancels nothing.
 
 | Status | When |
 |---|---|
 | 200 | The report, as JSON |
+| 401 | The request does not carry the operator key |
 | 403 | The request carries an `Origin` header, so no web page can start a run |
 | 409 | A run is in progress |
 | 413 | The request has a body |
 | 500 | The run failed; the body is the class of the error, never a message |
 | 503 | The server is stopping |
 
-**It has no token. Never publish its port or put it behind a proxy.** The server holds only token hashes, and whoever
-reaches the loopback of the server's host can already open the database file. Whoever reaches this port can make the
-server write (rescorings, marks, reports) and read a report's scope paths, machine names and session IDs. In a container
-with its own network, only a process inside it reaches the port. With host networking, every local user and process of
-the host does.
+**Every route asks for the operator key. Never publish the port or put it behind a proxy.** At each start, with the
+job on, the server draws 64 hex digits and writes them to `<db>.operator-key`, a file of its own user alone (mode 0600)
+beside the store; a caller sends them as `Authorization: Bearer <key>`, and `memory-engine-cli nightly` reads the file,
+so a run request and the three decisions need `--db` and run as the server's user (inside its container, where it
+has one). A
+machine's token opens nothing here. The key proves that the caller could read that file; it does not prove where a
+forwarded connection comes from. With host networking every local user and process of the host reaches the port, and
+only those that can read the file are served.
+
+#### Deciding a held proposal
+
+`POST /nightly/apply/<unit>/<position>`, `/nightly/reject/…` and `/nightly/revert/…` decide the proposal at that
+address (`nightly show` prints it). The change and the record of the decision are one transaction.
+
+| Status | When |
+|---|---|
+| 200 | The decision, as JSON: its address, the change, the memory acted on, `applied` or `rejected`, when, what it made, when it was reverted, and its trace |
+| 400 | The address is not two whole numbers |
+| 404 | No proposal is held at that address, or the word is none of the three |
+| 409 | Refused, with one sentence that holds IDs and fixed words only: already decided, the same change decided at another address, a memory changed since the report, not applied, what was applied changed since, or a text that today's redaction would change. Nothing was written |
+| 500 | Another error, by its class. `index_inconsistent` comes after the decision was kept: the vector index or the graph could not follow, and a restart loads both again |
+| 503 | The server is stopping |
+
+- **Apply** checks the proposal against the store as it is now. A retirement expires the copy and writes the
+  `supersedes` edge; nothing is deleted. A promotion pins a copy of the memory in its Home, with its provenance and its
+  lineage; the source stays active beside it. The owner's `apply` is the only gate: no policy is evaluated.
+- **Reject** records the refusal. The same change is not held again: a later unit lists it as refused, with the ground
+  "the owner has already decided this change".
+- **Revert** undoes an applied proposal while what it wrote still stands as written, and closes it.
+- A decision does not wait for a run. It keeps an ID and nothing of a memory's text, so erasing the memory ends it.
 
 The server logs each unit's failure at WARN. The line that ends a run is INFO, shown with
 `RUST_LOG=memory_engine_mcp=info`; a run's start has no line.
@@ -1261,7 +1291,7 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 Agent (Claude, etc.) → HTTP POST /mcp → auth layer → rmcp (stateless) → MemoryEngine (SQLite)
 Claude Code plugin → HTTP POST /lifecycle/events → auth layer → adapters/claude_code → MemoryEngine
 Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/claude_code/{transcript,memory,claude_mem,claude_memory} → MemoryEngine
-memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
+memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run,apply,reject,revert} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
                                          ├── auth.rs (token-hash file, Bearer check)
                                          ├── http.rs (router, auth layer, drain + sweep + flush)
                                          ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, admission, statuses, the seam, the idle sweep)

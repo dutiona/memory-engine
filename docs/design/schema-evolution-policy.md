@@ -243,17 +243,26 @@ EXISTS`, because the way back leaves all of it in place. The oracles are
 `a_prompt_goes_with_its_event_and_leaves_the_index_in_step`, `the_downgrade_gives_back_v19_and_migrates_again`, the
 goldens and `all_nine_indexes_created` = **49**. Postgres does not mirror them. A v22 binary refuses a v23 store.
 
-Rolling an image back from 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
+Schema 24 (#1396) adds one table, `nightly_decisions`: the owner's decision on a held proposal of the nightly job, one
+row by the proposal's address (`unit`, `position`), and no row while it is held. `fact_id` names the memory acted on and
+`made` the pinned copy or the edge, with no foreign key, so that an erasure stays possible; the table's checks hold that
+an applied decision made something, a rejected one nothing, and only an applied one is reverted. No data move, no
+index. The oracles are `migrate_v23_to_v24_adds_the_decisions`, `fresh_vs_migrated_decisions_converge` and
+`the_downgrade_gives_back_v19_and_migrates_again`; `all_nine_indexes_created` stays at **49**. Postgres does not mirror
+it. A v23 binary refuses a v24 store.
+
+Rolling an image back from 24, 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
 since. With the server stopped:
 
 ```bash
-sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v23_to_v19.sql
+sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql
 ```
 
 The file says what its exit code means, why `-bail` stays (without it `sqlite3` goes on after a failed statement, and the
 refusal of an unknown schema does not hold), and why it also rebuilds the full-text index. It keeps what schema 22 added:
 a release at 19 or 21 names its columns and ignores the rest, and dropping the reports would lose the held proposals for
-good, since their memories stay marked. It keeps what schema 23 added too. An older release that then erases a machine
+good, since their memories stay marked. It keeps what schema 23 added too, and the decisions of schema 24: an older release ignores that table and can
+neither show nor revert a decision, what was pinned or retired stays, and going up again finds the rows. An older release that then erases a machine
 still empties that machine's prompts and their index entries, through the events' foreign key and the delete trigger,
 and its tombstones still block; going up again finds the table and the column and adds neither. What an older release
 does not carry is in its JSON export: no prompts, so no vectors and no retry state, and no name on a prompt's

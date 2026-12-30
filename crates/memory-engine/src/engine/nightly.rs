@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::cognitive::{CycleDelta, DefaultDreamCycle};
-use crate::error::{CycleError, Result, StorageError};
+use crate::error::{CycleError, MemoryError, Result, StorageError};
+use crate::graph::EdgeData;
 use crate::storage::{FactFilter, TemporalFilter};
 use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
-    HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory,
-    ReportedDelta, RunLine, RunNames, RunReport, RunUnit, SegmentWork, UnitRecord, folded,
+    Decided, Decision, HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal,
+    ProposalAct, ProposalChange, ProposalMemory, ProposalRefusal, ReportedDelta, RunLine, RunNames,
+    RunReport, RunUnit, SegmentWork, UnitRecord, folded,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -31,6 +33,7 @@ const NO_GROUND_TO_RETIRE: &str =
 const HOW_TO_NOTE: &str = "an imported how-to note";
 const IDENTICAL: &str = "identical text";
 const SIMILAR: &str = "similar, not identical";
+const ALREADY_DECIDED: &str = "the owner has already decided this change";
 
 /// One unit read and decided, and not yet written: [`MemoryEngine::prepare_unit`] makes it and
 /// [`MemoryEngine::commit_unit`] writes it.
@@ -175,7 +178,157 @@ impl MemoryEngine {
         if !record.read.is_empty() {
             self.add_near_pairs(class, &mut record).await?;
         }
+        self.refuse_the_decided(&mut record).await?;
         Ok(PreparedUnit { class, record })
+    }
+
+    /// Move from `held` to `refused` each proposal whose change the owner already decided
+    /// (#1396): a decided change is not held again, in a dry run either.
+    async fn refuse_the_decided(&self, record: &mut UnitRecord) -> Result<()> {
+        if record.held.is_empty() {
+            return Ok(());
+        }
+        let deltas: Vec<CycleDelta> = record.held.iter().map(|held| held.delta.clone()).collect();
+        let decided = self.storage.nightly_decided(&deltas).await?;
+        let mut decided = decided.into_iter();
+        let (again, held): (Vec<_>, Vec<_>) = std::mem::take(&mut record.held)
+            .into_iter()
+            .partition(|_| decided.next().unwrap_or(false));
+        record.held = held;
+        record.refused.extend(
+            again
+                .into_iter()
+                .map(|held| reported(held.delta, ALREADY_DECIDED)),
+        );
+        Ok(())
+    }
+
+    /// Decide the held proposal at `unit`/`position`, for the owner (#1396, ADR-0022 §9):
+    /// apply it, reject it, or revert it once applied. The change and its record are one
+    /// transaction ([`decide_nightly_proposal`](crate::storage::ConsolidationStore::decide_nightly_proposal)
+    /// says what is checked), and the in-memory graph follows.
+    ///
+    /// A promotion is applied on the owner's word alone (ADR-0022 §7, as amended on
+    /// 2026-12-30): no policy of ADR-0010 is evaluated and the check of #161 does not run.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written on an error but one: `MemoryError::IndexInconsistent` comes after
+    /// the decision was kept, when the vector index or the in-memory graph could not follow.
+    /// Reopening the engine loads both again from the store; asking again is refused by the
+    /// kept decision. A caller that drops the call once the write has begun leaves the same
+    /// state behind, as for every write that tells the index after its commit: drive it to
+    /// its end, as the server's route does in a task of its own. Otherwise: `MemoryError::NotFound`
+    /// when the unit holds no proposal there; [`CycleError::Proposal`] with the refusal;
+    /// `MemoryError::ReadOnly` on a read-only engine; `MemoryError::Storage`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use memory_engine::MemoryError;
+    /// use memory_engine::types::nightly::ProposalAct;
+    ///
+    /// let engine = memory_engine::MemoryEngine::builder(4).build().unwrap();
+    /// let none = engine.decide_proposal(1, 0, ProposalAct::Reject).await;
+    /// assert!(matches!(none, Err(MemoryError::NotFound(_))));
+    /// # });
+    /// ```
+    pub async fn decide_proposal(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+    ) -> Result<Decision> {
+        self.ensure_open()?;
+        self.ensure_writable()?;
+        // An apply and its revert told the index and the graph in the other order would leave
+        // a restored memory out of both.
+        let _one_at_a_time = self.deciding.lock().await;
+        if act == ProposalAct::Apply {
+            self.require_a_clean_promotion(unit, position).await?;
+        }
+        let decided = self
+            .storage
+            .decide_nightly_proposal(unit, position, act, self.embed_dim)
+            .await?;
+        self.settle_decision(decided).await
+    }
+
+    /// A promotion copies its source's text and metadata and writes its provenance: what
+    /// today's redaction would change is refused, as [`promote`](Self::promote) refuses or
+    /// scrubs it. Nothing is rewritten on the way.
+    async fn require_a_clean_promotion(&self, unit: i64, position: usize) -> Result<()> {
+        let Some(held) = self.storage.nightly_held(unit, position).await? else {
+            return Ok(());
+        };
+        let CycleDelta::Promote {
+            fact_id,
+            provenance,
+        } = held.delta
+        else {
+            return Ok(());
+        };
+        // A memory that is gone is the store's refusal to give, with its own words; a read that
+        // failed decides nothing.
+        let source = match self.storage.get_fact(fact_id).await {
+            Ok(source) => source,
+            Err(MemoryError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let denylist = &self.literals(&[]);
+        let mut metadata = source.metadata.clone();
+        let clean = crate::redact::require_clean(&source.content, denylist).is_ok()
+            && crate::redact::scrub_json(&mut metadata, denylist)? == 0
+            && crate::redact::scrub_with(&provenance.method_version, denylist)?.1 == 0;
+        if clean {
+            Ok(())
+        } else {
+            Err(CycleError::Proposal(ProposalRefusal::NotClean(fact_id)).into())
+        }
+    }
+
+    /// What follows a kept decision: the graph, then the index's word. For a retirement,
+    /// applied or reverted, the retired memory's edges in the graph become what a reopen would
+    /// load: dropped, then its active ones added back from the store. The decision is kept
+    /// whatever happens here: a graph that could not be read again is said as the index's
+    /// failure is, never as a refusal.
+    async fn settle_decision(&self, decided: Decided) -> Result<Decision> {
+        let Decided { decision, index } = decided;
+        if decision.change == ProposalChange::Retire && decision.made.is_some() {
+            let id = decision.fact_id;
+            let edges = async {
+                let mut edges = self.storage.list_active_edges_by_source(id).await?;
+                edges.extend(self.storage.list_active_edges_by_target(id).await?);
+                Ok::<_, MemoryError>(edges)
+            };
+            let edges = edges.await.map_err(|_| MemoryError::IndexInconsistent {
+                fact_id: id,
+                detail: "the decision is kept; the graph was not read again".into(),
+            })?;
+            let mut graph = self.graph.write();
+            let mut touched = graph.neighbors_undirected(id);
+            touched.push(id);
+            graph.remove_edges_by_fact(id);
+            for edge in edges {
+                graph.add_edge(
+                    edge.source_fact_id,
+                    edge.target_fact_id,
+                    EdgeData {
+                        edge_id: edge.id,
+                        relation_type: edge.relation_type,
+                        weight: edge.weight,
+                    },
+                );
+            }
+            // A reopen loads edges only: a memory left with none is no node of the graph.
+            for node in touched {
+                if graph.degree(node) == 0 {
+                    graph.remove_node(node);
+                }
+            }
+        }
+        index.map(|()| decision)
     }
 
     /// Add to `record` what the near pairs of the memories it read say.
@@ -528,6 +681,7 @@ pub fn read_nightly_runs(db: &Path) -> Result<Vec<RunLine>> {
                 failed: 0,
                 held: 0,
                 observed: 0,
+                decided: Vec::new(),
             });
             lines.sort_by(|a, b| b.run.cmp(&a.run));
         }
@@ -553,11 +707,16 @@ pub fn read_nightly_run(db: &Path, run: &str) -> Result<Option<KeptRun>> {
         return Ok(None);
     }
     let names = crate::store::nightly::names(&tx, &units)?;
+    let decided = crate::store::nightly::decisions_of(&tx, run)?
+        .into_iter()
+        .map(|decision| (format!("{}/{}", decision.unit, decision.position), decision))
+        .collect();
     Ok(Some(KeptRun {
         run: run.to_owned(),
         last,
         units,
         names,
+        decided,
     }))
 }
 
@@ -594,11 +753,13 @@ pub fn read_nightly_proposal(db: &Path, unit: i64, position: usize) -> Result<Op
             })
         })
         .collect::<Result<_>>()?;
+    let decision = crate::store::nightly::decision_at(&tx, unit, position)?;
     Ok(Some(Proposal {
         unit,
         position,
         held,
         memories,
+        decision,
     }))
 }
 
@@ -697,4 +858,55 @@ fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<Fac
                 ground: ground.into(),
             }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use me_types::types::nightly::Verdict;
+
+    use super::*;
+
+    /// A kept decision whose index notice failed still reaches the graph, and the failure is
+    /// what the caller gets (#1396).
+    #[tokio::test]
+    async fn a_kept_decision_whose_index_notice_failed_still_reaches_the_graph() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        // The graph still has the edge of a memory the store holds no active edge for.
+        let stale = EdgeData {
+            edge_id: 1,
+            relation_type: crate::types::RelationType::Supersedes,
+            weight: 1.0,
+        };
+        engine.graph.write().add_edge(8, 7, stale);
+        assert_eq!(engine.graph_degree(7), 1);
+        let decided = Decided {
+            decision: Decision {
+                unit: 1,
+                position: 0,
+                change: ProposalChange::Retire,
+                fact_id: 7,
+                decision: Verdict::Applied,
+                decided_at: Timestamp::now(),
+                made: Some(1),
+                reverted_at: Some(Timestamp::now()),
+                trace: serde_json::Value::Null,
+            },
+            index: Err(MemoryError::IndexInconsistent {
+                fact_id: 7,
+                detail: "told by hand".into(),
+            }),
+        };
+
+        let settled = engine.settle_decision(decided).await;
+
+        assert!(
+            matches!(
+                settled,
+                Err(MemoryError::IndexInconsistent { fact_id: 7, .. })
+            ),
+            "{settled:?}"
+        );
+        assert_eq!(engine.graph_degree(7), 0, "as a reopen loads it");
+        assert!(!engine.graph_has_node(7) && !engine.graph_has_node(8));
+    }
 }

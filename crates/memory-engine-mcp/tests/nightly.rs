@@ -67,8 +67,14 @@ async fn a_start_stops_the_nights_read() {
     assert_eq!(unit.record.read, [template]);
 }
 
-/// The operator listener's two paths.
-const NIGHT_PATHS: [&str; 2] = ["/nightly/run", "/nightly/dry-run"];
+/// The operator listener's paths: a run, a dry run, and the three decisions (#1396).
+const NIGHT_PATHS: [&str; 5] = [
+    "/nightly/run",
+    "/nightly/dry-run",
+    "/nightly/apply/1/0",
+    "/nightly/reject/1/0",
+    "/nightly/revert/1/0",
+];
 /// Whether a run has kept its value.
 const LAST_RUNS: &str = "SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run'";
 const UNITS: &str = "SELECT COUNT(*) FROM nightly_units";
@@ -103,8 +109,8 @@ async fn the_operator_listener_serves_nothing_else() {
     }
     for path in NIGHT_PATHS {
         let url = format!("{}{path}", server.operator_url);
-        let read = server.client.get(url).send().await.unwrap();
-        assert_eq!(read.status(), 405, "{path}");
+        let read = server.client.get(url).bearer_auth(server.operator_key());
+        assert_eq!(read.send().await.unwrap().status(), 405, "{path}");
         let with_body = server.operator(path).body("{}").send().await.unwrap();
         assert_eq!(with_body.status(), 413, "{path}");
     }
@@ -175,4 +181,148 @@ async fn a_request_with_an_origin_is_403() {
     }
     assert_eq!(server.number(LAST_RUNS), 0);
     assert_eq!(server.number(UNITS), 1, "the backlog's own");
+}
+
+/// #1396: every path of the operator listener asks for the key that lies beside the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_without_the_stores_key_is_refused() {
+    let server = TestServer::start_nightly().await;
+    server.backlog(NIGHT_HOME).await;
+    for path in NIGHT_PATHS {
+        let none = server.operator_bare(path).send().await.unwrap();
+        assert_eq!(none.status(), 401, "{path}: no key");
+        let other = server.operator_bare(path).bearer_auth("0".repeat(64));
+        assert_eq!(
+            other.send().await.unwrap().status(),
+            401,
+            "{path}: another key"
+        );
+        let machine = server.operator_bare(path).bearer_auth(token("laptop"));
+        assert_eq!(
+            machine.send().await.unwrap().status(),
+            401,
+            "{path}: a machine's token"
+        );
+        // The origin is refused first, key or not.
+        let origin = server.operator(path).header("Origin", "null");
+        assert_eq!(origin.send().await.unwrap().status(), 403, "{path}");
+    }
+    assert_eq!(server.number(LAST_RUNS), 0);
+    assert_eq!(server.number(UNITS), 1, "the backlog's own");
+}
+
+/// #1396: the key is a file of the server's user alone, new at each start, and stored nowhere
+/// else.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_is_the_servers_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut server = TestServer::start_nightly().await;
+    let path = memory_engine::operator_key_path(&server.db()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let first = server.operator_key();
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    let kept: i64 = rusqlite::Connection::open(server.db())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM config WHERE instr(value, ?1) > 0",
+            [&first],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0, "the key is in no stored value");
+
+    // A link left at the path is replaced, and what it pointed at is not written.
+    server.stop().await;
+    let elsewhere = server.db().with_file_name("elsewhere");
+    std::fs::write(&elsewhere, "untouched").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    server.restart().await;
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+    assert!(
+        !std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let second = server.operator_key();
+    assert_ne!(second, first, "a new key at each start");
+    let old = server.operator_bare("/nightly/dry-run").bearer_auth(&first);
+    assert_eq!(old.send().await.unwrap().status(), 401);
+    let answer = server.operator("/nightly/dry-run").send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+}
+
+/// #1396: the owner decides a held proposal by its address, and every answer says which case
+/// it is: done, no such proposal, refused with its sentence, no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_is_asked_by_its_address() {
+    let server = TestServer::start_nightly().await;
+    for text in ["the port is 8080", "The  port is\n8080"] {
+        let captured = json!({ "capture": "final_message" });
+        server.seed(Some(NIGHT_HOME), text, captured).await;
+    }
+    server.backlog(NIGHT_HOME).await;
+    let answer = server.operator("/nightly/run").send().await.unwrap();
+    let report: RunReport = answer.json().await.unwrap();
+    let unit = report
+        .units
+        .iter()
+        .find(|unit| !unit.record.held.is_empty())
+        .expect("the two copies give a held retirement");
+    let id = unit.id.unwrap();
+    // The unit may hold a promotion beside it: the retirement's own position.
+    let at = unit
+        .record
+        .held
+        .iter()
+        .position(|held| matches!(held.delta, memory_engine::CycleDelta::Supersede { .. }))
+        .expect("a retirement among the held proposals");
+    let listener = &server;
+    let ask = |path: String| async move {
+        let answer = listener.operator(&path).send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    };
+
+    for none in [
+        format!("/nightly/apply/{id}/7"),
+        format!("/nightly/apply/{}/0", id + 100),
+        format!("/nightly/approve/{id}/{at}"),
+    ] {
+        assert_eq!(ask(none.clone()).await.0, 404, "{none}");
+    }
+    assert_eq!(ask("/nightly/apply/x/0".into()).await.0, 400);
+    let bare = server.operator_bare(&format!("/nightly/apply/{id}/{at}"));
+    assert_eq!(bare.send().await.unwrap().status(), 401);
+    assert_eq!(server.number("SELECT COUNT(*) FROM nightly_decisions"), 0);
+
+    let (status, body) = ask(format!("/nightly/apply/{id}/{at}")).await;
+    assert_eq!(status, 200, "{body}");
+    let decision: memory_engine::types::nightly::Decision = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (decision.unit, decision.position, decision.state()),
+        (id, at, "applied")
+    );
+    assert_eq!(
+        server.number("SELECT COUNT(*) FROM facts WHERE t_expired IS NOT NULL"),
+        1
+    );
+
+    let again = ask(format!("/nightly/reject/{id}/{at}")).await;
+    assert_eq!(again, (409, "the proposal is already applied".to_owned()));
+    let (status, body) = ask(format!("/nightly/revert/{id}/{at}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        server.number("SELECT COUNT(*) FROM facts WHERE t_expired IS NOT NULL"),
+        0
+    );
+    let closed = ask(format!("/nightly/revert/{id}/{at}")).await;
+    assert_eq!(
+        closed,
+        (409, "the proposal is reverted, not applied".to_owned())
+    );
 }

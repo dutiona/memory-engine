@@ -106,11 +106,30 @@ impl StoreLock {
 /// for it must find one lock. A store not created yet resolves through its directory, and a
 /// dangling link through the target SQLite would create.
 fn lock_path(db: &Path) -> io::Result<PathBuf> {
+    resolved(db).map(with_suffix)
+}
+
+/// Where a server whose nightly job is on publishes its operator key (#1396).
+///
+/// It is `db`, with its symlinks resolved as the store lock resolves them, plus
+/// `.operator-key`. The server writes the file; `memory-engine-cli nightly` reads it.
+///
+/// # Errors
+///
+/// The I/O error of resolving `db`, as for the store lock.
+pub fn operator_key_path(db: &Path) -> io::Result<PathBuf> {
+    let mut path = resolved(db)?.into_os_string();
+    path.push(".operator-key");
+    Ok(PathBuf::from(path))
+}
+
+/// `db` after symlinks, for the files that lie beside the store.
+fn resolved(db: &Path) -> io::Result<PathBuf> {
     let mut db = db.to_path_buf();
     // A bound on dangling hops; a cycle fails canonicalize with its own error.
     for _ in 0..40 {
         match db.canonicalize() {
-            Ok(target) => return Ok(with_suffix(target)),
+            Ok(target) => return Ok(target),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -131,7 +150,7 @@ fn lock_path(db: &Path) -> io::Result<PathBuf> {
             "the database path names no file",
         )
     })?;
-    Ok(with_suffix(dir.canonicalize()?.join(file)))
+    Ok(dir.canonicalize()?.join(file))
 }
 
 fn with_suffix(db: PathBuf) -> PathBuf {

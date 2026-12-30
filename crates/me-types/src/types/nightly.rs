@@ -130,6 +130,10 @@ pub struct RunLine {
     pub held: u64,
     /// The observations, every one counted, also those a unit's list left out.
     pub observed: u64,
+    /// What the owner decided on this run's proposals, by unit and position (#1396). `held`
+    /// counts what still waits.
+    #[serde(default)]
+    pub decided: Vec<Decision>,
 }
 
 /// One kept run as `nightly show` reads it (#1365): any run, where a [`RunReport`] is the last.
@@ -144,6 +148,9 @@ pub struct KeptRun {
     pub units: Vec<RunUnit>,
     /// The names of what the records point at by ID.
     pub names: RunNames,
+    /// What the owner decided on this run's proposals, by address (`<unit>/<position>`).
+    #[serde(default)]
+    pub decided: BTreeMap<String, Decision>,
 }
 
 /// One held proposal with the memories it names (#1365), addressed as `<unit>/<position>`.
@@ -158,6 +165,9 @@ pub struct Proposal {
     /// The memories it names: a promotion's one memory; a retirement's old one, then its new
     /// one; none for any other change.
     pub memories: Vec<ProposalMemory>,
+    /// What the owner decided on it; `None` while it is held.
+    #[serde(default)]
+    pub decision: Option<Decision>,
 }
 
 /// A memory that a proposal names.
@@ -225,6 +235,135 @@ pub struct RunUnit {
 pub enum NightlyTrigger {
     Schedule,
     Request,
+}
+
+/// What the owner asks of one held proposal (#1396).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalAct {
+    /// Make the change the proposal names.
+    Apply,
+    /// Record that it is refused: the same change is not held again.
+    Reject,
+    /// Undo an applied proposal.
+    Revert,
+}
+
+/// The kind of change a held proposal makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalChange {
+    /// Pin a copy of a memory, with its lineage.
+    Promote,
+    /// Expire a copy for the memory that is kept, with the `supersedes` edge.
+    Retire,
+}
+
+impl ProposalChange {
+    /// The change `delta` makes and the memory it acts on: the source of a promotion, the copy
+    /// a retirement expires. `None` for a delta that is never held.
+    #[must_use]
+    pub const fn of(delta: &CycleDelta) -> Option<(Self, FactId)> {
+        match delta {
+            CycleDelta::Promote { fact_id, .. } => Some((Self::Promote, *fact_id)),
+            CycleDelta::Supersede { old_id, .. } => Some((Self::Retire, *old_id)),
+            _ => None,
+        }
+    }
+
+    /// The word the store keeps.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Promote => "promote",
+            Self::Retire => "retire",
+        }
+    }
+}
+
+/// What the owner decided. A held proposal has no decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Applied,
+    Rejected,
+}
+
+impl Verdict {
+    /// The word the store keeps.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// The owner's decision on the proposal at `unit`/`position`, as kept (#1396). It is written in
+/// the transaction of the change it records, and a proposal is decided once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub unit: i64,
+    pub position: usize,
+    pub change: ProposalChange,
+    /// The memory acted on: the source of a promotion, the copy retired.
+    pub fact_id: FactId,
+    pub decision: Verdict,
+    pub decided_at: Timestamp,
+    /// What an applied decision made: the pinned copy, or the `supersedes` edge.
+    pub made: Option<i64>,
+    /// When an applied decision was undone. A reverted proposal is closed.
+    pub reverted_at: Option<Timestamp>,
+    /// The unit's ground and the checks that passed. It lists what ran and nothing else.
+    pub trace: serde_json::Value,
+}
+
+impl Decision {
+    /// `applied`, `rejected` or `reverted`: how a proposal that is no longer held is shown.
+    #[must_use]
+    pub const fn state(&self) -> &'static str {
+        match (self.decision, &self.reverted_at) {
+            (Verdict::Rejected, _) => "rejected",
+            (Verdict::Applied, None) => "applied",
+            (Verdict::Applied, Some(_)) => "reverted",
+        }
+    }
+}
+
+/// A decision that is kept, with what the vector index said afterwards. The index is told after
+/// the commit, and its failure (`MemoryError::IndexInconsistent`) does not undo the decision.
+#[derive(Debug)]
+pub struct Decided {
+    pub decision: Decision,
+    pub index: crate::error::Result<()>,
+}
+
+/// Why a decision is refused, with nothing written. IDs and fixed words only.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProposalRefusal {
+    /// The address already has a decision.
+    #[error("the proposal is already {0}")]
+    Decided(&'static str),
+    /// The same change to the same memory was decided at another address.
+    #[error("the same change to memory {0} was already decided")]
+    SameChange(FactId),
+    /// A memory the proposal names is no longer as its ground needs it.
+    #[error("memory {0} changed since the report")]
+    Changed(FactId),
+    /// Only an applied proposal is reverted.
+    #[error("the proposal is {0}, not applied")]
+    NotApplied(&'static str),
+    /// What an applied decision wrote no longer stands as written.
+    #[error("what was applied changed since: {0} {1}")]
+    AppliedChanged(&'static str, i64),
+    /// A kind of proposal that cannot be decided.
+    #[error("{0} cannot be decided yet")]
+    Unsupported(&'static str),
+    /// Today's redaction would change what a promotion copies.
+    #[error("memory {0} holds what today's redaction would change")]
+    NotClean(FactId),
 }
 
 /// A text without its layout and case: what two copies of one memory share (ADR-0022 §5).

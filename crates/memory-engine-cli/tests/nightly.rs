@@ -13,7 +13,7 @@ use memory_engine::types::nightly::{
 use memory_engine::{CycleDelta, MemoryEngine, PromotionProvenance, StoreLock};
 use predicates::prelude::*;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The plan's sample, verbatim.
@@ -44,11 +44,39 @@ fn cli() -> Command {
     cmd
 }
 
-/// An operator listener that answers `route` with `answer`, and 404 elsewhere.
+/// The key a server would have published beside the store of [`asking`].
+const KEY: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+/// A store's path with an operator key beside it, as a running server leaves it (#1396).
+fn keyed_store() -> &'static std::path::Path {
+    static STORE: std::sync::OnceLock<(TempDir, std::path::PathBuf)> = std::sync::OnceLock::new();
+    let (_, db) = STORE.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("memory.db");
+        std::fs::write(
+            memory_engine::operator_key_path(&db).unwrap(),
+            format!("{KEY}\n"),
+        )
+        .unwrap();
+        (dir, db)
+    });
+    db
+}
+
+/// [`cli`] on the store of [`keyed_store`]: what a request to the server needs.
+fn asking() -> Command {
+    let mut cmd = cli();
+    cmd.arg("--db").arg(keyed_store());
+    cmd
+}
+
+/// An operator listener that answers `route` with `answer` to a caller that sends the store's
+/// key, and 404 elsewhere.
 async fn listener(route: &str, answer: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(route))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
         .respond_with(answer)
         .mount(&server)
         .await;
@@ -170,6 +198,7 @@ async fn nightly_runs_beside_a_held_store_lock() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("memory.db");
     drop(MemoryEngine::builder(4).path(db.clone()).build().unwrap());
+    std::fs::write(memory_engine::operator_key_path(&db).unwrap(), KEY).unwrap();
     let _held = StoreLock::acquire(&db).unwrap();
     let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
     let answer = ResponseTemplate::new(200).set_body_json(&report);
@@ -183,7 +212,7 @@ async fn nightly_runs_beside_a_held_store_lock() {
         .assert()
         .success()
         .stdout(SAMPLE);
-    let out = cli()
+    let out = asking()
         .args(["--format", "json", "nightly", "--operator-port", &port])
         .assert()
         .success()
@@ -227,7 +256,7 @@ async fn a_dry_run_asks_for_a_dry_run() {
     let server = listener("/nightly/dry-run", answer).await;
 
     // The server's own variable names the port, and no store is named at all.
-    cli()
+    asking()
         .env(
             "MEMORY_MCP_OPERATOR_PORT",
             server.address().port().to_string(),
@@ -274,7 +303,7 @@ async fn a_proxy_in_the_environment_is_ignored() {
     // A call sent through this proxy would find nothing there.
     let dead = format!("http://127.0.0.1:{}", dead_port());
 
-    let mut cmd = cli();
+    let mut cmd = asking();
     for variable in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         cmd.env(variable, &dead);
     }
@@ -289,7 +318,7 @@ async fn a_proxy_in_the_environment_is_ignored() {
 #[tokio::test]
 async fn a_busy_and_an_absent_server_are_told_apart() {
     let refused = |port: u16, line: String| {
-        cli()
+        asking()
             .args(["nightly", "--operator-port", &port.to_string()])
             .assert()
             .failure()
@@ -432,8 +461,8 @@ async fn list_prints_every_kept_run() {
     assert_eq!(
         lines,
         serde_json::json!([
-            { "run": LAST, "units": 1, "failed": 1, "held": 0, "observed": 0 },
-            { "run": OLDER, "units": 1, "failed": 0, "held": 1, "observed": 0 },
+            { "run": LAST, "units": 1, "failed": 1, "held": 0, "observed": 0, "decided": [] },
+            { "run": OLDER, "units": 1, "failed": 0, "held": 1, "observed": 0, "decided": [] },
         ])
     );
 
@@ -508,6 +537,64 @@ async fn show_prints_a_run_as_status_prints_the_last() {
     assert!(
         plain.starts_with(&format!("nightly.run={LAST}\nnightly.trigger=request\n")),
         "{plain}"
+    );
+}
+
+/// #1396: once the owner has decided, `list` and `show` say the state in place of `held`, and
+/// `held` counts what still waits.
+#[tokio::test]
+async fn list_and_show_say_what_was_decided_and_when() {
+    use memory_engine::types::nightly::ProposalAct;
+
+    let kept = kept().await;
+    let mut engine = MemoryEngine::builder(4)
+        .path(kept.db.clone())
+        .build()
+        .unwrap();
+    let decision = engine
+        .decide_proposal(kept.unit, 0, ProposalAct::Reject)
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    let at = decision.decided_at.to_utc_seconds();
+    let (unit, copy, original) = (kept.unit, kept.copy, kept.original);
+    let change = format!("retire memory {copy} for memory {original}: identical text");
+
+    assert_eq!(
+        read(&kept.db, "table", &["list"]),
+        format!(
+            "{LAST}: 1 units, 1 failed, 0 held, 0 observed\n\
+             {OLDER}: 1 units, 0 failed, 0 held, 0 observed\n  rejected {unit}/0 ({at})\n"
+        )
+    );
+    assert!(read(&kept.db, "plain", &["list"]).ends_with(&format!(
+        "run={OLDER} units=1 failed=0 held=0 observed=0\n\
+             decision={unit}/0 run={OLDER} state=rejected at={at}\n"
+    )));
+    assert_eq!(
+        read(&kept.db, "table", &["show", OLDER]),
+        format!(
+            "nightly job: run {OLDER}; 1 units, 0 failed\n  \
+             user:alice/project:p: 2 read, 0 applied, 0 held, 0 refused, 0 observed\n    \
+             rejected {unit}/0 ({at}): {change}\n"
+        )
+    );
+    let plain = read(&kept.db, "plain", &["show", OLDER]);
+    assert!(plain.contains("nightly.unit.0.held=0\n"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "nightly.unit.0.rejected.0={change}\nnightly.unit.0.rejected.0.at={at}\n"
+        )),
+        "{plain}"
+    );
+    assert!(!plain.contains(".held.0="), "{plain}");
+    let address = format!("{unit}/0");
+    assert!(
+        read(&kept.db, "table", &["show", &address])
+            .starts_with(&format!("rejected {address} ({at}): {change}\n"))
+    );
+    assert!(
+        read(&kept.db, "plain", &["show", &address]).contains(&format!("decision=rejected {at}\n"))
     );
 }
 
@@ -635,12 +722,19 @@ async fn list_and_show_run_beside_a_writer_and_never_migrate() {
 }
 
 #[tokio::test]
-async fn a_run_request_still_needs_no_db_and_list_needs_one() {
+async fn every_nightly_command_needs_the_store() {
     let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
     let answer = ResponseTemplate::new(200).set_body_json(&report);
     let server = listener("/nightly/run", answer).await;
     let port = server.address().port().to_string();
+    // A request needs the store's path for the key beside it, and makes no call without it.
     cli()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("give --db"));
+    assert_eq!(asked(&server).await, Vec::<String>::new());
+    asking()
         .args(["nightly", "--operator-port", &port])
         .assert()
         .success()
@@ -663,4 +757,123 @@ async fn a_run_request_still_needs_no_db_and_list_needs_one() {
         ));
     // No request was made for a read.
     assert_eq!(asked(&server).await, ["/nightly/run"]);
+}
+
+/// #1396: the request carries the key that lies beside the store, and a store with no key, or
+/// one this user cannot read, sends nothing and names the file.
+#[tokio::test]
+async fn a_request_carries_the_stores_key() {
+    let report = report(NightlyTrigger::Schedule, [Some(17), Some(18)]);
+    let answer = ResponseTemplate::new(200).set_body_json(&report);
+    let server = listener("/nightly/run", answer).await;
+    let port = server.address().port().to_string();
+    asking()
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .success();
+    let sent = server.received_requests().await.unwrap();
+    let value = sent[0].headers.get("authorization").unwrap();
+    assert_eq!(value.to_str().unwrap(), format!("Bearer {KEY}"));
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("memory.db");
+    let key = memory_engine::operator_key_path(&db).unwrap();
+    cli()
+        .arg("--db")
+        .arg(&db)
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("cannot read the operator key"))
+        .stderr(predicate::str::contains(key.to_str().unwrap()))
+        .stderr(predicate::str::contains("is the nightly job on"));
+    // A server that refuses the key says so in plain words.
+    std::fs::write(&key, "another").unwrap();
+    cli()
+        .arg("--db")
+        .arg(&db)
+        .args(["nightly", "--operator-port", &port])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("404"));
+    assert_eq!(
+        asked(&server).await.len(),
+        2,
+        "the store with no key asked nothing"
+    );
+}
+
+/// #1396: `apply`, `reject` and `revert` ask the server by the proposal's address, print its
+/// decision, and give its refusal as the error. A bad address asks nothing.
+#[tokio::test]
+async fn a_decision_is_asked_of_the_server() {
+    let decision = serde_json::json!({
+        "unit": 17, "position": 1, "change": "retire", "fact_id": 77, "decision": "applied",
+        "decided_at": "2026-12-29T10:00:00Z", "made": 5, "reverted_at": null,
+        "trace": { "ground": "identical text", "checks": [] }
+    });
+    let answer = ResponseTemplate::new(200).set_body_json(&decision);
+    let server = listener("/nightly/apply/17/1", answer).await;
+    Mock::given(method("POST"))
+        .and(path("/nightly/revert/17/1"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_string("the proposal is held, not applied"),
+        )
+        .mount(&server)
+        .await;
+    let port = server.address().port().to_string();
+    let ask = |words: &[&str]| {
+        let mut cmd = asking();
+        cmd.args(["nightly", "--operator-port", &port]).args(words);
+        cmd.assert()
+    };
+
+    ask(&["apply", "17/1"])
+        .success()
+        .stdout("applied 17/1 (2026-12-29T10:00:00Z)\n");
+    let mut plain = asking();
+    plain
+        .args([
+            "--format",
+            "plain",
+            "nightly",
+            "--operator-port",
+            &port,
+            "apply",
+            "17/1",
+        ])
+        .assert()
+        .success()
+        .stdout("decision=17/1 state=applied at=2026-12-29T10:00:00Z\n");
+    ask(&["revert", "17/1"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "the proposal is held, not applied",
+        ));
+    // No such proposal: the mock answers 404 for any other address.
+    ask(&["reject", "17/2"])
+        .failure()
+        .stderr(predicate::str::contains("no proposal at 17/2"));
+    let before = asked(&server).await.len();
+    for wrong in ["17", "17/x", "a/1"] {
+        ask(&["apply", wrong])
+            .failure()
+            .stderr(predicate::str::contains("<unit>/<position>"));
+    }
+    assert_eq!(
+        asked(&server).await.len(),
+        before,
+        "a bad address asks nothing"
+    );
+    assert_eq!(
+        asked(&server).await,
+        [
+            "/nightly/apply/17/1",
+            "/nightly/apply/17/1",
+            "/nightly/revert/17/1",
+            "/nightly/reject/17/2"
+        ]
+    );
 }

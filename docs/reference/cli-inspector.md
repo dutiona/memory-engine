@@ -24,7 +24,7 @@ cargo build -p memory-engine-cli --release
 
 ### Usage
 
-Every command but a run request of `nightly` and `bootstrap --server-url` (below) requires `--db <path>` (or set
+Every command but `bootstrap --server-url` (below) requires `--db <path>` (or set
 `MEMORY_ENGINE_DB` env
 var):
 
@@ -47,7 +47,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
   `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
-  and a run request of `nightly`, which opens no store: the running server does its writing.
+  and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`), which opens no store: the running
+  server does its writing.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
 processes and containers on one host that share the store's volume, never across hosts or on a network filesystem.
@@ -184,13 +185,14 @@ snapshot, and an `import` of that snapshot would record it. The first fact gives
 #### `nightly` — Ask the Server for a Run, Read the Kept Runs
 
 ```bash
-memory-engine-cli nightly --dry-run
-memory-engine-cli nightly
-podman exec <container> memory-engine-cli nightly   # in the server's container
+memory-engine-cli --db <db> nightly --dry-run
+memory-engine-cli --db <db> nightly
+podman exec <container> memory-engine-cli --db <db> nightly   # in the server's container
 ```
 
 Asks the running server for one run of [the nightly job](mcp-server.md#the-nightly-job), on demand, and prints its
-report. It needs no `--db`: it opens no store and takes no lock. It calls `127.0.0.1` only, through no proxy and
+report. It opens no store and takes no lock; `--db` names the store, whose operator key it reads and sends (the
+file beside it, readable by the server's user alone). It calls `127.0.0.1` only, through no proxy and
 following no redirect, so it runs on the server's host or in its container, and the job must be on
 (`--nightly-at` on the server).
 
@@ -217,8 +219,8 @@ nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segme
 - One line per unit, by the Home's scope path (`home <id>` if the scope is gone): the memories it read, what it applies,
   holds, refuses and observes; `more to read` when it took its 256 and others may remain. A failed unit shows the class
   of its error.
-- `held <unit>/<position>`: a proposal, its address and its ground. Nothing acts on it yet. Look a memory up with
-  `inspect <id>`.
+- `held <unit>/<position>`: a proposal, its address and its ground. `nightly apply`, `reject` and `revert` decide it.
+  Look a memory up with `inspect <id>`.
 - `no summary`: a session segment that ended with no final message, or on an error.
 
 `--format json` prints the report itself (`status` puts it under `nightly`):
@@ -255,13 +257,13 @@ read. `--operator-port` is ignored: the server's container sets it in the enviro
 
 The first value is the run's key: its start, to the microsecond. `--format plain` prints
 `run=<key> units=<n> failed=<n> held=<n> observed=<n>` per run, `--format json` a list of
-`{run, units, failed, held, observed}`.
+`{run, units, failed, held, observed, decided}`.
 
 `show <key>` prints one run with its units, in the formats of a run request above. The store keeps a run's trigger, its
 end and its waiting count for the last run only. So an older run starts with
 `nightly job: run <key>; <n> units, <n> failed`, and its plain format has no `nightly.trigger`, `nightly.ended_at`,
 `nightly.segments` or `nightly.waiting` line. In plain, `nightly.run` is the key for any run, the last
-included. The JSON is `{run, last, units, names}`: `last` is the `run` member of a
+included. The JSON is `{run, last, units, names, decided}`: `last` is the `run` member of a
 report for the last run, and `null` for an older one.
 
 `show <unit>/<position>` prints one held proposal, then each memory it names as the store holds it now: a promotion's
@@ -277,12 +279,37 @@ held 17/1: retire memory 77 for memory 45: identical text
   retired or forgotten since). An erased memory reads `#77 [erased]`. A proposal stays listed whatever became of its
   memories.
 - `--format plain`: `proposal=`, `change=`, then `memory.<n>.id`, `.state` (`active`, `gone` or `erased`), `.kind`,
-  `.home` and `.content`. `--format json`: `{unit, position, held, memories: [{id, found}]}`, `found` being
+  `.home` and `.content`. `--format json`: `{unit, position, held, decision, memories: [{id, found}]}`, `found` being
   `{content, kind, home, active}` or `null` once erased.
 - Control characters of a text are escaped in the table and plain formats; JSON holds the text as stored.
 
 Both exit 1 with one line for a key that no kept run has (`no kept run <key>`), an address that holds no proposal
-(`no proposal at <unit>/<position>`), or an address that is not two whole numbers. Nothing acts on a proposal yet.
+(`no proposal at <unit>/<position>`), or an address that is not two whole numbers.
+
+Once the owner has decided a proposal, `list` prints one indented line for it under its run, and `show`, of a run or
+of a proposal, says it in the proposal's first words in place of `held`: `applied 17/1 (<when>)`, `rejected 17/1 (<when>)`
+or `reverted 17/1 (<when>, applied <when>)`. In the plain format `list` and `show <unit>/<position>` print a `decision=`
+line, and `show <run>` prints the proposal under its state (`nightly.unit.0.applied.1=…`) with its time
+(`nightly.unit.0.applied.1.at=`). As JSON, a run has `decided` and a proposal has `decision`. `held` counts what still
+waits, in `list` and in a unit's line.
+
+##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
+
+```bash
+memory-engine-cli --db <db> nightly apply 17/1
+memory-engine-cli --db <db> nightly reject 17/0
+memory-engine-cli --db <db> nightly revert 17/1
+```
+
+Each asks the running server and opens no store. `apply` makes the change the proposal names, after the server has
+checked it against the store as it is now; `reject` records the refusal, and the same change is not held again; `revert`
+undoes an applied proposal while what it wrote still stands as written. Each prints the decision
+(`applied 17/1 (<when>)`; the whole record with `--format json`). A refusal exits 1 with the server's sentence, such as
+`memory 77 changed since the report` or `the proposal is already applied`.
+
+Every `nightly` command needs `--db`. `list` and `show` read the store and ask the server nothing. A run request and
+the three decisions read the operator key that the server publishes beside its store, a file of the server's user
+alone: where the server runs in a container, run them inside it.
 
 #### `export -o <path>` — Export State
 

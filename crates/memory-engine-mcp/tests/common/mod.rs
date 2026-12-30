@@ -757,7 +757,11 @@ impl TestServer {
             let operator = OperatorListener::bind(0).await.unwrap();
             self.operator_url = format!("http://{}", operator.local_addr().unwrap());
             let at = DailyTime::parse(&half_a_day_from_now()).unwrap();
-            Some(Scheduled::new(&server, at, operator).await.unwrap())
+            Some(
+                Scheduled::new(&server, at, operator, &self.db())
+                    .await
+                    .unwrap(),
+            )
         } else {
             None
         };
@@ -1283,7 +1287,18 @@ impl TestServer {
 
     /// A POST to `path` on the operator listener of [`start_nightly`](Self::start_nightly).
     pub fn operator(&self, path: &str) -> reqwest::RequestBuilder {
+        self.operator_bare(path).bearer_auth(self.operator_key())
+    }
+
+    /// The same POST with no key: what a caller that cannot read the store's key sends.
+    pub fn operator_bare(&self, path: &str) -> reqwest::RequestBuilder {
         self.client.post(format!("{}{path}", self.operator_url))
+    }
+
+    /// The key the server published beside its store (#1396).
+    pub fn operator_key(&self) -> String {
+        let path = memory_engine::operator_key_path(&self.db()).unwrap();
+        std::fs::read_to_string(path).unwrap().trim().to_owned()
     }
 
     /// A memory at the scope path `home` beside a failed unit of it, which puts the Home on the

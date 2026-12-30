@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use memory_engine::error::{CycleError, MemoryError};
 use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
 use memory_engine::types::nightly::{
-    NightlyRun, NightlyTrigger, NoSummary, ReportedDelta, RunNames, RunUnit, SegmentName,
-    UnitRecord,
+    Decision, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, ProposalChange, ProposalRefusal,
+    ReportedDelta, RunNames, RunUnit, SegmentName, UnitRecord, Verdict,
 };
 use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
@@ -571,6 +571,7 @@ async fn the_kept_runs_and_a_proposal_are_read_without_an_engine() {
         failed: 0,
         held,
         observed: 0,
+        decided: Vec::new(),
     };
     let (older, last) = ("2026-12-26T01:15:00.000000Z", "2026-12-26T02:15:00.000000Z");
     assert_eq!(
@@ -715,5 +716,747 @@ async fn a_tagged_user_memory_is_not_treated_otherwise() {
         .filter(|h| matches!(h.delta, CycleDelta::Supersede { .. }))
         .collect();
     assert_eq!(retirements, [&held(copy, theirs)]);
+    assert_eq!(record.refused, []);
+}
+
+// ── The owner's decisions (#1396) ────────────────────────────────────────────
+
+impl Store {
+    /// Run a statement behind the engine's back: what another writer did since the report.
+    fn sql(&self, statement: &str) {
+        Connection::open(&self.db)
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    }
+
+    /// What a decision may change, row by row: nothing here moves on a refusal.
+    fn state(&self) -> Vec<Vec<Vec<Value>>> {
+        [
+            "SELECT id, t_expired, t_invalid, is_pinned, scope_id FROM facts ORDER BY id",
+            "SELECT id, source_fact_id, target_fact_id, t_expired FROM edges ORDER BY id",
+            "SELECT * FROM nightly_decisions ORDER BY unit, position",
+            "SELECT COUNT(*) FROM events",
+        ]
+        .map(|sql| self.rows(sql))
+        .to_vec()
+    }
+
+    /// Two captured copies of one text, and the kept unit that holds "retire `copy` for
+    /// `first`" at position 0. Returns `(unit, copy, first)`.
+    async fn held_retirement(&self) -> (i64, i64, i64) {
+        let first = self.add("the port is 8080", E2, captured()).await;
+        let copy = self.add("The  port is\n8080", E2, captured()).await;
+        let unit = self.prepare(run(1)).await;
+        let kept = self.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(kept.record.held, [held(copy, first)]);
+        (kept.id.unwrap(), copy, first)
+    }
+
+    async fn decide(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+    ) -> Result<Decision, MemoryError> {
+        self.engine.decide_proposal(unit, position, act).await
+    }
+
+    fn expired(&self, id: i64) -> bool {
+        self.rows(&format!("SELECT t_expired FROM facts WHERE id = {id}"))[0][0] != Value::Null
+    }
+}
+
+/// The refusal a decision ended with.
+fn refusal(result: Result<Decision, MemoryError>) -> ProposalRefusal {
+    match result {
+        Err(MemoryError::Cycle(CycleError::Proposal(refusal))) => refusal,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_applied_retirement_expires_the_copy_with_its_edge() {
+    let store = Store::new().await;
+    let (unit, copy, first) = store.held_retirement().await;
+    let facts = store.rows("SELECT COUNT(*) FROM facts");
+
+    let decision = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+
+    assert_eq!(
+        (decision.change, decision.fact_id, decision.decision),
+        (ProposalChange::Retire, copy, Verdict::Applied)
+    );
+    assert_eq!((decision.state(), decision.reverted_at), ("applied", None));
+    assert_eq!(decision.trace["ground"], "identical text");
+    assert!(store.expired(copy) && !store.expired(first));
+    // Expired in transaction time: its validity is not ended, and no row is gone.
+    let copy_row = store.rows(&format!("SELECT t_invalid FROM facts WHERE id = {copy}"));
+    assert_eq!(copy_row[0][0], Value::Null);
+    assert_eq!(store.rows("SELECT COUNT(*) FROM facts"), facts);
+    let edge = store
+        .rows("SELECT id, source_fact_id, target_fact_id, relation_type, t_expired FROM edges");
+    assert_eq!(
+        edge,
+        [vec![
+            Value::Integer(decision.made.unwrap()),
+            Value::Integer(first),
+            Value::Integer(copy),
+            Value::Text("supersedes".into()),
+            Value::Null,
+        ]]
+    );
+    // The effect and its record are one: the kept row says what was made, and when.
+    let kept = store.rows("SELECT decision, made, decided_at, reverted_at FROM nightly_decisions");
+    assert_eq!(kept[0][0], Value::Text("applied".into()));
+    assert_eq!(kept[0][1], Value::Integer(decision.made.unwrap()));
+    let expired_at = store.rows(&format!("SELECT t_expired FROM facts WHERE id = {copy}"));
+    assert_eq!(kept[0][2], expired_at[0][0]);
+
+    // Decided once: every further act but a revert is refused, and writes nothing.
+    let after = store.state();
+    for act in [ProposalAct::Apply, ProposalAct::Reject] {
+        let again = refusal(store.decide(unit, 0, act).await);
+        assert_eq!(again, ProposalRefusal::Decided("applied"));
+    }
+    assert_eq!(store.state(), after);
+}
+
+#[tokio::test]
+async fn apply_refuses_what_changed_and_writes_nothing() {
+    // What another writer did to the copy (2) or the memory kept (1) since the report.
+    let changes = [
+        (
+            "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = 2",
+            2,
+        ),
+        (
+            "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = 1",
+            1,
+        ),
+        (
+            "UPDATE facts SET t_invalid = '2026-12-27T00:00:00Z' WHERE id = 1",
+            1,
+        ),
+        (
+            "UPDATE facts SET scope_id = (SELECT MIN(id) FROM scopes WHERE id > 1) WHERE id = 2",
+            2,
+        ),
+        ("UPDATE facts SET is_pinned = 1 WHERE id = 2", 2),
+        ("UPDATE facts SET metadata = '{}' WHERE id = 2", 2),
+        (
+            "UPDATE facts SET content = 'the port is 9090' WHERE id = 1",
+            2,
+        ),
+        ("DELETE FROM facts WHERE id = 1", 1),
+    ];
+    for (change, named) in changes {
+        let store = Store::new().await;
+        let (unit, copy, first) = store.held_retirement().await;
+        assert_eq!((first, copy), (1, 2), "the statements name the rows");
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+        assert_eq!(refused, ProposalRefusal::Changed(named), "{change}");
+        assert_eq!(store.state(), before, "{change}");
+    }
+
+    // An address that is none: not a unit, not a position of it.
+    let store = Store::new().await;
+    let (unit, ..) = store.held_retirement().await;
+    let before = store.state();
+    for (unit, position) in [(unit + 1, 0), (unit, 1)] {
+        for act in [ProposalAct::Apply, ProposalAct::Reject, ProposalAct::Revert] {
+            let missing = store.decide(unit, position, act).await;
+            assert!(
+                matches!(missing, Err(MemoryError::NotFound(_))),
+                "{missing:?}"
+            );
+        }
+    }
+    assert_eq!(store.state(), before);
+}
+
+#[tokio::test]
+async fn reject_records_and_changes_nothing_else() {
+    let store = Store::new().await;
+    let (unit, copy, _) = store.held_retirement().await;
+    let before = store.state();
+
+    let decision = store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+
+    assert_eq!(
+        (decision.decision, decision.made),
+        (Verdict::Rejected, None)
+    );
+    assert_eq!((decision.state(), decision.fact_id), ("rejected", copy));
+    let mut after = store.state();
+    assert_eq!(after[2].len(), 1, "the decision's row");
+    after[2].clear();
+    assert_eq!(after, {
+        let mut before = before;
+        before[2].clear();
+        before
+    });
+
+    let kept = store.state();
+    for act in [ProposalAct::Apply, ProposalAct::Reject] {
+        let again = refusal(store.decide(unit, 0, act).await);
+        assert_eq!(again, ProposalRefusal::Decided("rejected"));
+    }
+    let revert = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+    assert_eq!(revert, ProposalRefusal::NotApplied("rejected"));
+    assert_eq!(store.state(), kept);
+}
+
+impl Store {
+    /// A captured how-to note and the kept unit that holds its promotion at position 0.
+    /// Returns `(unit, note)`.
+    async fn held_promotion(&self) -> (i64, i64) {
+        let note = self
+            .add("how to rebase: fetch first", E1, how_to(captured()))
+            .await;
+        let unit = self.prepare(run(1)).await;
+        let kept = self.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(promotions(&kept.record).len(), 1);
+        (kept.id.unwrap(), note)
+    }
+}
+
+/// ADR-0022 §7 as amended (the owner, 2026-12-30): their `apply` is the gate of a promotion.
+#[tokio::test]
+async fn an_applied_promotion_pins_one_copy_with_its_lineage() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+
+    let decision = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+
+    assert_eq!(
+        (decision.change, decision.fact_id, decision.state()),
+        (ProposalChange::Promote, note, "applied")
+    );
+    let copy = decision.made.unwrap();
+    assert_ne!(copy, note);
+    // One pinned copy at the note's Home, with its text, the provenance and the lineage; the
+    // note itself is untouched.
+    let rows = store.rows(&format!(
+        "SELECT f.is_pinned, f.t_expired IS NULL, f.scope_id = n.scope_id, f.content = n.content,
+                json_extract(f.metadata, '$.promotion_provenance.method_version')
+           FROM facts f, facts n WHERE f.id = {copy} AND n.id = {note}"
+    ));
+    assert_eq!(
+        rows,
+        [vec![
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Text("how-to-tag-v1".into()),
+        ]]
+    );
+    let lineage = store.rows(&format!(
+        "SELECT COUNT(*) FROM lineage WHERE wisdom_fact_id = {copy}"
+    ));
+    assert_eq!(lineage, [vec![Value::Integer(1)]]);
+    let source = store.rows(&format!(
+        "SELECT is_pinned, t_expired IS NULL FROM facts WHERE id = {note}"
+    ));
+    assert_eq!(source, [vec![Value::Integer(0), Value::Integer(1)]]);
+    assert!(
+        decision.trace["checks"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+    );
+
+    // Once: a second apply is refused and pins nothing more.
+    let after = store.state();
+    let again = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+    assert_eq!(again, ProposalRefusal::Decided("applied"));
+    assert_eq!(store.state(), after);
+    // And no later unit proposes the copy in its turn.
+    let next = store.unit(run(2)).await;
+    assert!(next.held.is_empty(), "{:?}", next.held);
+}
+
+#[tokio::test]
+async fn a_reverted_promotion_expires_its_copy_and_leaves_the_source() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    let copy = store
+        .decide(unit, 0, ProposalAct::Apply)
+        .await
+        .unwrap()
+        .made
+        .unwrap();
+
+    let reverted = store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+
+    assert_eq!(reverted.state(), "reverted");
+    assert!(store.expired(copy) && !store.expired(note));
+    let kept = store.rows(&format!(
+        "SELECT COUNT(*) FROM lineage WHERE wisdom_fact_id = {copy}"
+    ));
+    assert_eq!(kept, [vec![Value::Integer(1)]], "its row and lineage stay");
+    let again = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+    assert_eq!(again, ProposalRefusal::Decided("reverted"));
+}
+
+#[tokio::test]
+async fn a_promotion_refuses_what_changed_and_writes_nothing() {
+    // What happened to the note (1) since the report.
+    let changes = [
+        "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = 1",
+        "UPDATE facts SET t_invalid = '2026-12-27T00:00:00Z' WHERE id = 1",
+        "UPDATE facts SET scope_id = (SELECT MIN(id) FROM scopes WHERE id > 1) WHERE id = 1",
+        "UPDATE facts SET is_pinned = 1 WHERE id = 1",
+        "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+         SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = 1",
+        "DELETE FROM facts WHERE id = 1",
+    ];
+    for change in changes {
+        let store = Store::new().await;
+        let (unit, note) = store.held_promotion().await;
+        assert_eq!(note, 1, "the statements name the row");
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+        assert_eq!(refused, ProposalRefusal::Changed(note), "{change}");
+        assert_eq!(store.state(), before, "{change}");
+    }
+
+    // After an apply: the copy unpinned or expired, or its source gone, and no revert.
+    let later = [
+        (
+            "UPDATE facts SET is_pinned = 0 WHERE id = 2",
+            ProposalRefusal::AppliedChanged("memory", 2),
+        ),
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 2",
+            ProposalRefusal::AppliedChanged("memory", 2),
+        ),
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 1",
+            ProposalRefusal::Changed(1),
+        ),
+    ];
+    for (change, expected) in later {
+        let store = Store::new().await;
+        let (unit, _) = store.held_promotion().await;
+        let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        assert_eq!(applied.made, Some(2), "the statements name the rows");
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+        assert_eq!(refused, expected, "{change}");
+        assert_eq!(store.state(), before, "{change}");
+    }
+}
+
+/// A promotion copies its source's text: what today's redaction would change is refused,
+/// with nothing rewritten on the way.
+#[tokio::test]
+async fn a_promotion_whose_text_redaction_now_changes_is_refused() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    // The denylist grew after the capture: the same store, opened with it.
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
+    drop(engine);
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["rebase".into()])
+        .build()
+        .unwrap();
+    let store = Store {
+        _dir: dir,
+        db,
+        engine,
+    };
+    let before = store.state();
+
+    let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+
+    assert_eq!(refused, ProposalRefusal::NotClean(note));
+    assert_eq!(store.state(), before);
+    // Rejecting it needs no clean text.
+    let rejected = store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+    assert_eq!(
+        (rejected.change, rejected.fact_id),
+        (ProposalChange::Promote, note)
+    );
+}
+
+#[tokio::test]
+async fn a_reverted_retirement_is_active_again_and_its_edge_expired() {
+    let store = Store::new().await;
+    let (unit, copy, first) = store.held_retirement().await;
+    let held_state = store.state();
+    // Held, then rejected elsewhere: only an applied proposal is reverted.
+    let not_applied = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+    assert_eq!(not_applied, ProposalRefusal::NotApplied("held"));
+    assert_eq!(store.state(), held_state);
+
+    let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    let reverted = store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+
+    assert_eq!(reverted.state(), "reverted");
+    assert_eq!(
+        (reverted.made, reverted.decided_at),
+        (applied.made, applied.decided_at)
+    );
+    assert!(reverted.reverted_at.is_some());
+    assert!(!store.expired(copy) && !store.expired(first));
+    let edges = store.rows("SELECT COUNT(*), COUNT(t_expired) FROM edges");
+    assert_eq!(
+        edges,
+        [vec![Value::Integer(1), Value::Integer(1)]],
+        "kept, and expired"
+    );
+    // The same after a reopen: the store, not a mirror, holds it.
+    drop(store.engine);
+    let engine = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
+    let active: bool = Connection::open(&store.db)
+        .unwrap()
+        .query_row(
+            "SELECT t_expired IS NULL FROM facts WHERE id = ?1",
+            [copy],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(active);
+
+    // A reverted proposal is closed.
+    for (act, state) in [
+        (ProposalAct::Revert, ProposalRefusal::NotApplied("reverted")),
+        (ProposalAct::Apply, ProposalRefusal::Decided("reverted")),
+        (ProposalAct::Reject, ProposalRefusal::Decided("reverted")),
+    ] {
+        let again = engine.decide_proposal(unit, 0, act).await;
+        assert_eq!(refusal(again), state);
+    }
+}
+
+#[tokio::test]
+async fn revert_refuses_what_changed_since_and_writes_nothing() {
+    // After the apply: what happened to the retired copy (2), the kept memory (1) or the edge.
+    let changes = [
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 2",
+            "memory",
+            2,
+        ),
+        (
+            "UPDATE facts SET scope_id = (SELECT MIN(id) FROM scopes WHERE id > 1) WHERE id = 2",
+            "memory",
+            2,
+        ),
+        (
+            "DELETE FROM edges; DELETE FROM facts WHERE id = 2",
+            "memory",
+            2,
+        ),
+        (
+            "UPDATE edges SET t_expired = '2027-01-01T00:00:00Z'",
+            "edge",
+            0,
+        ),
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 1",
+            "memory",
+            1,
+        ),
+        (
+            "UPDATE facts SET scope_id = (SELECT MIN(id) FROM scopes WHERE id > 1) WHERE id = 1",
+            "memory",
+            1,
+        ),
+        // A forget of the kept memory since then: its copy, whose case differs, stays out.
+        (
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+          SELECT content_hash, '2027-01-01T00:00:00Z' FROM facts WHERE id = 1",
+            "memory",
+            2,
+        ),
+    ];
+    for (change, what, named) in changes {
+        let store = Store::new().await;
+        let (unit, copy, first) = store.held_retirement().await;
+        assert_eq!((first, copy), (1, 2), "the statements name the rows");
+        let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+        let named = if what == "edge" {
+            applied.made.unwrap()
+        } else {
+            named
+        };
+        assert_eq!(
+            refused,
+            ProposalRefusal::AppliedChanged(what, named),
+            "{change}"
+        );
+        assert_eq!(store.state(), before, "{change}");
+    }
+}
+
+/// Two asks at once decide once: one is done, the other is refused, and one copy is pinned.
+#[tokio::test]
+async fn two_applies_at_once_pin_one_copy() {
+    let store = Store::new().await;
+    let (unit, _note) = store.held_promotion().await;
+
+    let (one, other) = tokio::join!(
+        store.decide(unit, 0, ProposalAct::Apply),
+        store.decide(unit, 0, ProposalAct::Apply)
+    );
+
+    let (done, late) = if one.is_ok() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    assert_eq!(done.unwrap().state(), "applied");
+    assert_eq!(refusal(late), ProposalRefusal::Decided("applied"));
+    let pinned = store.rows("SELECT COUNT(*) FROM facts WHERE is_pinned = 1");
+    assert_eq!(pinned, [vec![Value::Integer(1)]]);
+}
+
+/// No effect without its record: when the decision cannot be kept, what it changed is undone.
+#[tokio::test]
+async fn a_decision_that_cannot_be_kept_undoes_its_effect() {
+    for promotion in [false, true] {
+        let store = Store::new().await;
+        let unit = if promotion {
+            store.held_promotion().await.0
+        } else {
+            store.held_retirement().await.0
+        };
+        let before = store.state();
+        store.sql(
+            "CREATE TRIGGER no_decision BEFORE INSERT ON nightly_decisions
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+        );
+
+        let failed = store.decide(unit, 0, ProposalAct::Apply).await;
+
+        assert!(matches!(failed, Err(MemoryError::Storage(_))), "{failed:?}");
+        assert_eq!(store.state(), before, "promotion: {promotion}");
+        let edges = store.rows("SELECT COUNT(*) FROM edges");
+        assert_eq!(edges, [vec![Value::Integer(0)]]);
+    }
+}
+
+/// The graph and the vector index say what the store says after an apply and after its revert,
+/// as a reopened store does.
+#[tokio::test]
+async fn the_graph_and_the_index_follow_an_apply_and_its_revert() {
+    use memory_engine::MemoryQuery;
+
+    async fn found(engine: &MemoryEngine) -> Vec<i64> {
+        let query = MemoryQuery::new().embedding(E2.to_vec());
+        let response = engine.execute_query(&query).await.unwrap();
+        let mut ids: Vec<i64> = response.results.iter().map(|r| r.fact.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+    let store = Store::new().await;
+    let (unit, copy, first) = store.held_retirement().await;
+    assert_eq!(found(&store.engine).await, [first, copy]);
+
+    store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    assert_eq!(store.engine.graph_degree(copy), 1);
+    assert_eq!(found(&store.engine).await, [first]);
+
+    store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+    assert_eq!(store.engine.graph_degree(copy), 0);
+    let live = store.engine.graph_stats();
+    assert!(!store.engine.graph_has_node(copy) && !store.engine.graph_has_node(first));
+    assert_eq!(found(&store.engine).await, [first, copy], "found again");
+
+    drop(store.engine);
+    let reopened = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
+    assert_eq!(reopened.graph_stats(), live);
+    assert_eq!(found(&reopened).await, [first, copy]);
+}
+
+/// A pinned copy whose validity ended since the apply no longer stands as written.
+#[tokio::test]
+async fn a_promotion_whose_copy_no_longer_stands_is_not_reverted() {
+    let store = Store::new().await;
+    let (unit, _note) = store.held_promotion().await;
+    let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    let copy = applied.made.unwrap();
+    store.sql(&format!(
+        "UPDATE facts SET t_invalid = '2000-01-01T00:00:00Z' WHERE id = {copy}"
+    ));
+    let before = store.state();
+
+    let refused = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+
+    assert_eq!(refused, ProposalRefusal::AppliedChanged("memory", copy));
+    assert_eq!(store.state(), before);
+}
+
+/// The way back keeps the decisions (schema 24 to 19, then up again): a memory erased meanwhile
+/// makes its decision history, and a revert of it is refused.
+#[tokio::test]
+async fn a_decision_kept_through_the_way_back_is_not_reverted_once_its_memory_is_erased() {
+    let store = Store::new().await;
+    let (unit, copy, _first) = store.held_retirement().await;
+    store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
+    drop(engine);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(include_str!(
+        "../crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql"
+    ))
+    .unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM config WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "19");
+    conn.execute_batch(&format!(
+        "DELETE FROM edges; DELETE FROM facts WHERE id = {copy}"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let engine = MemoryEngine::builder(DIM).path(&db).build().unwrap();
+    let refused = refusal(engine.decide_proposal(unit, 0, ProposalAct::Revert).await);
+
+    assert_eq!(refused, ProposalRefusal::AppliedChanged("memory", copy));
+    let kept: (String, Option<String>) = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT decision, reverted_at FROM nightly_decisions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, ("applied".to_owned(), None));
+    drop(dir);
+}
+
+#[tokio::test]
+async fn a_decided_proposal_is_not_held_again() {
+    let store = Store::new().await;
+    let (unit, copy, first) = store.held_retirement().await;
+    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+    // The user writes the same text: the unit would propose every captured copy again.
+    let own = store.add("the port is 8080", E2, remembered()).await;
+
+    // A dry run says it as a kept unit does.
+    let dry = store.prepare(run(2)).await;
+    assert_eq!(dry.record().held, [held(first, own)]);
+    let again = ReportedDelta {
+        ground: "the owner has already decided this change".into(),
+        ..held(copy, own)
+    };
+    assert_eq!(dry.record().refused, std::slice::from_ref(&again));
+    let kept = store.engine.commit_unit(&dry, &[]).await.unwrap();
+    assert_eq!(kept.record.refused, [again]);
+
+    // The undecided one is applied, then reverted: closed, and not held again either.
+    let second = kept.id.unwrap();
+    store.decide(second, 0, ProposalAct::Apply).await.unwrap();
+    store.decide(second, 0, ProposalAct::Revert).await.unwrap();
+    let third = store.add("the port  is 8080", E2, remembered()).await;
+    let record = store.unit(run(3)).await;
+    assert_eq!(record.held, []);
+    assert_ne!(record.refused, []);
+    for refused in &record.refused {
+        let CycleDelta::Supersede { old_id, .. } = refused.delta else {
+            panic!("{refused:?}");
+        };
+        assert!([first, copy].contains(&old_id), "{refused:?}");
+        assert_eq!(refused.ground, "the owner has already decided this change");
+    }
+    let _ = third;
+}
+
+/// What is not embedded is copied too: a how-to note whose metadata today's redaction would
+/// change is refused as one whose text would.
+#[tokio::test]
+async fn a_promotion_whose_metadata_redaction_now_changes_is_refused() {
+    let store = Store::new().await;
+    let mut opts = how_to(captured());
+    opts.metadata.as_mut().unwrap()["tool"] = json!("kestrel");
+    let note = store.add("how to merge: fetch first", E1, opts).await;
+    let prepared = store.prepare(run(1)).await;
+    let kept = store.engine.commit_unit(&prepared, &[]).await.unwrap();
+    assert_eq!(promotions(&kept.record).len(), 1);
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
+    drop(engine);
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["kestrel".into()])
+        .build()
+        .unwrap();
+
+    let refused = refusal(
+        engine
+            .decide_proposal(kept.id.unwrap(), 0, ProposalAct::Apply)
+            .await,
+    );
+
+    assert_eq!(refused, ProposalRefusal::NotClean(note));
+    drop(dir);
+}
+
+/// A unit prepared before a decision may hold the same change at another address: the decision
+/// is checked again inside the apply's transaction.
+#[tokio::test]
+async fn a_change_rejected_at_one_address_is_not_applied_at_another() {
+    for promotion in [false, true] {
+        let store = Store::new().await;
+        let (unit, named) = if promotion {
+            store.held_promotion().await
+        } else {
+            let (unit, copy, _) = store.held_retirement().await;
+            (unit, copy)
+        };
+        // A second kept unit with the same proposal: what a unit prepared before the decision
+        // keeps.
+        store.sql(&format!(
+            "INSERT INTO nightly_units (run, home, report)
+             SELECT '2026-12-26T02:15:00Z', home, report FROM nightly_units WHERE id = {unit}"
+        ));
+        let late = unit + 1;
+        store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+        let before = store.state();
+        let refused = refusal(store.decide(late, 0, ProposalAct::Apply).await);
+        assert_eq!(refused, ProposalRefusal::SameChange(named));
+        assert_eq!(store.state(), before);
+    }
+}
+
+/// The decision keeps an ID and nothing of the text, so an erasure ends it: the text captured
+/// again is a new memory.
+#[tokio::test]
+async fn an_erased_memory_takes_its_refusal_with_it() {
+    let store = Store::new().await;
+    let (unit, copy, first) = store.held_retirement().await;
+    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+    store.sql(&format!("DELETE FROM facts WHERE id = {copy}"));
+
+    let again = store.add("The  port is\n8080", E2, captured()).await;
+    let record = store.unit(run(2)).await;
+    assert_eq!(record.held, [held(again, first)]);
     assert_eq!(record.refused, []);
 }

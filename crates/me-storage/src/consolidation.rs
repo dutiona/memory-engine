@@ -279,6 +279,61 @@ pub trait ConsolidationStore: Send + Sync {
     /// `MemoryError::Storage` on a backend failure.
     async fn keep_failed_unit(&self, record: &me_types::types::nightly::UnitRecord) -> Result<i64>;
 
+    /// Decide the held proposal at `unit`/`position` of the nightly job, for the owner (#1396):
+    /// apply it, reject it, or revert it once applied. The change and the record of the decision
+    /// are one transaction: there is no effect without its record and no record without its
+    /// effect, and a proposal is decided once.
+    ///
+    /// "Changed since the report" is judged on the store as it is: each memory the proposal names
+    /// exists, is not expired, is still valid and is filed at the unit's Home; a copy to retire
+    /// is captured, not pinned, and has the text of the memory kept once both are folded; a
+    /// memory to promote is not pinned, no active pinned memory of the Home has its text, and no
+    /// forget blocks it. A revert undoes only what the decision wrote, while it stands as
+    /// written.
+    ///
+    /// `Ok` means the decision is kept, with what the vector index said afterwards
+    /// ([`Decided::index`](me_types::types::nightly::Decided)); its failure does not undo the
+    /// decision.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is written on any error.
+    ///
+    /// - [`MemoryError::NotFound`](me_types::error::MemoryError::NotFound) when the unit holds
+    ///   no proposal at `position`;
+    /// - [`CycleError::Proposal`](me_types::error::CycleError::Proposal) with the refusal;
+    /// - `MemoryError::Storage` on a backend failure.
+    async fn decide_nightly_proposal(
+        &self,
+        unit: i64,
+        position: usize,
+        act: me_types::types::nightly::ProposalAct,
+        embed_dim: usize,
+    ) -> Result<me_types::types::nightly::Decided>;
+
+    /// The proposal held at `unit`/`position`, as its unit kept it; `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    async fn nightly_held(
+        &self,
+        unit: i64,
+        position: usize,
+    ) -> Result<Option<me_types::types::nightly::ReportedDelta>>;
+
+    /// For each of `deltas`, whether the owner already decided the change it makes, at any
+    /// address: a retirement of the same memory, or a promotion of the same memory or of one
+    /// with the text of a decided promotion's memory in the same Home.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryError::Storage` on a backend failure.
+    async fn nightly_decided(
+        &self,
+        deltas: &[me_types::types::cycle_report::CycleDelta],
+    ) -> Result<Vec<bool>>;
+
     /// The Homes whose latest kept unit was full or failed, in scope ID order.
     ///
     /// # Errors

@@ -2,19 +2,23 @@
 //! as `status` shows the last run. `nightly list` and `nightly show` read what the store keeps of
 //! every run (#1365), read-only, as `status` does.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context as _;
 use memory_engine::CycleDelta;
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
-    KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames, RunReport,
-    RunUnit,
+    Decision, KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames,
+    RunReport, RunUnit,
 };
 use reqwest::{Client, StatusCode, redirect};
 
 use super::status::escape_controls;
 use crate::output::{self, OutputFormat};
+
+/// The owner's decisions on a run's proposals, by address (`<unit>/<position>`).
+type Decisions = BTreeMap<String, Decision>;
 
 /// The server's operator listener is on loopback only.
 const HOST: &str = "127.0.0.1";
@@ -47,13 +51,44 @@ enum Review {
         /// A run's key, or a proposal's address `<unit>/<position>`
         what: String,
     },
+    /// Apply one held proposal: asked of the running server, which checks it against the store
+    /// as it is now
+    Apply {
+        /// The proposal's address `<unit>/<position>`, as `show` prints it
+        proposal: String,
+    },
+    /// Refuse one held proposal: the same change is not held again
+    Reject {
+        /// The proposal's address `<unit>/<position>`
+        proposal: String,
+    },
+    /// Undo one applied proposal, while what it wrote still stands as written
+    Revert {
+        /// The proposal's address `<unit>/<position>`
+        proposal: String,
+    },
+}
+
+/// A proposal's address, `<unit>/<position>`.
+fn address(what: &str) -> anyhow::Result<(i64, usize)> {
+    let wrong = || {
+        format!(
+            "a proposal's address is <unit>/<position>, two whole numbers: {}",
+            escape_controls(what)
+        )
+    };
+    let (unit, position) = what.split_once('/').with_context(wrong)?;
+    Ok((
+        unit.parse().ok().with_context(wrong)?,
+        position.parse().ok().with_context(wrong)?,
+    ))
 }
 
 /// Ask the server for a run, or read the store's kept runs for `list` and `show`.
 ///
 /// # Errors
 ///
-/// As [`request`] for a run. For `list` and `show`: no `--db`, `--dry-run`, a store that cannot
+/// No `--db`. As [`request`] for a run. For `list` and `show`: `--dry-run`, a store that cannot
 /// be read or is at another schema, an address that is none, or nothing kept at it.
 pub async fn run(
     args: &NightlyArgs,
@@ -61,37 +96,37 @@ pub async fn run(
     format: OutputFormat,
 ) -> anyhow::Result<()> {
     let Some(review) = &args.review else {
-        return request(args, format).await;
+        let db = db.context("a request to the server needs the key beside its store: give --db")?;
+        return request(args, db, format).await;
     };
     anyhow::ensure!(
         !args.dry_run,
         "--dry-run goes with a run request, not with `list` or `show`"
     );
-    let db = db.context("`nightly list` and `nightly show` read the store: give --db")?;
-    crate::db::ensure_store_exists(db)?;
-    match review {
-        Review::List => print_runs(&memory_engine::read_nightly_runs(db)?, format),
-        Review::Show { what } => match what.split_once('/') {
-            None => {
+    let db = db.context("every `nightly` command needs the store: give --db")?;
+    let (act, proposal) = match review {
+        Review::Apply { proposal } => ("apply", proposal),
+        Review::Reject { proposal } => ("reject", proposal),
+        Review::Revert { proposal } => ("revert", proposal),
+        Review::List => {
+            crate::db::ensure_store_exists(db)?;
+            return print_runs(&memory_engine::read_nightly_runs(db)?, format);
+        }
+        Review::Show { what } => {
+            crate::db::ensure_store_exists(db)?;
+            if !what.contains('/') {
                 let kept = memory_engine::read_nightly_run(db, what)?
                     .with_context(|| format!("no kept run {}", escape_controls(what)))?;
-                print_kept(&kept, format)
+                return print_kept(&kept, format);
             }
-            Some((unit, position)) => {
-                let address = || {
-                    format!(
-                        "a proposal's address is <unit>/<position>, two whole numbers: {}",
-                        escape_controls(what)
-                    )
-                };
-                let unit: i64 = unit.parse().ok().with_context(address)?;
-                let position: usize = position.parse().ok().with_context(address)?;
-                let proposal = memory_engine::read_nightly_proposal(db, unit, position)?
-                    .with_context(|| format!("no proposal at {unit}/{position}"))?;
-                print_proposal(&proposal, format)
-            }
-        },
-    }
+            let (unit, position) = address(what)?;
+            let proposal = memory_engine::read_nightly_proposal(db, unit, position)?
+                .with_context(|| format!("no proposal at {unit}/{position}"))?;
+            return print_proposal(&proposal, format);
+        }
+    };
+    let (unit, position) = address(proposal)?;
+    decide(args, db, act, unit, position, format).await
 }
 
 /// `nightly list`: one line per kept run.
@@ -109,6 +144,9 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
                     line.held,
                     line.observed
                 );
+                for decision in &line.decided {
+                    println!("  {}", decided(decision));
+                }
             }
         }
         OutputFormat::Plain => {
@@ -121,6 +159,16 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
                     line.held,
                     line.observed
                 );
+                for decision in &line.decided {
+                    println!(
+                        "decision={}/{} run={} state={} at={}",
+                        decision.unit,
+                        decision.position,
+                        escape_controls(&line.run),
+                        decision.state(),
+                        decided_at(decision).to_utc_seconds()
+                    );
+                }
             }
         }
     }
@@ -141,10 +189,11 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
         };
         // Plain names the run by its key, which `show` takes back; `status` prints its start.
         if matches!(format, OutputFormat::Plain) {
-            print_plain(&report, &kept.run);
-            return Ok(());
+            print_plain(&report, &kept.run, &kept.decided);
+        } else {
+            print_table(&report, false, &kept.decided);
         }
-        return print(Some(&report), false, format);
+        return Ok(());
     }
     let failed = kept
         .units
@@ -157,23 +206,47 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
             escape_controls(&kept.run),
             kept.units.len()
         );
-        print_units(&kept.units, &kept.names);
+        print_units(&kept.units, &kept.names, &kept.decided);
     } else {
         println!("nightly.run={}", escape_controls(&kept.run));
         println!("nightly.units={}", kept.units.len());
         println!("nightly.failed={failed}");
-        print_plain_units(&kept.units, &kept.names);
+        print_plain_units(&kept.units, &kept.names, &kept.decided);
     }
     Ok(())
 }
 
 /// `nightly show <unit>/<position>`: the proposal, then each memory it names.
+/// When a decision took its present state: its revert, else the decision itself.
+fn decided_at(decision: &Decision) -> Timestamp {
+    decision.reverted_at.unwrap_or(decision.decided_at)
+}
+
+/// A decision in one line: `applied 17/1 (<at>)`, `rejected …`, or
+/// `reverted 17/1 (<at>, applied <at>)`.
+fn decided(decision: &Decision) -> String {
+    let address = format!("{}/{}", decision.unit, decision.position);
+    let at = decided_at(decision).to_utc_seconds();
+    match decision.reverted_at {
+        None => format!("{} {address} ({at})", decision.state()),
+        Some(_) => format!(
+            "reverted {address} ({at}, applied {})",
+            decision.decided_at.to_utc_seconds()
+        ),
+    }
+}
+
 fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<()> {
     let address = format!("{}/{}", proposal.unit, proposal.position);
     match format {
         OutputFormat::Json => output::print_json(proposal)?,
         OutputFormat::Table => {
-            println!("held {address}: {}", self::proposal(&proposal.held));
+            match &proposal.decision {
+                None => println!("held {address}: {}", self::proposal(&proposal.held)),
+                Some(decision) => {
+                    println!("{}: {}", decided(decision), self::proposal(&proposal.held));
+                }
+            }
             for memory in &proposal.memories {
                 match &memory.found {
                     None => println!("  #{} [erased]", memory.id),
@@ -191,6 +264,13 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
         OutputFormat::Plain => {
             println!("proposal={address}");
             println!("change={}", self::proposal(&proposal.held));
+            if let Some(decision) = &proposal.decision {
+                println!(
+                    "decision={} {}",
+                    decision.state(),
+                    decided_at(decision).to_utc_seconds()
+                );
+            }
             for (n, memory) in proposal.memories.iter().enumerate() {
                 let key = format!("memory.{n}");
                 println!("{key}.id={}", memory.id);
@@ -211,14 +291,92 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
     Ok(())
 }
 
+/// Ask the server on this host to apply, reject or revert the proposal at `unit`/`position`
+/// (#1396), and print its decision. Opens no store and takes no lock.
+///
+/// # Errors
+///
+/// The key beside `db` cannot be read, no server answers, it refuses the key, there is no such
+/// proposal, or the server refuses the decision: its sentence is the error.
+async fn decide(
+    args: &NightlyArgs,
+    db: &Path,
+    act: &str,
+    unit: i64,
+    position: usize,
+    format: OutputFormat,
+) -> anyhow::Result<()> {
+    let port = args.operator_port;
+    let key = operator_key(db)?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .build()?;
+    let answer = client
+        .post(format!(
+            "http://{HOST}:{port}/nightly/{act}/{unit}/{position}"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_connect() {
+                anyhow::anyhow!("no server answers on {HOST}:{port}: is the nightly job on?")
+            } else {
+                error.into()
+            }
+        })?;
+    match answer.status() {
+        StatusCode::OK => {}
+        StatusCode::NOT_FOUND => anyhow::bail!("no proposal at {unit}/{position}"),
+        StatusCode::UNAUTHORIZED => anyhow::bail!(
+            "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
+        ),
+        // A refusal answers with its sentence, any other failure with the class of its error.
+        status => match answer.text().await.unwrap_or_default().trim() {
+            "" => anyhow::bail!("the server answered {status}"),
+            said if status == StatusCode::CONFLICT => anyhow::bail!("{}", escape_controls(said)),
+            said => anyhow::bail!("the server answered {status}: {}", escape_controls(said)),
+        },
+    }
+    let decision: Decision = serde_json::from_slice(&answer.bytes().await?)
+        .context("the server's answer is not a decision")?;
+    match format {
+        OutputFormat::Json => output::print_json(&decision)?,
+        OutputFormat::Table => println!("{}", decided(&decision)),
+        OutputFormat::Plain => println!(
+            "decision={}/{} state={} at={}",
+            decision.unit,
+            decision.position,
+            decision.state(),
+            decided_at(&decision).to_utc_seconds()
+        ),
+    }
+    Ok(())
+}
+
+/// The key the running server published beside `db` (#1396). Only the server's user reads it.
+fn operator_key(db: &Path) -> anyhow::Result<String> {
+    let path = memory_engine::operator_key_path(db)?;
+    let key = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "cannot read the operator key {}: is the nightly job on, and is this the server's user?",
+            path.display()
+        )
+    })?;
+    Ok(key.trim().to_owned())
+}
+
 /// Ask the server on this host for a run and print its report. Opens no store and takes no lock.
 /// Waits as long as the run takes: a first night is long.
 ///
 /// # Errors
 ///
-/// No server answers, a run is in progress, or the server answers anything but a report.
-async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()> {
+/// The key beside `db` cannot be read, no server answers, it refuses the key, a run is in
+/// progress, or the server answers anything but a report.
+async fn request(args: &NightlyArgs, db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let port = args.operator_port;
+    let key = operator_key(db)?;
     let route = if args.dry_run { "dry-run" } else { "run" };
     // Neither a proxy nor a redirect may carry the call off this host.
     let client = Client::builder()
@@ -227,6 +385,7 @@ async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()>
         .build()?;
     let answer = client
         .post(format!("http://{HOST}:{port}/nightly/{route}"))
+        .bearer_auth(key)
         .send()
         .await
         .map_err(|error| {
@@ -239,6 +398,9 @@ async fn request(args: &NightlyArgs, format: OutputFormat) -> anyhow::Result<()>
     match answer.status() {
         StatusCode::OK => {}
         StatusCode::CONFLICT => anyhow::bail!("a run is already in progress"),
+        StatusCode::UNAUTHORIZED => anyhow::bail!(
+            "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
+        ),
         // A failed run answers with the class of its error.
         status => match answer.text().await.unwrap_or_default().trim() {
             "" => anyhow::bail!("the server answered {status}"),
@@ -264,14 +426,16 @@ pub fn print(
     match (format, report) {
         (OutputFormat::Json, _) => output::print_json(&report)?,
         (OutputFormat::Table, None) => println!("nightly job: never ran"),
-        (OutputFormat::Table, Some(report)) => print_table(report, dry_run),
+        (OutputFormat::Table, Some(report)) => print_table(report, dry_run, &Decisions::new()),
         (OutputFormat::Plain, None) => println!("nightly.run="),
-        (OutputFormat::Plain, Some(report)) => print_plain(report, &report.run.run.to_rfc3339()),
+        (OutputFormat::Plain, Some(report)) => {
+            print_plain(report, &report.run.run.to_rfc3339(), &Decisions::new());
+        }
     }
     Ok(())
 }
 
-fn print_table(report: &RunReport, dry_run: bool) {
+fn print_table(report: &RunReport, dry_run: bool, decided: &Decisions) {
     let run = &report.run;
     let started = run.run.to_utc_seconds();
     let ended = run.ended_at.map_or_else(
@@ -297,11 +461,19 @@ fn print_table(report: &RunReport, dry_run: bool) {
         run.waiting,
         report.units.len(),
     );
-    print_units(&report.units, &report.names);
+    print_units(&report.units, &report.names, decided);
 }
 
 /// One line per unit, then its held proposals and its segments without a summary.
-fn print_units(units: &[RunUnit], names: &RunNames) {
+/// A unit's proposals with the owner's decision on each: `held` counts what still waits.
+fn decisions_of<'a>(unit: &RunUnit, decided: &'a Decisions) -> Vec<Option<&'a Decision>> {
+    let id = unit.id.map(|id| id.to_string());
+    (0..unit.record.held.len())
+        .map(|position| decided.get(&format!("{}/{position}", id.as_deref()?)))
+        .collect()
+}
+
+fn print_units(units: &[RunUnit], names: &RunNames, decided: &Decisions) {
     for unit in units {
         let record = &unit.record;
         let home = home_path(names, record.home).unwrap_or_else(|| format!("home {}", record.home));
@@ -309,11 +481,12 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
             println!("  {home}: failed: {}", escape_controls(class));
             continue;
         }
+        let decisions = decisions_of(unit, decided);
         println!(
             "  {home}: {} read, {} applied, {} held, {} refused, {} observed{}{}",
             record.read.len(),
             record.applied.len(),
-            record.held.len(),
+            decisions.iter().filter(|d| d.is_none()).count(),
             record.refused.len(),
             record.observed_total,
             if record.more { "; more to read" } else { "" },
@@ -326,8 +499,11 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
         let id = unit
             .id
             .map_or_else(|| "dry".to_owned(), |id| id.to_string());
-        for (position, held) in record.held.iter().enumerate() {
-            println!("    held {id}/{position}: {}", proposal(held));
+        for (position, (held, decision)) in record.held.iter().zip(&decisions).enumerate() {
+            match decision {
+                None => println!("    held {id}/{position}: {}", proposal(held)),
+                Some(decision) => println!("    {}: {}", self::decided(decision), proposal(held)),
+            }
         }
         for &(segment, how) in &record.no_summary {
             let how = match how {
@@ -339,7 +515,7 @@ fn print_units(units: &[RunUnit], names: &RunNames) {
     }
 }
 
-fn print_plain(report: &RunReport, name: &str) {
+fn print_plain(report: &RunReport, name: &str, decided: &Decisions) {
     let run = &report.run;
     let (marked, failed) = totals(report);
     println!("nightly.run={}", escape_controls(name));
@@ -355,11 +531,11 @@ fn print_plain(report: &RunReport, name: &str) {
     println!("nightly.waiting={}", run.waiting);
     println!("nightly.units={}", report.units.len());
     println!("nightly.failed={failed}");
-    print_plain_units(&report.units, &report.names);
+    print_plain_units(&report.units, &report.names, decided);
 }
 
 /// The `nightly.unit.<n>.*` lines of each unit.
-fn print_plain_units(units: &[RunUnit], names: &RunNames) {
+fn print_plain_units(units: &[RunUnit], names: &RunNames, decided: &Decisions) {
     for (n, unit) in units.iter().enumerate() {
         let record = &unit.record;
         let key = format!("nightly.unit.{n}");
@@ -370,15 +546,23 @@ fn print_plain_units(units: &[RunUnit], names: &RunNames) {
         println!("{key}.home_path={path}");
         println!("{key}.read={}", record.read.len());
         println!("{key}.applied={}", record.applied.len());
-        println!("{key}.held={}", record.held.len());
+        let decisions = decisions_of(unit, decided);
+        let waiting = decisions.iter().filter(|d| d.is_none()).count();
+        println!("{key}.held={waiting}");
         println!("{key}.refused={}", record.refused.len());
         println!("{key}.observed={}", record.observed_total);
         println!("{key}.more={}", record.more);
         println!("{key}.pairs_complete={}", record.pairs_complete);
         let class = record.failed.as_deref().map(escape_controls);
         println!("{key}.failed={}", class.unwrap_or_default());
-        for (position, held) in record.held.iter().enumerate() {
-            println!("{key}.held.{position}={}", proposal(held));
+        for (position, (held, decision)) in record.held.iter().zip(&decisions).enumerate() {
+            // A decided proposal is under its state, with the time it took it.
+            let state = decision.map_or("held", Decision::state);
+            println!("{key}.{state}.{position}={}", proposal(held));
+            if let Some(decision) = decision {
+                let at = decided_at(decision).to_utc_seconds();
+                println!("{key}.{state}.{position}.at={at}");
+            }
         }
         for &(segment, how) in &record.no_summary {
             let how = match how {

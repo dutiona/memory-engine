@@ -7,25 +7,27 @@
 //! writing step is never interrupted: no start waits for the store's write lock (#1228).
 //!
 //! The server turns the job on with [`Scheduled`]: a run a day, and a listener of its own, on
-//! loopback only, that asks for a run or a dry run.
+//! loopback only, that asks for a run or a dry run, or decides a held proposal.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_TYPE, ORIGIN};
-use axum::middleware::{Next, from_fn};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use memory_engine::engine::MemoryEngine;
-use memory_engine::error::{MemoryError, Result};
+use memory_engine::error::{CycleError, MemoryError, Result};
 use memory_engine::types::nightly::{
-    HomeSignal, NightlyRun, NightlyTrigger, NoSummary, RunNames, RunReport, RunUnit, SegmentWork,
+    Decision, HomeSignal, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, RunNames, RunReport,
+    RunUnit, SegmentWork,
 };
 use memory_engine::types::{Duration, Timestamp};
 use tokio::net::TcpListener;
@@ -325,6 +327,32 @@ impl Nightly {
         }
     }
 
+    /// The owner's decision on one held proposal (#1396), as a writing step: begun while no
+    /// session start is being read, never interrupted, under the shutdown fence. It keeps the
+    /// engine's own error, which the route answers by kind, and does not wait for a run: a unit
+    /// that rescores a memory retired meanwhile fails alone and is run again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR-0022 §9: the operator route, the server's one caller of a decision"
+    )]
+    async fn decide(
+        &self,
+        unit: i64,
+        position: usize,
+        act: ProposalAct,
+    ) -> std::result::Result<Result<Decision>, RunError> {
+        self.starts.quiet().await;
+        let fence = Arc::clone(&self.in_flight)
+            .try_read_owned()
+            .map_err(|_| RunError::Stopping)?;
+        let engine = Arc::clone(&self.engine);
+        let task = tokio::spawn(async move {
+            let _fence = fence;
+            engine.decide_proposal(unit, position, act).await
+        });
+        task.await.map_err(|_| RunError::Failed("panic"))
+    }
+
     /// One writing step: begun while no session start is being read, and never interrupted. Its
     /// task holds the shutdown fence, so a stop waits for it.
     async fn write<T, F>(
@@ -444,20 +472,76 @@ pub struct Scheduled {
     job: Nightly,
     at: DailyTime,
     operator: OperatorListener,
+    key: OperatorKey,
+}
+
+/// What a caller of the operator listener must send (#1396): 64 hex digits, drawn at each start
+/// and published in a file of the server's user alone, beside the store. Holding it proves that
+/// the caller could read that file; it says nothing of where a forwarded connection comes from.
+#[derive(Clone)]
+struct OperatorKey(Arc<str>);
+
+impl OperatorKey {
+    /// Draw a key and publish it at [`operator_key_path`](memory_engine::operator_key_path) of
+    /// `db`. Whatever lies at that path goes first, a link included, and the file is created
+    /// anew with mode 0600, so the key is written through no link and into no older file.
+    fn publish(db: &Path) -> std::io::Result<Self> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut key = String::with_capacity(64);
+        for byte in bytes {
+            // Writing to a `String` cannot fail.
+            let _ = write!(key, "{byte:02x}");
+        }
+        let path = memory_engine::operator_key_path(db)?;
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        writeln!(file, "{key}")?;
+        Ok(Self(key.into()))
+    }
+
+    /// Whether `request` carries this key as its bearer token, compared in constant time.
+    fn opens(&self, request: &Request) -> bool {
+        use subtle::ConstantTimeEq as _;
+
+        let sent = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        sent.is_some_and(|sent| bool::from(sent.as_bytes().ct_eq(self.0.as_bytes())))
+    }
 }
 
 impl Scheduled {
     /// The job of `server`, run every day at `at` and on request through `operator`. It creates
-    /// the owner's `user:` scope, which a unit's visibility class needs.
+    /// the owner's `user:` scope, which a unit's visibility class needs, and publishes the
+    /// operator key beside the store at `db`. Call it under the store lock: one server owns
+    /// the key file.
     ///
     /// # Errors
     ///
-    /// [`RunError::Failed`] when the scope cannot be created.
+    /// [`RunError::Failed`] when the scope cannot be created or the key cannot be published.
     pub async fn new(
         server: &MemoryMcpServer,
         at: DailyTime,
         operator: OperatorListener,
+        db: &Path,
     ) -> std::result::Result<Self, RunError> {
+        let key = OperatorKey::publish(db).map_err(|error| {
+            tracing::error!(kind = ?error.kind(), "the operator key cannot be published");
+            RunError::Failed("operator_key")
+        })?;
         let user = server
             .engine
             .ensure_scope_path(&Home::User.path(&server.user))
@@ -467,13 +551,14 @@ impl Scheduled {
             job: Nightly::new(server, user),
             at,
             operator,
+            key,
         })
     }
 
     /// Spawn the schedule and the operator listener's server into `tasks`: they stop with it.
     pub(crate) fn spawn(self, tasks: &mut JoinSet<()>) {
         tasks.spawn(schedule(self.job.clone(), self.at));
-        let serving = axum::serve(self.operator.0, operator_router(self.job));
+        let serving = axum::serve(self.operator.0, operator_router(self.job, self.key));
         tasks.spawn(async move {
             // It retries a socket error itself and never returns.
             let _ = serving.await;
@@ -481,10 +566,11 @@ impl Scheduled {
     }
 }
 
-/// The operator listener's two routes (#1289), with no body and no state but the job. No token:
-/// the server keeps only token hashes, and whoever reaches its host's loopback can already open
-/// the database file.
-fn operator_router(job: Nightly) -> Router {
+/// The operator listener's routes (a run and a dry run, #1289; the three decisions, #1396),
+/// with no body and no state but the job. Every
+/// path asks for the [`OperatorKey`] (#1396): with host networking any local process reaches a
+/// loopback port, whatever the store's file allows it. A machine's token opens nothing here.
+fn operator_router(job: Nightly, key: OperatorKey) -> Router {
     Router::new()
         .route(
             "/nightly/run",
@@ -494,18 +580,59 @@ fn operator_router(job: Nightly) -> Router {
             "/nightly/dry-run",
             post(|State(job), _: Bytes| requested(job, true)),
         )
+        .route("/nightly/{act}/{unit}/{position}", post(decided))
         .with_state(job)
         .layer(DefaultBodyLimit::max(0))
         // Last on purpose: it runs before anything else does.
-        .layer(from_fn(refuse_origin))
+        .layer(from_fn_with_state(key, owner_only))
 }
 
-/// A browser names the page that makes it post, so no web page can start a run.
-async fn refuse_origin(request: Request, next: Next) -> Response {
+/// A browser names the page that makes it post, so no web page can start a run; then the
+/// caller must hold the store's key.
+async fn owner_only(State(key): State<OperatorKey>, request: Request, next: Next) -> Response {
     if request.headers().contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !key.opens(&request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     next.run(request).await
+}
+
+/// The owner's decision on the proposal at `unit`/`position` (#1396): `apply`, `reject` or
+/// `revert`. 200 with the decision; 404 for another word or an empty address; 409 with the
+/// refusal's sentence, which holds IDs and fixed words only; 503 while stopping; 500 with the
+/// class of any other error. After a 500 of class `index_inconsistent` the decision is kept.
+async fn decided(
+    State(job): State<Nightly>,
+    UrlPath((act, unit, position)): UrlPath<(String, i64, usize)>,
+    _: Bytes,
+) -> Response {
+    let act = match act.as_str() {
+        "apply" => ProposalAct::Apply,
+        "reject" => ProposalAct::Reject,
+        "revert" => ProposalAct::Revert,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match job.decide(unit, position, act).await {
+        Ok(Ok(decision)) => serde_json::to_string(&decision).map_or_else(
+            |_| StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            |body| ([(CONTENT_TYPE, "application/json")], body).into_response(),
+        ),
+        Ok(Err(MemoryError::NotFound(_))) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(MemoryError::Cycle(CycleError::Proposal(refusal)))) => {
+            (StatusCode::CONFLICT, refusal.to_string()).into_response()
+        }
+        Ok(Err(MemoryError::IndexInconsistent { .. })) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_inconsistent: the decision is recorded; the vector index or the graph did not \
+             follow: restart the server, which loads both again",
+        )
+            .into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, error_class(&error)).into_response(),
+        Err(RunError::Stopping) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(RunError::Failed(class)) => (StatusCode::INTERNAL_SERVER_ERROR, class).into_response(),
+    }
 }
 
 /// Run the job as asked and answer with its report. The run is a task of its own: a caller that

@@ -203,6 +203,9 @@ CREATE TABLE lifecycle_segments ( id INTEGER PRIMARY KEY, machine TEXT NOT NULL,
 -- table: lineage
 CREATE TABLE lineage ( lineage_id INTEGER PRIMARY KEY AUTOINCREMENT, wisdom_fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE, source_fact_ids TEXT NOT NULL CHECK(json_valid(source_fact_ids)), provenance TEXT NOT NULL CHECK(json_valid(provenance)) );
 
+-- table: nightly_decisions
+CREATE TABLE nightly_decisions ( unit INTEGER NOT NULL, position INTEGER NOT NULL, change TEXT NOT NULL CHECK(change IN ('promote', 'retire')), fact_id INTEGER NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('applied', 'rejected')), decided_at TEXT NOT NULL, made INTEGER, reverted_at TEXT, trace TEXT NOT NULL CHECK(json_valid(trace)), PRIMARY KEY (unit, position), CHECK((decision = 'applied') = (made IS NOT NULL)), CHECK(reverted_at IS NULL OR decision = 'applied') ) WITHOUT ROWID;
+
 -- table: nightly_units
 CREATE TABLE nightly_units ( id INTEGER PRIMARY KEY, run TEXT NOT NULL, home INTEGER NOT NULL, report TEXT NOT NULL CHECK(json_valid(report)) );
 

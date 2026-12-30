@@ -15,6 +15,7 @@ disallowed-methods = [
     { path = "memory_engine::engine::MemoryEngine::near_pairs", reason = "ADR-0020 §8: derived jobs are off in the server" },
     { path = "memory_engine::engine::MemoryEngine::prepare_unit", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
     { path = "memory_engine::engine::MemoryEngine::commit_unit", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
+    { path = "memory_engine::engine::MemoryEngine::decide_proposal", reason = "ADR-0022: the owner's decision; no tool and no machine route takes it" },
     { path = "memory_engine::engine::MemoryEngine::near_pairs_of", reason = "ADR-0022: the job is `nightly.rs`'s; no tool and no machine route runs it" },
     { path = "memory_engine::engine::MemoryEngine::add_facts_batch", reason = "ADR-0020 §8: the insight flush is a derived job, off in the server; remember uses add_fact_deferred" },
     { path = "memory_engine::engine::MemoryEngine::add_facts_batch_partial", reason = "ADR-0020 §8: the same batch write as add_facts_batch; remember uses add_fact_deferred" },
