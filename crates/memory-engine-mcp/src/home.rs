@@ -79,6 +79,11 @@ impl Home {
     }
 }
 
+/// Whether the scope path `own` is a machine's bucket: the Home of a session without a project.
+pub(crate) fn is_bucket(own: &str) -> bool {
+    own.starts_with(&memory_engine::types::machine_bucket(""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

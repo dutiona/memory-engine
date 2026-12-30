@@ -662,6 +662,12 @@ searches leave out what names the session before they rank, so the block holds w
 `nothing relevant` when they found nothing close. One that still reaches the choice, as the seed does at the deadline,
 takes no place and is logged as `own session`.
 
+**A session without a project key is shown no captured final message** (#1426): its machine's bucket holds what every such
+session said last, on any subject. The store leaves those messages out before ranking, from the seed too, in the bucket
+and at the user level, so none is among the logged candidates. The block then holds remembered memories only; with none
+in the bucket, the user level is listed by importance, as for any Home without a memory to seed the search. `recall`
+still finds every message.
+
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
 one, then the one with the newest date. The others stay stored and are logged as `same text`. A text both Homes hold is

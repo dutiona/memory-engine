@@ -261,6 +261,30 @@ already held.
 - **Who shares a search (#1237):** the starts of new sessions in one Home, as before. A session that goes on searches
   for itself.
 
+### The #1426 amendment
+
+Accepted by the owner on 2026-12-30. A session without a project reads its machine's bucket, and the bucket's newest
+memories are the last messages of every session that ran there without a project. Of 618 session starts counted on one
+machine in two weeks, 469 had no project, 427 of them program runs with a single prompt; their blocks held 6,306 items,
+20 of them remembered, at a median of 8,214 bytes. Of 20 such runs judged, none acted on an item (#1108, preliminary).
+The seed's memories are exempt from evidence of relevance (the #1241 amendment), so outside a project that exemption
+served a heap with no subject.
+
+- **§10: without a project key, a captured final message is not offered.** It takes no slot and does not seed the
+  search: the store leaves it out before ranking, as it does a compaction summary, so it is never a candidate and the
+  recall log names no reason for it. The bucket's and the user level's remembered memories are offered as before, and
+  the seed is the bucket's newest remembered memories.
+- **A bucket with no remembered memory reads as an empty Home does:** the user level is listed by importance, and a
+  read that offers nothing ends in `, nothing relevant`. That listing is not changed here; how much a user level holds
+  is counted in #1426.
+- **Nothing else moves.** Every start still gets its status line and the `recall` sentence (§10, Output). Capture (§6)
+  and `recall` (§8) are unchanged, so every message is still stored and found. A session with a project key is
+  unchanged.
+- **Accepted:** a person's session outside a project no longer sees what the machine's other such sessions said last. A
+  captured message that somebody moved to the user level with `set_level` is not offered there either; a session in a
+  project and `recall` still show it. Whether anybody does that is counted in #1426.
+- **Not decided here:** program runs inside a project, and whether a lane's working folder is a project (ADR-0021).
+
 ## Decision
 
 ### 1. Layers
@@ -671,6 +695,9 @@ vector, a full-text match is the evidence. The seed's own memories and a listing
 
 What the asking session said itself is never offered to it, though it may seed the search. After a compaction or a
 resume both searches leave it out before they rank (the #1382 amendment).
+
+A session without a project key is offered no captured final message, and none seeds its search: its block holds
+remembered memories only, its bucket's and the user level's (the #1426 amendment).
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.

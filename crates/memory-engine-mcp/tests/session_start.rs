@@ -402,6 +402,115 @@ async fn a_keyless_session_reads_its_bucket_and_user() {
     );
 }
 
+const BUCKET: &str = "unscoped:laptop";
+
+/// Outside a project the bucket holds what every such session of the machine said last: none of it
+/// is offered or seeds the search (#1426), however the session starts. What was remembered is.
+#[tokio::test]
+async fn a_session_without_a_project_is_offered_no_final_message() {
+    let server = TestServer::start().await;
+    let machine = json!({ "machine": "laptop" });
+    // Older than every message, so that by age alone the messages would be the seed.
+    let (semantic, episodic) = (FactType::Semantic, FactType::Episodic);
+    let kept = "the kestrel nests on the north cliff";
+    let mut remembered = Vec::new();
+    for home in [BUCKET, "user:alice"] {
+        let text = format!("{kept}, noted in {home}");
+        let (metadata, at) = (machine.clone(), Some(ago(1_000)));
+        remembered.push(
+            server
+                .seed_as(Some(home), &text, metadata, semantic, at)
+                .await,
+        );
+    }
+    for home in [BUCKET, PROJECT_HOME] {
+        for i in 0..70 {
+            let text = format!("the kestrel left the north cliff, message {i}");
+            server
+                .seed_as(
+                    Some(home),
+                    &text,
+                    captured("final_message"),
+                    episodic,
+                    Some(ago(i)),
+                )
+                .await;
+        }
+    }
+
+    // One that somebody moved to the user level goes with them outside a project, and only there.
+    let moved = server
+        .seed(
+            Some("user:alice"),
+            "the kestrel left the north cliff, moved up",
+            captured("final_message"),
+        )
+        .await;
+
+    for (n, name) in ["startup", "resume", "compact"].into_iter().enumerate() {
+        let start = in_session(fixture(&format!("session-start-{name}")), "a-new-session");
+        let answer = server.read_context("laptop", &keyless(start), None).await;
+        assert_eq!(answer.status_line(), "memory: OK", "{name}");
+        assert!(!answer.block().unwrap().contains("message"), "{name}");
+        let rows = injections(&server, n + 1).await;
+        let row = rows
+            .iter()
+            .find(|r| r.source.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(offered(row), remembered, "{name}");
+        assert_eq!(
+            row.settings["seed"]["facts"],
+            json!([remembered[0]]),
+            "{name}"
+        );
+        assert_eq!(row.candidates.as_array().unwrap().len(), 2, "{name}");
+    }
+
+    // The same store, asked from the project: its messages are offered as before.
+    let project = start().header("ME-Event-Id", "in-the-project");
+    let answer = server.read_context("laptop", &project, None).await;
+    let block = answer.block().unwrap();
+    assert!(block.contains("message 0"), "{block}");
+    let rows = injections(&server, 4).await;
+    let row = rows
+        .iter()
+        .find(|r| r.event_id == "in-the-project")
+        .unwrap();
+    assert!(offered(row).contains(&moved), "{block}");
+}
+
+/// A bucket that holds messages alone reads as an empty Home does.
+#[tokio::test]
+async fn a_bucket_of_final_messages_says_nothing_relevant() {
+    let server = TestServer::start().await;
+    for i in 0..5 {
+        let text = format!("the kestrel left the north cliff, message {i}");
+        let (metadata, at) = (captured("final_message"), Some(ago(i)));
+        server
+            .seed_as(Some(BUCKET), &text, metadata, FactType::Episodic, at)
+            .await;
+    }
+    let first = keyless(start()).header("ME-Event-Id", "start-1");
+    let answer = server.read_context("laptop", &first, None).await;
+    assert_eq!(answer.status_line(), "memory: OK, nothing relevant");
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(row.settings["seed"]["facts"], json!([]));
+    assert_eq!(row.candidates, json!([]));
+
+    // With something remembered at the user level, that is listed.
+    let id = server
+        .seed(Some("user:alice"), "kestrel user level", json!({}))
+        .await;
+    let second = keyless(start()).header("ME-Event-Id", "start-2");
+    let answer = server.read_context("laptop", &second, None).await;
+    assert_eq!(answer.status_line(), "memory: OK");
+    let rows = injections(&server, 2).await;
+    let row = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(offered(row), [id]);
+}
+
 #[tokio::test]
 async fn a_second_read_gets_the_status_line_alone() {
     let server = TestServer::start().await;
