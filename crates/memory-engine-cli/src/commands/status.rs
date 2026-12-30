@@ -44,6 +44,20 @@ struct StatusReport {
     nightly_held: Option<usize>,
 }
 
+/// The nightly job's last run, what the owner decided on its proposals, and how many of them
+/// still wait. A decided proposal is no longer held: the run is shown as `nightly show` shows it.
+fn last_night(db: &Path) -> anyhow::Result<(Option<RunReport>, nightly::Decisions, Option<usize>)> {
+    let Some(last) = memory_engine::read_last_nightly(db)? else {
+        return Ok((None, nightly::Decisions::new(), None));
+    };
+    let decided = memory_engine::read_nightly_run(db, &last.run.run.to_utc_micros())?
+        .map(|kept| kept.decided)
+        .unwrap_or_default();
+    let held: usize = last.units.iter().map(|unit| unit.record.held.len()).sum();
+    let waiting = held.saturating_sub(decided.len());
+    Ok((Some(last), decided, Some(waiting)))
+}
+
 /// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
 /// quarantined lifecycle events (#1025) and the nightly job's last run (#1289).
 ///
@@ -59,14 +73,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
     let hidden_names = memory_engine::read_denylist_state(db)?;
-    let nightly = memory_engine::read_last_nightly(db)?;
-    // A decided proposal is no longer held: the last run is shown as `nightly show` shows it.
-    let nightly_decided = match &nightly {
-        None => nightly::Decisions::new(),
-        Some(last) => memory_engine::read_nightly_run(db, &last.run.run.to_utc_micros())?
-            .map(|kept| kept.decided)
-            .unwrap_or_default(),
-    };
+    let (nightly, nightly_decided, nightly_held) = last_night(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,
@@ -85,10 +92,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         quarantined,
         skipped,
         hidden_names,
-        nightly_held: nightly.as_ref().map(|last| {
-            let held: usize = last.units.iter().map(|unit| unit.record.held.len()).sum();
-            held.saturating_sub(nightly_decided.len())
-        }),
+        nightly_held,
         nightly,
         nightly_decided,
     };
