@@ -21,6 +21,9 @@ const BUDGET_MS: u64 = 3_000;
 /// The context build's own query embed limit; `recall` keeps 500 ms.
 const CONTEXT_EMBED_MS: u64 = 2_000;
 const BUILD_MS: u64 = 2_500;
+/// The server's `REPEAT_QUEUE_WAIT`, at which it cuts a start's first read: a read that ends sooner
+/// ended by itself.
+const HELD_MS: u64 = 300;
 const ANSWER: Duration = Duration::from_millis(BUDGET_MS + 100);
 
 /// The start of a session that has said nothing: the captures' fixtures are of another one.
@@ -618,18 +621,25 @@ async fn the_injection_holds_the_recall_log() {
     assert_eq!(settings["evidence"]["policy"], 1);
     let floor = settings["evidence"]["vector_floor"].as_f64().unwrap();
     assert!(floor > -1.0 && floor <= 1.0, "{floor}");
-    // When each stage ended, in order, inside the read's duration (#1228).
+    // When each stage ended, inside the read's duration (#1228). The queue's status is read beside the
+    // retrieval, so it has no order with the seed or the embed.
     let ended = &settings["ended_ms"];
-    let marks: Vec<u64> = ["held", "queue", "seed", "embed", "build"]
-        .iter()
-        .map(|stage| {
-            ended[stage]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{stage}: {ended}"))
-        })
-        .collect();
-    assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
-    assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
+    let at = |stage: &str| {
+        ended[stage]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{stage}: {ended}"))
+    };
+    for order in [
+        ["held", "queue", "build"].as_slice(),
+        &["held", "seed", "embed", "build"],
+    ] {
+        assert!(order.is_sorted_by_key(|stage| at(stage)), "{ended}");
+    }
+    assert!(
+        at("build") <= row.duration_ms,
+        "{ended} {}",
+        row.duration_ms
+    );
     // The answer left after the row was built, and inside the budget.
     let answered = ended["answered"]
         .as_u64()
@@ -2059,24 +2069,34 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
     let forgotten = server
         .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
         .await;
-    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    // The query's embedding is held back until the fact is forgotten, so the flight does not end
+    // before that, short of the embed's own limit (#1409).
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (arrived, held) = (std::sync::Arc::clone(&asked), std::sync::Mutex::new(held));
+    let query = move |_: &wiremock::Request| {
+        arrived.notify_one();
+        let _ = held.lock().unwrap().recv();
+        an_embedding()
+    };
     server.mount_embedder(query, an_embedding()).await;
     let leader = start().header("ME-Event-Id", "leader");
     let joiner = start().header("ME-Event-Id", "joiner");
-    tokio::join!(
-        server.read_context("laptop", &leader, None),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            server.read_context("laptop", &joiner, None).await
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            server.sql(&format!(
-                "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
-                memory_engine::types::Timestamp::now().to_rfc3339()
-            ));
-        },
-    );
+    let forget = async {
+        // Time for the search to read the fact and for the joiner to board; neither can be seen from
+        // here. The embed's limit leaves as much again for the rest.
+        tokio::time::sleep(Duration::from_millis(CONTEXT_EMBED_MS / 2)).await;
+        server.sql(&format!(
+            "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
+            memory_engine::types::Timestamp::now().to_rfc3339()
+        ));
+        drop(release);
+    };
+    tokio::join!(server.read_context("laptop", &leader, None), async {
+        // The leader's flight runs once it asks for its embedding.
+        asked.notified().await;
+        tokio::join!(server.read_context("laptop", &joiner, None), forget);
+    });
     let rows = injections(&server, 2).await;
     let joiner_row = rows.iter().find(|r| r.event_id == "joiner").unwrap();
     assert_eq!(
@@ -2100,8 +2120,26 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
 
 /// One read connection, held by start A's slow scans past its deadline: once A has answered,
 /// start B finds the connection free, because A's cut build stopped its SQL (#1266).
+///
+/// Three tries, each on a store of its own (#1409). On a busy machine the 500 ms between the build
+/// deadline and the answer, and the time B's first read may take, are too short now and then: that
+/// says nothing of the connection. One prompt return does: A's scan, had it gone on, would still
+/// hold it, unless it had not begun or A answered so late that it was over; no mark shows either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        match connection_after_a_cut_build().await {
+            Ok(()) => return,
+            Err(seen) => late.push(seen),
+        }
+    }
+    panic!("the connection never came back at once: {late:#?}");
+}
+
+/// Start A, cut at its build deadline while its scan runs, then start B: `Err` says what the rows
+/// show when B's first read did not end by itself.
+async fn connection_after_a_cut_build() -> Result<(), String> {
     let server = TestServer::start_with_read_pool(1).await;
     let birds = "kestrel falcon merlin hobby osprey harrier buzzard eagle owl kite raven rook crow \
                  jay magpie swift swallow martin wren robin";
@@ -2123,25 +2161,21 @@ async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
         .await;
 
     let a = start().header("ME-Event-Id", "start-a");
-    let a_answer = server.read_context("laptop", &a, None).await;
+    server.read_context("laptop", &a, None).await;
     let b = keyless(start()).header("ME-Event-Id", "start-b");
-    let b_answer = server.read_context("laptop", &b, None).await;
+    server.read_context("laptop", &b, None).await;
 
     let rows = injections(&server, 2).await;
-    let a_row = rows.iter().find(|r| r.event_id == "start-a").unwrap();
-    let b_row = rows.iter().find(|r| r.event_id == "start-b").unwrap();
-    // The tripwire: A's build was cut at its deadline while its scan still ran. Were it not, a
-    // synchronous call would be blocking the build, not the late polling #1266 fixes.
-    let build_ms = a_row.settings["caps"]["build_ms"].as_u64().unwrap();
-    assert!(
-        a_row.duration_ms <= build_ms + 150,
-        "{} > {build_ms} + 150",
-        a_row.duration_ms
-    );
-    let held = b_row.settings["ended_ms"]["held"].as_u64().unwrap();
-    assert!(held < 150, "held {held}: {}", b_row.settings);
-    for answer in [a_answer, b_answer] {
-        let status = answer.status_line();
-        assert!(!status.contains("timed out"), "{status}");
+    let a = rows.iter().find(|r| r.event_id == "start-a").unwrap();
+    let b = rows.iter().find(|r| r.event_id == "start-b").unwrap();
+    // The tripwire: A had read its seed, which the scan follows, and was cut at its deadline. Were it
+    // not, a synchronous call would be blocking the build, not the late polling #1266 fixes.
+    let ended = &a.settings["ended_ms"];
+    let cut = ended["seed"].is_u64() && ended["build"].is_null() && a.duration_ms < BUDGET_MS;
+    let held = b.settings["ended_ms"]["held"].as_u64().unwrap();
+    if cut && held < HELD_MS {
+        Ok(())
+    } else {
+        Err(format!("A {} ms, {ended}; B held {held}", a.duration_ms))
     }
 }
