@@ -313,7 +313,8 @@ fn apply_one(
 }
 
 /// The live events of one session and machine; the payload reads are guarded by `json_valid`,
-/// and `session_id` is the key of `idx_events_session`.
+/// and `session_id` is the key of `idx_events_session`. It reads the whole session, as
+/// [`OTHER_IMPORTS`] does: an upload runs each once for a session, never for an event.
 const LIVE_EVENTS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
@@ -730,15 +731,23 @@ fn latest_segment(tx: &Transaction<'_>, machine: &str, session_id: &str) -> Resu
 /// The main-agent completed stops of `session` on `machine`: their order keys, rebuilt from the
 /// event's time and its payload's sequence and event ID (the pattern of [`LIVE_EVENTS`]), whatever
 /// capture origin wrote them. `session_id` is the key of `idx_events_session`.
+///
+/// Only the events dated from `?3` to `?4`, both to the second, however the second is spelled: this
+/// runs under the write lock, and a long session has tens of thousands of others (#1398). The outer
+/// `CASE` makes sure that no payload is parsed before its date is tested; the order of terms joined
+/// by `AND` is the planner's.
 const COMPLETED_STOPS: &str = "SELECT timestamp,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.seq') END,
             CASE WHEN json_valid(payload) THEN json_extract(payload, '$.event_id') END
        FROM events
       WHERE session_id = ?1
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.machine') END = ?2
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind') END = 'stop'
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.actor') END = 'main'
-        AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.outcome') END = 'completed'";
+        AND CASE WHEN substr(timestamp, 1, 19) BETWEEN substr(?3, 1, 19) AND substr(?4, 1, 19) THEN
+                CASE WHEN json_valid(payload)
+                     THEN json_extract(payload, '$.machine') = ?2
+                      AND json_extract(payload, '$.kind') = 'stop'
+                      AND json_extract(payload, '$.actor') = 'main'
+                      AND json_extract(payload, '$.outcome') = 'completed' END
+            END";
 
 /// The uptake row of one main-agent completed stop (ADR-0020 section 9): the injection of its
 /// session whose session start has the greatest order key below the stop's, among those held now,
@@ -788,7 +797,11 @@ fn write_segment_uptake(
     now: &str,
 ) -> Result<()> {
     let mut stmt = tx.prepare_cached(COMPLETED_STOPS).map_err(classify)?;
-    let mut rows = stmt.query(params![session_id, machine]).map_err(classify)?;
+    // To the second only: the keys themselves are compared below.
+    let dated = (range.0.time.to_rfc3339(), range.1.time.to_rfc3339());
+    let mut rows = stmt
+        .query(params![session_id, machine, dated.0, dated.1])
+        .map_err(classify)?;
     let mut stops = Vec::new();
     while let Some(row) = rows.next().map_err(classify)? {
         let stop = rebuilt_key(row)?;
@@ -2230,6 +2243,169 @@ mod tests {
             uptake(&h),
             [pair("p", Some("i0")), pair("late", Some("i0"))],
             "the late stop is linked at once, and the first row is untouched"
+        );
+    }
+
+    /// Three segments of one session, ended by the next start, by a gap and by the session's end,
+    /// each with a stop on its first and on its last second.
+    #[test]
+    fn each_end_writes_the_rows_of_its_own_segment() {
+        let h = Harness::new();
+        let stop = |id: &str, secs: i64| {
+            h.deliver(id, "s", secs, Kind::Stop, stop_as("main", "completed"));
+        };
+        let start = |id: &str, secs: i64| {
+            h.deliver(id, "s", secs, Kind::SessionStart, |c| c.boundary = true);
+        };
+        held_injection(&h, -5, "i0", "s");
+        start("a", 0);
+        stop("a-first", 0);
+        stop("a-last", 90);
+        start("b", 100);
+        let first = [pair("a-first", Some("i0")), pair("a-last", Some("i0"))];
+        assert_eq!(uptake(&h), first, "ended by the next start");
+
+        held_injection(&h, 95, "i1", "s");
+        stop("b-first", 100);
+        stop("b-last", 200);
+        let gap = 200 + 100_000;
+        h.deliver("c", "s", gap, Kind::Prompt, |_| {});
+        let second = [pair("b-first", Some("i1")), pair("b-last", Some("i1"))];
+        assert_eq!(uptake(&h), [&first[..], &second[..]].concat(), "by a gap");
+
+        stop("c-first", gap);
+        stop("c-last", gap + 50);
+        h.deliver("d", "s", gap + 50, Kind::SessionEnd, |_| {});
+        let third = [pair("c-first", Some("i1")), pair("c-last", Some("i1"))];
+        assert_eq!(
+            uptake(&h),
+            [&first[..], &second[..], &third[..]].concat(),
+            "by the session's end"
+        );
+    }
+
+    /// A stop whose clock was behind: delivered inside the open segment, dated before its start,
+    /// a day or within the same second. It is a late event, whose row is written when it arrives
+    /// and is not written again when the segment ends.
+    #[test]
+    fn a_stop_dated_before_the_segment_it_arrives_in_has_one_row() {
+        let h = Harness::new();
+        held_injection(&h, 90, "i0", "s");
+        h.deliver("m", "s", 100, Kind::Prompt, |_| {});
+        h.deliver("a", "s", 100, Kind::Stop, stop_as("main", "completed"));
+        h.deliver(
+            "old",
+            "s",
+            -86_400,
+            Kind::Stop,
+            stop_as("main", "completed"),
+        );
+        let late = [pair("old", None), pair("a", Some("i0"))];
+        assert_eq!(uptake(&h), late);
+        h.deliver("z", "s", 150, Kind::Stop, stop_as("main", "completed"));
+        h.deliver("end", "s", 200, Kind::SessionEnd, |_| {});
+        assert_eq!(uptake(&h), [&late[..], &[pair("z", Some("i0"))]].concat());
+    }
+
+    /// A completed stop on the segment's last second, its time spelled with a `Z`, and one from a
+    /// clock at the last second that four digits can name.
+    #[test]
+    fn a_stop_on_the_last_second_is_found_however_that_second_is_written() {
+        let last = Timestamp::from_ymd_hms(9999, 12, 31, 23, 59, 59).unwrap();
+        for secs in [5, (last - t0()).whole_seconds()] {
+            let h = Harness::new();
+            h.deliver("z", "s", secs, Kind::Stop, stop_as("main", "completed"));
+            for form in ["+00:00", "Z"] {
+                let sql = "UPDATE events SET timestamp = substr(timestamp, 1, 19) || ?1";
+                h.conn.execute(sql, [form]).unwrap();
+                h.conn.execute("DELETE FROM recall_uptake", []).unwrap();
+                let segment = segment_bounds(&h.conn, 1).unwrap();
+                let tx = h.conn.unchecked_transaction().unwrap();
+                write_segment_uptake(&tx, "laptop", "s", (&segment.start, &segment.last), "now")
+                    .unwrap();
+                tx.commit().unwrap();
+                assert_eq!(uptake(&h), [pair("z", None)], "{secs} s, {form}");
+            }
+        }
+    }
+
+    /// #1398: the payloads parsed when a segment ends are its own events', however long its
+    /// session is.
+    #[test]
+    fn ending_a_segment_parses_no_other_segments_payloads() {
+        use rusqlite::functions::{Context, FunctionFlags};
+        use std::sync::{Arc, Mutex};
+
+        let h = Harness::new();
+        for segment in 0..20 {
+            let secs = segment * 1_000;
+            let id = format!("start-{segment}");
+            h.deliver(&id, "s", secs, Kind::SessionStart, |c| {
+                c.boundary = true;
+                c.event.timestamp = c.key.time;
+                c.event.payload =
+                    json!({ "machine": "laptop", "event_id": id, "kind": "session_start" });
+            });
+            for n in 1..=5 {
+                let id = format!("stop-{segment}-{n}");
+                let stop = stop_as("main", "completed");
+                h.deliver(&id, "s", secs + n, Kind::Stop, stop);
+            }
+        }
+
+        // SQLite's two JSON functions, noting the event whose payload each call reads.
+        let read = Arc::new(Mutex::new(BTreeSet::new()));
+        let note = |context: &Context<'_>, read: &Mutex<BTreeSet<String>>| {
+            let payload: Value = serde_json::from_str(&context.get::<String>(0)?).unwrap();
+            let event = payload["event_id"].as_str().unwrap().to_owned();
+            read.lock().unwrap().insert(event);
+            rusqlite::Result::Ok(payload)
+        };
+        // The schema's checks and an index call them, so they must be both.
+        let flags = FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS;
+        let seen = Arc::clone(&read);
+        h.conn
+            .create_scalar_function("json_valid", 1, flags, move |c| {
+                note(c, &seen).map(|_| true)
+            })
+            .unwrap();
+        let seen = Arc::clone(&read);
+        h.conn
+            .create_scalar_function("json_extract", 2, flags, move |c| {
+                let path = c.get::<String>(1)?;
+                Ok(match &note(c, &seen)?[path.trim_start_matches("$.")] {
+                    Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+                    Value::Number(n) => rusqlite::types::Value::Integer(n.as_i64().unwrap()),
+                    _ => rusqlite::types::Value::Null,
+                })
+            })
+            .unwrap();
+
+        let later = t0() + Duration::days(1);
+        assert_eq!(end_idle_segments(&h.conn, later, later).unwrap(), 1);
+        assert_eq!(uptake(&h).len(), 100, "five rows for each segment");
+        let mut own: BTreeSet<String> = (1..=5).map(|n| format!("stop-19-{n}")).collect();
+        own.insert("start-19".to_owned());
+        assert_eq!(*read.lock().unwrap(), own);
+    }
+
+    #[test]
+    fn the_stop_lookup_reads_the_session_index() {
+        let conn = crate::test_util::setup_memory_db();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {COMPLETED_STOPS}"))
+            .unwrap();
+        let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.contains("idx_events_session")),
+            "{plan:?}"
         );
     }
 
