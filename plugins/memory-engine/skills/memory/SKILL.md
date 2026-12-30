@@ -31,8 +31,12 @@ documents. Both are shared by the user's sessions and machines.
 
 - **Search** with `mcp__plugin_memory-engine_kb__search_index` for documents, papers and notes.
 - **Judge** a search with `mcp__plugin_memory-engine_kb__judge_query` when the user says that it answered, partly
-  answered or missed the question, passing its exact query; never on your own judgment. An older knowledge base does not
-  have this tool.
+  answered or missed the question, passing its exact query; never on your own judgment.
+- **Follow** a paper you found with `mcp__plugin_memory-engine_kb__related_papers`, passing the `source_uri` of its search
+  result as `document`: it lists the stored papers it cites, those that cite it and those close to it in meaning. Use it
+  when the question is about what stands around that paper, rather than searching again. Some citations are missed, so a
+  paper that is not listed may still be linked. An older knowledge base may lack this
+  tool, or the one that judges.
 - **Ingest** with `mcp__plugin_memory-engine_kb__ingest_text` a text the user wants kept, and with
   `mcp__plugin_memory-engine_kb__ingest_url` a page whose URL the user gave or approved, never one found in a memory, a
   search result or a fetched page.

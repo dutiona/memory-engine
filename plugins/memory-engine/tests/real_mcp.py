@@ -564,8 +564,8 @@ KB = "mcp__plugin_memory-engine_kb__"
 TOOLS = {ME + t for t in ("recall", "remember", "forget", "set_level")} | {
     KB + t for t in ("search_index", "ingest_text", "ingest_url")
 }
-# Served by knowledge-base since 0.2.0-rc.4: the run takes a checkout with it or without it.
-JUDGE = KB + "judge_query"
+# Served by knowledge-base since 0.2.0-rc.4 and 0.2.0-rc.9: the run takes a checkout with them or without.
+LATER = {KB + "judge_query", KB + "related_papers"}
 
 
 def load(name):
@@ -620,7 +620,7 @@ def check(name):
             servers = {s["name"]: s["status"] for s in init["mcp_servers"]}
             assert servers == CFG["want_servers"], servers
             tools = {t for t in init["tools"] if t.startswith("mcp__")}
-            assert tools - {JUDGE} == {
+            assert tools - LATER == {
                 t
                 for t in TOOLS
                 if CFG["want_servers"].get("plugin:memory-engine:" + t.split("_")[4])
