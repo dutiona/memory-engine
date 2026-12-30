@@ -32,8 +32,9 @@ documents. Both are shared by the user's sessions and machines.
 - **Search** with `mcp__plugin_memory-engine_kb__search_index` for documents, papers and notes.
 - **Read on** with `mcp__plugin_memory-engine_kb__read_on` when a result is about the right thing but begins or stops
   too early, before you search again. It takes the result's `chunk_id`, and its `source_uri` as `document`, and gives
-  the passages just before and after it: one on each side, or `before` and `after`, at most 5 each. `more_before` and
-  `more_after` count what is left in the document; to go further, pass the `chunk_id` of a passage it gave.
+  the passages just before and after it: one on each side, or `before` and `after`, at most 5 each. The result itself
+  is not repeated, and neighbours can share a few lines. `more_before` and `more_after` count what is left in the
+  document; to go further, pass the `chunk_id` of a passage it gave.
 - **Judge** a search with `mcp__plugin_memory-engine_kb__judge_query` when the user says that it answered, partly
   answered or missed the question, passing its exact query; never on your own judgment.
 - **Follow** a paper you found with `mcp__plugin_memory-engine_kb__related_papers`, passing the `source_uri` of its
