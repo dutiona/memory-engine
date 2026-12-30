@@ -605,11 +605,15 @@ async fn status_says_what_was_decided_on_the_last_run() {
     use memory_engine::types::nightly::ProposalAct;
 
     let kept = kept().await;
+    // The run that holds the proposal becomes the last one: the later run's unit goes.
+    rusqlite::Connection::open(&kept.db)
+        .unwrap()
+        .execute("DELETE FROM nightly_units WHERE run = ?1", [LAST])
+        .unwrap();
     let mut engine = MemoryEngine::builder(4)
         .path(kept.db.clone())
         .build()
         .unwrap();
-    // The run that holds the proposal becomes the last one.
     let older = NightlyRun {
         run: Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap(),
         trigger: NightlyTrigger::Request,

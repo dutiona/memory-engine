@@ -60,7 +60,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     // A decided proposal is no longer held: the last run is shown as `nightly show` shows it.
     let nightly_decided = match &nightly {
         None => nightly::Decisions::new(),
-        Some(last) => memory_engine::read_nightly_run(db, &last.run.run.to_rfc3339())?
+        Some(last) => memory_engine::read_nightly_run(db, &last.run.run.to_utc_micros())?
             .map(|kept| kept.decided)
             .unwrap_or_default(),
     };
