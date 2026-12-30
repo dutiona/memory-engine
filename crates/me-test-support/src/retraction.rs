@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use me_storage::{FactFilter, StorageBackend};
 use me_types::types::{Duration, Timestamp};
-use me_types::types::{EventFilter, ForgetOutcome, NewFact, UnforgetOutcome};
+use me_types::types::{EventFilter, EventType, ForgetOutcome, NewFact, UnforgetOutcome};
 
 use super::factory::ConformanceBackend;
 use super::fixtures::{DIM, new_event, new_fact, seed_facts};
@@ -119,6 +119,26 @@ pub async fn forget_retracts_active_copies_in_its_homes_only<F: ConformanceBacke
         f.name()
     );
     assert!(be.get_fact(ids[2]).await.unwrap().t_expired.is_none());
+}
+
+/// A block that names no memory, as an erasure leaves one, does not keep a later forget from
+/// taking the copies.
+pub async fn forget_retracts_copies_beside_a_block_without_a_fact<F: ConformanceBackend>(f: &F) {
+    let be = f.make().await;
+    let s = homes(&be).await;
+    let ids = seed_facts(&be, &[at("erased", s.h), at("twin", s.h), at("twin", s.u)]).await;
+    forget(&be, ids[0], &[s.h]).await;
+    erase(&be, EraseTarget::Fact(ids[0])).await;
+    assert!(be.is_forgotten("erased").await.unwrap(), "[{}]", f.name());
+
+    let (_, record) = forget(&be, ids[1], &[s.h, s.u]).await;
+
+    for id in [ids[1], ids[2]] {
+        let fact = be.get_fact(id).await.unwrap();
+        assert!(fact.t_expired.is_some(), "[{}] fact {id}", f.name());
+        let stone = be.tombstone(id).await.unwrap().expect("tombstone");
+        assert_eq!(stone.record_event_id, Some(record), "[{}]", f.name());
+    }
 }
 
 /// A second forget changes nothing.
@@ -647,7 +667,7 @@ pub async fn erase_with_receipts_keeps_an_event_another_fact_names<F: Conformanc
 
 /// A fact no upload would restore refuses the whole erasure, dry or not, alone or beside an
 /// imported memory: one that was never imported, one added by hand that names an import's event, one
-/// a session's capture made, one whose text a forget blocks.
+/// a session's capture made, one remembered through a call, one whose text a forget blocks.
 pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: ConformanceBackend>(
     f: &F,
 ) {
@@ -664,7 +684,17 @@ pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: Conform
         ..naming.clone()
     };
     stamped.metadata = serde_json::json!({ "machine": "laptop" });
-    let added = seed_facts(&be, &[new_fact("added by hand"), naming, stamped]).await;
+    // Its event is the call's record, with no receipt of its own; its machine has others.
+    let mut call = new_event("");
+    call.session_id = None;
+    call.event_type = EventType::MemoryOp;
+    call.source = "mcp".into();
+    call.payload = serde_json::json!({ "call": "c1", "tool": "remember", "machine": "laptop" });
+    let mut remembered = new_fact("remembered through a call");
+    remembered.source_event_id = Some(be.insert_event(&call).await.unwrap());
+    remembered.metadata = serde_json::json!({ "machine": "laptop" });
+    let facts = [new_fact("added by hand"), naming, stamped, remembered];
+    let added = seed_facts(&be, &facts).await;
     let (_, gone) = import(&be, "gone", lifecycle::memory("h", "beta")).await;
     forget(&be, gone, &[be.ensure_scope_path("h").await.unwrap()]).await;
 
@@ -674,6 +704,7 @@ pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: Conform
         (added[0], "no import receipt"),
         (added[1], "no import receipt"),
         (added[2], "no import receipt"),
+        (added[3], "no import receipt"),
         (gone, "unforget"),
     ] {
         for ids in [vec![refused], vec![good, refused]] {
@@ -695,14 +726,18 @@ pub async fn erase_with_receipts_refuses_what_no_upload_would_restore<F: Conform
     assert!(erase_records(&be).await.is_empty(), "[{}]", f.name());
 }
 
-/// Facts a deleted successor had replaced are reported as orphans; identical text left
-/// behind is reported as copies.
+/// Facts a deleted successor had replaced are reported as orphans, unless they are active, erased
+/// too or tied to it in another way; identical text left behind is reported as copies.
 pub async fn erase_reports_orphans_and_copies<F: ConformanceBackend>(f: &F) {
     let be = f.make().await;
     let mut old = new_fact("old version");
     old.t_expired = Some(Timestamp::now());
     let mut contradicted = new_fact("contradicted version");
     contradicted.t_expired = Some(Timestamp::now());
+    let mut related = new_fact("related, expired");
+    related.t_expired = Some(Timestamp::now());
+    let mut erased_too = new_fact("replaced and erased with it");
+    erased_too.t_expired = Some(Timestamp::now());
     let ids = seed_facts(
         &be,
         &[
@@ -710,18 +745,31 @@ pub async fn erase_reports_orphans_and_copies<F: ConformanceBackend>(f: &F) {
             old,
             new_fact("new version"),
             contradicted,
+            related,
+            new_fact("replaced, active again"),
+            erased_too,
         ],
     )
     .await;
     for (target, relation) in [
         (ids[1], RelationType::Supersedes),
         (ids[3], RelationType::Contradicts),
+        (ids[4], RelationType::Supplements),
+        (ids[5], RelationType::Supersedes),
+        (ids[6], RelationType::Supersedes),
     ] {
         be.insert_edge(&edge(ids[0], target, relation))
             .await
             .unwrap();
     }
-    let report = erase(&be, EraseTarget::Fact(ids[0])).await;
+    // Alone, the replaced one that goes with it below is an orphan too.
+    let alone = be
+        .erase_dry_run(&EraseTarget::Fact(ids[0]), Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(alone.orphaned, [ids[1], ids[3], ids[6]], "[{}]", f.name());
+    assert_eq!(alone.copies, [ids[2]], "[{}]", f.name());
+    let report = erase(&be, EraseTarget::Facts(vec![ids[0], ids[6]])).await;
     assert_eq!(report.orphaned, vec![ids[1], ids[3]], "[{}]", f.name());
     assert_eq!(report.copies, vec![ids[2]], "[{}]", f.name());
 }
@@ -766,9 +814,16 @@ pub async fn erase_machine_takes_what_names_it_or_sits_in_its_bucket<F: Conforma
     let mut activity = new_activity("s", "Edit");
     activity.scope_id = bucket;
     let (activity, _) = be.insert_or_dedup_activity(&activity, 0).await.unwrap();
-    let mut saved = checkpoint("laptop-session");
-    saved.scope_path = Some("unscoped:laptop".into());
-    be.upsert_checkpoint(&saved).await.unwrap();
+    for (session, path) in [
+        ("in the bucket", "unscoped:laptop"),
+        ("in a child", "unscoped:laptop/x"),
+        ("of another", "unscoped:laptop-2"),
+        ("at user", "user:alice"),
+    ] {
+        let mut saved = checkpoint(session);
+        saved.scope_path = Some(path.into());
+        be.upsert_checkpoint(&saved).await.unwrap();
+    }
     // A forget of desktop's fact recorded by laptop: the block stays, its record goes.
     let (_, record) = be
         .forget_fact(
@@ -806,12 +861,15 @@ pub async fn erase_machine_takes_what_names_it_or_sits_in_its_bucket<F: Conforma
         );
     }
     assert!(be.get_activity(activity).await.is_err(), "[{}]", f.name());
-    assert_eq!(
-        be.get_checkpoint("laptop-session").await.unwrap(),
-        None,
-        "[{}]",
-        f.name()
-    );
+    for (session, kept) in [
+        ("in the bucket", false),
+        ("in a child", false),
+        ("of another", true),
+        ("at user", true),
+    ] {
+        let there = be.get_checkpoint(session).await.unwrap().is_some();
+        assert_eq!(there, kept, "[{}] checkpoint {session}", f.name());
+    }
     let stone = be.tombstone(ids[3]).await.unwrap().expect("block stays");
     assert_eq!(stone.record_event_id, None, "[{}]", f.name());
     assert!(
@@ -899,31 +957,34 @@ async fn seed_lifecycle(be: &Arc<dyn StorageBackend>) {
 }
 
 /// An erasure by machine takes the machine's recall log with it, its injections and the uptake
-/// rows of its completed stops; another machine's stay until it is erased itself.
+/// rows of its completed stops; another machine's stay until it is erased itself. Laptop has two of
+/// each and desktop one, so the counts say whose rows went.
 pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
     use me_types::types::lifecycle::{CaptureWrite, Kind};
 
     let be = f.make().await;
     let name = f.name();
-    for machine in ["laptop", "desktop"] {
-        be.record_injection(&injection(machine, "i1", "r", key(-10, 1, "i1")))
+    for (machine, session) in [("laptop", "r"), ("laptop", "s"), ("desktop", "r")] {
+        let (start, end) = (format!("start-{session}"), format!("stop-{session}"));
+        let started = key(-10, 1, &start);
+        be.record_injection(&injection(machine, &start, session, started))
             .await
             .unwrap();
-        let mut event = new_event("r");
-        event.timestamp = key(0, 1, "p1").time;
+        let mut event = new_event(session);
+        event.timestamp = key(0, 1, &end).time;
         event.payload = serde_json::json!({
-            "machine": machine, "event_id": "p1", "seq": 1,
+            "machine": machine, "event_id": end, "seq": 1,
             "kind": "stop", "actor": "main", "outcome": "completed",
         });
         let stop = CaptureWrite {
             kind: Kind::Stop,
             event,
-            ..prompt("r", key(0, 1, "p1"))
+            ..prompt(session, key(0, 1, &end))
         };
         deliver(
             &be,
             machine,
-            "p1",
+            &end,
             1,
             DeliveryWrite::Capture(Box::new(stop)),
         )
@@ -933,14 +994,19 @@ pub async fn erase_machine_takes_its_recall_log<F: ConformanceBackend>(f: &F) {
     let later = Timestamp::now() + Duration::days(1);
     assert_eq!(
         be.end_idle_segments(later, later).await.unwrap(),
-        2,
-        "[{name}] each machine's segment ends and writes its uptake"
+        3,
+        "[{name}] each session's segment ends and writes its uptake"
     );
 
-    for machine in ["laptop", "desktop"] {
+    for (machine, rows) in [("laptop", 2), ("desktop", 1)] {
         let report = erase(&be, EraseTarget::Machine(machine.into())).await;
-        assert_eq!(report.deleted["injections"], 1, "[{name}] {machine}");
-        assert_eq!(report.deleted["uptake"], 1, "[{name}] {machine}");
+        assert_eq!(report.deleted["injections"], rows, "[{name}] {machine}");
+        assert_eq!(report.deleted["uptake"], rows, "[{name}] {machine}");
+        let left = be
+            .injection_standing("desktop", "start-r", &[])
+            .await
+            .unwrap();
+        assert_eq!(left.held, machine == "laptop", "[{name}] desktop's row");
     }
 }
 
