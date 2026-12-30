@@ -380,8 +380,13 @@ async fn prompts_that_name_the_ticket_lead() {
         let text = format!("please check the state of #1234 at step{n} once more today");
         prompt(&server, &format!("short{n}"), "ended", 10 + n, &text).await;
     }
-    let words: Vec<String> = (0..40).map(|i| format!("lorem{i}")).collect();
-    let long = format!("for #1234, here is what I want: {}", words.join(" "));
+    // Over the 1,000 bytes a prompt is cut to, with the ticket at its end.
+    let words: Vec<String> = (0..200).map(|i| format!("lorem{i}")).collect();
+    let long = format!(
+        "here is what I want: {} and all of it for #1234",
+        words.join(" ")
+    );
+    assert!(long.len() > 1_000);
     prompt(&server, "long", "ended", 20, &long).await;
     end(&server, "end", "ended", 30).await;
     let open = "what about #1234 now, is it ready for the review we planned today";
@@ -391,7 +396,12 @@ async fn prompts_that_name_the_ticket_lead() {
 
     let shown = contents(&found["prompts"]);
     assert_eq!(shown.len(), 5, "{shown:?}");
-    assert_eq!(shown[0], long);
+    assert!(
+        long.ends_with(shown[0]),
+        "the passage holds the ticket: {}",
+        shown[0]
+    );
+    assert!(shown[0].len() < long.len());
     assert!(shown.iter().all(|text| text.contains("#1234")), "{shown:?}");
     assert!(!shown.contains(&open), "{shown:?}");
     let record = server.records().last().unwrap().1.clone();

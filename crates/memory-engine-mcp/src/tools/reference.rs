@@ -149,8 +149,10 @@ pub(super) fn has_other_words(query: &str, own: &ProjectKey) -> bool {
             .iter()
             .any(|n| (start..start + token.len()).contains(&(n.as_ptr() as usize)))
     };
+    // A reference ends at whitespace or at a mark that none of its forms holds, so a word that
+    // touches one (`#1234,migration`) is still a word of the query.
     query
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || ",;()[]{}<>\"'!".contains(c))
         .filter(|token| !within(token))
         .flat_map(words)
         .any(|word| {
@@ -436,6 +438,9 @@ mod tests {
         for more in [
             "why does the kestrel nest, see #1234",
             "#1234 migration",
+            "#1234,migration",
+            "migration,#1234",
+            "(the migration: #1234)",
             "other/proj#1234",
         ] {
             assert!(has_other_words(more, &own()), "{more}");

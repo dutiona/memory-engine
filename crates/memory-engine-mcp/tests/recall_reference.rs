@@ -173,13 +173,43 @@ async fn copies_of_a_leading_text_take_one_place() {
     let copy = server.seed(Some(HOME), "fixed  in #1234", json!({})).await;
     let other = server.seed(Some(HOME), "see #1234 later", json!({})).await;
 
-    let (results, _) = asked(&server, "#1234").await;
+    let (results, record) = asked(&server, "#1234").await;
 
     assert_eq!(results.len(), 2, "{results:?}");
     let mut shown = ids(&results);
     shown.sort_unstable();
     assert!(shown.contains(&other));
     assert!(shown.contains(&first) != shown.contains(&copy), "{shown:?}");
+    assert_eq!(record["settings"]["lead"]["named"], 2, "texts, not copies");
+}
+
+/// The copy an answer shows is chosen by the rule of every answer (a remembered copy before a
+/// captured one), which is not the order of the lead: whichever is shown is marked as leading
+/// and shows the ticket.
+#[tokio::test]
+async fn the_copy_shown_of_a_leading_text_is_marked() {
+    let server = TestServer::start_without_embedder().await;
+    let text = format!("{} and so it was decided in #1234 at last", filler(600));
+    let imported = json!({ "session_id": "an-imported-session" });
+    let note = server.seed(Some(HOME), &text, imported).await;
+    let said = text.replace("decided in", "decided  in");
+    server.seed(Some(HOME), &said, final_message()).await;
+
+    let (results, record) = asked(&server, "why was it decided, see #1234").await;
+
+    assert_eq!(
+        ids(&results),
+        [note],
+        "the remembered copy stands for the text"
+    );
+    assert!(results[0]["content"].as_str().unwrap().contains("#1234"));
+    let entry = record["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == note)
+        .unwrap();
+    assert_eq!(entry["lead"], true, "{entry}");
 }
 
 #[tokio::test]
@@ -228,6 +258,14 @@ async fn a_query_without_a_reference_is_answered_as_before() {
 
     assert_eq!(ids(&results), [kestrel]);
     assert!(record["settings"].get("lead").is_none(), "{record}");
+    // The record's settings hold what they held before, and nothing more.
+    let mut keys: Vec<&String> = record["settings"].as_object().unwrap().keys().collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["caps", "degraded", "embedding_space", "fusion", "mode"]
+    );
+    assert_eq!(record["results"].as_array().unwrap().len(), 1);
     let log = record["results"].as_array().unwrap();
     assert!(log.iter().all(|entry| entry.get("lead").is_none()));
 }

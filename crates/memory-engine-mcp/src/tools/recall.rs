@@ -355,11 +355,11 @@ async fn search(
     let numbers = asked.join(" ");
     let mut leaders = Vec::new();
     if let (Home::Project(own), Some(terms)) = (&homes[0], fts_terms(&numbers)) {
-        let read;
-        (found, leaders, read) =
+        let counts;
+        (found, leaders, counts) =
             lead_read(ctx, &scope[0], terms, found, (asked, own, &passage_query)).await?;
-        settings["lead"]["read"] = read.into();
-        settings["lead"]["named"] = leaders.len().into();
+        settings["lead"]["read"] = counts[0].into();
+        settings["lead"]["named"] = counts[1].into();
     }
     detail.insert("settings".to_owned(), settings);
     let (shown, log) = cpu(move || once_each(&found, &passage_query, &leaders, &numbers)).await?;
@@ -411,14 +411,15 @@ async fn reread(
 /// The project's memories that name an asked ticket lead (#1411): one more read of the project
 /// alone, by the numbers (`terms`) and with no vector, through the same engine call as the
 /// others, so with the same Homes and the same forgotten and erased texts. Gives [`lead`]'s
-/// answer and how many memories the read gave. Its failure fails the call, as the deeper read's.
+/// answer, with how many memories the read gave before the count of leading texts. Its failure
+/// fails the call, as the deeper read's.
 async fn lead_read(
     ctx: &CallContext<'_>,
     project: &str,
     terms: String,
     found: Vec<SearchResult>,
     (asked, own, query): (Vec<String>, &ProjectKey, &str),
-) -> Result<(Vec<SearchResult>, Vec<(i64, bool)>, usize), String> {
+) -> Result<(Vec<SearchResult>, Vec<(i64, bool)>, [usize; 2]), String> {
     let by_number = MemoryQuery::new()
         .scope_exact_set([project.to_owned()])
         .text(terms)
@@ -427,12 +428,12 @@ async fn lead_read(
     let read = response.map_err(|e| e.to_string())?.results;
     let hits = read.len();
     let (own, query) = (own.clone(), query.to_owned());
-    let (found, leaders) = cpu(move || lead(found, read, &asked, &own, &query)).await?;
-    Ok((found, leaders, hits))
+    let (found, leaders, named) = cpu(move || lead(found, read, &asked, &own, &query)).await?;
+    Ok((found, leaders, [hits, named]))
 }
 
-/// Today's results with the project's texts that name an asked ticket before them, and the
-/// memories that lead: each with whether today's search ranked it.
+/// Today's results with the project's texts that name an asked ticket before them, the
+/// memories that lead (each with whether today's search ranked it) and how many texts they are.
 ///
 /// `read` is the project's memories that hold a number asked. Those that name the ticket are
 /// ordered by [`Standing::cmp_lead`], a text takes one place (its first copy in that order stands
@@ -444,7 +445,7 @@ fn lead(
     asked: &[String],
     own: &ProjectKey,
     query: &str,
-) -> (Vec<SearchResult>, Vec<(i64, bool)>) {
+) -> (Vec<SearchResult>, Vec<(i64, bool)>, usize) {
     let other_words = reference::has_other_words(query, own);
     let today: HashMap<i64, usize> = found
         .iter()
@@ -472,10 +473,13 @@ fn lead(
     }
     texts.truncate(if other_words { LEAD_BESIDE } else { RESULTS });
 
+    // Every copy of a leading text leads: the one shown is chosen later, by the rule of every
+    // answer (`one_per_text`), and must then be known as leading.
+    let named = texts.len();
     let mut leaders = Vec::new();
     let mut ordered = Vec::new();
     for copies in texts {
-        for (n, mut result) in copies.into_iter().enumerate() {
+        for mut result in copies {
             let ranked = today.get(&result.fact.id).copied();
             if let Some(place) = ranked {
                 result = found[place].clone();
@@ -485,15 +489,13 @@ fn lead(
                 result.fts = None;
                 result.vector = None;
             }
-            if n == 0 {
-                leaders.push((result.fact.id, ranked.is_some()));
-            }
+            leaders.push((result.fact.id, ranked.is_some()));
             ordered.push(result);
         }
     }
     let led: HashSet<i64> = ordered.iter().map(|result| result.fact.id).collect();
     ordered.extend(found.into_iter().filter(|r| !led.contains(&r.fact.id)));
-    (ordered, leaders)
+    (ordered, leaders, named)
 }
 
 /// The memories as the answer shows them, and the cuts its call record keeps.
