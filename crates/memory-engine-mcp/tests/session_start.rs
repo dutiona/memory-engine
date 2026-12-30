@@ -618,18 +618,25 @@ async fn the_injection_holds_the_recall_log() {
     assert_eq!(settings["evidence"]["policy"], 1);
     let floor = settings["evidence"]["vector_floor"].as_f64().unwrap();
     assert!(floor > -1.0 && floor <= 1.0, "{floor}");
-    // When each stage ended, in order, inside the read's duration (#1228).
+    // When each stage ended, inside the read's duration (#1228). The queue's status is read beside the
+    // retrieval, so it has no order with the seed or the embed.
     let ended = &settings["ended_ms"];
-    let marks: Vec<u64> = ["held", "queue", "seed", "embed", "build"]
-        .iter()
-        .map(|stage| {
-            ended[stage]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{stage}: {ended}"))
-        })
-        .collect();
-    assert!(marks.windows(2).all(|w| w[0] <= w[1]), "{ended}");
-    assert!(marks[4] <= row.duration_ms, "{ended} {}", row.duration_ms);
+    let at = |stage: &str| {
+        ended[stage]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{stage}: {ended}"))
+    };
+    for order in [
+        ["held", "queue", "build"].as_slice(),
+        &["held", "seed", "embed", "build"],
+    ] {
+        assert!(order.is_sorted_by_key(|stage| at(stage)), "{ended}");
+    }
+    assert!(
+        at("build") <= row.duration_ms,
+        "{ended} {}",
+        row.duration_ms
+    );
     // The answer left after the row was built, and inside the budget.
     let answered = ended["answered"]
         .as_u64()
