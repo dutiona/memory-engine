@@ -564,8 +564,8 @@ KB = "mcp__plugin_memory-engine_kb__"
 TOOLS = {ME + t for t in ("recall", "remember", "forget", "set_level")} | {
     KB + t for t in ("search_index", "ingest_text", "ingest_url")
 }
-# Served by knowledge-base since 0.2.0-rc.4 and 0.2.0-rc.9: the run takes a checkout with them or without.
-LATER = {KB + "judge_query", KB + "related_papers"}
+# Served by knowledge-base since 0.2.0-rc.4, rc.9 and rc.12: the run takes a checkout with them or without.
+LATER = {KB + "judge_query", KB + "related_papers", KB + "read_on"}
 
 
 def load(name):
