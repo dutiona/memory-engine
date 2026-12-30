@@ -1059,14 +1059,16 @@ impl Read {
     }
 }
 
-/// The general lane's query over the two Homes, before its text and its vector. Compaction summaries
-/// never reach ranking. The four-word floor is no SQL predicate, so the lane reads three times its
+/// The general lane's query over the two Homes, before its text and its vector. What
+/// [`select::candidate_filter`] refuses never reaches ranking. The four-word floor is no SQL predicate, so the lane reads three times its
 /// slots and the offer takes its first eligible.
 fn general_query(own_path: &str, user_path: &str) -> MemoryQuery {
-    MemoryQuery::new()
+    let query = MemoryQuery::new()
         .scope_exact_set([own_path.to_owned(), user_path.to_owned()])
-        .metadata(select::candidate_filter())
-        .limit(CANDIDATES * 3)
+        .limit(CANDIDATES * 3);
+    select::candidate_filter(own_path)
+        .into_iter()
+        .fold(query, MemoryQuery::metadata)
 }
 
 /// A retrieval: what a flight runs, or a read that cannot board one.
@@ -1091,7 +1093,7 @@ impl Retrieval {
             .newest_facts_where(
                 own_path,
                 SEED_FACTS,
-                &[select::candidate_filter()],
+                &select::candidate_filter(own_path),
                 select::seed_filter(),
             )
             .await?;
@@ -2189,9 +2191,13 @@ mod tests {
             }
         }
 
-        /// A session start through the route whose query embed runs `embed`: the answer's body, which
-        /// comes at `at`, no earlier and no later. The clock moves only here, once `embed` notifies: it
-        /// stands still while a blocking call runs, so what the machine takes is no part of it (#1414).
+        /// The Home of [`answered_at`]'s session.
+        const PROJECT: &str = "user:owner/project:example.com%2Fx%2Fp";
+
+        /// A session start in [`PROJECT`] through the route whose query embed runs `embed`: the
+        /// answer's body, which comes at `at`, no earlier and no later. The clock moves only here, once
+        /// `embed` notifies: it stands still while a blocking call runs, so what the machine takes is
+        /// no part of it (#1414).
         async fn answered_at(
             fixture: &mut Fixture,
             at: Duration,
@@ -2219,6 +2225,8 @@ mod tests {
                 ("ME-Event-Seq", "0"),
                 ("ME-Harness", "claude-code"),
                 ("ME-Client-Version", "0.1.0"),
+                ("ME-Project-Root", "/w/p"),
+                ("ME-Project-Origin-Url", "https://example.com/x/p.git"),
             ] {
                 request.headers_mut().insert(name, value.parse().unwrap());
             }
@@ -2258,7 +2266,7 @@ mod tests {
                 content: "the kestrel nests on the cliff".to_owned(),
                 fact_type: FactType::Episodic,
                 source_event_id: None,
-                scope: Some(fixture.home.clone()),
+                scope: Some(PROJECT.to_owned()),
                 opts: Some(AddFactOptions {
                     metadata: Some(json!({ "capture": "final_message" })),
                     ..AddFactOptions::default()
@@ -2316,7 +2324,7 @@ mod tests {
         async fn a_stuck_store_is_answered_at_the_budget_without_memories() {
             let mut fixture = read_fixture().await;
             fixture
-                .seed(&fixture.home, "the kestrel nests on the cliff")
+                .seed(PROJECT, "the kestrel nests on the cliff")
                 .await;
             let db = fixture.dir.path().join("memory.db");
             // Only the check and the write read this table once the embed runs; the view that takes

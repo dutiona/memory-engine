@@ -16,6 +16,9 @@
 //! search: after a compaction or a resume, the session's context already holds it. The searches of
 //! such a start leave those messages out before they rank; this rule takes what still comes.
 //!
+//! A session without a project is offered no final message at all (#1426): the store leaves them out
+//! of its searches and its seed.
+//!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.
 
@@ -27,6 +30,7 @@ use memory_engine::types::search::SearchResult;
 use memory_engine::types::{Fact, MemoryKind, MetadataPredicate};
 use serde_json::{Value, json};
 
+use crate::home::is_bucket;
 use crate::tools::recall::{results_log, words};
 
 /// The distinct words below which a final message carries no fact ("ok", "Done.", "All tests pass.").
@@ -80,10 +84,16 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
     }
 }
 
-/// The part of [`left_out`] the store applies before ranking: every memory but a compaction
-/// summary. It never refuses a memory `left_out` keeps.
-pub(super) fn candidate_filter() -> MetadataPredicate {
-    MetadataPredicate::KeyNotEquals("capture".into(), json!("compaction_summary"))
+/// What the store leaves out before ranking for a session whose own Home is `own`: compaction
+/// summaries, and outside a project the final messages too (#1426). A bucket holds what every such
+/// session of its machine said last, which has no subject in common.
+pub(super) fn candidate_filter(own: &str) -> Vec<MetadataPredicate> {
+    let mut kinds = vec!["compaction_summary"];
+    if is_bucket(own) {
+        kinds.push("final_message");
+    }
+    let not = |kind| MetadataPredicate::KeyNotEquals("capture".into(), json!(kind));
+    kinds.into_iter().map(not).collect()
 }
 
 /// What the seed read keeps: a memory the block may show whose text no newer one of its kind holds.
@@ -453,12 +463,20 @@ mod tests {
                 FactType::Episodic,
             ),
         ];
+        let passing = |own: &str| -> Vec<i64> {
+            let filter = candidate_filter(own);
+            let passes = |r: &&SearchResult| filter.iter().all(|p| p.holds(&r.fact.metadata));
+            facts.iter().filter(passes).map(|r| r.fact.id).collect()
+        };
+        let project = passing("user:alice/project:p");
         for result in &facts {
-            if !candidate_filter().holds(&result.fact.metadata) {
+            if !project.contains(&result.fact.id) {
                 assert!(left_out(&result.fact).is_some(), "{}", result.fact.content);
             }
         }
-        assert!(!candidate_filter().holds(&facts[0].fact.metadata));
+        assert_eq!(project, [2, 3, 4, 5]);
+        // Outside a project a final message is refused whatever it says (#1426).
+        assert_eq!(passing("unscoped:laptop"), [4, 5]);
     }
 
     #[test]
