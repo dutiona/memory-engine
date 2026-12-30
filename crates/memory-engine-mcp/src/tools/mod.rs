@@ -21,6 +21,7 @@ mod forget;
 mod passage;
 mod placement;
 pub(crate) mod recall;
+mod reference;
 mod remember;
 mod set_level;
 
