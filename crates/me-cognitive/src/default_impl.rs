@@ -562,6 +562,28 @@ mod tests {
         assert_eq!(promotions(&report), [(strong, METHOD_VERSION)]);
     }
 
+    /// The rule on a bucket built by hand, whatever order the store reads in: a weaker copy that
+    /// comes first gives way to a stronger one, and of two equal copies the smaller ID stays.
+    #[tokio::test]
+    async fn a_later_stronger_copy_replaces_the_first() {
+        let engine = TestEngine::new(DIM).await;
+        let weak = engine.add_typed("pattern 0", FactType::Semantic, 0.5).await;
+        let strong = engine
+            .add_typed("Pattern  0", FactType::Semantic, 0.9)
+            .await;
+        let twin = engine.add_typed("PATTERN 0", FactType::Semantic, 0.9).await;
+        let other = engine.add_typed("pattern 1", FactType::Semantic, 0.8).await;
+        let mut facts = Vec::new();
+        for id in [weak, twin, other, strong] {
+            facts.push(engine.storage.get_fact(id).await.unwrap());
+        }
+        let bucket: Vec<&Fact> = facts.iter().collect();
+        let carriers: Vec<FactId> = one_for_each_text(&bucket).iter().map(|f| f.id).collect();
+        // The first text keeps its place; `twin` replaced `weak`, then `strong`, which has the
+        // same importance and a smaller ID, replaced `twin`.
+        assert_eq!(carriers, [strong, other]);
+    }
+
     /// A group of more than five texts counts them all and names five: the provenance's own cap.
     #[tokio::test]
     async fn a_large_group_counts_every_text_and_names_five() {
