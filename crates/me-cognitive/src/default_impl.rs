@@ -447,6 +447,69 @@ mod tests {
         )));
     }
 
+    /// The provenance of each promotion from a group, in the report's order.
+    fn groups(report: &CycleReport) -> Vec<&PromotionProvenance> {
+        report
+            .deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                CycleDelta::Promote { provenance, .. }
+                    if provenance.method_version == METHOD_VERSION =>
+                {
+                    Some(provenance)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn cycle(engine: &TestEngine) -> CycleReport {
+        run_dream_cycle(engine.ctx(), engine, &DefaultDreamCycle::with_defaults())
+            .await
+            .unwrap()
+    }
+
+    /// #1403: copies of one text, folded as the retirement rule folds them, are one text: they
+    /// agree with nobody.
+    #[tokio::test]
+    async fn copies_of_one_text_are_no_group() {
+        let engine = TestEngine::new(DIM).await;
+        for text in ["use ninja", "use ninja", "Use  Ninja\n"] {
+            engine.add_typed(text, FactType::Semantic, 0.8).await;
+        }
+        let report = cycle(&engine).await;
+        assert!(groups(&report).is_empty(), "{:?}", report.deltas);
+    }
+
+    #[tokio::test]
+    async fn a_group_of_two_texts_and_copies_is_no_group() {
+        let engine = TestEngine::new(DIM).await;
+        for text in ["use ninja", "use ninja", "use ninja", "use make"] {
+            engine.add_typed(text, FactType::Semantic, 0.8).await;
+        }
+        let report = cycle(&engine).await;
+        assert!(groups(&report).is_empty(), "{:?}", report.deltas);
+    }
+
+    /// #1403: three texts make a group, and a copy of one of them adds nothing to its count.
+    #[tokio::test]
+    async fn a_copy_adds_nothing_to_a_group() {
+        let engine = TestEngine::new(DIM).await;
+        let mut ids = Vec::new();
+        for text in ["pattern 0", "pattern 1", "pattern 2", "Pattern  0"] {
+            ids.push(engine.add_typed(text, FactType::Semantic, 0.8).await);
+        }
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        assert_eq!(group.source_count, 3, "three texts, not four memories");
+        assert!((group.confidence - (1.0 - 1.0 / 3.0)).abs() < 1e-9);
+        // One memory for each text: the first three, the copy of the first left out.
+        assert_eq!(group.representative_ids, ids[..3]);
+    }
+
     #[tokio::test]
     async fn run_is_deterministic_on_deltas() {
         let engine = TestEngine::new(DIM).await;
