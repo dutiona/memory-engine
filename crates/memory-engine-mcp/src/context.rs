@@ -2189,6 +2189,118 @@ mod tests {
             }
         }
 
+        /// A session start through the route whose query embed runs `embed`: the answer's body, and the
+        /// milliseconds from the request to it. Once `embed` notifies, the clock is moved to `at` and
+        /// stands still (a blocking call that still runs holds it), so what the route answers does not
+        /// depend on the machine (#1414).
+        async fn answered_at(
+            fixture: &mut Fixture,
+            at: Duration,
+            embed: impl Fn(&tokio::sync::Notify) + Send + Sync + 'static,
+        ) -> (Value, u128) {
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let asking = Arc::clone(&asked);
+            let provider = Arc::clone(fixture.server.embedder.as_ref().unwrap().provider());
+            fixture.server.embedder = Some(Arc::new(QueryEmbedder::with_embed(
+                provider,
+                move |_, _| {
+                    embed(&asking);
+                    Ok(vec![0.25; DIM])
+                },
+            )));
+            let start = json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "session",
+                "source": "startup",
+            });
+            let mut request = Request::new(axum::body::Body::from(start.to_string()));
+            for (name, value) in [
+                ("ME-Event-Id", "start"),
+                ("ME-Event-Time", "2026-11-21T17:40:15Z"),
+                ("ME-Event-Seq", "0"),
+                ("ME-Harness", "claude-code"),
+                ("ME-Client-Version", "0.1.0"),
+            ] {
+                request.headers_mut().insert(name, value.parse().unwrap());
+            }
+            let began = Instant::now();
+            let answer = tokio::spawn(context(
+                State(fixture.server.clone()),
+                Extension(Machine::named("laptop")),
+                request,
+            ));
+            asked.notified().await;
+            tokio::time::advance(at).await;
+            let hung = std::time::Instant::now() + Duration::from_secs(60);
+            while !answer.is_finished() {
+                assert!(std::time::Instant::now() < hung, "no answer at {at:?}");
+                tokio::task::yield_now().await;
+            }
+            let took = began.elapsed().as_millis();
+            let body = answer.await.unwrap().into_body();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            (serde_json::from_slice(&body).unwrap(), took)
+        }
+
+        /// An embedder that hangs costs a start the context build's embed limit and no more: the
+        /// full-text answers are served then, inside the budget.
+        #[tokio::test(start_paused = true)]
+        async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
+            let mut fixture = read_fixture().await;
+            let waiting = AddFactRequest {
+                content: "the kestrel nests on the cliff".to_owned(),
+                fact_type: FactType::Semantic,
+                source_event_id: None,
+                scope: Some(fixture.home.clone()),
+                opts: None,
+            };
+            let engine = Arc::clone(&fixture.server.engine);
+            let id = engine.add_fact_deferred(&waiting).await.unwrap();
+            let (_release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let block = move |asked: &tokio::sync::Notify| {
+                asked.notify_one();
+                let _ = held.lock().unwrap().recv();
+            };
+
+            let (body, took) = answered_at(&mut fixture, Duration::from_secs(2), block).await;
+
+            assert_eq!(took, 2_000);
+            let status = "memory: degraded (embedder slow, 1 waiting, oldest 0m)";
+            assert_eq!(body["systemMessage"], status);
+            let shown = &body["hookSpecificOutput"]["additionalContext"];
+            assert!(
+                shown.as_str().unwrap().contains(&waiting.content),
+                "{shown}"
+            );
+
+            // The row follows the answer (#1228).
+            let hung = std::time::Instant::now() + Duration::from_secs(60);
+            while fixture.rows().is_empty() {
+                assert!(
+                    std::time::Instant::now() < hung,
+                    "the row was never written"
+                );
+                tokio::task::yield_now().await;
+            }
+            let (row_status, settings, candidates, _) = fixture.row();
+            assert_eq!(row_status, status);
+            assert_eq!(settings["mode"], "full-text only");
+            assert_eq!(settings["degraded"], "embedder slow");
+            assert_eq!(settings["ended_ms"]["embed"], 2_000, "{settings}");
+            assert_eq!(settings["channels_ms"]["vector"], json!([null, null]));
+            let [candidate] = candidates.as_array().unwrap().as_slice() else {
+                panic!("one candidate: {candidates}")
+            };
+            assert_eq!(candidate["id"], id);
+            assert!(candidate["vector"].is_null(), "{candidate}");
+            assert_eq!(candidate["fts"]["rank"], 1, "{candidate}");
+            assert!(
+                candidate["evidence"] == "full text" || candidate["evidence"] == "seed",
+                "{candidate}"
+            );
+        }
+
         /// The keep-warm cycle reads the Homes with the newest work, through both channels, and
         /// leaves no trace: no embed, no row (#1228).
         #[tokio::test(flavor = "multi_thread")]

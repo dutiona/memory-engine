@@ -271,59 +271,6 @@ async fn an_embed_past_recalls_limit_still_gives_a_hybrid_answer() {
 }
 
 #[tokio::test]
-async fn a_hanging_embedder_answers_within_the_budget_from_full_text() {
-    let server = TestServer::start().await;
-    server.embedder.reset().await;
-    Mock::given(any())
-        .respond_with(common::an_embedding().set_delay(Duration::from_secs(3)))
-        .mount(&server.embedder)
-        .await;
-    let stop = event("stop", "final-1", 0, 1);
-    assert!(
-        server
-            .post_event("laptop", &stop)
-            .await
-            .is(204, Some("stored"))
-    );
-
-    let began = Instant::now();
-    let answer = server.read_context("laptop", &start(), None).await;
-    assert!(began.elapsed() < ANSWER, "{:?}", began.elapsed());
-    assert_eq!(answer.status, 200);
-    assert_eq!(
-        answer.status_line(),
-        "memory: degraded (embedder slow, 1 waiting, oldest 0m)"
-    );
-    assert!(
-        answer.block().unwrap().contains("Everything is finished"),
-        "the captured final message"
-    );
-
-    let row = &injections(&server, 1).await[0];
-    assert_eq!(row.settings["mode"], "full-text only");
-    assert_eq!(row.settings["degraded"], "embedder slow");
-    assert!(
-        row.settings["ended_ms"]["embed"].as_u64().unwrap() >= CONTEXT_EMBED_MS,
-        "the embed ended at the context build's limit, not recall's: {}",
-        row.settings["ended_ms"]
-    );
-    assert_eq!(row.settings["channels_ms"]["vector"], json!([null, null]));
-    for candidate in row.candidates.as_array().unwrap() {
-        assert!(candidate["vector"].is_null(), "{candidate}");
-        if candidate["left_out"].is_null() {
-            assert!(
-                candidate["evidence"] == "full text" || candidate["evidence"] == "seed",
-                "{candidate}"
-            );
-        }
-        assert!(
-            candidate["fts"]["rank"].as_u64().unwrap() >= 1,
-            "{candidate}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_paused_queue_is_reported() {
     let server = TestServer::start().await;
     server
