@@ -476,6 +476,10 @@ fn lead(
     // Every copy of a leading text leads: the one shown is chosen later, by the rule of every
     // answer (`one_per_text`), and must then be known as leading.
     let named = texts.len();
+    let home = texts
+        .first()
+        .and_then(|copies| copies.first())
+        .map(|result| result.fact.scope_id);
     let mut leaders = Vec::new();
     let mut ordered = Vec::new();
     for copies in texts {
@@ -494,7 +498,21 @@ fn lead(
         }
     }
     let led: HashSet<i64> = ordered.iter().map(|result| result.fact.id).collect();
-    ordered.extend(found.into_iter().filter(|r| !led.contains(&r.fact.id)));
+    for result in found {
+        if led.contains(&result.fact.id) {
+            continue;
+        }
+        // A copy of a leading text that only today's search found (the numbers' read stops at
+        // its limit) leads too.
+        let copy = Some(result.fact.scope_id) == home
+            && place_of
+                .get(&folded(&result.fact.content))
+                .is_some_and(|&place| place < named);
+        if copy {
+            leaders.push((result.fact.id, true));
+        }
+        ordered.push(result);
+    }
     (ordered, leaders, named)
 }
 
@@ -1088,5 +1106,38 @@ mod tests {
         assert_eq!(ids, [3, 2, 1]);
         assert_eq!(leaders, [(3, false), (2, true)]);
         assert_eq!((answered[0].text, answered[0].score), (None, 0.0));
+    }
+
+    /// #1411: a copy of a leading text that the numbers' read did not give, and today's search
+    /// did, is known as leading too: it may be the copy the answer shows.
+    #[test]
+    fn a_copy_found_only_by_todays_search_leads_with_its_text() {
+        use memory_engine::MatchType;
+        use memory_engine::types::{FactType, NewFact};
+        let result = |id: i64, content: &str| {
+            let new = NewFact::builder(content, Vec::new(), FactType::Semantic)
+                .scope_id(2)
+                .build();
+            let mut fact = Fact::from_new_for_arbiter(&new);
+            fact.id = id;
+            SearchResult {
+                fact,
+                score: 1.0,
+                match_type: MatchType::Fts,
+                fts: None,
+                vector: None,
+            }
+        };
+        let own = ProjectKey::new("example.com/example/proj").unwrap();
+        let asked = ["1234".to_owned()];
+        let today = vec![result(7, "Fixed in  #1234"), result(8, "about the kestrel")];
+        let read = vec![result(3, "fixed in #1234")];
+
+        let (ordered, leaders, named) = lead(today, read, &asked, &own, "#1234");
+
+        let ids: Vec<i64> = ordered.iter().map(|r| r.fact.id).collect();
+        assert_eq!(ids, [3, 7, 8]);
+        assert_eq!(leaders, [(3, false), (7, true)]);
+        assert_eq!(named, 1);
     }
 }

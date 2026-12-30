@@ -3,6 +3,7 @@
 //! the query and every stored text, so "names the ticket" means the same on both sides.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use memory_engine::types::{Fact, MemoryKind, PromptHit, Timestamp};
 
@@ -21,6 +22,16 @@ const KEYWORDS: [&str; 5] = ["issue", "ticket", "pr", "mr", "pull request"];
 ///
 /// A reference to another repository is not this project's, and a bare number is no reference.
 pub(super) fn tickets<'a>(text: &'a str, own: &ProjectKey) -> Vec<&'a str> {
+    references(text, own)
+        .into_iter()
+        .map(|(_, number)| number)
+        .collect()
+}
+
+/// Each reference of `text` to a ticket of `own`: the bytes it takes, from its first character
+/// (the `#`, the keyword, the owner, the address) to its number, or to the end of its address,
+/// and the number.
+fn references<'a>(text: &'a str, own: &ProjectKey) -> Vec<(Range<usize>, &'a str)> {
     let key = own.as_str().trim_end_matches('/');
     let bytes = text.as_bytes();
     let mut found = Vec::new();
@@ -40,24 +51,39 @@ pub(super) fn tickets<'a>(text: &'a str, own: &ProjectKey) -> Vec<&'a str> {
             .chars()
             .next()
             .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if !number.starts_with('0') && !goes_on && names(before, after, key) {
-            found.push(number);
+        if number.starts_with('0') || goes_on {
+            continue;
+        }
+        if let Some(from) = begins(before, key) {
+            found.push((from..at, number));
+        } else if let Some(from) = url(before, after, key) {
+            // The rest of the address is the reference's too.
+            let rest = after.find(char::is_whitespace).unwrap_or(after.len());
+            found.push((from..at + rest, number));
         }
     }
     found
 }
 
-/// Whether what stands around a number makes it a ticket of the project `key`.
-fn names(before: &str, after: &str, key: &str) -> bool {
+/// Where the reference whose number follows `before` begins, when a `#`, a keyword or the
+/// project's own `<owner>/<repo>` makes that number a ticket of the project `key`.
+fn begins(before: &str, key: &str) -> Option<usize> {
     if let Some(left) = before.strip_suffix('#') {
         if at_a_boundary(left) {
-            return true;
+            // `issue #1234`: the keyword before a bare reference is part of it.
+            return keyword(left.trim_end()).or(Some(left.len()));
         }
         if let Some(repository) = qualified(left) {
-            return last_two(key).is_some_and(|own| own.eq_ignore_ascii_case(repository));
+            return last_two(key)
+                .is_some_and(|own| own.eq_ignore_ascii_case(repository))
+                .then(|| left.len() - repository.len());
         }
+        // `PR#1234`
+        return keyword(left);
     }
-    keyword(before) || url(before, after, key)
+    // `PR 1234`: a keyword, then whitespace.
+    let word = before.trim_end();
+    (word.len() < before.len()).then(|| keyword(word)).flatten()
 }
 
 /// The start of the text, whitespace or an opening mark: where a reference may begin.
@@ -84,101 +110,59 @@ fn last_two(key: &str) -> Option<&str> {
     Some(&key[owner..])
 }
 
-/// A keyword as a whole word, then whitespace, a `#`, or both.
-fn keyword(before: &str) -> bool {
-    let unmarked = before.strip_suffix('#').unwrap_or(before);
-    let word = unmarked.trim_end();
-    if unmarked.len() == before.len() && word.len() == unmarked.len() {
-        return false;
-    }
-    KEYWORDS.iter().any(|keyword| {
-        let Some(start) = word.len().checked_sub(keyword.len()) else {
-            return false;
-        };
-        word.is_char_boundary(start)
+/// Where the keyword that ends `word` begins, when it is a whole word.
+fn keyword(word: &str) -> Option<usize> {
+    KEYWORDS.iter().find_map(|keyword| {
+        let start = word.len().checked_sub(keyword.len())?;
+        (word.is_char_boundary(start)
             && word[start..].eq_ignore_ascii_case(keyword)
             && !word[..start]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_alphanumeric)
+                .is_some_and(char::is_alphanumeric))
+        .then_some(start)
     })
 }
 
-/// `://<host>[:port]/<path>/issues/` or `/pull/` before the number, `<host>/<path>` being the
-/// project's key, and nothing after the number that makes it another address.
-fn url(before: &str, after: &str, key: &str) -> bool {
+/// Where the address begins, when `://<host>[:port]/<path>/issues/` or `/pull/` stands before
+/// the number, `<host>/<path>` being the project's key, and nothing after the number makes it
+/// another address.
+fn url(before: &str, after: &str, key: &str) -> Option<usize> {
     let ends = after
         .chars()
         .next()
         .is_none_or(|c| matches!(c, '/' | '#' | '?') || CLOSING.contains(&c));
-    let Some(address) = before
+    let whole = before
         .strip_suffix("/issues/")
-        .or_else(|| before.strip_suffix("/pull/"))
-    else {
-        return false;
-    };
-    let address = address
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or(address);
-    let Some((_, rest)) = address.split_once("://") else {
-        return false;
-    };
-    let Some((host, path)) = rest.split_once('/') else {
-        return false;
-    };
+        .or_else(|| before.strip_suffix("/pull/"))?;
+    let address = whole.rsplit(char::is_whitespace).next().unwrap_or(whole);
+    let (_, rest) = address.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
     let host = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
         _ => host,
     };
     let path = path.strip_suffix("/-").unwrap_or(path);
-    let own = key.split_once('/');
-    ends && !host.is_empty()
-        && own.is_some_and(|(own_host, own_path)| {
-            host.eq_ignore_ascii_case(own_host) && path.eq_ignore_ascii_case(own_path)
-        })
+    let (own_host, own_path) = key.split_once('/')?;
+    (ends
+        && !host.is_empty()
+        && host.eq_ignore_ascii_case(own_host)
+        && path.eq_ignore_ascii_case(own_path))
+    .then(|| whole.len() - address.len())
 }
 
 /// Whether `query` says more than its references: a word that is no part of one and no function
 /// word. Such a query keeps half of its places for what the search ranks.
-///
-/// A reference ends at whitespace or at a mark that none of its forms holds, so a word that
-/// touches one (`#1234,migration`) is still a word of the query; a keyword counts as part of a
-/// reference only when it stands right before one (`the request in #1234` has a word of its own).
 pub(super) fn has_other_words(query: &str, own: &ProjectKey) -> bool {
-    let numbers = tickets(query, own);
-    let within = |token: &str| {
-        let start = token.as_ptr() as usize;
-        numbers
-            .iter()
-            .any(|n| (start..start + token.len()).contains(&(n.as_ptr() as usize)))
-    };
-    let tokens: Vec<&str> = query
-        .split(|c: char| c.is_whitespace() || ",;()[]{}<>\"'!".contains(c))
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut part = vec![false; tokens.len()];
-    for at in 0..tokens.len() {
-        if !within(tokens[at]) {
-            continue;
-        }
-        part[at] = true;
-        let before = |back: usize| at.checked_sub(back).map(|i| tokens[i].to_lowercase());
-        match before(1).as_deref() {
-            Some("issue" | "ticket" | "pr" | "mr") => part[at - 1] = true,
-            Some("request") if before(2).as_deref() == Some("pull") => {
-                part[at - 1] = true;
-                part[at - 2] = true;
-            }
-            _ => {}
-        }
+    let mut rest = String::with_capacity(query.len());
+    let mut at = 0;
+    for (taken, _) in references(query, own) {
+        rest.push_str(&query[at.min(taken.start)..taken.start]);
+        rest.push(' ');
+        at = at.max(taken.end);
     }
-    tokens
-        .iter()
-        .zip(part)
-        .filter(|(_, part)| !part)
-        .flat_map(|(token, _)| words(token))
-        .any(|word| !FUNCTION_WORDS.contains(&word.as_str()))
+    rest.push_str(&query[at..]);
+    words(&rest).any(|word| !FUNCTION_WORDS.contains(&word.as_str()))
 }
 
 /// What the order of the texts that name an asked ticket reads of one of them (ADR-0020, the
@@ -449,6 +433,8 @@ mod tests {
             "issue #1234",
             "what about PR 1234?",
             "the pull request 1234",
+            "pull request#1234",
+            "https://example.com/example/proj/pull/1234/files",
             "PR #1234",
             "example/proj#1234 and #77",
             "https://example.com/example/proj/issues/1234",
@@ -462,6 +448,9 @@ mod tests {
             "migration,#1234",
             "(the migration: #1234)",
             "what is the request in #1234",
+            "#1234:migration",
+            "#1234-migration",
+            "is #1234/migration done?",
             "the pull of #1234",
             "other/proj#1234",
         ] {

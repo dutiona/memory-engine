@@ -375,7 +375,7 @@ async fn a_prompt_the_drain_embedded_is_found_by_its_vector() {
 #[tokio::test]
 async fn prompts_that_name_the_ticket_lead() {
     let server = TestServer::start().await;
-    for n in 0..6 {
+    for n in 0..10 {
         // A prompt of fewer than a handful of its own words is not kept.
         let text = format!("please check the state of #1234 at step{n} once more today");
         prompt(&server, &format!("short{n}"), "ended", 10 + n, &text).await;
@@ -407,12 +407,22 @@ async fn prompts_that_name_the_ticket_lead() {
     let record = server.records().last().unwrap().1.clone();
     assert_eq!(
         record["settings"]["lead"]["prompts"],
-        json!({ "read": 7, "named": 5 })
+        json!({ "read": 11, "named": 5 })
     );
     let entries = record["prompts"].as_array().unwrap();
     assert_eq!(entries.len(), 5);
     assert!(
         entries.iter().all(|entry| entry["lead"] == true),
+        "{entries:?}"
+    );
+    // Today's search gives five of the eleven: a leading prompt that it did not rank has no
+    // score of it in the record, and one that it ranked keeps its own.
+    let unranked = |entry: &&Value| entry["fts"].is_null() && entry["vec"].is_null();
+    assert!(entries.iter().any(|entry| unranked(&entry)), "{entries:?}");
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["score"].is_null() == unranked(&entry)),
         "{entries:?}"
     );
 }
