@@ -18,16 +18,21 @@ name: CI
 on:
   workflow_dispatch:
 
+# A tag can be moved to other code, a commit cannot: so each action is pinned to a full commit, its version beside it. To renew one: read its release notes, then
+# `gh api repos/<owner>/<action>/commits/<version tag> --jq .sha`.
+# rust-toolchain takes its toolchain as an input: only commits of its master branch stay, not those of `stable` or `nightly`.
+
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo fmt --check
         run: cargo fmt --all --check
 
@@ -35,11 +40,12 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # All features compile out the `cfg(not(feature = …))` code: lint the default set too (#757).
@@ -55,9 +61,11 @@ jobs:
     env:
       RUSTDOCFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo doc (workspace, default features)
         run: cargo doc --no-deps --workspace --locked
       - name: cargo doc (workspace, all features)
@@ -69,9 +77,11 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo build (default features, lockfile current)
         run: cargo build --workspace --locked
       - name: cargo build (all features)
@@ -99,9 +109,11 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo test (all features)
         run: cargo test --workspace --all-features
       # All features compile out the `cfg(not(feature = …))` tests: run the facade as it ships (#898).
@@ -117,13 +129,15 @@ jobs:
     # breaking a real in-repo consumer. Mirrors `cargo +nightly fuzz build` in the local
     # gate matrix (CLAUDE.md / AGENTS.md / GEMINI.md / qa-sweep). See #993.
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
       # The detached `fuzz/` workspace builds into `fuzz/target`, which rust-cache's default
-      # (`. -> target`) does NOT cover — cache it explicitly. Caveat: `@nightly` moves daily and
+      # (`. -> target`) does NOT cover — cache it explicitly. Caveat: nightly moves daily and
       # rust-cache keys on the rustc commit, so this warms repeated dispatches on the SAME
       # nightly, not across days — still worth it given the #989 runner-minute motive.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "fuzz -> target"
       - name: install cargo-fuzz
@@ -141,11 +155,11 @@ jobs:
     name: Supply-chain (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Runs `cargo deny check` against deny.toml: RustSec advisories (the gate),
       # license allow-list, duplicate-version visibility, and source allow-list.
       # Config (incl. the all-features graph) lives in deny.toml at the repo root.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 
@@ -153,7 +167,7 @@ jobs:
     name: MSRV (verify rust-version)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Source the MSRV from the manifest so this job can never drift from the
       # declared `rust-version`. The value is format-validated before use, which
       # also neutralises any injection via a fork PR's Cargo.toml.
@@ -167,12 +181,11 @@ jobs:
           fi
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
           echo "Declared MSRV: $msrv"
-      # @v1 is the action's stable release tag (pinned, not the moving @master);
-      # the dynamic `toolchain:` input is what selects the version to install.
-      - uses: dtolnay/rust-toolchain@v1
+      # The dynamic `toolchain:` input is what selects the version to install.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Compile the whole workspace on exactly the declared MSRV — including tests
       # and examples (so a dev-dep or test-only feature that needs a newer Rust is
       # caught, not just library code) — for both default and all-features configs.
