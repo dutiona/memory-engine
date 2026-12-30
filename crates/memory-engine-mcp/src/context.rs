@@ -2301,6 +2301,42 @@ mod tests {
             );
         }
 
+        /// The handler's own limit: a store that never answers the check before the answer costs a
+        /// start its memories at the budget, not the session its start.
+        #[tokio::test(start_paused = true)]
+        async fn a_stuck_store_is_answered_at_the_budget_without_memories() {
+            let mut fixture = read_fixture().await;
+            fixture
+                .seed(&fixture.home, "the kestrel nests on the cliff")
+                .await;
+            let db = fixture.dir.path().join("memory.db");
+            // Only the check and the write read this table once the embed runs; the view that takes
+            // its place never ends (a constant column would: SQLite compares it once). The read
+            // stops with the test's runtime, which drops its caller.
+            let stick = move |asked: &tokio::sync::Notify| {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute_batch(
+                        "DROP TABLE recall_injections;
+                         CREATE VIEW recall_injections AS
+                           WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n)
+                           SELECT 'no ' || i AS machine, 'no ' || i AS event_id FROM n",
+                    )
+                    .unwrap();
+                asked.notify_one();
+            };
+
+            let (body, took) = answered_at(&mut fixture, Duration::from_secs(3), stick).await;
+
+            assert_eq!(took, 3_000);
+            let status = "memory: degraded (context timed out)";
+            assert_eq!(body["systemMessage"], status);
+            assert_eq!(
+                body["hookSpecificOutput"]["additionalContext"],
+                opening(status)
+            );
+        }
+
         /// The keep-warm cycle reads the Homes with the newest work, through both channels, and
         /// leaves no trace: no embed, no row (#1228).
         #[tokio::test(flavor = "multi_thread")]
