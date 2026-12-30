@@ -67,8 +67,14 @@ async fn a_start_stops_the_nights_read() {
     assert_eq!(unit.record.read, [template]);
 }
 
-/// The operator listener's two paths.
-const NIGHT_PATHS: [&str; 2] = ["/nightly/run", "/nightly/dry-run"];
+/// The operator listener's paths: a run, a dry run, and the three decisions (#1396).
+const NIGHT_PATHS: [&str; 5] = [
+    "/nightly/run",
+    "/nightly/dry-run",
+    "/nightly/apply/1/0",
+    "/nightly/reject/1/0",
+    "/nightly/revert/1/0",
+];
 /// Whether a run has kept its value.
 const LAST_RUNS: &str = "SELECT COUNT(*) FROM config WHERE key = 'nightly_last_run'";
 const UNITS: &str = "SELECT COUNT(*) FROM nightly_units";

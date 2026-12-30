@@ -7,7 +7,7 @@
 //! writing step is never interrupted: no start waits for the store's write lock (#1228).
 //!
 //! The server turns the job on with [`Scheduled`]: a run a day, and a listener of its own, on
-//! loopback only, that asks for a run or a dry run.
+//! loopback only, that asks for a run or a dry run, or decides a held proposal.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -566,7 +566,8 @@ impl Scheduled {
     }
 }
 
-/// The operator listener's two routes (#1289), with no body and no state but the job. Every
+/// The operator listener's routes (a run and a dry run, #1289; the three decisions, #1396),
+/// with no body and no state but the job. Every
 /// path asks for the [`OperatorKey`] (#1396): with host networking any local process reaches a
 /// loopback port, whatever the store's file allows it. A machine's token opens nothing here.
 fn operator_router(job: Nightly, key: OperatorKey) -> Router {

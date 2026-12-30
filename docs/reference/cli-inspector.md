@@ -24,7 +24,7 @@ cargo build -p memory-engine-cli --release
 
 ### Usage
 
-Every command but a run request of `nightly` and `bootstrap --server-url` (below) requires `--db <path>` (or set
+Every command but `bootstrap --server-url` (below) requires `--db <path>` (or set
 `MEMORY_ENGINE_DB` env
 var):
 
@@ -184,13 +184,14 @@ snapshot, and an `import` of that snapshot would record it. The first fact gives
 #### `nightly` — Ask the Server for a Run, Read the Kept Runs
 
 ```bash
-memory-engine-cli nightly --dry-run
-memory-engine-cli nightly
-podman exec <container> memory-engine-cli nightly   # in the server's container
+memory-engine-cli --db <db> nightly --dry-run
+memory-engine-cli --db <db> nightly
+podman exec <container> memory-engine-cli --db <db> nightly   # in the server's container
 ```
 
 Asks the running server for one run of [the nightly job](mcp-server.md#the-nightly-job), on demand, and prints its
-report. It needs no `--db`: it opens no store and takes no lock. It calls `127.0.0.1` only, through no proxy and
+report. It opens no store and takes no lock; `--db` names the store, whose operator key it reads and sends (the
+file beside it, readable by the server's user alone). It calls `127.0.0.1` only, through no proxy and
 following no redirect, so it runs on the server's host or in its container, and the job must be on
 (`--nightly-at` on the server).
 
@@ -255,13 +256,13 @@ read. `--operator-port` is ignored: the server's container sets it in the enviro
 
 The first value is the run's key: its start, to the microsecond. `--format plain` prints
 `run=<key> units=<n> failed=<n> held=<n> observed=<n>` per run, `--format json` a list of
-`{run, units, failed, held, observed}`.
+`{run, units, failed, held, observed, decided}`.
 
 `show <key>` prints one run with its units, in the formats of a run request above. The store keeps a run's trigger, its
 end and its waiting count for the last run only. So an older run starts with
 `nightly job: run <key>; <n> units, <n> failed`, and its plain format has no `nightly.trigger`, `nightly.ended_at`,
 `nightly.segments` or `nightly.waiting` line. In plain, `nightly.run` is the key for any run, the last
-included. The JSON is `{run, last, units, names}`: `last` is the `run` member of a
+included. The JSON is `{run, last, units, names, decided}`: `last` is the `run` member of a
 report for the last run, and `null` for an older one.
 
 `show <unit>/<position>` prints one held proposal, then each memory it names as the store holds it now: a promotion's
@@ -277,7 +278,7 @@ held 17/1: retire memory 77 for memory 45: identical text
   retired or forgotten since). An erased memory reads `#77 [erased]`. A proposal stays listed whatever became of its
   memories.
 - `--format plain`: `proposal=`, `change=`, then `memory.<n>.id`, `.state` (`active`, `gone` or `erased`), `.kind`,
-  `.home` and `.content`. `--format json`: `{unit, position, held, memories: [{id, found}]}`, `found` being
+  `.home` and `.content`. `--format json`: `{unit, position, held, decision, memories: [{id, found}]}`, `found` being
   `{content, kind, home, active}` or `null` once erased.
 - Control characters of a text are escaped in the table and plain formats; JSON holds the text as stored.
 

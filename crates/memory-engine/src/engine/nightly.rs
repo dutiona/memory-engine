@@ -266,9 +266,12 @@ impl MemoryEngine {
         else {
             return Ok(());
         };
-        // A memory that is gone is the store's refusal to give, with its own words.
-        let Ok(source) = self.storage.get_fact(fact_id).await else {
-            return Ok(());
+        // A memory that is gone is the store's refusal to give, with its own words; a read that
+        // failed decides nothing.
+        let source = match self.storage.get_fact(fact_id).await {
+            Ok(source) => source,
+            Err(MemoryError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
         };
         let denylist = &self.literals(&[]);
         let mut metadata = source.metadata.clone();

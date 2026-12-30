@@ -279,6 +279,16 @@ fn standing(facts: &FactStore<'_>, id: i64, home: i64, now: Timestamp) -> Result
     }
 }
 
+/// What [`standing`] found, `None` when the memory no longer stands; a read that failed is the
+/// error it was, never "changed".
+fn still(found: Result<Fact>) -> Result<Option<Fact>> {
+    match found {
+        Ok(fact) => Ok(Some(fact)),
+        Err(MemoryError::Cycle(CycleError::Proposal(_))) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Decide the proposal at `unit`/`position` inside the caller's transaction (#1396): check,
 /// write the change and keep the decision, or refuse and write nothing.
 ///
@@ -318,10 +328,12 @@ fn decide(
                 // The text must not lose its last memory: the source still stands.
                 standing(&facts, fact_id, home, now)?;
                 // The pinned copy stands as the decision wrote it, or the revert is refused.
-                let copy = standing(&facts, made, home, now).ok();
-                let Some(copy) = copy.filter(|copy| copy.is_pinned) else {
+                let Some(copy) = still(standing(&facts, made, home, now))? else {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 };
+                if !copy.is_pinned {
+                    return refused(ProposalRefusal::AppliedChanged("memory", made));
+                }
                 if tombstones::blocks(conn, &copy.content)? {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 }
@@ -330,22 +342,29 @@ fn decide(
             }
             CycleDelta::Supersede { old_id, new_id } => {
                 let changed = |id| refused(ProposalRefusal::AppliedChanged("memory", id));
-                let Ok(copy) = facts.get(old_id) else {
-                    return changed(old_id);
+                let copy = match facts.get(old_id) {
+                    Ok(copy) => copy,
+                    Err(MemoryError::NotFound(_)) => return changed(old_id),
+                    Err(error) => return Err(error),
                 };
                 // Only the expiry this decision wrote is undone.
                 if copy.scope_id != home || copy.t_expired != Some(decision.decided_at) {
                     return changed(old_id);
                 }
-                let edge = EdgeStore::new(conn).get(made).ok().filter(|edge| {
+                let edge = match EdgeStore::new(conn).get(made) {
+                    Ok(edge) => Some(edge),
+                    Err(MemoryError::NotFound(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                let written = edge.is_some_and(|edge| {
                     edge.t_expired.is_none()
                         && edge.source_fact_id == new_id
                         && edge.target_fact_id == old_id
                 });
-                if edge.is_none() {
+                if !written {
                     return refused(ProposalRefusal::AppliedChanged("edge", made));
                 }
-                let Ok(kept_memory) = standing(&facts, new_id, home, now) else {
+                let Some(kept_memory) = still(standing(&facts, new_id, home, now))? else {
                     return changed(new_id);
                 };
                 // A forget of either text since then stays a forget, whatever the case.

@@ -1361,6 +1361,60 @@ async fn a_decided_proposal_is_not_held_again() {
     let _ = third;
 }
 
+/// A rejected promotion is not held again either.
+#[tokio::test]
+async fn a_rejected_promotion_is_not_held_again() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+
+    let next = store.unit(run(2)).await;
+
+    assert_eq!(promotions(&next), []);
+    let again: Vec<(i64, &str)> = next
+        .refused
+        .iter()
+        .filter_map(|refused| match refused.delta {
+            CycleDelta::Promote { fact_id, .. } => Some((fact_id, refused.ground.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(again, [(note, "the owner has already decided this change")]);
+}
+
+/// What is not embedded is copied too: a how-to note whose metadata today's redaction would
+/// change is refused as one whose text would.
+#[tokio::test]
+async fn a_promotion_whose_metadata_redaction_now_changes_is_refused() {
+    let store = Store::new().await;
+    let mut opts = how_to(captured());
+    opts.metadata.as_mut().unwrap()["tool"] = json!("kestrel");
+    let note = store.add("how to merge: fetch first", E1, opts).await;
+    let prepared = store.prepare(run(1)).await;
+    let kept = store.engine.commit_unit(&prepared, &[]).await.unwrap();
+    assert_eq!(promotions(&kept.record).len(), 1);
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
+    drop(engine);
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["kestrel".into()])
+        .build()
+        .unwrap();
+
+    let refused = refusal(
+        engine
+            .decide_proposal(kept.id.unwrap(), 0, ProposalAct::Apply)
+            .await,
+    );
+
+    assert_eq!(refused, ProposalRefusal::NotClean(note));
+    drop(dir);
+}
+
 /// A unit prepared before a decision may hold the same change at another address: the decision
 /// is checked again inside the apply's transaction.
 #[tokio::test]

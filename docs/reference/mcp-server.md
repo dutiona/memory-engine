@@ -1133,9 +1133,10 @@ that finds a run in progress is skipped.
 First use:
 
 1. Set `MEMORY_MCP_NIGHTLY_AT` and restart.
-2. `memory-engine-cli nightly --dry-run`, on the server's host or in its container, and read it. The answer is the only
+2. `memory-engine-cli --db <db> nightly --dry-run`, on the server's host or in its container, as the server's user, and
+   read it. The answer is the only
    copy of a dry run's report.
-3. `memory-engine-cli nightly`.
+3. `memory-engine-cli --db <db> nightly`.
 4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly list`
    lists every kept run, and `nightly show` prints one of them or one held proposal with the memories it names.
 
@@ -1289,7 +1290,7 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 Agent (Claude, etc.) → HTTP POST /mcp → auth layer → rmcp (stateless) → MemoryEngine (SQLite)
 Claude Code plugin → HTTP POST /lifecycle/events → auth layer → adapters/claude_code → MemoryEngine
 Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/claude_code/{transcript,memory,claude_mem,claude_memory} → MemoryEngine
-memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
+memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run,apply,reject,revert} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
                                          ├── auth.rs (token-hash file, Bearer check)
                                          ├── http.rs (router, auth layer, drain + sweep + flush)
                                          ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, admission, statuses, the seam, the idle sweep)

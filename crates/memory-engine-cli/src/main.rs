@@ -24,7 +24,7 @@ use output::OutputFormat;
 )]
 struct Cli {
     /// Path to the memory-engine `SQLite` database; every command needs it but `bootstrap --server-url`
-    /// and `nightly` asking for a run (`nightly list` and `nightly show` read it)
+    /// (`nightly` reads it, or the operator key beside it when it asks the server)
     #[arg(long, env = "MEMORY_ENGINE_DB")]
     db: Option<PathBuf>,
 
@@ -98,8 +98,9 @@ enum Commands {
     /// nightly job's last run. Read-only, without the engine: safe beside a running server
     Status,
     /// Ask the running server for a nightly run and print its report, each held proposal as
-    /// `<unit>/<position>`: opens no store, takes no lock and needs no --db. With `list` or
-    /// `show`, read the runs the store keeps instead: read-only, with --db
+    /// `<unit>/<position>`: opens no store and takes no lock; --db names the store whose
+    /// operator key it sends. With `list` or `show`, read the runs the store keeps instead,
+    /// read-only; with `apply`, `reject` or `revert`, ask the server to decide a held proposal
     Nightly(commands::nightly::NightlyArgs),
 }
 
