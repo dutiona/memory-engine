@@ -161,7 +161,7 @@ nightly job: never ran
 `null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
 run), `nightly_decided` the owner's decisions on that run by address, `{}` when there is none (plain: under each
 unit's lines), `nightly_held` how many of its proposals still wait (a unit's `held` inside `nightly` is its report
-as the run wrote it, the decided ones included), each other absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
+as the run wrote it, the decided ones included; plain: each unit's `nightly.unit.<n>.held`, no line of its own), each other absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
 texts come from the embedder, so their control characters are escaped in the table and plain formats. `status` exits 0
 in every queue state; the alarm is in the output.
 

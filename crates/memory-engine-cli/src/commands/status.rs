@@ -53,8 +53,21 @@ fn last_night(db: &Path) -> anyhow::Result<(Option<RunReport>, nightly::Decision
     let decided = memory_engine::read_nightly_run(db, &last.run.run.to_utc_micros())?
         .map(|kept| kept.decided)
         .unwrap_or_default();
-    let held: usize = last.units.iter().map(|unit| unit.record.held.len()).sum();
-    let waiting = held.saturating_sub(decided.len());
+    // Counted on the proposals of the run as read here: a unit kept and decided between the two
+    // reads is in neither.
+    let waits = |unit: &memory_engine::types::nightly::RunUnit, position: usize| {
+        unit.id
+            .is_none_or(|id| !decided.contains_key(&format!("{id}/{position}")))
+    };
+    let waiting = last
+        .units
+        .iter()
+        .map(|unit| {
+            (0..unit.record.held.len())
+                .filter(|&position| waits(unit, position))
+                .count()
+        })
+        .sum();
     Ok((Some(last), decided, Some(waiting)))
 }
 
