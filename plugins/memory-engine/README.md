@@ -169,9 +169,10 @@ the stable path).
 
 ## Upgrading from 0.5.2
 
-`claude plugin update memory-engine@memory-engine` with no session open, before or after either server's own upgrade. Only
-texts changed: the memory skill names two more tools of the knowledge base, `related_papers` and `read_on`, and says to go
-on without them where an older one lacks them. The hooks, the options, the token file and the outbox are unchanged.
+`claude plugin update memory-engine@memory-engine` with no session open, before or after either server's own upgrade.
+Only texts changed: the memory skill names two more tools of the knowledge base, `related_papers` and `read_on`, and
+says to go on without them where an older one lacks them. It also has the session pass on a warning about an ingested
+page. The hooks, the options, the token file and the outbox are unchanged.
 
 ## Upgrading from 0.5.1
 
