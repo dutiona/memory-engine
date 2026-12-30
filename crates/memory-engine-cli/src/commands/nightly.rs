@@ -216,7 +216,6 @@ fn print_kept(kept: &KeptRun, format: OutputFormat) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `nightly show <unit>/<position>`: the proposal, then each memory it names.
 /// When a decision took its present state: its revert, else the decision itself.
 fn decided_at(decision: &Decision) -> Timestamp {
     decision.reverted_at.unwrap_or(decision.decided_at)
@@ -236,6 +235,7 @@ fn decided(decision: &Decision) -> String {
     }
 }
 
+/// `nightly show <unit>/<position>`: the proposal, then each memory it names.
 fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<()> {
     let address = format!("{}/{}", proposal.unit, proposal.position);
     match format {
@@ -466,7 +466,6 @@ fn print_table(report: &RunReport, dry_run: bool, decided: &Decisions) {
     print_units(&report.units, &report.names, decided);
 }
 
-/// One line per unit, then its held proposals and its segments without a summary.
 /// A unit's proposals with the owner's decision on each: `held` counts what still waits.
 fn decisions_of<'a>(unit: &RunUnit, decided: &'a Decisions) -> Vec<Option<&'a Decision>> {
     let id = unit.id.map(|id| id.to_string());
@@ -475,6 +474,7 @@ fn decisions_of<'a>(unit: &RunUnit, decided: &'a Decisions) -> Vec<Option<&'a De
         .collect()
 }
 
+/// One line per unit, then its held proposals and its segments without a summary.
 fn print_units(units: &[RunUnit], names: &RunNames, decided: &Decisions) {
     for unit in units {
         let record = &unit.record;

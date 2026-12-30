@@ -44,7 +44,7 @@ struct StatusReport {
 /// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
 /// quarantined lifecycle events (#1025) and the nightly job's last run (#1289).
 ///
-/// Reads through one read-only connection: it builds no engine, takes no store lock and
+/// Each read opens its own read-only connection: it builds no engine, takes no store lock and
 /// never migrates, so it runs beside a live server. Exits 0 in every queue state; the
 /// pause alarm is in the output.
 // Sync, like `schema`: a read-only query on the DB file, no async engine call.

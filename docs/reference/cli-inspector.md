@@ -164,7 +164,8 @@ unit's lines), each other absent value `null`; `--format plain` prints the other
 texts come from the embedder, so their control characters are escaped in the table and plain formats. `status` exits 0
 in every queue state; the alarm is in the output.
 
-It builds no engine: it opens one SQLite connection with `SQLITE_OPEN_READ_ONLY` and a 5 s busy timeout, checks that
+It builds no engine: each of its reads opens a SQLite connection with `SQLITE_OPEN_READ_ONLY` and a 5 s busy timeout,
+so beside a live server two parts of the report may come from two moments; it checks that
 the connection is read-only, and checks the schema version without migrating. It takes no lock, so it runs beside a
 live server and a writer and changes nothing. A store at an older schema than the binary's is refused: `status` exits 1
 with an error naming the migration it needs (a store newer than the binary is refused too), and the store stays as it
