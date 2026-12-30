@@ -208,8 +208,9 @@ it. The decisions above stand; this note records how they were read and what is 
     group are not checked.
   - **The trace (§7)** is the unit's ground and the names of the checks that passed, kept with the decision. No policy
     of ADR-0010 was evaluated and the check of #161 did not run: both are owed.
-  - **A promotion leaves its source active** beside the pinned copy, as `promote` does, so `recall` can show both.
-    Whether the source should then be retired is open.
+  - **A promotion leaves its source active** beside the pinned copy, as `promote` does. The two hold the same text in
+    the same Home, so `recall` shows it once (ADR-0020, the #1297 amendment). Whether the source should then be retired
+    is open.
   - **Revert** undoes only what the decision wrote, while it stands as written: the pinned copy is expired (its row and
     lineage stay); a retired copy is active again and its edge expired, when its expiry is still the decision's own,
     the memory kept still stands and no forget blocks either text.

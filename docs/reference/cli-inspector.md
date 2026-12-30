@@ -291,7 +291,8 @@ of a proposal, says it in the proposal's first words in place of `held`: `applie
 or `reverted 17/1 (<when>, applied <when>)`. In the plain format `list` and `show <unit>/<position>` print a `decision=`
 line, and `show <run>` prints the proposal under its state (`nightly.unit.0.applied.1=…`) with its time
 (`nightly.unit.0.applied.1.at=`). As JSON, a run has `decided` and a proposal has `decision`. `held` counts what still
-waits, in `list` and in a unit's line.
+waits, in `list` and in a unit's line. `status` shows the last run the same way, and its JSON holds the decisions
+under `nightly_decided`, by address.
 
 ##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
 
