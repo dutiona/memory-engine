@@ -567,7 +567,14 @@ async fn prompts(
         match by_number.await {
             Ok(read) => {
                 let hits = read.len();
-                (found, leaders) = lead_prompts(found, Ok(read), asked, own, query);
+                // Reading up to 400 texts for the tickets they name is CPU work.
+                let (today, own, query) = (found.clone(), own.clone(), query.to_owned());
+                let asked = asked.to_vec();
+                let led = cpu(move || lead_prompts(today, Ok(read), &asked, &own, &query));
+                let Ok(led) = led.await else {
+                    return (Vec::new(), json!([]));
+                };
+                (found, leaders) = led;
                 settings["lead"]["prompts"] = json!({ "read": hits, "named": leaders.len() });
             }
             Err(error) => {

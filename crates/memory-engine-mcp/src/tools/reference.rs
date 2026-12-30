@@ -139,8 +139,12 @@ fn url(before: &str, after: &str, key: &str) -> bool {
         })
 }
 
-/// Whether `query` says more than its references: a word that is no part of one, no keyword
-/// and no function word. Such a query keeps half of its places for what the search ranks.
+/// Whether `query` says more than its references: a word that is no part of one and no function
+/// word. Such a query keeps half of its places for what the search ranks.
+///
+/// A reference ends at whitespace or at a mark that none of its forms holds, so a word that
+/// touches one (`#1234,migration`) is still a word of the query; a keyword counts as part of a
+/// reference only when it stands right before one (`the request in #1234` has a word of its own).
 pub(super) fn has_other_words(query: &str, own: &ProjectKey) -> bool {
     let numbers = tickets(query, own);
     let within = |token: &str| {
@@ -149,18 +153,32 @@ pub(super) fn has_other_words(query: &str, own: &ProjectKey) -> bool {
             .iter()
             .any(|n| (start..start + token.len()).contains(&(n.as_ptr() as usize)))
     };
-    // A reference ends at whitespace or at a mark that none of its forms holds, so a word that
-    // touches one (`#1234,migration`) is still a word of the query.
-    query
+    let tokens: Vec<&str> = query
         .split(|c: char| c.is_whitespace() || ",;()[]{}<>\"'!".contains(c))
-        .filter(|token| !within(token))
-        .flat_map(words)
-        .any(|word| {
-            !FUNCTION_WORDS.contains(&word.as_str())
-                && !KEYWORDS
-                    .iter()
-                    .any(|keyword| keyword.split(' ').any(|part| part == word))
-        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut part = vec![false; tokens.len()];
+    for at in 0..tokens.len() {
+        if !within(tokens[at]) {
+            continue;
+        }
+        part[at] = true;
+        let before = |back: usize| at.checked_sub(back).map(|i| tokens[i].to_lowercase());
+        match before(1).as_deref() {
+            Some("issue" | "ticket" | "pr" | "mr") => part[at - 1] = true,
+            Some("request") if before(2).as_deref() == Some("pull") => {
+                part[at - 1] = true;
+                part[at - 2] = true;
+            }
+            _ => {}
+        }
+    }
+    tokens
+        .iter()
+        .zip(part)
+        .filter(|(_, part)| !part)
+        .flat_map(|(token, _)| words(token))
+        .any(|word| !FUNCTION_WORDS.contains(&word.as_str()))
 }
 
 /// What the order of the texts that name an asked ticket reads of one of them (ADR-0020, the
@@ -430,6 +448,8 @@ mod tests {
             "#1234",
             "issue #1234",
             "what about PR 1234?",
+            "the pull request 1234",
+            "PR #1234",
             "example/proj#1234 and #77",
             "https://example.com/example/proj/issues/1234",
         ] {
@@ -441,6 +461,8 @@ mod tests {
             "#1234,migration",
             "migration,#1234",
             "(the migration: #1234)",
+            "what is the request in #1234",
+            "the pull of #1234",
             "other/proj#1234",
         ] {
             assert!(has_other_words(more, &own()), "{more}");

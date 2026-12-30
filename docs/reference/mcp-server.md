@@ -361,8 +361,9 @@ in the [session-start block](#session-start-context) and in the place of its bes
 
 **A query that names a ticket of the caller's project** is answered first with that project's memories that name the
 same ticket (#1411). A reference is `#123` at the start of the text or after a space or an opening mark; `issue`,
-`ticket`, `PR`, `MR` or `pull request` followed by the number; `owner/repo#123` when `owner/repo` ends the project's
-key; or the project's own URL ending in `/issues/123` or `/pull/123`. Nothing else is one: not a bare number, not
+`ticket`, `PR`, `MR` or `pull request` followed by the number, with or without a `#` (`PR 123`, `PR#123`,
+`issue #123`); `owner/repo#123` when `owner/repo` ends the project's key; or the project's own URL with `/issues/123`
+or `/pull/123`, whatever the address holds after the number (`/files`, `#…`, `?…`) and with closing punctuation. Nothing else is one: not a bare number, not
 `repo#123`, not `GH-123`, not another repository's ticket, and such a query is answered as any other. Only the
 project's own memories lead: one at the user's level keeps the place the search gives it, and outside a project (a
 machine's bucket) nothing leads.
@@ -1087,7 +1088,7 @@ and the nightly job never read the table. The prompts stored as events by a rele
 - **A ticket named in the query** (see "`recall`, a search" under [Tools](#tools)): the project's prompts that name the same
   ticket come first, by the order given there without the kinds, read by a second search of the project by the
   numbers, at most 400 texts. Five lead when the query is the reference alone, three otherwise; five are shown in all,
-  a text once. If that second search fails, the prompts are those of the usual search. The record keeps
+  a text once. A leading prompt over 1,000 bytes is cut around the number asked. If that second search fails, the prompts are those of the usual search. The record keeps
   `settings.lead.prompts` (`read`, `named`) and `lead: true` on a leading entry, with a null `score` when the usual
   search did not rank it.
 - **`kind` is `prompt`,** never "the user said": a program may have written it. A prompt is what was asked then,

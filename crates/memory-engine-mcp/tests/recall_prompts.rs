@@ -416,3 +416,46 @@ async fn prompts_that_name_the_ticket_lead() {
         "{entries:?}"
     );
 }
+
+/// #1411: a leading prompt is shown under the rules of every prompt: a name listed since it was
+/// stored is redacted, and a forgotten one does not come.
+#[tokio::test]
+async fn a_leading_prompt_is_redacted_and_forgotten_as_any_other() {
+    let mut server = TestServer::start_with_denylist(&[]).await;
+    let named = "ask merlincorp whether #1234 may be closed before the survey ends";
+    prompt(&server, "a", "before", 0, named).await;
+    let other = "remind me what was decided about #1234 during the last review";
+    prompt(&server, "b", "before", 5, other).await;
+    end(&server, "c", "before", 10).await;
+    server
+        .restart_with_denylist(Some(vec!["merlincorp".to_owned()]))
+        .await;
+
+    let found = recall(&server, "laptop", true, json!({ "query": "#1234" })).await;
+    let mut shown = contents(&found["prompts"]);
+    shown.sort_unstable();
+    assert_eq!(
+        shown,
+        [
+            "ask [REDACTED:denylist] whether #1234 may be closed before the survey ends",
+            other,
+        ]
+    );
+
+    let id = found["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["content"] == other)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let forget = json!({ "id": id, "reason": "asked by the test" });
+    let borrowed = project();
+    let facts: Vec<(&str, &[u8])> = borrowed.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+    let reply = server.tool_with("laptop", &facts, "forget", forget).await;
+    assert!(!reply.is_error, "{reply:?}");
+    let found = recall(&server, "laptop", true, json!({ "query": "#1234" })).await;
+    assert_eq!(contents(&found["prompts"]).len(), 1, "{found}");
+    assert!(!found.to_string().contains("last review"), "{found}");
+}

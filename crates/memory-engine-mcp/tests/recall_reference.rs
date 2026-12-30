@@ -108,6 +108,16 @@ async fn a_buried_decision_leads() {
     assert_eq!(lead["named"], 10);
     let log = record["results"].as_array().unwrap();
     assert!(log.iter().all(|entry| entry["lead"] == true), "{log:?}");
+    // Today's search ranks the short lines and not the decision: it leads with no score of it.
+    let entry = log.iter().find(|entry| entry["id"] == decision).unwrap();
+    assert!(
+        entry["fused"].is_null() && entry["fts"].is_null(),
+        "{entry}"
+    );
+    assert!(
+        log.iter().any(|entry| entry["fused"].is_number()),
+        "{log:?}"
+    );
 }
 
 #[tokio::test]
