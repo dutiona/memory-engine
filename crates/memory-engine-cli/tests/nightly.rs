@@ -653,6 +653,15 @@ async fn status_says_what_was_decided_on_the_last_run() {
     let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
     assert_eq!(json["nightly_decided"][&address]["decision"], "applied");
     assert!(json["nightly_decided"][&address]["reverted_at"].is_null());
+    // The run's own report still lists what the unit held; the count says what waits.
+    assert_eq!(
+        json["nightly"]["units"][0]["record"]["held"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(json["nightly_held"], 0);
 
     // Reverted: its own state, with both times.
     let reverted = decide(ProposalAct::Revert).await;

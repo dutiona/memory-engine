@@ -39,6 +39,9 @@ struct StatusReport {
     nightly: Option<RunReport>,
     /// What the owner decided on that run's proposals, by address (`<unit>/<position>`, #1396).
     nightly_decided: nightly::Decisions,
+    /// How many of that run's proposals still wait: `nightly` keeps each unit's report as the
+    /// run wrote it, so its `held` lists the decided ones too. `null` before the first run.
+    nightly_held: Option<usize>,
 }
 
 /// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
@@ -82,6 +85,10 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         quarantined,
         skipped,
         hidden_names,
+        nightly_held: nightly.as_ref().map(|last| {
+            let held: usize = last.units.iter().map(|unit| unit.record.held.len()).sum();
+            held.saturating_sub(nightly_decided.len())
+        }),
         nightly,
         nightly_decided,
     };
