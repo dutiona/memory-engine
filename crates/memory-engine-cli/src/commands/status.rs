@@ -37,12 +37,44 @@ struct StatusReport {
     hidden_names: Option<DenylistAtStart>,
     /// The nightly job's last run with the units it kept; `null` before the first (#1289).
     nightly: Option<RunReport>,
+    /// What the owner decided on that run's proposals, by address (`<unit>/<position>`, #1396).
+    nightly_decided: nightly::Decisions,
+    /// How many of that run's proposals still wait: `nightly` keeps each unit's report as the
+    /// run wrote it, so its `held` lists the decided ones too. `null` before the first run.
+    nightly_held: Option<usize>,
+}
+
+/// The nightly job's last run, what the owner decided on its proposals, and how many of them
+/// still wait. A decided proposal is no longer held: the run is shown as `nightly show` shows it.
+fn last_night(db: &Path) -> anyhow::Result<(Option<RunReport>, nightly::Decisions, Option<usize>)> {
+    let Some(last) = memory_engine::read_last_nightly(db)? else {
+        return Ok((None, nightly::Decisions::new(), None));
+    };
+    let decided = memory_engine::read_nightly_run(db, &last.run.run.to_utc_micros())?
+        .map(|kept| kept.decided)
+        .unwrap_or_default();
+    // Counted on the proposals of the run as read here: a unit kept and decided between the two
+    // reads is in neither.
+    let waits = |unit: &memory_engine::types::nightly::RunUnit, position: usize| {
+        unit.id
+            .is_none_or(|id| !decided.contains_key(&format!("{id}/{position}")))
+    };
+    let waiting = last
+        .units
+        .iter()
+        .map(|unit| {
+            (0..unit.record.held.len())
+                .filter(|&position| waits(unit, position))
+                .count()
+        })
+        .sum();
+    Ok((Some(last), decided, Some(waiting)))
 }
 
 /// Report the deferred-embedding queue (#1021), the redaction counters (#1024), the
 /// quarantined lifecycle events (#1025) and the nightly job's last run (#1289).
 ///
-/// Reads through one read-only connection: it builds no engine, takes no store lock and
+/// Each read opens its own read-only connection: it builds no engine, takes no store lock and
 /// never migrates, so it runs beside a live server. Exits 0 in every queue state; the
 /// pause alarm is in the output.
 // Sync, like `schema`: a read-only query on the DB file, no async engine call.
@@ -54,7 +86,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
     let hidden_names = memory_engine::read_denylist_state(db)?;
-    let nightly = memory_engine::read_last_nightly(db)?;
+    let (nightly, nightly_decided, nightly_held) = last_night(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
     let report = StatusReport {
         waiting: status.waiting,
@@ -73,14 +105,21 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         quarantined,
         skipped,
         hidden_names,
+        nightly_held,
         nightly,
+        nightly_decided,
     };
 
     match format {
         OutputFormat::Json => output::print_json(&report)?,
         OutputFormat::Table => {
             print_table(&report);
-            nightly::print(report.nightly.as_ref(), false, format)?;
+            nightly::print(
+                report.nightly.as_ref(),
+                false,
+                format,
+                &report.nightly_decided,
+            )?;
         }
         OutputFormat::Plain => {
             let value = |v: Option<&str>| v.map(escape_controls).unwrap_or_default();
@@ -127,7 +166,12 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             for (reason, total) in &report.skipped {
                 println!("skipped.{reason}={total}");
             }
-            nightly::print(report.nightly.as_ref(), false, format)?;
+            nightly::print(
+                report.nightly.as_ref(),
+                false,
+                format,
+                &report.nightly_decided,
+            )?;
         }
     }
     Ok(())

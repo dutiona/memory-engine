@@ -598,6 +598,129 @@ async fn list_and_show_say_what_was_decided_and_when() {
     );
 }
 
+/// #1416: `status` shows the last run as `nightly show` does: a decided proposal under its
+/// state, never as held.
+#[tokio::test]
+async fn status_says_what_was_decided_on_the_last_run() {
+    use memory_engine::types::nightly::{Decision, ProposalAct};
+
+    let kept = kept().await;
+    // The run that holds the proposal becomes the last one: the later run's unit goes.
+    rusqlite::Connection::open(&kept.db)
+        .unwrap()
+        .execute("DELETE FROM nightly_units WHERE run = ?1", [LAST])
+        .unwrap();
+    let older = NightlyRun {
+        run: Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap(),
+        trigger: NightlyTrigger::Request,
+        ended_at: None,
+        waiting: 0,
+    };
+    // One act by an engine of its own: `status` runs beside no writer here.
+    let decide = async |act: ProposalAct| -> Decision {
+        let mut engine = MemoryEngine::builder(4)
+            .path(kept.db.clone())
+            .build()
+            .unwrap();
+        engine.keep_nightly_run(&older).await.unwrap();
+        let decision = engine.decide_proposal(kept.unit, 0, act).await.unwrap();
+        engine.close().await.unwrap();
+        decision
+    };
+    let address = format!("{}/0", kept.unit);
+    let status = |format: &str| {
+        let out = cli()
+            .arg("--db")
+            .arg(&kept.db)
+            .args(["--format", format, "status"])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+
+    let applied = decide(ProposalAct::Apply).await;
+    let at = applied.decided_at.to_utc_seconds();
+    let table = status("table");
+    assert!(table.contains(", 0 held, "), "{table}");
+    assert!(
+        table.contains(&format!("applied {address} ({at}): ")),
+        "{table}"
+    );
+    assert!(!table.contains(&format!("held {address}")), "{table}");
+    let plain = status("plain");
+    assert!(plain.contains("nightly.unit.0.held=0\n"), "{plain}");
+    assert!(plain.contains("nightly.unit.0.applied.0="), "{plain}");
+    let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
+    assert_eq!(json["nightly_decided"][&address]["decision"], "applied");
+    assert!(json["nightly_decided"][&address]["reverted_at"].is_null());
+    // The run's own report still lists what the unit held; the count says what waits.
+    assert_eq!(
+        json["nightly"]["units"][0]["record"]["held"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(json["nightly_held"], 0);
+
+    // Reverted: its own state, with both times.
+    let reverted = decide(ProposalAct::Revert).await;
+    let undone = reverted.reverted_at.unwrap().to_utc_seconds();
+    let table = status("table");
+    assert!(
+        table.contains(&format!("reverted {address} ({undone}, applied {at}): ")),
+        "{table}"
+    );
+    assert!(table.contains(", 0 held, "), "{table}");
+    let plain = status("plain");
+    assert!(plain.contains("nightly.unit.0.reverted.0="), "{plain}");
+    let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
+    assert!(json["nightly_decided"][&address]["reverted_at"].is_string());
+}
+
+/// #1416: a rejection too, and `status` prints the last run exactly as `nightly show <run>`
+/// prints it.
+#[tokio::test]
+async fn status_shows_a_rejection_as_nightly_show_does() {
+    use memory_engine::types::nightly::ProposalAct;
+
+    let kept = kept().await;
+    rusqlite::Connection::open(&kept.db)
+        .unwrap()
+        .execute("DELETE FROM nightly_units WHERE run = ?1", [LAST])
+        .unwrap();
+    let mut engine = MemoryEngine::builder(4)
+        .path(kept.db.clone())
+        .build()
+        .unwrap();
+    let older = NightlyRun {
+        run: Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap(),
+        trigger: NightlyTrigger::Request,
+        ended_at: None,
+        waiting: 0,
+    };
+    engine.keep_nightly_run(&older).await.unwrap();
+    engine
+        .decide_proposal(kept.unit, 0, ProposalAct::Reject)
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+
+    let status = cli()
+        .arg("--db")
+        .arg(&kept.db)
+        .arg("status")
+        .assert()
+        .success();
+    let status = String::from_utf8(status.get_output().stdout.clone()).unwrap();
+    assert!(
+        status.contains(&format!("rejected {}/0 (", kept.unit)),
+        "{status}"
+    );
+    let shown = read(&kept.db, "table", &["show", OLDER]);
+    assert!(status.ends_with(&shown), "{status}\n---\n{shown}");
+}
+
 #[tokio::test]
 async fn show_prints_a_proposal_with_its_memories() {
     let kept = kept().await;

@@ -156,14 +156,17 @@ nightly job: never ran
   `nightly` (below) prints a report, or `never ran`. A run with no end reads
   `did not finish`: it was stopped or failed, or is still going. `status` shows the last run only.
 
-`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","redacted","stubbed","quarantined","skipped","hidden_names","nightly"}`,
+`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","prompts","redacted","stubbed","quarantined","skipped","hidden_names","nightly","nightly_decided","nightly_held"}`,
 `skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each), `nightly` the last run's report or
 `null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
-run), each absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
+run), `nightly_decided` the owner's decisions on that run by address, `{}` when there is none (plain: under each
+unit's lines), `nightly_held` how many of its proposals still wait (a unit's `held` inside `nightly` is its report
+as the run wrote it, the decided ones included; plain: each unit's `nightly.unit.<n>.held`, no line of its own), each other absent value `null`; `--format plain` prints the other keys as `key=value` lines, an absent value empty. Error
 texts come from the embedder, so their control characters are escaped in the table and plain formats. `status` exits 0
 in every queue state; the alarm is in the output.
 
-It builds no engine: it opens one SQLite connection with `SQLITE_OPEN_READ_ONLY` and a 5 s busy timeout, checks that
+It builds no engine: each of its reads opens a SQLite connection with `SQLITE_OPEN_READ_ONLY` and a 5 s busy timeout,
+so beside a live server two parts of the report may come from two moments; it checks that
 the connection is read-only, and checks the schema version without migrating. It takes no lock, so it runs beside a
 live server and a writer and changes nothing. A store at an older schema than the binary's is refused: `status` exits 1
 with an error naming the migration it needs (a store newer than the binary is refused too), and the store stays as it
@@ -291,7 +294,8 @@ of a proposal, says it in the proposal's first words in place of `held`: `applie
 or `reverted 17/1 (<when>, applied <when>)`. In the plain format `list` and `show <unit>/<position>` print a `decision=`
 line, and `show <run>` prints the proposal under its state (`nightly.unit.0.applied.1=…`) with its time
 (`nightly.unit.0.applied.1.at=`). As JSON, a run has `decided` and a proposal has `decision`. `held` counts what still
-waits, in `list` and in a unit's line.
+waits, in `list` and in a unit's line. `status` shows the last run the same way, and its JSON holds the decisions
+under `nightly_decided`, by address.
 
 ##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
 
