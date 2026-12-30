@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use me_traits::{CycleCtx, DreamCycle};
 use me_types::error::Result;
 use me_types::types::cycle_report::{CycleDelta, CycleMetadata, CycleReport, IdentityOutput};
+use me_types::types::nightly::folded;
 use me_types::types::{DreamCycleConfig, Fact, FactId, FactType, PromotionProvenance, is_how_to};
 
 use crate::dbscan::dbscan;
@@ -190,7 +191,29 @@ impl DreamCycle for DefaultDreamCycle {
             let importances: Vec<f64> = bucket.iter().map(|f| f.base_importance).collect();
             let p75 = percentile(&importances, self.config.promotion_percentile);
 
-            let points: Vec<(FactId, &[f32])> = bucket
+            // A group counts texts, not memories (#1403): copies of one text, folded as the
+            // retirement rule folds them, are one point, carried by the most important of
+            // them (the smallest ID on a tie). The points keep the order in which their
+            // texts first appear, so the clusters stay deterministic.
+            let mut texts: HashMap<String, usize> = HashMap::new();
+            let mut carriers: Vec<&Fact> = Vec::new();
+            for &fact in &bucket {
+                let place = *texts.entry(folded(&fact.content)).or_insert(carriers.len());
+                match carriers.get_mut(place) {
+                    None => carriers.push(fact),
+                    Some(carrier) => {
+                        let better = fact
+                            .base_importance
+                            .total_cmp(&carrier.base_importance)
+                            .then(carrier.id.cmp(&fact.id))
+                            .is_gt();
+                        if better {
+                            *carrier = fact;
+                        }
+                    }
+                }
+            }
+            let points: Vec<(FactId, &[f32])> = carriers
                 .iter()
                 .map(|f| (f.id, f.embedding.as_slice()))
                 .collect();

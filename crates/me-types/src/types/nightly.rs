@@ -227,6 +227,25 @@ pub enum NightlyTrigger {
     Request,
 }
 
+/// A text without its layout and case: what two copies of one memory share (ADR-0022 §5).
+///
+/// Runs of whitespace become one space and the case is lowered. The nightly job's retirement
+/// rule and its group rule both read "the same text" through it.
+///
+/// ```
+/// use me_types::types::nightly::folded;
+///
+/// assert_eq!(folded("Use  Ninja\n"), folded("use ninja"));
+/// assert_ne!(folded("use ninja"), folded("use make"));
+/// ```
+#[must_use]
+pub fn folded(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

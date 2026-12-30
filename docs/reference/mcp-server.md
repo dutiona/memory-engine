@@ -1178,7 +1178,7 @@ What a unit does with what it found:
 | Found | At night |
 |---|---|
 | Rescoring, outcome tag | applied |
-| Promotion (a memory standing for a dense cluster) | held as a proposal |
+| Promotion (a memory standing for a dense cluster of at least three different texts; copies of one text count once) | held as a proposal |
 | An imported how-to note (a memory whose `concepts` hold `problem-solution`, `pattern` or `gotcha`) | its promotion held as a proposal, whatever the memories around it weigh |
 | A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
 | Any other near pair, an identical copy the user wrote included | observed |

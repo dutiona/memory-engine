@@ -179,6 +179,11 @@ it. The decisions above stand; this note records how they were read and what is 
 - §7 (#1366, 2026-12-29): "recall history" is read as what session starts were served, since a model's own recalls are
   still rare. The order is: served most recently, then the oldest segment of the run, then a how-to note still to read,
   then the scope ID. A how-to tag proposes its memory with a provenance of its own (`how-to-tag-v1`).
+- §7 (#1403, 2026-12-30): a group of "similar memories" counts distinct texts, folded as §5 folds them (whitespace and
+  case): copies of one text are one member, carried by the most important of them, and a group needs three texts. On a
+  first dry night of a real store, 41 of 124 group promotions rested on one text saved several times; those are the
+  retirement rule's. The importance gate (the 75th percentile of the fact type) is still computed over the memories,
+  copies included, so many copies of one important text still raise the bar for the others.
 - §9 (#1365, 2026-12-28): `nightly list` and `nightly show` read the store's file, read-only and without the lock, as
   `status` does. They do not go through the operator route: it is for what writes, and its authentication is settled
   with `apply` and `reject`.
