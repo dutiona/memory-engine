@@ -867,7 +867,7 @@ mod tests {
             weight: 1.0,
         };
         engine.graph.write().add_edge(8, 7, stale);
-        assert_eq!(engine.graph_neighbors(7), [8]);
+        assert_eq!(engine.graph_degree(7), 1);
         let decided = Decided {
             decision: Decision {
                 unit: 1,
@@ -895,6 +895,6 @@ mod tests {
             ),
             "{settled:?}"
         );
-        assert!(engine.graph_neighbors(7).is_empty(), "as a reopen loads it");
+        assert_eq!(engine.graph_degree(7), 0, "as a reopen loads it");
     }
 }

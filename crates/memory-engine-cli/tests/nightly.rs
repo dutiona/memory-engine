@@ -547,7 +547,7 @@ async fn list_and_show_say_what_was_decided_and_when() {
     use memory_engine::types::nightly::ProposalAct;
 
     let kept = kept().await;
-    let engine = MemoryEngine::builder(4)
+    let mut engine = MemoryEngine::builder(4)
         .path(kept.db.clone())
         .build()
         .unwrap();

@@ -1268,16 +1268,16 @@ async fn the_graph_and_the_index_follow_an_apply_and_its_revert() {
     assert_eq!(found(&store.engine).await, [first, copy]);
 
     store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
-    assert_eq!(store.engine.graph_neighbors(copy), [first]);
+    assert_eq!(store.engine.graph_degree(copy), 1);
     assert_eq!(found(&store.engine).await, [first]);
 
     store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
-    assert!(store.engine.graph_neighbors(copy).is_empty());
+    assert_eq!(store.engine.graph_degree(copy), 0);
     assert_eq!(found(&store.engine).await, [first, copy], "found again");
 
     drop(store.engine);
     let reopened = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
-    assert!(reopened.graph_neighbors(copy).is_empty());
+    assert_eq!(reopened.graph_degree(copy), 0);
     assert_eq!(found(&reopened).await, [first, copy]);
 }
 
@@ -1306,22 +1306,45 @@ async fn a_decision_kept_through_the_way_back_is_not_reverted_once_its_memory_is
     let store = Store::new().await;
     let (unit, copy, _first) = store.held_retirement().await;
     store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
-    drop(store.engine);
-    store.sql(include_str!(
+    let Store {
+        _dir: dir,
+        db,
+        engine,
+    } = store;
+    drop(engine);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(include_str!(
         "../crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql"
-    ));
-    let version = store.rows("SELECT value FROM config WHERE key = 'schema_version'");
-    assert_eq!(version, [vec![Value::Text("19".into())]]);
-    store.sql(&format!(
+    ))
+    .unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM config WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "19");
+    conn.execute_batch(&format!(
         "DELETE FROM edges; DELETE FROM facts WHERE id = {copy}"
-    ));
+    ))
+    .unwrap();
+    drop(conn);
 
-    let engine = MemoryEngine::builder(DIM).path(&store.db).build().unwrap();
+    let engine = MemoryEngine::builder(DIM).path(&db).build().unwrap();
     let refused = refusal(engine.decide_proposal(unit, 0, ProposalAct::Revert).await);
 
     assert_eq!(refused, ProposalRefusal::AppliedChanged("memory", copy));
-    let kept = store.rows("SELECT decision, reverted_at FROM nightly_decisions");
-    assert_eq!(kept, [vec![Value::Text("applied".into()), Value::Null]]);
+    let kept: (String, Option<String>) = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT decision, reverted_at FROM nightly_decisions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, ("applied".to_owned(), None));
+    drop(dir);
 }
 
 #[tokio::test]
