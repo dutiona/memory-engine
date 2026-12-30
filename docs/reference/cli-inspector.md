@@ -217,8 +217,8 @@ nightly job: last run 2026-12-26T01:15:00Z (schedule), ended 01:16:40Z; 14 segme
 - One line per unit, by the Home's scope path (`home <id>` if the scope is gone): the memories it read, what it applies,
   holds, refuses and observes; `more to read` when it took its 256 and others may remain. A failed unit shows the class
   of its error.
-- `held <unit>/<position>`: a proposal, its address and its ground. Nothing acts on it yet. Look a memory up with
-  `inspect <id>`.
+- `held <unit>/<position>`: a proposal, its address and its ground. `nightly apply`, `reject` and `revert` decide it.
+  Look a memory up with `inspect <id>`.
 - `no summary`: a session segment that ended with no final message, or on an error.
 
 `--format json` prints the report itself (`status` puts it under `nightly`):
@@ -282,7 +282,29 @@ held 17/1: retire memory 77 for memory 45: identical text
 - Control characters of a text are escaped in the table and plain formats; JSON holds the text as stored.
 
 Both exit 1 with one line for a key that no kept run has (`no kept run <key>`), an address that holds no proposal
-(`no proposal at <unit>/<position>`), or an address that is not two whole numbers. Nothing acts on a proposal yet.
+(`no proposal at <unit>/<position>`), or an address that is not two whole numbers.
+
+Once the owner has decided a proposal, `list` prints one indented line for it under its run and `show` says it in the
+proposal's first words: `applied 17/1 (<when>)`, `rejected 17/1 (<when>)` or `reverted 17/1 (<when>, applied <when>)`.
+In the plain format it is a `decision=` line; as JSON, the run's line has `decided` and a proposal has `decision`.
+`held` counts what still waits.
+
+##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
+
+```bash
+memory-engine-cli --db <db> nightly apply 17/1
+memory-engine-cli --db <db> nightly reject 17/0
+memory-engine-cli --db <db> nightly revert 17/1
+```
+
+Each asks the running server and opens no store. `apply` makes the change the proposal names, after the server has
+checked it against the store as it is now; `reject` records the refusal, and the same change is not held again; `revert`
+undoes an applied proposal while what it wrote still stands as written. Each prints the decision
+(`applied 17/1 (<when>)`; the whole record with `--format json`). A refusal exits 1 with the server's sentence, such as
+`memory 77 changed since the report` or `the proposal is already applied`.
+
+Every `nightly` command, a run request included, needs `--db`: it reads the operator key that the server publishes
+beside its store, a file of the server's user alone. Where the server runs in a container, run the command inside it.
 
 #### `export -o <path>` — Export State
 

@@ -136,6 +136,10 @@ library keeps all three passes for embedded consumers.
   window's importance percentile no longer decides alone. *(owner, #1123)*
 - "Promoted" means pinned, with a recorded gate trace (ADR-0010) and the owner's approval. The adversarial check of
   #161 runs before a candidate is shown. The git corpus of #955 is not part of this record. *(owner)*
+- **Amended for the first version (owner, 2026-12-30, #1396):** asked "When you accept one of the nightly job's
+  proposals, is your own yes enough?", the owner answered yes. Their `apply` is the gate of a promotion, and the checks
+  the server ran at that moment are its recorded trace. ADR-0010's policy evaluation and the check of #161 are not run
+  and stay owed; "As built" says so.
 
 ### 8. The model
 
@@ -187,6 +191,29 @@ it. The decisions above stand; this note records how they were read and what is 
 - §9 (#1365, 2026-12-28): `nightly list` and `nightly show` read the store's file, read-only and without the lock, as
   `status` does. They do not go through the operator route: it is for what writes, and its authentication is settled
   with `apply` and `reject`.
+- §4, §5, §7 and §9 (#1396, 2026-12-30): the owner decides a held proposal with `memory-engine-cli nightly apply`,
+  `reject` and `revert`, asked of the running server.
+  - **The operator listener asks for a key** on every route, `run` and `dry-run` included: 64 hex digits drawn at each
+    start, published in a file of the server's user alone beside the store (`<db>.operator-key`, mode 0600). Holding it
+    proves that the caller could read that file, on a listener bound to loopback; it does not prove where a forwarded
+    connection comes from.
+  - **A decision and its change are one transaction**, kept in `nightly_decisions` (schema 24), one row by the proposal's
+    address; no row means held. A proposal is decided once; a rejected or reverted one is closed, and the same change is
+    not held again, until the memory is erased: the row keeps an ID and nothing of the text.
+  - **"Changed since the report" (§4) is judged on the store as it is**, since a report holds no copy of a memory: each
+    memory the proposal names exists, is not expired, is still valid and is filed at the unit's Home; a copy to retire is
+    captured, not pinned, and has the text of the memory kept once both are folded; a memory to promote is not pinned,
+    no pinned memory of the Home has its text, no forget blocks it, and today's redaction would change nothing of what
+    is copied. A memory that left that state and came back counts as unchanged, and the other members of a promotion's
+    group are not checked.
+  - **The trace (§7)** is the unit's ground and the names of the checks that passed, kept with the decision. No policy
+    of ADR-0010 was evaluated and the check of #161 did not run: both are owed.
+  - **A promotion leaves its source active** beside the pinned copy, as `promote` does, so `recall` can show both.
+    Whether the source should then be retired is open.
+  - **Revert** undoes only what the decision wrote, while it stands as written: the pinned copy is expired (its row and
+    lineage stay); a retired copy is active again and its edge expired, when its expiry is still the decision's own,
+    the memory kept still stands and no forget blocks either text.
+  - The vector index is told after the commit; if it fails, the decision stands and the answer says so.
 
 ## Evidence
 
