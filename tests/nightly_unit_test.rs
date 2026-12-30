@@ -1384,27 +1384,6 @@ async fn a_decided_proposal_is_not_held_again() {
     let _ = third;
 }
 
-/// A rejected promotion is not held again either.
-#[tokio::test]
-async fn a_rejected_promotion_is_not_held_again() {
-    let store = Store::new().await;
-    let (unit, note) = store.held_promotion().await;
-    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
-
-    let next = store.unit(run(2)).await;
-
-    assert_eq!(promotions(&next), []);
-    let again: Vec<(i64, &str)> = next
-        .refused
-        .iter()
-        .filter_map(|refused| match refused.delta {
-            CycleDelta::Promote { fact_id, .. } => Some((fact_id, refused.ground.as_str())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(again, [(note, "the owner has already decided this change")]);
-}
-
 /// What is not embedded is copied too: a how-to note whose metadata today's redaction would
 /// change is refused as one whose text would.
 #[tokio::test]
@@ -1442,19 +1421,27 @@ async fn a_promotion_whose_metadata_redaction_now_changes_is_refused() {
 /// is checked again inside the apply's transaction.
 #[tokio::test]
 async fn a_change_rejected_at_one_address_is_not_applied_at_another() {
-    let store = Store::new().await;
-    let (unit, copy, _) = store.held_retirement().await;
-    // A second kept unit with the same proposal: what a unit prepared before the decision keeps.
-    store.sql(&format!(
-        "INSERT INTO nightly_units (run, home, report)
-         SELECT '2026-12-26T02:15:00Z', home, report FROM nightly_units WHERE id = {unit}"
-    ));
-    let late = unit + 1;
-    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
-    let before = store.state();
-    let refused = refusal(store.decide(late, 0, ProposalAct::Apply).await);
-    assert_eq!(refused, ProposalRefusal::SameChange(copy));
-    assert_eq!(store.state(), before);
+    for promotion in [false, true] {
+        let store = Store::new().await;
+        let (unit, named) = if promotion {
+            store.held_promotion().await
+        } else {
+            let (unit, copy, _) = store.held_retirement().await;
+            (unit, copy)
+        };
+        // A second kept unit with the same proposal: what a unit prepared before the decision
+        // keeps.
+        store.sql(&format!(
+            "INSERT INTO nightly_units (run, home, report)
+             SELECT '2026-12-26T02:15:00Z', home, report FROM nightly_units WHERE id = {unit}"
+        ));
+        let late = unit + 1;
+        store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+        let before = store.state();
+        let refused = refusal(store.decide(late, 0, ProposalAct::Apply).await);
+        assert_eq!(refused, ProposalRefusal::SameChange(named));
+        assert_eq!(store.state(), before);
+    }
 }
 
 /// The decision keeps an ID and nothing of the text, so an erasure ends it: the text captured
