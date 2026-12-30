@@ -162,7 +162,7 @@ fn print_runs(lines: &[RunLine], format: OutputFormat) -> anyhow::Result<()> {
                         decision.position,
                         escape_controls(&line.run),
                         decision.state(),
-                        decided_at(decision).to_rfc3339()
+                        decided_at(decision).to_utc_seconds()
                     );
                 }
             }
@@ -224,12 +224,12 @@ fn decided_at(decision: &Decision) -> Timestamp {
 /// `reverted 17/1 (<at>, applied <at>)`.
 fn decided(decision: &Decision) -> String {
     let address = format!("{}/{}", decision.unit, decision.position);
-    let at = decided_at(decision).to_rfc3339();
+    let at = decided_at(decision).to_utc_seconds();
     match decision.reverted_at {
         None => format!("{} {address} ({at})", decision.state()),
         Some(_) => format!(
             "reverted {address} ({at}, applied {})",
-            decision.decided_at.to_rfc3339()
+            decision.decided_at.to_utc_seconds()
         ),
     }
 }
@@ -266,7 +266,7 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
                 println!(
                     "decision={} {}",
                     decision.state(),
-                    decided_at(decision).to_rfc3339()
+                    decided_at(decision).to_utc_seconds()
                 );
             }
             for (n, memory) in proposal.memories.iter().enumerate() {
@@ -347,7 +347,7 @@ async fn decide(
             decision.unit,
             decision.position,
             decision.state(),
-            decided_at(&decision).to_rfc3339()
+            decided_at(&decision).to_utc_seconds()
         ),
     }
     Ok(())
