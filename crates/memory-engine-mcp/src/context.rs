@@ -2189,15 +2189,14 @@ mod tests {
             }
         }
 
-        /// A session start through the route whose query embed runs `embed`: the answer's body, and the
-        /// milliseconds from the request to it. Once `embed` notifies, the clock is moved to `at` and
-        /// stands still (a blocking call that still runs holds it), so what the route answers does not
-        /// depend on the machine (#1414).
+        /// A session start through the route whose query embed runs `embed`: the answer's body, which
+        /// comes at `at`, no earlier and no later. The clock moves only here, once `embed` notifies: it
+        /// stands still while a blocking call runs, so what the machine takes is no part of it (#1414).
         async fn answered_at(
             fixture: &mut Fixture,
             at: Duration,
             embed: impl Fn(&tokio::sync::Notify) + Send + Sync + 'static,
-        ) -> (Value, u128) {
+        ) -> Value {
             let asked = Arc::new(tokio::sync::Notify::new());
             let asking = Arc::clone(&asked);
             let provider = Arc::clone(fixture.server.embedder.as_ref().unwrap().provider());
@@ -2223,23 +2222,31 @@ mod tests {
             ] {
                 request.headers_mut().insert(name, value.parse().unwrap());
             }
-            let began = Instant::now();
             let answer = tokio::spawn(context(
                 State(fixture.server.clone()),
                 Extension(Machine::named("laptop")),
                 request,
             ));
-            asked.notified().await;
-            tokio::time::advance(at).await;
+            // Nothing left to run lets the clock go on by itself: this ends at once, not after a minute.
+            tokio::time::timeout(Duration::from_secs(60), asked.notified())
+                .await
+                .expect("the query embed was never asked for");
+            let last = Duration::from_millis(1);
+            tokio::time::advance(at.saturating_sub(last)).await;
+            // Turns enough for a limit that has passed already to act on it.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!answer.is_finished(), "an answer before {at:?}");
+            tokio::time::advance(last).await;
             let hung = std::time::Instant::now() + Duration::from_secs(60);
             while !answer.is_finished() {
                 assert!(std::time::Instant::now() < hung, "no answer at {at:?}");
                 tokio::task::yield_now().await;
             }
-            let took = began.elapsed().as_millis();
             let body = answer.await.unwrap().into_body();
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-            (serde_json::from_slice(&body).unwrap(), took)
+            serde_json::from_slice(&body).unwrap()
         }
 
         /// An embedder that hangs costs a start the context build's embed limit and no more: the
@@ -2249,10 +2256,13 @@ mod tests {
             let mut fixture = read_fixture().await;
             let waiting = AddFactRequest {
                 content: "the kestrel nests on the cliff".to_owned(),
-                fact_type: FactType::Semantic,
+                fact_type: FactType::Episodic,
                 source_event_id: None,
                 scope: Some(fixture.home.clone()),
-                opts: None,
+                opts: Some(AddFactOptions {
+                    metadata: Some(json!({ "capture": "final_message" })),
+                    ..AddFactOptions::default()
+                }),
             };
             let engine = Arc::clone(&fixture.server.engine);
             let id = engine.add_fact_deferred(&waiting).await.unwrap();
@@ -2263,9 +2273,8 @@ mod tests {
                 let _ = held.lock().unwrap().recv();
             };
 
-            let (body, took) = answered_at(&mut fixture, Duration::from_secs(2), block).await;
+            let body = answered_at(&mut fixture, Duration::from_secs(2), block).await;
 
-            assert_eq!(took, 2_000);
             let status = "memory: degraded (embedder slow, 1 waiting, oldest 0m)";
             assert_eq!(body["systemMessage"], status);
             let shown = &body["hookSpecificOutput"]["additionalContext"];
@@ -2326,9 +2335,8 @@ mod tests {
                 asked.notify_one();
             };
 
-            let (body, took) = answered_at(&mut fixture, Duration::from_secs(3), stick).await;
+            let body = answered_at(&mut fixture, Duration::from_secs(3), stick).await;
 
-            assert_eq!(took, 3_000);
             let status = "memory: degraded (context timed out)";
             assert_eq!(body["systemMessage"], status);
             assert_eq!(
