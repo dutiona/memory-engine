@@ -598,6 +598,56 @@ async fn list_and_show_say_what_was_decided_and_when() {
     );
 }
 
+/// #1416: `status` shows the last run as `nightly show` does: a decided proposal under its
+/// state, never as held.
+#[tokio::test]
+async fn status_says_what_was_decided_on_the_last_run() {
+    use memory_engine::types::nightly::ProposalAct;
+
+    let kept = kept().await;
+    let mut engine = MemoryEngine::builder(4)
+        .path(kept.db.clone())
+        .build()
+        .unwrap();
+    // The run that holds the proposal becomes the last one.
+    let older = NightlyRun {
+        run: Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap(),
+        trigger: NightlyTrigger::Request,
+        ended_at: None,
+        waiting: 0,
+    };
+    engine.keep_nightly_run(&older).await.unwrap();
+    let decision = engine
+        .decide_proposal(kept.unit, 0, ProposalAct::Reject)
+        .await
+        .unwrap();
+    engine.close().await.unwrap();
+    let at = decision.decided_at.to_utc_seconds();
+    let address = format!("{}/0", kept.unit);
+    let status = |format: &str| {
+        let out = cli()
+            .arg("--db")
+            .arg(&kept.db)
+            .args(["--format", format, "status"])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+
+    let table = status("table");
+    assert!(table.contains(", 0 held, "), "{table}");
+    assert!(
+        table.contains(&format!("rejected {address} ({at}): ")),
+        "{table}"
+    );
+    assert!(!table.contains(&format!("held {address}")), "{table}");
+    let plain = status("plain");
+    assert!(plain.contains("nightly.unit.0.held=0\n"), "{plain}");
+    assert!(plain.contains("nightly.unit.0.rejected.0="), "{plain}");
+    let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
+    assert_eq!(json["nightly_decided"][&address]["decision"], "rejected");
+}
+
 #[tokio::test]
 async fn show_prints_a_proposal_with_its_memories() {
     let kept = kept().await;
