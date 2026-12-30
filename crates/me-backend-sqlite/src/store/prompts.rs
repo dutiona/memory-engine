@@ -262,7 +262,8 @@ pub fn status(conn: &Connection) -> Result<PromptQueueStatus> {
     .map_err(|e| StorageError::backend(e).into())
 }
 
-/// How deep each channel of a search reads before the two are fused.
+/// How deep each channel of a search reads before the two are fused, when the caller asks for
+/// no more: a search that asks for more texts than this reads that many (#1411).
 const DEPTH: usize = 50;
 
 /// What a session may be shown of the Homes `?1` (a JSON array), asked from machine `?2`: not a
@@ -345,13 +346,14 @@ fn shown(
     Ok(newest)
 }
 
-/// The full-text channel: the [`DEPTH`] best texts for `terms`, by content hash, each with its
+/// The full-text channel: the `depth` best texts for `terms`, by content hash, each with its
 /// BM25 score. The copies of a text score alike and count once.
 fn by_words(
     conn: &Connection,
     homes: &str,
     machine: &str,
     terms: &str,
+    depth: usize,
 ) -> Result<Vec<(String, f64)>> {
     let mut stmt = conn
         .prepare(&format!(
@@ -364,20 +366,21 @@ fn by_words(
     let mut rows = stmt
         .query(params![homes, machine, terms])
         .map_err(classify)?;
+    let mut seen = std::collections::HashSet::new();
     let mut found: Vec<(String, f64)> = Vec::new();
-    while found.len() < DEPTH {
+    while found.len() < depth {
         let Some(row) = rows.next().map_err(classify)? else {
             break;
         };
         let text: String = row.get(0).map_err(classify)?;
-        if found.iter().all(|(seen, _)| *seen != text) {
+        if seen.insert(text.clone()) {
             found.push((text, row.get(1).map_err(classify)?));
         }
     }
     Ok(found)
 }
 
-/// The vector channel: the [`DEPTH`] texts nearest to `query` among those `identity` embedded,
+/// The vector channel: the `depth` texts nearest to `query` among those `identity` embedded,
 /// by content hash, each with its cosine. The copies of a text hold one vector: one is compared.
 fn by_vectors(
     conn: &Connection,
@@ -385,6 +388,7 @@ fn by_vectors(
     machine: &str,
     query: &[f32],
     identity: &str,
+    depth: usize,
 ) -> Result<Vec<(String, f32)>> {
     let mut stmt = conn
         .prepare(&format!(
@@ -413,7 +417,7 @@ fn by_vectors(
         }
     }
     found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2)));
-    found.truncate(DEPTH);
+    found.truncate(depth);
     Ok(found
         .into_iter()
         .map(|(text, cosine, _)| (text, cosine))
@@ -422,7 +426,7 @@ fn by_vectors(
 
 /// The prompts of `search.homes` nearest to the query, at most `limit`, best first.
 ///
-/// Two channels, each [`DEPTH`] texts deep: the full-text index, and the vectors that the
+/// Two channels, each as deep as the larger of [`DEPTH`] and `limit`: the full-text index, and the vectors that the
 /// query's own embedding identity made, compared by cosine. Both rank texts, not rows, so the
 /// copies of a text take no other text's place. They are fused by reciprocal rank as the
 /// memories' are. A text comes once, as its newest copy. The texts are fetched after the
@@ -434,13 +438,16 @@ fn by_vectors(
 /// `MemoryError::Storage` on a query failure or a vector that is no whole number of `f32`.
 pub fn search(conn: &Connection, search: &PromptSearch, limit: usize) -> Result<Vec<PromptHit>> {
     let homes = serde_json::to_string(&search.homes).map_err(StorageError::backend)?;
+    let depth = DEPTH.max(limit);
     let text = match &search.terms {
         None => Vec::new(),
-        Some(terms) => by_words(conn, &homes, &search.machine, terms)?,
+        Some(terms) => by_words(conn, &homes, &search.machine, terms, depth)?,
     };
     let vector = match &search.vector {
         None => Vec::new(),
-        Some((query, identity)) => by_vectors(conn, &homes, &search.machine, query, identity)?,
+        Some((query, identity)) => {
+            by_vectors(conn, &homes, &search.machine, query, identity, depth)?
+        }
     };
     let mut ranked: Vec<&str> = text
         .iter()
@@ -1362,6 +1369,20 @@ mod tests {
             found(&conn, &asked(&[2], None, Some((&query, "model")))),
             [70, 1]
         );
+    }
+
+    /// #1411: a search that asks for more texts than a channel's usual depth reads that many.
+    #[test]
+    fn a_limit_past_the_channel_depth_is_read() {
+        let conn = crate::test_util::setup_memory_db();
+        for id in 1..=60 {
+            let text = format!("the heron suite failed in run{id}");
+            prompt(&conn, id, 2, "s0", id, &text);
+        }
+        let search = asked(&[2], Some("heron"), None);
+        assert_eq!(super::search(&conn, &search, 60).unwrap().len(), 60);
+        // A search that asks for five reads as before.
+        assert_eq!(super::search(&conn, &search, 5).unwrap().len(), 5);
     }
 
     /// A text found through an older copy's vector comes at its newest copy, one that still waits

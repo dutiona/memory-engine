@@ -15,7 +15,7 @@ pub fn floor(text: &str, at: usize) -> usize {
 }
 
 /// English words too common to place a passage: they are everywhere in a long text.
-const FUNCTION_WORDS: &[&str] = &[
+pub(super) const FUNCTION_WORDS: &[&str] = &[
     "a", "about", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did",
     "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "is", "it", "its",
     "my", "not", "of", "on", "or", "our", "s", "should", "so", "t", "than", "that", "the", "their",

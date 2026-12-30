@@ -779,6 +779,34 @@ async fn tools_list_is_exactly_the_model_tools() {
     }
 }
 
+/// #1411: the description says what comes first when the query names a ticket.
+#[tokio::test]
+async fn recall_says_how_a_named_ticket_is_searched() {
+    let server = TestServer::start().await;
+    let response: Value = server
+        .rpc(Some("laptop"), "tools/list", &json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recall = response["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    let cap = recall
+        .find("Queries over 1,024 bytes are refused.")
+        .unwrap();
+    let said = recall
+        .find(
+            "When the query names a ticket or pull request of this project (`#123`, \
+             `owner/repo#123`, `issue 123`, its URL), this project's memories and prompts that \
+             name the same one come first.",
+        )
+        .expect("the sentence is in the description");
+    assert!(cap < said);
+}
+
 #[tokio::test]
 async fn every_other_name_is_refused_and_changes_nothing() {
     let server = TestServer::start().await;

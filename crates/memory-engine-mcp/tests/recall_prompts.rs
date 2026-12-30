@@ -369,3 +369,40 @@ async fn a_prompt_the_drain_embedded_is_found_by_its_vector() {
     let found = recall(&server, "laptop", true, query).await;
     assert_eq!(contents(&found["prompts"]), [text], "{found}");
 }
+
+/// #1411: asked by a ticket's number, the project's prompts that name the ticket lead, the one
+/// that says the most about it first; a session still open on the calling machine shows none.
+#[tokio::test]
+async fn prompts_that_name_the_ticket_lead() {
+    let server = TestServer::start().await;
+    for n in 0..6 {
+        // A prompt of fewer than a handful of its own words is not kept.
+        let text = format!("please check the state of #1234 at step{n} once more today");
+        prompt(&server, &format!("short{n}"), "ended", 10 + n, &text).await;
+    }
+    let words: Vec<String> = (0..40).map(|i| format!("lorem{i}")).collect();
+    let long = format!("for #1234, here is what I want: {}", words.join(" "));
+    prompt(&server, "long", "ended", 20, &long).await;
+    end(&server, "end", "ended", 30).await;
+    let open = "what about #1234 now, is it ready for the review we planned today";
+    prompt(&server, "open", "still-open", 40, open).await;
+
+    let found = recall(&server, "laptop", true, json!({ "query": "#1234" })).await;
+
+    let shown = contents(&found["prompts"]);
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert_eq!(shown[0], long);
+    assert!(shown.iter().all(|text| text.contains("#1234")), "{shown:?}");
+    assert!(!shown.contains(&open), "{shown:?}");
+    let record = server.records().last().unwrap().1.clone();
+    assert_eq!(
+        record["settings"]["lead"]["prompts"],
+        json!({ "read": 7, "named": 5 })
+    );
+    let entries = record["prompts"].as_array().unwrap();
+    assert_eq!(entries.len(), 5);
+    assert!(
+        entries.iter().all(|entry| entry["lead"] == true),
+        "{entries:?}"
+    );
+}
