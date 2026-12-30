@@ -22,6 +22,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use memory_engine::types::nightly::folded;
 use memory_engine::types::search::SearchResult;
 use memory_engine::types::{Fact, MemoryKind, MetadataPredicate};
 use serde_json::{Value, json};
@@ -240,13 +241,6 @@ pub fn offer<'a>(
     places.truncate(durable.saturating_add(general_slots));
     let offer = places.into_iter().map(|(_, fact)| fact).collect();
     Selection { offer, candidates }
-}
-
-/// `text` with each run of whitespace as one space, trimmed and lowercased: what two memories
-/// share when their texts are the same (ADR-0022 section 5).
-fn folded(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.join(" ").to_lowercase()
 }
 
 /// A candidate's kind, word count and why the block may not show it.

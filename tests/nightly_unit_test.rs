@@ -304,7 +304,8 @@ async fn the_users_own_copy_is_never_the_one_retired() {
     store.outcomes(disliked, Outcome::Negative, 3).await;
 
     let record = store.unit(run(1)).await;
-    // The three texts of one vector are a cluster too, so a promotion is held beside them.
+    // The three memories of one vector hold one text: copies make no group (#1403), so only
+    // the retirements are held here.
     let retirements: Vec<&ReportedDelta> = record
         .held
         .iter()

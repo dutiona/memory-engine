@@ -539,6 +539,50 @@ mod tests {
         assert_eq!(group.representative_ids, ids[..3]);
     }
 
+    /// The memory that stands for a text is its most important copy, wherever it comes in the
+    /// bucket; with equal importance, the smallest ID.
+    #[tokio::test]
+    async fn a_text_is_carried_by_its_most_important_copy() {
+        let engine = TestEngine::new(DIM).await;
+        let weak = engine.add_typed("pattern 0", FactType::Semantic, 0.5).await;
+        let one = engine.add_typed("pattern 1", FactType::Semantic, 0.8).await;
+        let two = engine.add_typed("pattern 2", FactType::Semantic, 0.8).await;
+        let strong = engine
+            .add_typed("Pattern  0", FactType::Semantic, 0.9)
+            .await;
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        // The text's place is its first copy's; the memory is the stronger, later copy.
+        assert_eq!(group.representative_ids, [strong, one, two]);
+        assert!(!group.representative_ids.contains(&weak));
+        // And that copy, the most important of the group, is the one promoted.
+        assert_eq!(promotions(&report), [(strong, METHOD_VERSION)]);
+    }
+
+    /// A group of more than five texts counts them all and names five: the provenance's own cap.
+    #[tokio::test]
+    async fn a_large_group_counts_every_text_and_names_five() {
+        let engine = TestEngine::new(DIM).await;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            let text = format!("pattern {n}");
+            ids.push(engine.add_typed(&text, FactType::Semantic, 0.8).await);
+            engine
+                .add_typed(&text.to_uppercase(), FactType::Semantic, 0.8)
+                .await;
+        }
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        assert_eq!(group.source_count, 6, "six texts, not twelve memories");
+        assert_eq!(group.representative_ids, ids[..5]);
+    }
+
     #[tokio::test]
     async fn run_is_deterministic_on_deltas() {
         let engine = TestEngine::new(DIM).await;
