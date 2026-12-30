@@ -35,12 +35,6 @@ const IDENTICAL: &str = "identical text";
 const SIMILAR: &str = "similar, not identical";
 const ALREADY_DECIDED: &str = "the owner has already decided this change";
 
-/// A promotion is not applied yet (#1396). ADR-0022 §7 asks for a recorded gate trace
-/// (ADR-0010) and the adversarial check of #161 before one, and no code runs either: whether
-/// the owner's own `apply` stands for them is the owner's decision. Until then
-/// [`MemoryEngine::decide_proposal`] refuses a promotion; this constant is the one rule.
-pub const PROMOTIONS_NEED_THE_OWNERS_WORD: bool = true;
-
 /// One unit read and decided, and not yet written: [`MemoryEngine::prepare_unit`] makes it and
 /// [`MemoryEngine::commit_unit`] writes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -214,7 +208,8 @@ impl MemoryEngine {
     /// transaction ([`decide_nightly_proposal`](crate::storage::ConsolidationStore::decide_nightly_proposal)
     /// says what is checked), and the in-memory graph follows.
     ///
-    /// A promotion is refused for now ([`PROMOTIONS_NEED_THE_OWNERS_WORD`]).
+    /// A promotion is applied on the owner's word alone (ADR-0022 §7, as amended on
+    /// 2026-12-30): no policy of ADR-0010 is evaluated and the check of #161 does not run.
     ///
     /// # Errors
     ///
@@ -242,27 +237,14 @@ impl MemoryEngine {
         position: usize,
         act: ProposalAct,
     ) -> Result<Decision> {
-        let promotions = !PROMOTIONS_NEED_THE_OWNERS_WORD;
-        self.decide_proposal_with(unit, position, act, promotions)
-            .await
-    }
-
-    /// [`decide_proposal`](Self::decide_proposal), with the rule on promotions as a value.
-    async fn decide_proposal_with(
-        &self,
-        unit: i64,
-        position: usize,
-        act: ProposalAct,
-        promotions: bool,
-    ) -> Result<Decision> {
         self.ensure_open()?;
         self.ensure_writable()?;
-        if act == ProposalAct::Apply && promotions {
+        if act == ProposalAct::Apply {
             self.require_a_clean_promotion(unit, position).await?;
         }
         let decided = self
             .storage
-            .decide_nightly_proposal(unit, position, act, self.embed_dim, promotions)
+            .decide_nightly_proposal(unit, position, act, self.embed_dim)
             .await?;
         self.settle_decision(decided).await
     }

@@ -289,7 +289,7 @@ pub trait ConsolidationStore: Send + Sync {
     /// is captured, not pinned, and has the text of the memory kept once both are folded; a
     /// memory to promote is not pinned, no active pinned memory of the Home has its text, and no
     /// forget blocks it. A revert undoes only what the decision wrote, while it stands as
-    /// written. `promotions` says whether a promotion may be applied at all.
+    /// written.
     ///
     /// `Ok` means the decision is kept, with what the vector index said afterwards
     /// ([`Decided::index`](me_types::types::nightly::Decided)); its failure does not undo the
@@ -309,7 +309,6 @@ pub trait ConsolidationStore: Send + Sync {
         position: usize,
         act: me_types::types::nightly::ProposalAct,
         embed_dim: usize,
-        promotions: bool,
     ) -> Result<me_types::types::nightly::Decided>;
 
     /// The proposal held at `unit`/`position`, as its unit kept it; `None` when there is none.

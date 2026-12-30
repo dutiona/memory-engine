@@ -259,7 +259,7 @@ struct IndexNotice {
     expire: Option<i64>,
 }
 
-fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
+const fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
     Err(MemoryError::Cycle(CycleError::Proposal(refusal)))
 }
 
@@ -280,9 +280,10 @@ fn standing(facts: &FactStore<'_>, id: i64, home: i64, now: Timestamp) -> Result
 }
 
 /// Decide the proposal at `unit`/`position` inside the caller's transaction (#1396): check,
-/// write the change and keep the decision, or refuse and write nothing. `promotions` says
-/// whether a promotion may be applied: ADR-0022 §7 asks for gates that no code runs yet, and
-/// the owner decides whether their own `apply` stands for them.
+/// write the change and keep the decision, or refuse and write nothing.
+///
+/// A promotion is applied on the owner's word alone (ADR-0022 §7, as amended): the checks that
+/// passed are its trace.
 #[allow(clippy::too_many_lines)]
 fn decide(
     conn: &rusqlite::Connection,
@@ -290,7 +291,6 @@ fn decide(
     unit: i64,
     position: usize,
     act: ProposalAct,
-    promotions: bool,
     now: Timestamp,
 ) -> Result<(Decision, IndexNotice)> {
     use crate::store::edges::EdgeStore;
@@ -405,9 +405,6 @@ fn decide(
             },
             _,
         ) => {
-            if !promotions {
-                return refused(ProposalRefusal::Unsupported("a promotion"));
-            }
             let source = standing(&facts, *fact_id, home, now)?;
             checks.push("the memory stands at the unit's Home");
             let pinned_twin: bool = conn
@@ -1175,22 +1172,13 @@ impl ConsolidationStore for SqliteBackend {
         position: usize,
         act: ProposalAct,
         embed_dim: usize,
-        promotions: bool,
     ) -> Result<Decided> {
         let (decision, notice) = self
             .block_write(move |conn| {
                 let tx = conn
                     .unchecked_transaction()
                     .map_err(StorageError::backend)?;
-                let decided = decide(
-                    &tx,
-                    embed_dim,
-                    unit,
-                    position,
-                    act,
-                    promotions,
-                    Timestamp::now(),
-                )?;
+                let decided = decide(&tx, embed_dim, unit, position, act, Timestamp::now())?;
                 tx.commit().map_err(StorageError::backend)?;
                 Ok(decided)
             })

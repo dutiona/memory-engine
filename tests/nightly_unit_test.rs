@@ -909,25 +909,171 @@ async fn reject_records_and_changes_nothing_else() {
     assert_eq!(store.state(), kept);
 }
 
-/// Decision 1 of #1396's plan is the owner's: until ADR-0022 §7 says that their `apply` stands
-/// for the gates it asks, a promotion is refused. Rejecting one is theirs already.
+impl Store {
+    /// A captured how-to note and the kept unit that holds its promotion at position 0.
+    /// Returns `(unit, note)`.
+    async fn held_promotion(&self) -> (i64, i64) {
+        let note = self
+            .add("how to rebase: fetch first", E1, how_to(captured()))
+            .await;
+        let unit = self.prepare(run(1)).await;
+        let kept = self.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(promotions(&kept.record).len(), 1);
+        (kept.id.unwrap(), note)
+    }
+}
+
+/// ADR-0022 §7 as amended (the owner, 2026-12-30): their `apply` is the gate of a promotion.
 #[tokio::test]
-async fn a_promotion_waits_for_the_owners_word() {
+async fn an_applied_promotion_pins_one_copy_with_its_lineage() {
     let store = Store::new().await;
-    let note = store
-        .add("how to rebase: fetch first", E1, how_to(captured()))
-        .await;
-    let unit = store.prepare(run(1)).await;
-    let kept = store.engine.commit_unit(&unit, &[]).await.unwrap();
-    assert_eq!(promotions(&kept.record).len(), 1);
-    let unit = kept.id.unwrap();
+    let (unit, note) = store.held_promotion().await;
+
+    let decision = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+
+    assert_eq!(
+        (decision.change, decision.fact_id, decision.state()),
+        (ProposalChange::Promote, note, "applied")
+    );
+    let copy = decision.made.unwrap();
+    assert_ne!(copy, note);
+    // One pinned copy at the note's Home, with its text, the provenance and the lineage; the
+    // note itself is untouched.
+    let rows = store.rows(&format!(
+        "SELECT f.is_pinned, f.t_expired IS NULL, f.scope_id = n.scope_id, f.content = n.content,
+                json_extract(f.metadata, '$.promotion_provenance.method_version')
+           FROM facts f, facts n WHERE f.id = {copy} AND n.id = {note}"
+    ));
+    assert_eq!(
+        rows,
+        [vec![
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Text("how-to-tag-v1".into()),
+        ]]
+    );
+    let lineage = store.rows(&format!(
+        "SELECT COUNT(*) FROM lineage WHERE wisdom_fact_id = {copy}"
+    ));
+    assert_eq!(lineage, [vec![Value::Integer(1)]]);
+    let source = store.rows(&format!(
+        "SELECT is_pinned, t_expired IS NULL FROM facts WHERE id = {note}"
+    ));
+    assert_eq!(source, [vec![Value::Integer(0), Value::Integer(1)]]);
+    assert!(
+        decision.trace["checks"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+    );
+
+    // Once: a second apply is refused and pins nothing more.
+    let after = store.state();
+    let again = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+    assert_eq!(again, ProposalRefusal::Decided("applied"));
+    assert_eq!(store.state(), after);
+    // And no later unit proposes the copy in its turn.
+    let next = store.unit(run(2)).await;
+    assert!(next.held.is_empty(), "{:?}", next.held);
+}
+
+#[tokio::test]
+async fn a_reverted_promotion_expires_its_copy_and_leaves_the_source() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    let copy = store
+        .decide(unit, 0, ProposalAct::Apply)
+        .await
+        .unwrap()
+        .made
+        .unwrap();
+
+    let reverted = store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+
+    assert_eq!(reverted.state(), "reverted");
+    assert!(store.expired(copy) && !store.expired(note));
+    let kept = store.rows(&format!(
+        "SELECT COUNT(*) FROM lineage WHERE wisdom_fact_id = {copy}"
+    ));
+    assert_eq!(kept, [vec![Value::Integer(1)]], "its row and lineage stay");
+    let again = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+    assert_eq!(again, ProposalRefusal::Decided("reverted"));
+}
+
+#[tokio::test]
+async fn a_promotion_refuses_what_changed_and_writes_nothing() {
+    // What happened to the note (1) since the report.
+    let changes = [
+        "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = 1",
+        "UPDATE facts SET t_invalid = '2026-12-27T00:00:00Z' WHERE id = 1",
+        "UPDATE facts SET scope_id = (SELECT MIN(id) FROM scopes WHERE id > 1) WHERE id = 1",
+        "UPDATE facts SET is_pinned = 1 WHERE id = 1",
+        "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+         SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = 1",
+        "DELETE FROM facts WHERE id = 1",
+    ];
+    for change in changes {
+        let store = Store::new().await;
+        let (unit, note) = store.held_promotion().await;
+        assert_eq!(note, 1, "the statements name the row");
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+        assert_eq!(refused, ProposalRefusal::Changed(note), "{change}");
+        assert_eq!(store.state(), before, "{change}");
+    }
+
+    // After an apply: the copy unpinned or expired, or its source gone, and no revert.
+    let later = [
+        (
+            "UPDATE facts SET is_pinned = 0 WHERE id = 2",
+            ProposalRefusal::AppliedChanged("memory", 2),
+        ),
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 2",
+            ProposalRefusal::AppliedChanged("memory", 2),
+        ),
+        (
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 1",
+            ProposalRefusal::Changed(1),
+        ),
+    ];
+    for (change, expected) in later {
+        let store = Store::new().await;
+        let (unit, _) = store.held_promotion().await;
+        let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        assert_eq!(applied.made, Some(2), "the statements name the rows");
+        store.sql(change);
+        let before = store.state();
+        let refused = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
+        assert_eq!(refused, expected, "{change}");
+        assert_eq!(store.state(), before, "{change}");
+    }
+}
+
+/// A promotion copies its source's text: what today's redaction would change is refused,
+/// with nothing rewritten on the way.
+#[tokio::test]
+async fn a_promotion_whose_text_redaction_now_changes_is_refused() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    // The denylist grew after the capture: the same store, opened with it.
+    let Store { _dir, db, engine } = store;
+    drop(engine);
+    let engine = MemoryEngine::builder(DIM)
+        .path(&db)
+        .denylist(vec!["rebase".into()])
+        .build()
+        .unwrap();
+    let store = Store { _dir, db, engine };
     let before = store.state();
 
     let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
 
-    assert_eq!(refused, ProposalRefusal::Unsupported("a promotion"));
-    assert_eq!(refused.to_string(), "a promotion cannot be decided yet");
+    assert_eq!(refused, ProposalRefusal::NotClean(note));
     assert_eq!(store.state(), before);
+    // Rejecting it needs no clean text.
     let rejected = store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
     assert_eq!(
         (rejected.change, rejected.fact_id),

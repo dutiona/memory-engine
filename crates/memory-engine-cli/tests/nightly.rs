@@ -461,8 +461,8 @@ async fn list_prints_every_kept_run() {
     assert_eq!(
         lines,
         serde_json::json!([
-            { "run": LAST, "units": 1, "failed": 1, "held": 0, "observed": 0 },
-            { "run": OLDER, "units": 1, "failed": 0, "held": 1, "observed": 0 },
+            { "run": LAST, "units": 1, "failed": 1, "held": 0, "observed": 0, "decided": [] },
+            { "run": OLDER, "units": 1, "failed": 0, "held": 1, "observed": 0, "decided": [] },
         ])
     );
 
