@@ -602,7 +602,7 @@ async fn list_and_show_say_what_was_decided_and_when() {
 /// state, never as held.
 #[tokio::test]
 async fn status_says_what_was_decided_on_the_last_run() {
-    use memory_engine::types::nightly::ProposalAct;
+    use memory_engine::types::nightly::{Decision, ProposalAct};
 
     let kept = kept().await;
     // The run that holds the proposal becomes the last one: the later run's unit goes.
@@ -610,23 +610,23 @@ async fn status_says_what_was_decided_on_the_last_run() {
         .unwrap()
         .execute("DELETE FROM nightly_units WHERE run = ?1", [LAST])
         .unwrap();
-    let mut engine = MemoryEngine::builder(4)
-        .path(kept.db.clone())
-        .build()
-        .unwrap();
     let older = NightlyRun {
         run: Timestamp::from_ymd_hms(2026, 12, 25, 1, 15, 0).unwrap(),
         trigger: NightlyTrigger::Request,
         ended_at: None,
         waiting: 0,
     };
-    engine.keep_nightly_run(&older).await.unwrap();
-    let decision = engine
-        .decide_proposal(kept.unit, 0, ProposalAct::Reject)
-        .await
-        .unwrap();
-    engine.close().await.unwrap();
-    let at = decision.decided_at.to_utc_seconds();
+    // One act by an engine of its own: `status` runs beside no writer here.
+    let decide = async |act: ProposalAct| -> Decision {
+        let mut engine = MemoryEngine::builder(4)
+            .path(kept.db.clone())
+            .build()
+            .unwrap();
+        engine.keep_nightly_run(&older).await.unwrap();
+        let decision = engine.decide_proposal(kept.unit, 0, act).await.unwrap();
+        engine.close().await.unwrap();
+        decision
+    };
     let address = format!("{}/0", kept.unit);
     let status = |format: &str| {
         let out = cli()
@@ -638,18 +638,35 @@ async fn status_says_what_was_decided_on_the_last_run() {
         String::from_utf8(out.get_output().stdout.clone()).unwrap()
     };
 
+    let applied = decide(ProposalAct::Apply).await;
+    let at = applied.decided_at.to_utc_seconds();
     let table = status("table");
     assert!(table.contains(", 0 held, "), "{table}");
     assert!(
-        table.contains(&format!("rejected {address} ({at}): ")),
+        table.contains(&format!("applied {address} ({at}): ")),
         "{table}"
     );
     assert!(!table.contains(&format!("held {address}")), "{table}");
     let plain = status("plain");
     assert!(plain.contains("nightly.unit.0.held=0\n"), "{plain}");
-    assert!(plain.contains("nightly.unit.0.rejected.0="), "{plain}");
+    assert!(plain.contains("nightly.unit.0.applied.0="), "{plain}");
     let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
-    assert_eq!(json["nightly_decided"][&address]["decision"], "rejected");
+    assert_eq!(json["nightly_decided"][&address]["decision"], "applied");
+    assert!(json["nightly_decided"][&address]["reverted_at"].is_null());
+
+    // Reverted: its own state, with both times.
+    let reverted = decide(ProposalAct::Revert).await;
+    let undone = reverted.reverted_at.unwrap().to_utc_seconds();
+    let table = status("table");
+    assert!(
+        table.contains(&format!("reverted {address} ({undone}, applied {at}): ")),
+        "{table}"
+    );
+    assert!(table.contains(", 0 held, "), "{table}");
+    let plain = status("plain");
+    assert!(plain.contains("nightly.unit.0.reverted.0="), "{plain}");
+    let json: serde_json::Value = serde_json::from_str(&status("json")).unwrap();
+    assert!(json["nightly_decided"][&address]["reverted_at"].is_string());
 }
 
 #[tokio::test]
