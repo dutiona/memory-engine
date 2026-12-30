@@ -164,6 +164,13 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
 
+## Upgrading from 0.5.1
+
+`claude plugin update memory-engine@memory-engine` with no session open, before or after the server's own upgrade. Only
+texts changed: the memory skill says what the prompts beside a `recall` are, which a server from memory-engine
+0.2.0-rc.19 on answers with, and this page says how to send the sessions from before the plugin. The hooks, the options,
+the token file and the outbox are unchanged.
+
 ## Upgrading from 0.5.0
 
 `claude plugin update memory-engine@memory-engine` with no session open, before or after the memory-engine server's own
