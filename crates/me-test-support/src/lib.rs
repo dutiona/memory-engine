@@ -143,6 +143,7 @@ macro_rules! all_behaviors_into {
             forget_is_not_found_outside_its_homes => retraction::forget_is_not_found_outside_its_homes,
             forget_ends_validity_and_writes_the_tombstone => retraction::forget_ends_validity_and_writes_the_tombstone,
             forget_retracts_active_copies_in_its_homes_only => retraction::forget_retracts_active_copies_in_its_homes_only,
+            forget_retracts_copies_beside_a_block_without_a_fact => retraction::forget_retracts_copies_beside_a_block_without_a_fact,
             forget_twice_is_already_forgotten => retraction::forget_twice_is_already_forgotten,
             forget_of_an_expired_fact_keeps_its_history => retraction::forget_of_an_expired_fact_keeps_its_history,
             a_forgotten_fact_leaves_lexical_and_vector_search => retraction::a_forgotten_fact_leaves_lexical_and_vector_search,
