@@ -11,7 +11,7 @@ use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
     HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal, ProposalMemory,
-    ReportedDelta, RunLine, RunNames, RunReport, RunUnit, SegmentWork, UnitRecord,
+    ReportedDelta, RunLine, RunNames, RunReport, RunUnit, SegmentWork, UnitRecord, folded,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -636,14 +636,6 @@ fn reported(delta: CycleDelta, ground: impl Into<String>) -> ReportedDelta {
         ground: ground.into(),
         before: None,
     }
-}
-
-/// A text without its layout and case: what two copies of one memory share.
-fn folded(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 /// Hold the retirement of each identical copy and observe the other pairs (ADR-0022 §5).

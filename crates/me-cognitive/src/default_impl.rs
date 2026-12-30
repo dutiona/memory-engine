@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use me_traits::{CycleCtx, DreamCycle};
 use me_types::error::Result;
 use me_types::types::cycle_report::{CycleDelta, CycleMetadata, CycleReport, IdentityOutput};
+use me_types::types::nightly::folded;
 use me_types::types::{DreamCycleConfig, Fact, FactId, FactType, PromotionProvenance, is_how_to};
 
 use crate::dbscan::dbscan;
@@ -117,6 +118,33 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     v[idx]
 }
 
+/// One memory for each text of `bucket`, in the order the texts first appear (#1403).
+///
+/// A group counts texts, not memories: copies of one text, folded as the retirement rule folds
+/// them, are one point, carried by the most important of them (the smallest ID on a tie). The
+/// order is the bucket's, never a hash map's, so the clusters stay deterministic.
+fn one_for_each_text<'a>(bucket: &[&'a Fact]) -> Vec<&'a Fact> {
+    let mut texts: HashMap<String, usize> = HashMap::new();
+    let mut carriers: Vec<&Fact> = Vec::new();
+    for &fact in bucket {
+        let place = *texts.entry(folded(&fact.content)).or_insert(carriers.len());
+        match carriers.get_mut(place) {
+            None => carriers.push(fact),
+            Some(carrier) => {
+                let better = fact
+                    .base_importance
+                    .total_cmp(&carrier.base_importance)
+                    .then(carrier.id.cmp(&fact.id))
+                    .is_gt();
+                if better {
+                    *carrier = fact;
+                }
+            }
+        }
+    }
+    carriers
+}
+
 /// Build a promotion provenance envelope describing a cluster.
 fn cluster_provenance(cluster: &[FactId], by_id: &HashMap<FactId, &Fact>) -> PromotionProvenance {
     let members: Vec<&Fact> = cluster
@@ -190,7 +218,8 @@ impl DreamCycle for DefaultDreamCycle {
             let importances: Vec<f64> = bucket.iter().map(|f| f.base_importance).collect();
             let p75 = percentile(&importances, self.config.promotion_percentile);
 
-            let points: Vec<(FactId, &[f32])> = bucket
+            let carriers = one_for_each_text(&bucket);
+            let points: Vec<(FactId, &[f32])> = carriers
                 .iter()
                 .map(|f| (f.id, f.embedding.as_slice()))
                 .collect();
@@ -445,6 +474,135 @@ mod tests {
             d,
             CycleDelta::Quarantine { fact_id, .. } if *fact_id == id
         )));
+    }
+
+    /// The provenance of each promotion from a group, in the report's order.
+    fn groups(report: &CycleReport) -> Vec<&PromotionProvenance> {
+        report
+            .deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                CycleDelta::Promote { provenance, .. }
+                    if provenance.method_version == METHOD_VERSION =>
+                {
+                    Some(provenance)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn cycle(engine: &TestEngine) -> CycleReport {
+        run_dream_cycle(engine.ctx(), engine, &DefaultDreamCycle::with_defaults())
+            .await
+            .unwrap()
+    }
+
+    /// #1403: copies of one text, folded as the retirement rule folds them, are one text: they
+    /// agree with nobody.
+    #[tokio::test]
+    async fn copies_of_one_text_are_no_group() {
+        let engine = TestEngine::new(DIM).await;
+        for text in ["use ninja", "use ninja", "Use  Ninja\n"] {
+            engine.add_typed(text, FactType::Semantic, 0.8).await;
+        }
+        let report = cycle(&engine).await;
+        assert!(groups(&report).is_empty(), "{:?}", report.deltas);
+    }
+
+    #[tokio::test]
+    async fn a_group_of_two_texts_and_copies_is_no_group() {
+        let engine = TestEngine::new(DIM).await;
+        for text in ["use ninja", "use ninja", "use ninja", "use make"] {
+            engine.add_typed(text, FactType::Semantic, 0.8).await;
+        }
+        let report = cycle(&engine).await;
+        assert!(groups(&report).is_empty(), "{:?}", report.deltas);
+    }
+
+    /// #1403: three texts make a group, and a copy of one of them adds nothing to its count.
+    #[tokio::test]
+    async fn a_copy_adds_nothing_to_a_group() {
+        let engine = TestEngine::new(DIM).await;
+        let mut ids = Vec::new();
+        for text in ["pattern 0", "pattern 1", "pattern 2", "Pattern  0"] {
+            ids.push(engine.add_typed(text, FactType::Semantic, 0.8).await);
+        }
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        assert_eq!(group.source_count, 3, "three texts, not four memories");
+        assert!((group.confidence - (1.0 - 1.0 / 3.0)).abs() < 1e-9);
+        // One memory for each text: the first three, the copy of the first left out.
+        assert_eq!(group.representative_ids, ids[..3]);
+    }
+
+    /// The memory that stands for a text is its most important copy, wherever it comes in the
+    /// bucket; with equal importance, the smallest ID.
+    #[tokio::test]
+    async fn a_text_is_carried_by_its_most_important_copy() {
+        let engine = TestEngine::new(DIM).await;
+        let weak = engine.add_typed("pattern 0", FactType::Semantic, 0.5).await;
+        let one = engine.add_typed("pattern 1", FactType::Semantic, 0.8).await;
+        let two = engine.add_typed("pattern 2", FactType::Semantic, 0.8).await;
+        let strong = engine
+            .add_typed("Pattern  0", FactType::Semantic, 0.9)
+            .await;
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        // The text's place is its first copy's; the memory is the stronger, later copy.
+        assert_eq!(group.representative_ids, [strong, one, two]);
+        assert!(!group.representative_ids.contains(&weak));
+        // And that copy, the most important of the group, is the one promoted.
+        assert_eq!(promotions(&report), [(strong, METHOD_VERSION)]);
+    }
+
+    /// The rule on a bucket built by hand, whatever order the store reads in: a weaker copy that
+    /// comes first gives way to a stronger one, and of two equal copies the smaller ID stays.
+    #[tokio::test]
+    async fn a_later_stronger_copy_replaces_the_first() {
+        let engine = TestEngine::new(DIM).await;
+        let weak = engine.add_typed("pattern 0", FactType::Semantic, 0.5).await;
+        let strong = engine
+            .add_typed("Pattern  0", FactType::Semantic, 0.9)
+            .await;
+        let twin = engine.add_typed("PATTERN 0", FactType::Semantic, 0.9).await;
+        let other = engine.add_typed("pattern 1", FactType::Semantic, 0.8).await;
+        let mut facts = Vec::new();
+        for id in [weak, twin, other, strong] {
+            facts.push(engine.storage.get_fact(id).await.unwrap());
+        }
+        let bucket: Vec<&Fact> = facts.iter().collect();
+        let carriers: Vec<FactId> = one_for_each_text(&bucket).iter().map(|f| f.id).collect();
+        // The first text keeps its place; `twin` replaced `weak`, then `strong`, which has the
+        // same importance and a smaller ID, replaced `twin`.
+        assert_eq!(carriers, [strong, other]);
+    }
+
+    /// A group of more than five texts counts them all and names five: the provenance's own cap.
+    #[tokio::test]
+    async fn a_large_group_counts_every_text_and_names_five() {
+        let engine = TestEngine::new(DIM).await;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            let text = format!("pattern {n}");
+            ids.push(engine.add_typed(&text, FactType::Semantic, 0.8).await);
+            engine
+                .add_typed(&text.to_uppercase(), FactType::Semantic, 0.8)
+                .await;
+        }
+        let report = cycle(&engine).await;
+        let groups = groups(&report);
+        let [group] = groups.as_slice() else {
+            panic!("one promotion: {:?}", report.deltas);
+        };
+        assert_eq!(group.source_count, 6, "six texts, not twelve memories");
+        assert_eq!(group.representative_ids, ids[..5]);
     }
 
     #[tokio::test]
