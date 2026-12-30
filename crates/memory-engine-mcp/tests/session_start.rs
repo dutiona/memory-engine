@@ -2123,8 +2123,8 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
 ///
 /// Three tries, each on a store of its own (#1409). On a busy machine the 500 ms between the build
 /// deadline and the answer, and the time B's first read may take, are too short now and then: that
-/// says nothing of the connection. One prompt return does, since A's scan, had it gone on, would
-/// still hold it.
+/// says nothing of the connection. One prompt return does: A's scan, had it gone on, would still
+/// hold it, unless it had not begun or A answered so late that it was over; no mark shows either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_cut_at_its_deadline_gives_its_read_connection_back() {
     let mut late = Vec::new();
