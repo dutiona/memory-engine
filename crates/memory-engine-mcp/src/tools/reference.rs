@@ -57,8 +57,16 @@ fn references<'a>(text: &'a str, own: &ProjectKey) -> Vec<(Range<usize>, &'a str
         if let Some(from) = begins(before, key) {
             found.push((from..at, number));
         } else if let Some(from) = url(before, after, key) {
-            // The rest of the address is the reference's too.
-            let rest = after.find(char::is_whitespace).unwrap_or(after.len());
+            // What the address holds after the number (`/files`, `#…`, `?…`) is the reference's
+            // too, up to whitespace or a mark that closes it; a word after such a mark is not.
+            let closes = |c: char| {
+                c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '>' | '"' | '\'')
+            };
+            let rest = if after.starts_with(['/', '#', '?']) {
+                after.find(closes).unwrap_or(after.len())
+            } else {
+                0
+            };
             found.push((from..at + rest, number));
         }
     }
@@ -136,7 +144,12 @@ fn url(before: &str, after: &str, key: &str) -> Option<usize> {
         .strip_suffix("/issues/")
         .or_else(|| before.strip_suffix("/pull/"))?;
     let address = whole.rsplit(char::is_whitespace).next().unwrap_or(whole);
-    let (_, rest) = address.split_once("://")?;
+    let (scheme, rest) = address.split_once("://")?;
+    // The address begins at its scheme: `[text](https://…)` has a word before it.
+    let scheme = scheme.len()
+        - scheme
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            .len();
     let (host, path) = rest.split_once('/')?;
     let host = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -148,7 +161,7 @@ fn url(before: &str, after: &str, key: &str) -> Option<usize> {
         && !host.is_empty()
         && host.eq_ignore_ascii_case(own_host)
         && path.eq_ignore_ascii_case(own_path))
-    .then(|| whole.len() - address.len())
+    .then(|| whole.len() - rest.len() - "://".len() - scheme)
 }
 
 /// Whether `query` says more than its references: a word that is no part of one and no function
@@ -434,6 +447,8 @@ mod tests {
             "what about PR 1234?",
             "the pull request 1234",
             "pull request#1234",
+            "(https://example.com/example/proj/issues/1234).",
+            "https://example.com/example/proj/issues/1234#comment",
             "https://example.com/example/proj/pull/1234/files",
             "PR #1234",
             "example/proj#1234 and #77",
@@ -449,6 +464,9 @@ mod tests {
             "(the migration: #1234)",
             "what is the request in #1234",
             "#1234:migration",
+            "https://example.com/example/proj/issues/1234,migration",
+            "[migration](https://example.com/example/proj/issues/1234)",
+            "https://example.com/example/proj/pull/1234/files) migration",
             "#1234-migration",
             "is #1234/migration done?",
             "the pull of #1234",
