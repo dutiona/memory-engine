@@ -2066,24 +2066,33 @@ async fn a_joiner_never_serves_a_fact_forgotten_during_the_flight() {
     let forgotten = server
         .seed(Some(PROJECT_HOME), "kestrel nests on the cliff", json!({}))
         .await;
-    let (query, _) = one_at_a_time_embedder(Duration::from_millis(350));
+    // The query's embedding is held back until the fact is forgotten, so the flight cannot end first,
+    // however late this machine runs either step (#1409).
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (arrived, held) = (std::sync::Arc::clone(&asked), std::sync::Mutex::new(held));
+    let query = move |_: &wiremock::Request| {
+        arrived.notify_one();
+        let _ = held.lock().unwrap().recv();
+        an_embedding()
+    };
     server.mount_embedder(query, an_embedding()).await;
     let leader = start().header("ME-Event-Id", "leader");
     let joiner = start().header("ME-Event-Id", "joiner");
-    tokio::join!(
-        server.read_context("laptop", &leader, None),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            server.read_context("laptop", &joiner, None).await
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            server.sql(&format!(
-                "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
-                memory_engine::types::Timestamp::now().to_rfc3339()
-            ));
-        },
-    );
+    let forget = async {
+        // Time for the joiner to board, well inside the embed's own limit.
+        tokio::time::sleep(Duration::from_millis(CONTEXT_EMBED_MS / 2)).await;
+        server.sql(&format!(
+            "UPDATE facts SET t_expired = '{}' WHERE id = {forgotten}",
+            memory_engine::types::Timestamp::now().to_rfc3339()
+        ));
+        drop(release);
+    };
+    tokio::join!(server.read_context("laptop", &leader, None), async {
+        // The leader's flight runs once it asks for its embedding.
+        asked.notified().await;
+        tokio::join!(server.read_context("laptop", &joiner, None), forget);
+    });
     let rows = injections(&server, 2).await;
     let joiner_row = rows.iter().find(|r| r.event_id == "joiner").unwrap();
     assert_eq!(
