@@ -675,7 +675,7 @@ async fn every_nightly_command_needs_the_store() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("give --db"));
-    assert!(asked(&server).await.is_empty());
+    assert_eq!(asked(&server).await, Vec::<String>::new());
     asking()
         .args(["nightly", "--operator-port", &port])
         .assert()

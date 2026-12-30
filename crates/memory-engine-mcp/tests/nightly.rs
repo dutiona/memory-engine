@@ -276,9 +276,9 @@ async fn a_decision_is_asked_by_its_address() {
         .iter()
         .position(|held| matches!(held.delta, memory_engine::CycleDelta::Supersede { .. }))
         .expect("a retirement among the held proposals");
-    let served = &server;
+    let listener = &server;
     let ask = |path: String| async move {
-        let answer = served.operator(&path).send().await.unwrap();
+        let answer = listener.operator(&path).send().await.unwrap();
         (answer.status().as_u16(), answer.text().await.unwrap())
     };
 
