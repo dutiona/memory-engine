@@ -163,9 +163,14 @@ fn docs_gate_matrix_is_a_superset_of_ci() {
         let doc = std::fs::read_to_string(root.join(doc_name))
             .unwrap_or_else(|e| panic!("read {doc_name}: {e}"));
         let matrix = doc_matrix(&doc, doc_name);
-        assert!(
-            matrix.contains(&format!("export RUSTDOCFLAGS={flags}\n")),
-            "{doc_name}'s gate matrix does not export ci.yml's RUSTDOCFLAGS ({flags})"
+        let export = format!("export RUSTDOCFLAGS={flags}");
+        let first = matrix
+            .lines()
+            .find(|l| *l == export || l.starts_with("cargo doc "));
+        assert_eq!(
+            first,
+            Some(export.as_str()),
+            "{doc_name}'s gate matrix does not export ci.yml's RUSTDOCFLAGS before its docs rows"
         );
         let doc_cmds = doc_matrix_commands(matrix);
         let missing: Vec<&String> = ci_cmds.difference(&doc_cmds).collect();
