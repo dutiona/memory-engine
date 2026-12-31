@@ -923,6 +923,41 @@ mod tests {
         );
     }
 
+    /// Over the size limit a run writes no summary, so the stored ones stay as they are (#345):
+    /// over both limits, and over the clusters' alone while dedup merges a copy.
+    #[test]
+    fn over_the_cluster_cap_the_stored_summaries_stay() {
+        let conn = open_memory().unwrap();
+        init_schema(&conn).unwrap();
+        seed_cluster(&conn);
+        // Only equal vectors are duplicates here, so the three memories stay three.
+        let config = ConsolidationConfig::builder().dedup_threshold(1.0).build();
+        let run = |max_dedup_facts, max_cluster_facts| {
+            let embedder = MockEmbedder::new(DIM);
+            let (stats, expired) = consolidate_with_caps(
+                &conn,
+                &MockGenerator,
+                &embedder,
+                DIM,
+                &config,
+                max_dedup_facts,
+                max_cluster_facts,
+            )
+            .unwrap();
+            (stats.clusters_created + stats.global_summaries, expired)
+        };
+        let stored = || SummaryStore::new(&conn, DIM).list_all().unwrap();
+        assert_eq!(run(3, 3), (2, Vec::new()), "a cluster and the global one");
+        let before = stored();
+
+        assert_eq!(run(2, 2), (0, Vec::new()));
+        assert_eq!(stored(), before);
+
+        let copy = insert_fact(&conn, "alpha again", vec![1.0, 0.0, 0.0, 0.0], 0.1);
+        assert_eq!(run(4, 2), (0, vec![copy]));
+        assert_eq!(stored(), before);
+    }
+
     /// #409 read→write gap (loser case): the engine releases the write lock between the
     /// snapshot and the apply, so another writer may expire the *loser* a dedup merge was
     /// about to expire. [`apply_plan`] must tolerate that — `expire` returns `NotFound`,

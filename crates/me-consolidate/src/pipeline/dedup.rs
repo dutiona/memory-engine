@@ -1000,6 +1000,41 @@ mod tests {
         assert_eq!(store.list_active(None).unwrap().len(), 2);
     }
 
+    /// The merges a run plans for the memories above `since`, as (loser, survivor).
+    fn planned(conn: &Connection, dim: usize, since: FactId) -> Vec<(FactId, FactId)> {
+        let mut active = FactStore::new(conn, dim).list_active(None).unwrap();
+        active.sort_unstable_by_key(|fact| fact.id);
+        let plan = compute_dedup(&active, 0.90, usize::MAX, Some(since));
+        let pairs = plan.expirations.iter();
+        pairs
+            .map(|expiry| (expiry.loser, expiry.survivor))
+            .collect()
+    }
+
+    /// Once merged away, a memory is compared no further: one it has not met yet stays. One it
+    /// took before that is gone, so the order counts: here it meets `kept` first.
+    #[test]
+    fn a_memory_merged_away_is_compared_no_further() {
+        let (conn, dim) = setup();
+        // 20 degrees apart: each is near its neighbour, the two ends are not near each other.
+        let kept = insert_fact(&conn, dim, "kept", vec![1.0, 0.0, 0.0, 0.0], 0.9);
+        let far = insert_fact(&conn, dim, "far", vec![0.766, 0.643, 0.0, 0.0], 0.3);
+        let new = insert_fact(&conn, dim, "between", vec![0.940, 0.342, 0.0, 0.0], 0.5);
+
+        assert_eq!(planned(&conn, dim, far), [(new, kept)]);
+    }
+
+    /// The memory kept takes every copy of it in one run, not the first alone.
+    #[test]
+    fn the_memory_kept_takes_all_its_copies() {
+        let (conn, dim) = setup();
+        let first = insert_fact(&conn, dim, "one", vec![1.0, 0.0, 0.0, 0.0], 0.5);
+        let second = insert_fact(&conn, dim, "two", vec![0.99, 0.01, 0.0, 0.0], 0.3);
+        let new = insert_fact(&conn, dim, "three", vec![0.98, 0.02, 0.0, 0.0], 0.9);
+
+        assert_eq!(planned(&conn, dim, second), [(first, new), (second, new)]);
+    }
+
     /// Boundary: a corpus exactly AT the cap must RUN (the predicate is strict `>`),
     /// not skip. Guards against a `>` → `>=` off-by-one in the cap check.
     #[test]
