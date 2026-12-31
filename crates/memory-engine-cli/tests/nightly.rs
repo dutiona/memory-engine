@@ -1167,9 +1167,12 @@ async fn copies_are_applied_one_by_one() {
     ask("table")
         .failure()
         .code(1)
-        .stdout("")
+        .stdout(format!(
+            "refused {}: memory 7 changed since the report\n1 applied, 1 refused\n",
+            copies[1]
+        ))
         .stderr(predicate::str::contains(format!(
-            "stopped at {}: 1 applied, 1 refused, 1 not decided; run the same command to go on",
+            "stopped at {}, 1 not decided; run the same command to go on",
             copies[2]
         )))
         .stderr(predicate::str::contains("the server answered 503"));

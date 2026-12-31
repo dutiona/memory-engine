@@ -19,7 +19,7 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::events::EventStore;
 use crate::store::facts::FactStore;
 use crate::store::lineage::LineageStore;
-use crate::store::nightly::{self, Standing, holds, refused, standing};
+use crate::store::nightly::{self, holds, refused, standing, still, texts_kept};
 use crate::store::summaries::SummaryStore;
 use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
@@ -259,16 +259,6 @@ struct IndexNotice {
     expire: Option<i64>,
 }
 
-/// What [`standing`](nightly::standing) found, `None` when the memory no longer stands; a read that failed is the
-/// error it was, never "changed".
-fn still(found: Result<Standing>) -> Result<Option<Standing>> {
-    match found {
-        Ok(fact) => Ok(Some(fact)),
-        Err(MemoryError::Cycle(CycleError::Proposal(_))) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Decide the proposal at `unit`/`position` inside the caller's transaction (#1396): check,
 /// write the change and keep the decision, or refuse and write nothing.
 ///
@@ -305,8 +295,10 @@ fn decide(
         };
         match held.delta {
             CycleDelta::Promote { fact_id, .. } => {
-                // The text must not lose its last memory: the source still stands.
-                standing(conn, fact_id, home, now)?;
+                // The text must not lose its last memory: the source, or its copy, still stands.
+                if texts_kept(conn, fact_id, home, now)?.is_none() {
+                    return refused(ProposalRefusal::Changed(fact_id));
+                }
                 // The pinned copy stands as the decision wrote it, or the revert is refused.
                 let Some(copy) = still(standing(conn, made, home, now))? else {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
@@ -344,14 +336,15 @@ fn decide(
                 if !written {
                     return refused(ProposalRefusal::AppliedChanged("edge", made));
                 }
-                let Some(kept_memory) = still(standing(conn, new_id, home, now))? else {
+                let Some(mut texts) = texts_kept(conn, new_id, home, now)? else {
                     return changed(new_id);
                 };
-                // A forget of either text since then stays a forget, whatever the case.
-                if tombstones::blocks(conn, &copy.content)?
-                    || tombstones::blocks(conn, &kept_memory.content)?
-                {
-                    return changed(old_id);
+                // A forget of any of these texts since then stays a forget, whatever the case.
+                texts.push(copy.content);
+                for text in &texts {
+                    if tombstones::blocks(conn, text)? {
+                        return changed(old_id);
+                    }
                 }
                 let restored = conn
                     .execute(
@@ -381,7 +374,7 @@ fn decide(
     if nightly::decided(conn, &held.delta)? {
         return refused(ProposalRefusal::SameChange(fact_id));
     }
-    let mut checks = if act == ProposalAct::Apply {
+    let checks = if act == ProposalAct::Apply {
         holds(conn, &held.delta, home, now)?
     } else {
         Vec::new()
@@ -405,7 +398,6 @@ fn decide(
             else {
                 return refused(ProposalRefusal::Changed(*fact_id));
             };
-            checks.push("no forget blocks the text");
             // The copy carries its source's tags: no unit proposes it in its turn.
             facts.mark_dream_cycled(&[copy], 0, now)?;
             notice.insert = Some((copy, embedding));

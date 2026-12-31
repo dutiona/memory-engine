@@ -12,7 +12,7 @@ use me_types::types::{FactId, HOW_TO_TAGS, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use std::collections::{BTreeMap, HashMap};
 
-use super::{ScopeStore, classify};
+use super::{ScopeStore, classify, tombstones};
 
 /// Mark segment `id` as run at `at`.
 ///
@@ -266,10 +266,8 @@ pub fn waiting(conn: &Connection, now: Timestamp) -> Result<Waiting> {
             if decided(conn, &held.delta)? {
                 continue;
             }
-            match holds(conn, &held.delta, record.home, now) {
-                Ok(_) => {}
-                Err(MemoryError::Cycle(CycleError::Proposal(_))) => continue,
-                Err(error) => return Err(error),
+            if still(holds(conn, &held.delta, record.home, now))?.is_none() {
+                continue;
             }
             match held.delta {
                 CycleDelta::Promote { fact_id, .. } => {
@@ -384,6 +382,53 @@ pub(crate) fn standing(
     }
 }
 
+/// What a check found, `None` when it refuses the proposal; a read that failed is the error it
+/// was, never "changed".
+pub(crate) fn still<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(MemoryError::Cycle(CycleError::Proposal(_))) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The text of memory `id` while it stands. When an applied decision retired it for an identical
+/// one, its text and those of the one kept, and so on along the chain (#1429). `None` when no
+/// memory at its end stands.
+pub(crate) fn texts_kept(
+    conn: &Connection,
+    mut id: FactId,
+    home: i64,
+    now: Timestamp,
+) -> Result<Option<Vec<String>>> {
+    let mut texts = Vec::new();
+    loop {
+        if let Some(memory) = still(standing(conn, id, home, now))? {
+            texts.push(memory.content);
+            return Ok(Some(texts));
+        }
+        // Only the expiry the decision wrote: a memory forgotten since is at no end of a chain.
+        let retired: Option<(String, FactId)> = conn
+            .query_row(
+                "SELECT f.content, e.source_fact_id
+                   FROM nightly_decisions d
+                   JOIN facts f ON f.id = d.fact_id
+                   JOIN edges e ON e.id = d.made
+                  WHERE d.fact_id = ?1 AND d.change = 'retire' AND d.decision = 'applied'
+                    AND d.reverted_at IS NULL AND f.scope_id = ?2 AND f.t_expired = d.decided_at",
+                params![id, home],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(classify)?;
+        let Some((text, kept)) = retired else {
+            return Ok(None);
+        };
+        texts.push(text);
+        id = kept;
+    }
+}
+
 pub(crate) const fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
     Err(MemoryError::Cycle(CycleError::Proposal(refusal)))
 }
@@ -428,12 +473,13 @@ pub(crate) fn holds(
                     |row| row.get(0),
                 )
                 .map_err(classify)?;
-            if source.is_pinned || pinned_twin {
+            if source.is_pinned || pinned_twin || tombstones::blocks(conn, &source.content)? {
                 return refused(ProposalRefusal::Changed(*fact_id));
             }
             Ok(vec![
                 "the memory stands at the unit's Home",
                 "no pinned memory of the Home has this text",
+                "no forget blocks the text",
             ])
         }
         _ => refused(ProposalRefusal::Unsupported("this kind of proposal")),

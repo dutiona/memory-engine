@@ -381,27 +381,26 @@ async fn decide(
 ///
 /// # Errors
 ///
-/// The store cannot be read, the key beside it neither, or as [`Operator::ask`]. The error then
-/// says how many were applied before it: those stay, and the same command goes on.
+/// The store cannot be read, the key beside it neither, or as [`Operator::ask`]: that ends it,
+/// after what was done is printed. It stays done, and the same command goes on.
 async fn apply_copies(args: &NightlyArgs, db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     crate::db::ensure_store_exists(db)?;
     let copies = memory_engine::read_nightly_next(db)?.copies;
     let server = Operator::new(args, db)?;
     let mut applied = Vec::new();
     let mut refused = Vec::new();
+    let mut stopped = Ok(());
     for (done, &(unit, position)) in copies.iter().enumerate() {
-        let answer = server.ask("apply", unit, position).await.with_context(|| {
-            format!(
-                "stopped at {unit}/{position}: {} applied, {} refused, {} not decided; run the \
-                 same command to go on",
-                applied.len(),
-                refused.len(),
-                copies.len() - done
-            )
-        })?;
-        match answer {
-            Ok(decision) => applied.push(decision),
-            Err(why) => refused.push((format!("{unit}/{position}"), why)),
+        match server.ask("apply", unit, position).await {
+            Ok(Ok(decision)) => applied.push(decision),
+            Ok(Err(why)) => refused.push((format!("{unit}/{position}"), why)),
+            Err(error) => {
+                stopped = Err(error.context(format!(
+                    "stopped at {unit}/{position}, {} not decided; run the same command to go on",
+                    copies.len() - done
+                )));
+                break;
+            }
         }
     }
     match format {
@@ -422,7 +421,7 @@ async fn apply_copies(args: &NightlyArgs, db: &Path, format: OutputFormat) -> an
             println!("applied={}\nrefused={}", applied.len(), refused.len());
         }
     }
-    Ok(())
+    stopped
 }
 
 /// The running server's operator listener, asked for decisions.

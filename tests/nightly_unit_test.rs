@@ -1783,7 +1783,8 @@ async fn the_next_ten_proposals_come_in_order_and_the_rest_is_counted() {
     let day = |day| Timestamp::from_ymd_hms(2026, 12, day, 0, 0, 0);
     assert_eq!(shown[..4], [day(2), day(1), day(1), None]);
 
-    // One rejected, one applied, one expired and one pinned since: the next ones move up.
+    // One rejected, one applied, and since the run one expired, one pinned and one whose text
+    // was forgotten elsewhere: the next ones move up.
     let position = |id: i64| {
         let mut all = waiting.next.iter().map(|next| &next.proposal);
         all.find(|p| p.memories[0].id == id).unwrap().position
@@ -1794,12 +1795,14 @@ async fn the_next_ten_proposals_come_in_order_and_the_rest_is_counted() {
     apply.await.unwrap();
     store.sql(&format!(
         "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = {};
-         UPDATE facts SET is_pinned = 1 WHERE id = {}",
-        a[1], b[1]
+         UPDATE facts SET is_pinned = 1 WHERE id = {};
+         INSERT INTO fact_tombstones (content_hash, forgotten_at)
+         SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {}",
+        a[1], b[1], b[0]
     ));
     let waiting = read_nightly_next(&store.db).unwrap();
-    assert_eq!(waiting.promotions, 8);
-    let rest = [a[3], b[0], b[5], a[4], b[3], a[2], b[6], b[4]];
+    assert_eq!(waiting.promotions, 7);
+    let rest = [a[3], b[5], a[4], b[3], a[2], b[6], b[4]];
     assert_eq!(ids(&waiting), rest);
 }
 
@@ -1828,7 +1831,7 @@ async fn an_identical_copy_waits_until_it_is_retired_or_changed() {
     assert_eq!(copies(), [], "a reverted one is closed");
 
     let store = Store::new().await;
-    let (unit, copy, _) = store.held_retirement().await;
+    let (unit, copy, _first) = store.held_retirement().await;
     assert_eq!(read_nightly_next(&store.db).unwrap().copies, [(unit, 0)]);
     store.sql(&format!(
         "UPDATE facts SET content = 'the port is 9090' WHERE id = {copy}"
@@ -1863,4 +1866,84 @@ async fn a_copy_that_leads_a_waiting_promotion_is_held_back() {
     store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
     let waiting = read_nightly_next(&store.db).unwrap();
     assert_eq!((waiting.promotions, waiting.copies), (0, vec![(unit, 1)]));
+}
+
+/// A copy comes back alone also when the memory it was retired for was itself retired since, for
+/// a third one: the text still has a memory at the end of the chain.
+#[tokio::test]
+async fn a_revert_reaches_through_a_chain_of_copies() {
+    // What happened since to the memory in the middle (1) or at the end (3), and whether the
+    // revert still goes through.
+    let forgotten = |id: i64| {
+        format!(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+             SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {id}"
+        )
+    };
+    let later =
+        |id: i64| format!("UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = {id}");
+    let cases = [
+        (String::new(), None),
+        (later(1), Some(ProposalRefusal::AppliedChanged("memory", 1))),
+        (later(3), Some(ProposalRefusal::AppliedChanged("memory", 1))),
+        (
+            forgotten(1),
+            Some(ProposalRefusal::AppliedChanged("memory", 2)),
+        ),
+        (
+            forgotten(3),
+            Some(ProposalRefusal::AppliedChanged("memory", 2)),
+        ),
+    ];
+    for (change, refused) in cases {
+        let store = Store::new().await;
+        let (unit, copy, first) = store.held_retirement().await;
+        store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        let own = store.add("The port is 8080", E2, remembered()).await;
+        assert_eq!(
+            (first, copy, own),
+            (1, 2, 3),
+            "the statements name the rows"
+        );
+        let next = store.prepare(run(2)).await;
+        let next = store.engine.commit_unit(&next, &[]).await.unwrap();
+        assert_eq!(next.record.held, [held(first, own)]);
+        let next = next.id.unwrap();
+        store.decide(next, 0, ProposalAct::Apply).await.unwrap();
+        store.sql(&change);
+
+        let reverted = store.decide(unit, 0, ProposalAct::Revert).await;
+        if let Some(refused) = refused {
+            assert_eq!(refusal(reverted), refused, "{change}");
+            continue;
+        }
+        assert_eq!(reverted.unwrap().state(), "reverted");
+        assert!(!store.expired(copy) && store.expired(first));
+        store.decide(next, 0, ProposalAct::Revert).await.unwrap();
+        assert!(!store.expired(first));
+    }
+}
+
+/// A promotion is reverted also after its source was retired as a copy: the text keeps the
+/// memory the source was retired for.
+#[tokio::test]
+async fn a_promotion_is_reverted_after_its_source_was_retired_as_a_copy() {
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    let own = store
+        .add("How to rebase: fetch first", E1, remembered())
+        .await;
+    let next = store.prepare(run(2)).await;
+    let next = store.engine.commit_unit(&next, &[]).await.unwrap();
+    let retire = held(note, own);
+    let position = next.record.held.iter().position(|held| *held == retire);
+    let retire = store.decide(next.id.unwrap(), position.unwrap(), ProposalAct::Apply);
+    retire.await.unwrap();
+
+    let reverted = store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+
+    assert_eq!(reverted.state(), "reverted");
+    assert!(store.expired(applied.made.unwrap()) && store.expired(note));
+    assert!(!store.expired(own));
 }

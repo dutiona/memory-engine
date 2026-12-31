@@ -133,7 +133,7 @@ library keeps all three passes for embedded consumers.
 - Units are ordered by recall history (ADR-0020 §9), age and how-to tags, not by the registry of #771, which tracks
   derived geometric structures. #1123's acceptance line is amended to say so. *(owner)*
 - An imported how-to tag (`problem-solution`, `pattern`, `gotcha`) makes a memory a promotion candidate by itself. The
-  window's importance percentile no longer decides alone. *(owner, #1123)*
+  window's importance percentile no longer decides alone. *(owner, #1123; until #1429, below)*
 - "Promoted" means pinned, with a recorded gate trace (ADR-0010) and the owner's approval. The adversarial check of
   #161 runs before a candidate is shown. The git corpus of #955 is not part of this record. *(owner)*
 - **Amended for the first version (owner, 2026-12-30, #1396):** asked "When you accept one of the nightly job's
@@ -222,11 +222,15 @@ it. The decisions above stand; this note records how they were read and what is 
 - §7 and §9 (#1429, 2026-12-31): a rehearsal of one night on a real store held 995 proposals, of which 698 for a tag
   alone, 208 retirements of identical copies and 89 groups. So the tag's own proposal (`how-to-tag-v1`) is gone, and
   - `nightly next` reads the queue over every kept run, ten at a time. Nothing is dropped and no state is kept for it: a
-    proposal waits while it is undecided and the checks of `apply` pass on the store as it is.
+    proposal waits while it is undecided and the store still holds what `apply` checks. The denylist is the server's:
+    a promotion that today's redaction would change is shown until the owner rejects it.
   - `nightly apply --copies` asks the operator route for each waiting copy, one decision each. It has no route of its
     own, so every check and the precedence of session starts are those of `apply`.
   - A copy that leads a waiting promotion is held back until that is decided. Retired first, it would end the promotion,
     whose text would then stay unpromoted without anybody having said so.
+  - **Revert (#1396) reaches through a chain.** "The memory kept still stands" also holds when an applied decision
+    retired it since for an identical one that stands: a copy comes back alone, whatever the other copies' state. The
+    same goes for the source of a promotion.
 
 ## Evidence
 
