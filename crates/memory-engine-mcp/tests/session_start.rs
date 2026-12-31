@@ -602,6 +602,7 @@ async fn a_project_of_imported_notes_says_nothing_relevant() {
     let first = start().header("ME-Event-Id", "start-1");
     let answer = server.read_context("laptop", &first, None).await;
     assert_eq!(answer.status_line(), "memory: OK, nothing relevant");
+    assert_eq!(answer.status, 200);
     assert!(answer.block().unwrap().contains("`recall`"), "{answer:?}");
     let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "listing");

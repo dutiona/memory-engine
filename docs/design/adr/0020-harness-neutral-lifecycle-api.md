@@ -298,8 +298,8 @@ old-dated fact too (#1108, preliminary).
   harness's memory files, `claude-mem` for the older tool's records. The store leaves these two out before ranking, in
   both searches, the listing and the seed, in a project and outside, as it does compaction summaries: never a candidate,
   so the recall log names no reason. Any other `source` is no import. The Home index holds the key (schema 25), so that the
-  full-text search of a new session's start still reads no memory row to find its matches (#1243), and the seed none that
-  it refuses.
+  full-text search of a new session's start still reads no memory row to find its matches (#1243), and the seed reads
+  no import and no compaction summary.
 - **A Home that holds imports alone reads as an empty one:** the user level is listed by importance, and a read that
   offers nothing says `nothing relevant`.
 - **An import the owner promotes is offered** (ADR-0022 §7). The pinned copy is their choice: it does not keep `source`,
