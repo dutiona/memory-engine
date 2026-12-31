@@ -1576,4 +1576,108 @@ mod hnsw_tests {
         assert_eq!(be.hnsw.as_ref().unwrap().active_count(), 3);
         assert_eq!(be.hnsw.as_ref().unwrap().tombstone_count(), 0);
     }
+
+    /// The owner's decision on a nightly proposal reaches the vector index: a memory that comes
+    /// (the pinned copy of a promotion, the copy a revert brings back) is found by its vector at
+    /// once, and one that goes is not. Searched for exactly as many as the index holds that near:
+    /// one short, the search would ask the store and hide a stale index.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the write guard is held for the transaction it owns"
+    )]
+    #[tokio::test]
+    async fn a_nightly_decision_reaches_the_index() {
+        use me_storage::ConsolidationStore as _;
+        use me_types::types::cycle_report::CycleDelta;
+        use me_types::types::nightly::{ProposalAct, ReportedDelta, UnitRecord};
+        use me_types::types::{EmbeddingFingerprint, PromotionProvenance};
+
+        let mut copy = fact("Use  ninja", [1.0, 0.0, 0.0, 0.0]);
+        copy.metadata = serde_json::json!({ "capture": "final_message" });
+        let pool = seeded(&[
+            fact("use ninja", [1.0, 0.0, 0.0, 0.0]),
+            copy,
+            fact("near", [0.9, 0.1, 0.0, 0.0]),
+            fact("squash the merge", [0.0, 0.0, 1.0, 0.0]),
+            fact("near that", [0.0, 0.0, 0.9, 0.1]),
+        ]);
+        let now = Timestamp::now();
+        let provenance = PromotionProvenance {
+            source_count: 3,
+            session_count: 1,
+            date_range_start: now,
+            date_range_end: now,
+            confidence: 1.0,
+            method_version: "test".into(),
+            representative_ids: vec![4],
+        };
+        let held = [
+            CycleDelta::Supersede {
+                old_id: 2,
+                new_id: 1,
+            },
+            CycleDelta::Promote {
+                fact_id: 4,
+                provenance,
+            },
+        ]
+        .map(|delta| ReportedDelta {
+            delta,
+            ground: "test".into(),
+            before: None,
+        });
+        let record = UnitRecord {
+            run: "2026-12-31T01:00:00.000000Z".into(),
+            home: 1,
+            backend: "test".into(),
+            started_at: now,
+            ended_at: now,
+            failed: None,
+            read: Vec::new(),
+            more: false,
+            segments: Vec::new(),
+            no_summary: Vec::new(),
+            applied: Vec::new(),
+            held: held.into(),
+            refused: Vec::new(),
+            observed: Vec::new(),
+            observed_total: 0,
+            pairs_complete: true,
+        };
+        let unit = {
+            let conn = pool.write();
+            let model = EmbeddingFingerprint::new("mock", "test", DIM);
+            let tx = conn.unchecked_transaction().unwrap();
+            crate::store::embedding_meta::record_if_absent(&tx, &model, DIM).unwrap();
+            let unit = crate::store::nightly::insert_unit(&tx, &record).unwrap();
+            tx.commit().unwrap();
+            unit
+        };
+        let be = backend_with_ann(pool, 0);
+        let nearest = async |vector: [f32; DIM]| {
+            let found = be.vector_search(&vector, &FactFilter::default(), 2).await;
+            let mut ids: Vec<i64> = found.unwrap().into_iter().map(|(id, _)| id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let decide = async |position, act| {
+            let decided = be.decide_nightly_proposal(unit, position, act, DIM).await;
+            decided.unwrap().decision.made
+        };
+        let (ninja, merge) = ([1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]);
+
+        assert_eq!(nearest(ninja).await, [1, 2]);
+        decide(0, ProposalAct::Apply).await;
+        assert_eq!(nearest(ninja).await, [1, 3]);
+        decide(0, ProposalAct::Revert).await;
+        assert_eq!(nearest(ninja).await, [1, 2]);
+
+        assert_eq!(nearest(merge).await, [4, 5]);
+        let pinned = decide(1, ProposalAct::Apply).await.unwrap();
+        assert_eq!(nearest(merge).await, [4, pinned]);
+        decide(1, ProposalAct::Revert).await;
+        assert_eq!(nearest(merge).await, [4, 5]);
+        // What went is marked in the index, not only refused by the store.
+        assert_eq!(be.hnsw.as_ref().unwrap().active_count(), 5);
+    }
 }
