@@ -1577,10 +1577,9 @@ mod hnsw_tests {
         assert_eq!(be.hnsw.as_ref().unwrap().tombstone_count(), 0);
     }
 
-    /// The owner's decision on a nightly proposal reaches the vector index: a memory that comes
-    /// (the pinned copy of a promotion, the copy a revert brings back) is found by its vector at
-    /// once, and one that goes is not. Searched for exactly as many as the index holds that near:
-    /// one short, the search would ask the store and hide a stale index.
+    /// The owner's decision on a nightly proposal reaches the vector index: after each `apply` and
+    /// each revert it holds the active memories and no other. A search would not tell: the store
+    /// filters what the index offers, and answers alone when that is too little.
     #[allow(
         clippy::significant_drop_tightening,
         reason = "the write guard is held for the transaction it owns"
@@ -1597,9 +1596,7 @@ mod hnsw_tests {
         let pool = seeded(&[
             fact("use ninja", [1.0, 0.0, 0.0, 0.0]),
             copy,
-            fact("near", [0.9, 0.1, 0.0, 0.0]),
             fact("squash the merge", [0.0, 0.0, 1.0, 0.0]),
-            fact("near that", [0.0, 0.0, 0.9, 0.1]),
         ]);
         let now = Timestamp::now();
         let provenance = PromotionProvenance {
@@ -1609,7 +1606,7 @@ mod hnsw_tests {
             date_range_end: now,
             confidence: 1.0,
             method_version: "test".into(),
-            representative_ids: vec![4],
+            representative_ids: vec![3],
         };
         let held = [
             CycleDelta::Supersede {
@@ -1617,7 +1614,7 @@ mod hnsw_tests {
                 new_id: 1,
             },
             CycleDelta::Promote {
-                fact_id: 4,
+                fact_id: 3,
                 provenance,
             },
         ]
@@ -1654,30 +1651,26 @@ mod hnsw_tests {
             unit
         };
         let be = backend_with_ann(pool, 0);
-        let nearest = async |vector: [f32; DIM]| {
-            let found = be.vector_search(&vector, &FactFilter::default(), 2).await;
-            let mut ids: Vec<i64> = found.unwrap().into_iter().map(|(id, _)| id).collect();
-            ids.sort_unstable();
-            ids
-        };
         let decide = async |position, act| {
             let decided = be.decide_nightly_proposal(unit, position, act, DIM).await;
             decided.unwrap().decision.made
         };
-        let (ninja, merge) = ([1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]);
+        let indexed = || {
+            let (_, slots) = be.hnsw.as_ref().unwrap().mapping_snapshot();
+            let mut ids: Vec<i64> = slots.into_keys().collect();
+            ids.sort_unstable();
+            ids
+        };
 
-        assert_eq!(nearest(ninja).await, [1, 2]);
+        assert_eq!(indexed(), [1, 2, 3]);
         decide(0, ProposalAct::Apply).await;
-        assert_eq!(nearest(ninja).await, [1, 3]);
+        assert_eq!(indexed(), [1, 3]);
         decide(0, ProposalAct::Revert).await;
-        assert_eq!(nearest(ninja).await, [1, 2]);
+        assert_eq!(indexed(), [1, 2, 3]);
 
-        assert_eq!(nearest(merge).await, [4, 5]);
         let pinned = decide(1, ProposalAct::Apply).await.unwrap();
-        assert_eq!(nearest(merge).await, [4, pinned]);
+        assert_eq!(indexed(), [1, 2, 3, pinned]);
         decide(1, ProposalAct::Revert).await;
-        assert_eq!(nearest(merge).await, [4, 5]);
-        // What went is marked in the index, not only refused by the store.
-        assert_eq!(be.hnsw.as_ref().unwrap().active_count(), 5);
+        assert_eq!(indexed(), [1, 2, 3]);
     }
 }
