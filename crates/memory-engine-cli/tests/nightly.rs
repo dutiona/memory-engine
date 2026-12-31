@@ -1000,3 +1000,183 @@ async fn a_decision_is_asked_of_the_server() {
         ]
     );
 }
+
+// --- `nightly next` and `nightly apply --copies` (#1429) ---
+
+/// A store that holds the retirement of [`kept`] and one promotion, with a server's key beside
+/// it. Returns the store, the promotion's unit and position, and its memory.
+async fn waiting() -> (Kept, String, i64) {
+    use memory_engine::types::{AddFactOptions, AddFactRequest, FactType};
+
+    let kept = kept().await;
+    let mut engine = MemoryEngine::builder(4)
+        .path(kept.db.clone())
+        .build()
+        .unwrap();
+    let mut lead = None;
+    for content in ["squash the\tmerge", "one commit a merge", "merge by squash"] {
+        let request = AddFactRequest {
+            content: content.into(),
+            fact_type: FactType::Semantic,
+            source_event_id: None,
+            scope: Some("user:alice/project:p".into()),
+            opts: Some(AddFactOptions::default()),
+        };
+        let declared = memory_engine::EmbeddingFingerprint::new("mock", "test", 4);
+        let id = engine
+            .add_fact_precomputed(&request, vec![1.0, 0.0, 0.0, 0.0], &declared, None)
+            .await
+            .unwrap();
+        lead.get_or_insert(id);
+    }
+    let scope = |path| engine.resolve_scope_path(path).unwrap();
+    let (home, user) = (scope("user:alice/project:p"), scope("user:alice"));
+    let class = engine.visibility_class(home, user).await.unwrap();
+    let unit = engine.prepare_unit(class, at(2, 0, 0)).await.unwrap();
+    let unit = engine.commit_unit(&unit, &[]).await.unwrap();
+    assert_eq!(unit.record.held.len(), 1, "{:?}", unit.record.held);
+    engine.close().await.unwrap();
+    std::fs::write(memory_engine::operator_key_path(&kept.db).unwrap(), KEY).unwrap();
+    (kept, format!("{}/0", unit.id.unwrap()), lead.unwrap())
+}
+
+#[tokio::test]
+async fn next_prints_what_waits_with_its_memories() {
+    let (kept, address, lead) = waiting().await;
+    let ground = "the most important of 3 similar memories";
+    assert_eq!(
+        read(&kept.db, "table", &["next"]),
+        format!(
+            "held {address}: promote memory {lead}: {ground}\n  \
+             #{lead} [remembered, user:alice/project:p, active] squash the\\tmerge\n  \
+             last shown to a session: never\n\
+             1 of 1 waiting promotions; 1 identical copies wait: \
+             `nightly apply --copies` retires them\n"
+        )
+    );
+    assert_eq!(
+        read(&kept.db, "plain", &["next"]),
+        format!(
+            "proposal={address}\nchange=promote memory {lead}: {ground}\n\
+             memory.0.id={lead}\nmemory.0.state=active\nmemory.0.kind=remembered\n\
+             memory.0.home=user:alice/project:p\nmemory.0.content=squash the\\tmerge\n\
+             shown_at=\npromotions=1\ncopies=1\n"
+        )
+    );
+    let json: serde_json::Value = serde_json::from_str(&read(&kept.db, "json", &["next"])).unwrap();
+    assert_eq!(json["next"][0]["memories"][0]["id"], lead);
+    assert_eq!(json["promotions"], 1);
+    assert_eq!(json["copies"], serde_json::json!([[kept.unit, 0]]));
+}
+
+/// Two more captured copies, so that three wait. Returns the addresses in order.
+fn three_copies(kept: &Kept) -> Vec<String> {
+    let conn = rusqlite::Connection::open(&kept.db).unwrap();
+    let record: String = conn
+        .query_row(
+            "SELECT report FROM nightly_units WHERE id = ?1",
+            [kept.unit],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut record: UnitRecord = serde_json::from_str(&record).unwrap();
+    let columns: String = conn
+        .query_row(
+            "SELECT group_concat(name) FROM pragma_table_info('facts') WHERE name != 'id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        conn.execute(
+            &format!("INSERT INTO facts ({columns}) SELECT {columns} FROM facts WHERE id = ?1"),
+            [kept.copy],
+        )
+        .unwrap();
+        let mut held = record.held[0].clone();
+        held.delta = memory_engine::CycleDelta::Supersede {
+            old_id: conn.last_insert_rowid(),
+            new_id: kept.original,
+        };
+        record.held.push(held);
+    }
+    conn.execute(
+        "UPDATE nightly_units SET report = ?1 WHERE id = ?2",
+        rusqlite::params![serde_json::to_string(&record).unwrap(), kept.unit],
+    )
+    .unwrap();
+    (0..3).map(|n| format!("{}/{n}", kept.unit)).collect()
+}
+
+/// Each copy is asked for by its address, as `apply` asks. A refused one is named and the others
+/// go on; a server that goes away ends the command, which says what was done.
+#[tokio::test]
+async fn copies_are_applied_one_by_one() {
+    let (kept, ..) = waiting().await;
+    let copies = three_copies(&kept);
+    let applied = |address: &str| {
+        let position: usize = address.split_once('/').unwrap().1.parse().unwrap();
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "unit": kept.unit, "position": position, "change": "retire", "fact_id": kept.copy,
+            "decision": "applied", "decided_at": "2026-12-29T10:00:00Z", "made": 5,
+            "reverted_at": null, "trace": {}
+        }))
+    };
+    let route = |address: &str| format!("/nightly/apply/{address}");
+    let server = listener(&route(&copies[0]), applied(&copies[0])).await;
+    let more = |address: &str, answer| {
+        Mock::given(method("POST"))
+            .and(path(route(address)))
+            .respond_with(answer)
+    };
+    let changed = ResponseTemplate::new(409).set_body_string("memory 7 changed since the report");
+    more(&copies[1], changed).mount(&server).await;
+    let last = more(&copies[2], applied(&copies[2]));
+    let last = last.mount_as_scoped(&server).await;
+    let port = server.address().port().to_string();
+    let ask = |format: &str| {
+        let mut cmd = cli();
+        cmd.arg("--db").arg(&kept.db).args(["--format", format]);
+        cmd.args(["nightly", "--operator-port", &port, "apply", "--copies"]);
+        cmd.assert()
+    };
+
+    ask("table").success().stdout(format!(
+        "refused {}: memory 7 changed since the report\n2 applied, 1 refused\n",
+        copies[1]
+    ));
+    let every: Vec<String> = copies.iter().map(|address| route(address)).collect();
+    assert_eq!(asked(&server).await, every);
+    ask("plain").success().stdout(format!(
+        "refused.{}=memory 7 changed since the report\napplied=2\nrefused=1\n",
+        copies[1]
+    ));
+    let json = ask("json").success().get_output().stdout.clone();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(json["applied"][1]["position"], 2);
+    assert_eq!(
+        json["refused"],
+        serde_json::json!({ &copies[1]: "memory 7 changed since the report" })
+    );
+
+    // The server stops before the last one.
+    drop(last);
+    more(&copies[2], ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    ask("table")
+        .failure()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(format!(
+            "stopped at {}: 1 applied, 1 refused, 1 not decided; run the same command to go on",
+            copies[2]
+        )))
+        .stderr(predicate::str::contains("the server answered 503"));
+
+    // One address or `--copies`, never both and never none.
+    for wrong in [&["apply"][..], &["apply", "--copies", "17/1"][..]] {
+        let mut cmd = asking();
+        cmd.arg("nightly").args(wrong).assert().failure().code(2);
+    }
+}

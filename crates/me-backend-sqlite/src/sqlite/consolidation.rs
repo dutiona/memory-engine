@@ -19,7 +19,7 @@ use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::events::EventStore;
 use crate::store::facts::FactStore;
 use crate::store::lineage::LineageStore;
-use crate::store::nightly;
+use crate::store::nightly::{self, Standing, holds, refused, standing};
 use crate::store::summaries::SummaryStore;
 use crate::store::tombstones;
 use me_storage::consolidation::ConsolidationStore;
@@ -27,10 +27,10 @@ use me_types::error::{CycleError, MemoryError, Result};
 use me_types::types::cycle_report::{CycleDelta, IMPORTANCE_STEP, MAX_ADJUSTMENT};
 use me_types::types::nightly::{
     Decided, Decision, ProposalAct, ProposalChange, ProposalRefusal, RunNames, RunUnit, UnitRecord,
-    Verdict, folded,
+    Verdict,
 };
 use me_types::types::{
-    ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, MemoryKind, NewEvent,
+    ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
     NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
     VisibilityClass,
 };
@@ -259,29 +259,9 @@ struct IndexNotice {
     expire: Option<i64>,
 }
 
-const fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
-    Err(MemoryError::Cycle(CycleError::Proposal(refusal)))
-}
-
-/// Memory `id` as a held proposal's ground needs it now: it exists, is not expired, is still
-/// valid, and is filed at the unit's Home. Otherwise it "changed since the report".
-fn standing(facts: &FactStore<'_>, id: i64, home: i64, now: Timestamp) -> Result<Fact> {
-    match facts.get(id) {
-        Ok(fact)
-            if fact.t_expired.is_none()
-                && fact.t_invalid.is_none_or(|end| end > now)
-                && fact.scope_id == home =>
-        {
-            Ok(fact)
-        }
-        Ok(_) | Err(MemoryError::NotFound(_)) => refused(ProposalRefusal::Changed(id)),
-        Err(error) => Err(error),
-    }
-}
-
-/// What [`standing`] found, `None` when the memory no longer stands; a read that failed is the
+/// What [`standing`](nightly::standing) found, `None` when the memory no longer stands; a read that failed is the
 /// error it was, never "changed".
-fn still(found: Result<Fact>) -> Result<Option<Fact>> {
+fn still(found: Result<Standing>) -> Result<Option<Standing>> {
     match found {
         Ok(fact) => Ok(Some(fact)),
         Err(MemoryError::Cycle(CycleError::Proposal(_))) => Ok(None),
@@ -326,9 +306,9 @@ fn decide(
         match held.delta {
             CycleDelta::Promote { fact_id, .. } => {
                 // The text must not lose its last memory: the source still stands.
-                standing(&facts, fact_id, home, now)?;
+                standing(conn, fact_id, home, now)?;
                 // The pinned copy stands as the decision wrote it, or the revert is refused.
-                let Some(copy) = still(standing(&facts, made, home, now))? else {
+                let Some(copy) = still(standing(conn, made, home, now))? else {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 };
                 if !copy.is_pinned {
@@ -364,7 +344,7 @@ fn decide(
                 if !written {
                     return refused(ProposalRefusal::AppliedChanged("edge", made));
                 }
-                let Some(kept_memory) = still(standing(&facts, new_id, home, now))? else {
+                let Some(kept_memory) = still(standing(conn, new_id, home, now))? else {
                     return changed(new_id);
                 };
                 // A forget of either text since then stays a forget, whatever the case.
@@ -401,21 +381,14 @@ fn decide(
     if nightly::decided(conn, &held.delta)? {
         return refused(ProposalRefusal::SameChange(fact_id));
     }
-    let mut checks: Vec<&str> = Vec::new();
+    let mut checks = if act == ProposalAct::Apply {
+        holds(conn, &held.delta, home, now)?
+    } else {
+        Vec::new()
+    };
     let made = match (&held.delta, act) {
         (_, ProposalAct::Reject) => None,
         (CycleDelta::Supersede { old_id, new_id }, _) => {
-            let copy = standing(&facts, *old_id, home, now)?;
-            let kept_memory = standing(&facts, *new_id, home, now)?;
-            checks.push("both memories stand at the unit's Home");
-            if copy.is_pinned || !MemoryKind::of(&copy).is_captured() {
-                return refused(ProposalRefusal::Changed(*old_id));
-            }
-            checks.push("the copy is captured and not pinned");
-            if folded(&copy.content) != folded(&kept_memory.content) {
-                return refused(ProposalRefusal::Changed(*old_id));
-            }
-            checks.push("the two texts are identical once folded");
             notice.expire = Some(*old_id);
             Some(retire_for(conn, embed_dim, *old_id, *new_id, now)?)
         }
@@ -426,21 +399,6 @@ fn decide(
             },
             _,
         ) => {
-            let source = standing(&facts, *fact_id, home, now)?;
-            checks.push("the memory stands at the unit's Home");
-            let pinned_twin: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM facts
-                      WHERE scope_id = ?1 AND content_hash = ?2 AND is_pinned = 1
-                        AND t_expired IS NULL",
-                    rusqlite::params![home, source.content_hash],
-                    |row| row.get(0),
-                )
-                .map_err(StorageError::backend)?;
-            if source.is_pinned || pinned_twin {
-                return refused(ProposalRefusal::Changed(*fact_id));
-            }
-            checks.push("no pinned memory of the Home has this text");
             // A forgotten text is a refusal here, never a silent skip.
             let Some((copy, embedding)) =
                 promote_copy(conn, embed_dim, *fact_id, provenance, home, now)?

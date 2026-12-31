@@ -1,14 +1,16 @@
 //! The nightly job's SQL (#1289): the mark of a segment whose units ran
 //! (`lifecycle_segments.dreamt_at`) and one row per unit (`nightly_units`).
 
-use me_types::error::{MemoryError, Result};
+use me_types::error::{CycleError, MemoryError, Result};
 use me_types::types::cycle_report::CycleDelta;
 use me_types::types::nightly::{
-    Decision, FoundMemory, HomeSignal, ProposalChange, RunLine, RunNames, RunUnit, SegmentName,
-    UnitRecord, Verdict,
+    Decision, FoundMemory, HomeSignal, NextProposal, Proposal, ProposalChange, ProposalMemory,
+    ProposalRefusal, ReportedDelta, RunLine, RunNames, RunUnit, SegmentName, UnitRecord, Verdict,
+    Waiting, folded,
 };
 use me_types::types::{FactId, HOW_TO_TAGS, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
+use std::collections::{BTreeMap, HashMap};
 
 use super::{ScopeStore, classify};
 
@@ -200,6 +202,242 @@ pub fn found_memory(conn: &Connection, id: FactId) -> Result<Option<FoundMemory>
         home: scope_path(conn, scope)?.unwrap_or_else(|| format!("scope {scope}")),
         active,
     }))
+}
+
+/// The proposal `held` at `unit`/`position`, with the memories it names as the store holds them
+/// now and what was decided on it.
+///
+/// # Errors
+///
+/// `Serialization` when a memory's metadata is no JSON, `Storage` on a SQL failure.
+pub fn proposal(
+    conn: &Connection,
+    unit: i64,
+    position: usize,
+    held: ReportedDelta,
+) -> Result<Proposal> {
+    let named = match &held.delta {
+        CycleDelta::Promote { fact_id, .. } => vec![*fact_id],
+        CycleDelta::Supersede { old_id, new_id } => vec![*old_id, *new_id],
+        _ => Vec::new(),
+    };
+    let memories = named
+        .into_iter()
+        .map(|id| {
+            Ok(ProposalMemory {
+                id,
+                found: found_memory(conn, id)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Proposal {
+        unit,
+        position,
+        held,
+        memories,
+        decision: decision_at(conn, unit, position)?,
+    })
+}
+
+/// How many promotions [`waiting`] shows at once (the owner, 2026-12-30).
+const NEXT: usize = 10;
+
+/// What waits for the owner over every kept run (#1429), as [`Waiting`] says it.
+///
+/// Every kept report is read: the queue is what the owner left undecided, however old.
+///
+/// # Errors
+///
+/// `Serialization` when a row is not a record, `Storage` on a SQL failure.
+pub fn waiting(conn: &Connection, now: Timestamp) -> Result<Waiting> {
+    let mut stmt = conn
+        .prepare("SELECT id, report FROM nightly_units ORDER BY id")
+        .map_err(classify)?;
+    let mut rows = stmt.query([]).map_err(classify)?;
+    let mut promotions = Vec::new();
+    // By copy, so that one proposed again keeps its latest address: a later unit retires every
+    // copy for the same memory, where an earlier one may name a copy retired since.
+    let mut copies = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        let unit: i64 = row.get(0).map_err(classify)?;
+        let report: String = row.get(1).map_err(classify)?;
+        let record: UnitRecord = serde_json::from_str(&report)?;
+        for (position, held) in record.held.into_iter().enumerate() {
+            if decided(conn, &held.delta)? {
+                continue;
+            }
+            match holds(conn, &held.delta, record.home, now) {
+                Ok(_) => {}
+                Err(MemoryError::Cycle(CycleError::Proposal(_))) => continue,
+                Err(error) => return Err(error),
+            }
+            match held.delta {
+                CycleDelta::Promote { fact_id, .. } => {
+                    promotions.push((fact_id, unit, position, held));
+                }
+                CycleDelta::Supersede { old_id, .. } => {
+                    copies.insert(old_id, (unit, position));
+                }
+                _ => {}
+            }
+        }
+    }
+    let ids: Vec<FactId> = promotions.iter().map(|(id, ..)| *id).collect();
+    for id in &ids {
+        copies.remove(id);
+    }
+    let mut copies: Vec<(i64, usize)> = copies.into_values().collect();
+    copies.sort_unstable();
+
+    let worth = worth(conn, &ids)?;
+    promotions.sort_by(|(a, a_unit, a_position, _), (b, b_unit, b_position, _)| {
+        let ((a_shown, a_importance), (b_shown, b_importance)) = (worth[a], worth[b]);
+        b_shown
+            .cmp(&a_shown)
+            .then(b_importance.total_cmp(&a_importance))
+            .then((a_unit, a_position).cmp(&(b_unit, b_position)))
+    });
+    let waiting = promotions.len();
+    let next = promotions
+        .into_iter()
+        .take(NEXT)
+        .map(|(id, unit, position, held)| {
+            Ok(NextProposal {
+                proposal: proposal(conn, unit, position, held)?,
+                shown_at: worth[&id].0,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Waiting {
+        next,
+        promotions: waiting,
+        copies,
+    })
+}
+
+/// What orders the promotions of the memories `ids`: when a session start was last served each,
+/// and its importance. One scan of `recall_injections`, read as [`signals`] reads it.
+fn worth(conn: &Connection, ids: &[FactId]) -> Result<HashMap<FactId, (Option<Timestamp>, f64)>> {
+    let mut stmt = conn
+        .prepare(
+            "WITH served AS (
+                 SELECT json_extract(r.items, i.fullkey || '.fact') AS fact, MAX(r.read_at) AS at
+                   FROM recall_injections r, json_each(r.items) i
+                  WHERE json_type(r.items, i.fullkey || '.fact') = 'integer'
+                  GROUP BY 1)
+             SELECT f.id, s.at, f.importance
+               FROM facts f LEFT JOIN served s ON s.fact = f.id
+              WHERE f.id IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(classify)?;
+    stmt.query_map([serde_json::to_string(ids)?], |row| {
+        let shown: Option<String> = row.get(1)?;
+        let shown = super::parse_optional_timestamp(shown.as_deref())?;
+        Ok((row.get(0)?, (shown, row.get(2)?)))
+    })
+    .map_err(classify)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(|error| classify(error).into())
+}
+
+/// A memory that stands as a held proposal's ground needs it.
+pub(crate) struct Standing {
+    pub content: String,
+    pub is_pinned: bool,
+    content_hash: String,
+    kind: MemoryKind,
+}
+
+/// Memory `id` as a held proposal's ground needs it at `now`: it exists, is not expired, is
+/// still valid, and is filed at the unit's Home. Otherwise it "changed since the report".
+pub(crate) fn standing(
+    conn: &Connection,
+    id: FactId,
+    home: i64,
+    now: Timestamp,
+) -> Result<Standing> {
+    let row = conn
+        .query_row(
+            "SELECT content, is_pinned, content_hash, metadata, t_invalid FROM facts
+              WHERE id = ?1 AND scope_id = ?2 AND t_expired IS NULL",
+            params![id, home],
+            |r| {
+                let end: Option<String> = r.get(4)?;
+                let end = super::parse_optional_timestamp(end.as_deref())?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, end))
+            },
+        )
+        .optional()
+        .map_err(classify)?;
+    match row {
+        Some((content, is_pinned, content_hash, metadata, end))
+            if end.is_none_or(|end| end > now) =>
+        {
+            Ok(Standing {
+                content,
+                is_pinned,
+                content_hash,
+                kind: MemoryKind::of_metadata(&serde_json::from_str(&metadata)?),
+            })
+        }
+        _ => refused(ProposalRefusal::Changed(id)),
+    }
+}
+
+pub(crate) const fn refused<T>(refusal: ProposalRefusal) -> Result<T> {
+    Err(MemoryError::Cycle(CycleError::Proposal(refusal)))
+}
+
+/// Check what the change `delta` of a unit over `home` needs of the store at `now`, before
+/// anything is written, and name each check that passed. `apply` begins with it, and
+/// [`waiting`] leaves out what it refuses.
+///
+/// # Errors
+///
+/// `CycleError::Proposal` with the refusal, `Storage` on a SQL failure.
+pub(crate) fn holds(
+    conn: &Connection,
+    delta: &CycleDelta,
+    home: i64,
+    now: Timestamp,
+) -> Result<Vec<&'static str>> {
+    match delta {
+        CycleDelta::Supersede { old_id, new_id } => {
+            let copy = standing(conn, *old_id, home, now)?;
+            let kept = standing(conn, *new_id, home, now)?;
+            if copy.is_pinned
+                || !copy.kind.is_captured()
+                || folded(&copy.content) != folded(&kept.content)
+            {
+                return refused(ProposalRefusal::Changed(*old_id));
+            }
+            Ok(vec![
+                "both memories stand at the unit's Home",
+                "the copy is captured and not pinned",
+                "the two texts are identical once folded",
+            ])
+        }
+        CycleDelta::Promote { fact_id, .. } => {
+            let source = standing(conn, *fact_id, home, now)?;
+            let pinned_twin: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM facts
+                      WHERE scope_id = ?1 AND content_hash = ?2 AND is_pinned = 1
+                        AND t_expired IS NULL",
+                    params![home, source.content_hash],
+                    |row| row.get(0),
+                )
+                .map_err(classify)?;
+            if source.is_pinned || pinned_twin {
+                return refused(ProposalRefusal::Changed(*fact_id));
+            }
+            Ok(vec![
+                "the memory stands at the unit's Home",
+                "no pinned memory of the Home has this text",
+            ])
+        }
+        _ => refused(ProposalRefusal::Unsupported("this kind of proposal")),
+    }
 }
 
 /// The names of what `units` point at: each Home's scope path and the session of each segment

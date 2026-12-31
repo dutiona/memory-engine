@@ -47,7 +47,7 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
   `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
-  and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`), which opens no store: the running
+  `nightly next`, and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`), which opens no store: the running
   server does its writing.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
@@ -297,12 +297,38 @@ line, and `show <run>` prints the proposal under its state (`nightly.unit.0.appl
 waits, in `list` and in a unit's line. `status` shows the last run the same way, and its JSON holds the decisions
 under `nightly_decided`, by address.
 
+##### `nightly next` — What to Decide, Ten at a Time
+
+```bash
+memory-engine-cli --db <db> nightly next
+```
+
+Shows the next ten promotions to judge, of every kept run, each as `nightly show` prints it, and how many wait. It reads
+the store as `list` and `show` do. First come those whose memory a session start was served last, then the most
+important; decide one, and the next moves up:
+
+```text
+held 17/0: promote memory 812: the most important of 4 similar memories
+  #812 [final message, user:alice/project:p, active] squash the merge
+  last shown to a session: 2026-12-25T09:12:44Z
+1 of 1 waiting promotions; 208 identical copies wait: `nightly apply --copies` retires them
+```
+
+- A proposal waits while it is undecided and its `apply` would still find what it needs. One whose memory was retired,
+  moved, pinned or forgotten since is neither shown nor counted; `nightly show <unit>/<position>` still prints it.
+- A copy that a waiting promotion would pin is not counted until that promotion is decided: retired first, it would take
+  the promotion with it.
+- `--format plain`: the lines of `nightly show` and `shown_at=` for each, then `promotions=` and `copies=`.
+  `--format json`: `{next, promotions, copies}`, `next` holding what `nightly show` prints with `shown_at`, and `copies`
+  the address of each copy as `[unit, position]`.
+
 ##### `nightly apply`, `nightly reject` and `nightly revert` — Decide a Held Proposal
 
 ```bash
 memory-engine-cli --db <db> nightly apply 17/1
 memory-engine-cli --db <db> nightly reject 17/0
 memory-engine-cli --db <db> nightly revert 17/1
+memory-engine-cli --db <db> nightly apply --copies
 ```
 
 Each asks the running server and opens no store. `apply` makes the change the proposal names, after the server has
@@ -311,7 +337,15 @@ undoes an applied proposal while what it wrote still stands as written. Each pri
 (`applied 17/1 (<when>)`; the whole record with `--format json`). A refusal exits 1 with the server's sentence, such as
 `memory 77 changed since the report` or `the proposal is already applied`.
 
-Every `nightly` command needs `--db`. `list` and `show` read the store and ask the server nothing. A run request and
+`apply --copies` asks the server to apply every retirement that `nightly next` counts, one after the other, as `apply`
+does for one: the server compares the two texts again each time, lets a session start go first, and keeps one decision
+each, so `revert` undoes any of them alone. It prints the ones refused, then `207 applied, 1 refused`; `nightly list`
+names each one applied. `--format plain` prints `refused.<unit>/<position>=<sentence>`, `applied=` and `refused=`,
+`--format json` `{applied, refused}` with the decisions and the sentences by address. A refusal does not end it. When
+the server goes away in the middle, it exits 1 and says how many were applied: those stay, and the same command does the
+rest.
+
+Every `nightly` command needs `--db`. `list`, `show` and `next` read the store and ask the server nothing. A run request and
 the three decisions read the operator key that the server publishes beside its store, a file of the server's user
 alone: where the server runs in a container, run them inside it.
 

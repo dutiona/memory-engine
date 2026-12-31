@@ -12,8 +12,8 @@ use crate::traits::ConsolidationConfig;
 use crate::types::consolidation::NearPair;
 use crate::types::nightly::{
     Decided, Decision, HomeSignal, KeptRun, NightlyRun, NoSummary, Observation, Proposal,
-    ProposalAct, ProposalChange, ProposalMemory, ProposalRefusal, ReportedDelta, RunLine, RunNames,
-    RunReport, RunUnit, SegmentWork, UnitRecord, folded,
+    ProposalAct, ProposalChange, ProposalRefusal, ReportedDelta, RunLine, RunNames, RunReport,
+    RunUnit, SegmentWork, UnitRecord, Waiting, folded,
 };
 use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
 
@@ -30,7 +30,6 @@ const USER_WROTE_IT: &str = "it names a memory the user wrote";
 const RECORDED_OUTCOMES: &str = "recorded outcomes";
 const NO_GROUND_TO_RETIRE: &str =
     "3 or more negative outcomes, no positive one; no accepted ground to retire";
-const HOW_TO_NOTE: &str = "an imported how-to note";
 const IDENTICAL: &str = "identical text";
 const SIMILAR: &str = "similar, not identical";
 const ALREADY_DECIDED: &str = "the owner has already decided this change";
@@ -156,15 +155,10 @@ impl MemoryEngine {
                     .applied
                     .push(reported(delta.clone(), RECORDED_OUTCOMES)),
                 CycleDelta::Promote { provenance, .. } => {
-                    let ground =
-                        if provenance.method_version == DefaultDreamCycle::HOW_TO_METHOD_VERSION {
-                            HOW_TO_NOTE.to_owned()
-                        } else {
-                            format!(
-                                "the most important of {} similar memories",
-                                provenance.source_count
-                            )
-                        };
+                    let ground = format!(
+                        "the most important of {} similar memories",
+                        provenance.source_count
+                    );
                     record.held.push(reported(delta.clone(), ground));
                 }
                 CycleDelta::Quarantine { fact_id, .. } => record.observed.push(Observation {
@@ -739,28 +733,39 @@ pub fn read_nightly_proposal(db: &Path, unit: i64, position: usize) -> Result<Op
     else {
         return Ok(None);
     };
-    let named = match &held.delta {
-        CycleDelta::Promote { fact_id, .. } => vec![*fact_id],
-        CycleDelta::Supersede { old_id, new_id } => vec![*old_id, *new_id],
-        _ => Vec::new(),
-    };
-    let memories = named
-        .into_iter()
-        .map(|id| {
-            Ok(ProposalMemory {
-                id,
-                found: crate::store::nightly::found_memory(&tx, id)?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let decision = crate::store::nightly::decision_at(&tx, unit, position)?;
-    Ok(Some(Proposal {
-        unit,
-        position,
-        held,
-        memories,
-        decision,
-    }))
+    crate::store::nightly::proposal(&tx, unit, position, held).map(Some)
+}
+
+/// What waits for the owner over every kept run (#1429): the next ten promotions to judge, how
+/// many wait in all, and the identical copies one command retires.
+///
+/// A proposal waits while it is undecided and `apply` would still find what it needs. All from
+/// one read transaction, beside a running server.
+///
+/// # Errors
+///
+/// As [`read_last_nightly`].
+///
+/// # Examples
+///
+/// ```
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// let dir = tempfile::tempdir().unwrap();
+/// let db = dir.path().join("memory.db");
+/// let mut engine = memory_engine::MemoryEngine::builder(4).path(&db).build()?;
+/// let waiting = memory_engine::read_nightly_next(&db)?;
+/// assert_eq!((waiting.promotions, waiting.copies.len()), (0, 0));
+/// engine.close().await?;
+/// # Ok::<(), memory_engine::MemoryError>(())
+/// # }).unwrap();
+/// ```
+pub fn read_nightly_next(db: &Path) -> Result<Waiting> {
+    let conn = open_status_connection(db)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(StorageError::backend)?;
+    crate::store::schema::validate_schema_version(&tx)?;
+    crate::store::nightly::waiting(&tx, Timestamp::now())
 }
 
 /// How a run is named in its units' rows.

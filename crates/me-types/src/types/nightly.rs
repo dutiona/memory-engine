@@ -170,6 +170,31 @@ pub struct Proposal {
     pub decision: Option<Decision>,
 }
 
+/// What waits for the owner over every kept run (#1429).
+///
+/// A proposal waits while nothing was decided on it, or on the same change at another address,
+/// and what its `apply` needs still holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// The promotions to judge next, ten at most: first those whose memory a session start was
+    /// served last, then the most important.
+    pub next: Vec<NextProposal>,
+    /// How many promotions wait, those of `next` included.
+    pub promotions: usize,
+    /// The `(unit, position)` of each retirement of an identical copy that waits, each copy once.
+    /// A copy that a waiting promotion would pin is left out until that is decided.
+    pub copies: Vec<(i64, usize)>,
+}
+
+/// A promotion of [`Waiting::next`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NextProposal {
+    #[serde(flatten)]
+    pub proposal: Proposal,
+    /// When a session start was last served its memory; `None` when none ever was.
+    pub shown_at: Option<Timestamp>,
+}
+
 /// A memory that a proposal names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalMemory {

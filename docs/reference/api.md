@@ -183,6 +183,7 @@ The record types are in `types::nightly` (namespaced, never flat).
 | `read_nightly_runs` | `(db: &Path) -> Result<Vec<RunLine>>` (free function) | Every kept run, newest first, with its units, failed units, held proposals and observations (#1365), read as `read_last_nightly` reads. The last run is listed also while it holds no unit; an older run with no unit left no trace. |
 | `read_nightly_run` | `(db: &Path, run: &str) -> Result<Option<KeptRun>>` (free function) | The kept run of that key with its units and their names, from one read transaction; its own record (trigger, end, waiting count) is there for the last run only. `None` when no such run is kept. |
 | `read_nightly_proposal` | `(db: &Path, unit: i64, position: usize) -> Result<Option<Proposal>>` (free function) | The proposal at `position` (from 0) in the `held` of the kept unit, with the memories it names as the store holds them now: text, kind, Home and whether it is still active; an erased memory is named and not found. `None` when the unit is not kept or holds nothing there. |
+| `read_nightly_next` | `(db: &Path) -> Result<Waiting>` (free function) | What waits for the owner over every kept run (#1429): the next ten promotions with their memories, those a session start was served last first, then the most important; how many promotions wait; and the address of each identical copy to retire. Left out: what is decided, and what `apply` would refuse because a memory changed. |
 
 ### Pruning
 
@@ -375,7 +376,7 @@ The crate root (`lib.rs`) re-exports these items for convenience:
 - **Prompts** (#1339): `prompts::searchable` (the one rule for which prompts are kept: the searchable text of a main-agent prompt from its redacted text, or a `prompts::NotKept` reason), `read_prompt_queue_status`, and the types `PendingPrompt`, `NextPrompt`, `PromptQueueStatus`, `PromptSearch`, `PromptHit`; the port is the bounded trait `me_storage::PromptStore`, which Postgres does not implement
 - **Lifecycle** (#1025): `read_quarantined`, `read_capture_skips` (#1171) and `LIFECYCLE_BODY_BYTES`; the record types are `memory_engine::types::lifecycle`
 - **Author denylist** (#1356): `DenylistState`, `DenylistAtStart`, `read_denylist_state`; `redact::excerpt_with` is `redact::excerpt` with a list
-- **Nightly job** (#1289): `PreparedUnit`, `read_last_nightly` and, for the review commands (#1365), `read_nightly_runs`, `read_nightly_run` and `read_nightly_proposal`; the record types are `memory_engine::types::nightly`
+- **Nightly job** (#1289): `PreparedUnit`, `read_last_nightly` and, for the review commands (#1365), `read_nightly_runs`, `read_nightly_run`, `read_nightly_proposal` and `read_nightly_next` (#1429); the record types are `memory_engine::types::nightly`
 - **Backfill** (#1026): `BACKFILL_BODY_BYTES` and `BACKFILL_TRANSCRIPT_BYTES`; the import types are `memory_engine::types::lifecycle`, and
   the readers are in `memory_engine::bootstrap`
 - **Bootstrap** (#1172): `BootstrapConfig` and `BootstrapReport`; the types of the report are in `memory_engine::bootstrap`

@@ -913,6 +913,38 @@ mod tests {
         assert_eq!(store.number("SELECT COUNT(*) FROM nightly_units"), 1);
     }
 
+    /// The owner's decision waits for a start as a run's steps do: `nightly apply --copies` asks
+    /// for many in a row (#1429).
+    #[tokio::test]
+    async fn no_decision_is_made_while_a_start_is_read() {
+        let store = Store::new().await;
+        for text in ["the port is 8080", "The  port is\n8080"] {
+            store.add(P, text).await;
+        }
+        let home = store.scope(P);
+        let failed = store.engine().fail_unit(home, Timestamp::now(), "storage");
+        failed.await.unwrap();
+        let run = store.job.run_once(NightlyTrigger::Request, false).await;
+        let unit = &run.unwrap().unwrap().units[0];
+        assert_eq!(unit.record.held.len(), 1);
+        let unit = unit.id.unwrap();
+
+        let decisions = "SELECT COUNT(*) FROM nightly_decisions";
+        let starts = Arc::clone(&store.server.context);
+        let claim = Claim::take(&starts, ("laptop".into(), "start".into())).unwrap();
+        let job = store.job.clone();
+        let apply = tokio::spawn(async move { job.decide(unit, 0, ProposalAct::Apply).await });
+        while starts.watchers() == 0 && store.number(decisions) == 0 && !apply.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.number(decisions), 0);
+        assert!(!apply.is_finished());
+
+        drop(claim);
+        let applied = apply.await.unwrap().unwrap().unwrap();
+        assert_eq!(applied.state(), "applied");
+    }
+
     /// #1397: a step that a session start interrupts at every attempt gives way three times,
     /// then runs to its end, and a start is still taken and released meanwhile.
     #[tokio::test]
