@@ -740,6 +740,37 @@ mod tests {
         }
     }
 
+    /// The limit is the least importance that stays: a memory exactly at it is not expired.
+    #[tokio::test]
+    async fn prune_keeps_a_memory_exactly_at_the_limit() {
+        let now = Timestamp::now();
+        let storage = me_test_support::factory::SqliteFactory.make().await;
+        let mut ids = Vec::new();
+        for (hash, base_importance) in [("at", 0.25), ("below", 0.125)] {
+            let fact = me_types::types::NewFact {
+                base_importance,
+                ..neglected_fact(FactType::Episodic, hash, now)
+            };
+            ids.push(storage.insert_fact(&fact).await.unwrap());
+        }
+        // The base importance alone makes the score.
+        let policy = PrunePolicy {
+            min_importance: 0.25,
+            recency_weight: 0.0,
+            frequency_weight: 0.0,
+            graph_degree_weight: 0.0,
+            base_importance_weight: 1.0,
+            ..PrunePolicy::default()
+        };
+        let graph = RwLock::new(MemoryGraph::new());
+
+        let (_, expired) = prune(test_ctx(&storage), &graph, &policy, now)
+            .await
+            .unwrap();
+
+        assert_eq!(expired, [ids[1]]);
+    }
+
     #[tokio::test]
     async fn prune_exempts_knowledge_shaped_types_by_default() {
         let now = Timestamp::now();
