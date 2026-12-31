@@ -286,6 +286,25 @@ served a heap with no subject.
   project and `recall` still show it. Whether anybody does that is counted in #1426.
 - **Not decided here:** program runs inside a project, and whether a lane's working folder is a project (ADR-0021).
 
+### The #1431 amendment
+
+Accepted by the owner on 2026-12-31, asked: "Should sessions stop being offered the 6,323 old imported notes at their
+start? They would stay findable by search." All came from one import, three months to a year before. 5,627 are records
+that an older tool wrote by itself. 696 are old copies of the harness's memory files, whose current text the harness
+shows on its own machine: beside it, an old copy can contradict the new one. A session applies what its block shows, an
+old-dated fact too (#1108, preliminary).
+
+- **§10: an imported note is not offered.** An importer names itself in the memory's `source`, a key nothing else the
+  service stores has. The store leaves these out before ranking, in both searches, the listing and the seed, in a
+  project and outside, as it does compaction summaries: never a candidate, so the recall log names no reason.
+- **A Home that holds imports alone reads as an empty one:** the user level is listed by importance, and a read that
+  offers nothing says `nothing relevant`.
+- **An import the owner promotes is offered** (ADR-0022 §7). The pinned copy is their choice: it does not keep `source`,
+  and its lineage names the note.
+- **Nothing else moves.** `recall` (§8) finds an imported note as before, and the nightly job reads it as before.
+- **Not decided here:** what a start shows of the harness's memory files once the store is kept in step with them
+  (#1108). Until then they carry `source`, and are not offered.
+
 ## Decision
 
 ### 1. Layers
@@ -699,6 +718,8 @@ resume both searches leave it out before they rank (the #1382 amendment).
 
 A session without a project key is offered no captured final message, and none seeds its search: its block holds
 remembered memories only, its bucket's and the user level's (the #1426 amendment).
+
+No session is offered an imported note, and none seeds its search (the #1431 amendment).
 
 The word floor, seed limits and per-search candidate cap are server choices recorded on each read. The block's byte
 budget bounds how much is shown. Retrieval weighting and dosing are left to #247.

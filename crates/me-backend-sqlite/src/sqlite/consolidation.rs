@@ -193,6 +193,9 @@ fn promote_copy(
         _ => serde_json::json!({}),
     };
     if let serde_json::Value::Object(ref mut map) = metadata {
+        // An importer's name for itself: the copy is the owner's choice, and its lineage names the
+        // note (#1431).
+        map.remove("source");
         map.insert(
             "promotion_provenance".to_owned(),
             serde_json::to_value(provenance)

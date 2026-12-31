@@ -1995,3 +1995,33 @@ async fn a_text_proposed_twice_is_shown_once() {
         .unwrap();
     assert_eq!(read_nightly_next(&store.db).unwrap().promotions, 0);
 }
+
+/// The copy the owner promotes of an imported note is their choice, no import any more: it carries
+/// no `source`, by which a session start leaves imports out (#1431). Its lineage names the note.
+#[tokio::test]
+async fn a_promoted_import_is_no_import_any_more() {
+    let store = Store::new().await;
+    let import = || AddFactOptions {
+        metadata: Some(json!({ "source": "memory-dir", "file": "merge.md" })),
+        ..AddFactOptions::default()
+    };
+    let note = store.add("squash the merge", E1, import()).await;
+    for similar in ["one commit a merge", "merge by squash"] {
+        store.add(similar, E1, import()).await;
+    }
+    let unit = store.prepare(run(1)).await;
+    let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+    assert_eq!(promotions(&unit.record)[0].0, note);
+
+    let applied = store.decide(unit.id.unwrap(), 0, ProposalAct::Apply).await;
+
+    let copy = applied.unwrap().made.unwrap();
+    let metadata = |id| {
+        let sql = "SELECT json_extract(metadata, '$.source'), json_extract(metadata, '$.file')
+                     FROM facts WHERE id = ";
+        store.rows(&format!("{sql}{id}")).remove(0)
+    };
+    let file = Value::Text("merge.md".into());
+    assert_eq!(metadata(copy), [Value::Null, file.clone()]);
+    assert_eq!(metadata(note), [Value::Text("memory-dir".into()), file]);
+}

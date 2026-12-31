@@ -1060,8 +1060,8 @@ impl Read {
 }
 
 /// The general lane's query over the two Homes, before its text and its vector. What
-/// [`select::candidate_filter`] refuses never reaches ranking. The four-word floor is no SQL predicate, so the lane reads three times its
-/// slots and the offer takes its first eligible.
+/// [`select::candidate_filter`] refuses never reaches ranking. The four-word floor is no SQL
+/// predicate, so the lane reads three times its slots and the offer takes its first eligible.
 fn general_query(own_path: &str, user_path: &str) -> MemoryQuery {
     let query = MemoryQuery::new()
         .scope_exact_set([own_path.to_owned(), user_path.to_owned()])

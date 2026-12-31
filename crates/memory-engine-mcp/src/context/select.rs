@@ -16,8 +16,8 @@
 //! search: after a compaction or a resume, the session's context already holds it. The searches of
 //! such a start leave those messages out before they rank; this rule takes what still comes.
 //!
-//! A session without a project is offered no final message at all (#1426): the store leaves them out
-//! of its searches and its seed.
+//! A session without a project is offered no final message at all (#1426), and no session an imported
+//! note (#1431): the store leaves them out of its searches and its seed.
 //!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.
@@ -85,15 +85,18 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
 }
 
 /// What the store leaves out before ranking for a session whose own Home is `own`: compaction
-/// summaries, and outside a project the final messages too (#1426). A bucket holds what every such
-/// session of its machine said last, which has no subject in common.
+/// summaries, imported notes (#1431), and outside a project the final messages too (#1426). A
+/// bucket holds what every such session of its machine said last, which has no subject in common.
+///
+/// An importer names itself in `source`, and nothing else this server stores has that key.
 pub(super) fn candidate_filter(own: &str) -> Vec<MetadataPredicate> {
     let mut kinds = vec!["compaction_summary"];
     if is_bucket(own) {
         kinds.push("final_message");
     }
     let not = |kind| MetadataPredicate::KeyNotEquals("capture".into(), json!(kind));
-    kinds.into_iter().map(not).collect()
+    let imports = MetadataPredicate::KeyAbsent("source".into());
+    kinds.into_iter().map(not).chain([imports]).collect()
 }
 
 /// What the seed read keeps: a memory the block may show whose text no newer one of its kind holds.
