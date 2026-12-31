@@ -672,7 +672,8 @@ still finds every message.
 harness's memory files or another tool's store, whose `source` is `memory-dir` or `claude-mem`. They are old copies or
 records nobody chose to save. A project that holds nothing else reads as an empty Home: `memory: OK, nothing relevant`,
 unless the user level has something. The pinned copy of an import that the owner [promoted](#deciding-a-held-proposal)
-is shown: it carries no `source`. `recall` still finds every imported note.
+is shown: it carries no `source`. `recall` still finds every imported note. A block that a client kept before the
+upgrade (below) can still show some, for a day at most and only while the server gives no usable answer.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured

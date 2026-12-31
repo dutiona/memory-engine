@@ -256,11 +256,15 @@ impl Fact {
 /// holds an unread one earlier (ADR-0022 §7).
 pub const HOW_TO_TAGS: [&str; 3] = ["problem-solution", "pattern", "gotcha"];
 
-/// What an importer names itself in a memory's `source`: the harness's memory files, and another
-/// memory tool's store.
+/// The `source` of a memory imported from the harness's memory files.
+pub const MEMORY_DIR: &str = "memory-dir";
+/// The `source` of a memory imported from claude-mem's store.
+pub const CLAUDE_MEM: &str = "claude-mem";
+
+/// What an importer names itself in a memory's `source`.
 ///
 /// A session start offers no imported note (ADR-0020 §10, the #1431 amendment).
-pub const IMPORT_SOURCES: [&str; 2] = ["memory-dir", "claude-mem"];
+pub const IMPORT_SOURCES: [&str; 2] = [MEMORY_DIR, CLAUDE_MEM];
 
 /// Whether `metadata` is an imported note's: its `source` is one of [`IMPORT_SOURCES`].
 ///

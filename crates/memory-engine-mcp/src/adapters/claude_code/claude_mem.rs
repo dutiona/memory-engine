@@ -12,7 +12,7 @@ use memory_engine::types::Timestamp;
 use memory_engine::types::lifecycle::{
     Actor, Content, ImportItem, ImportMemory, MemoryItem, NeutralRecord,
 };
-use memory_engine::types::{FactType, HOW_TO_TAGS};
+use memory_engine::types::{CLAUDE_MEM, FactType, HOW_TO_TAGS};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -21,7 +21,7 @@ use crate::adapters::{
 };
 
 /// The kind, and the prefix of every event ID.
-const KIND: &str = "claude-mem";
+const KIND: &str = CLAUDE_MEM;
 
 /// A how-to note's starting importance (#1026 decision 2): a hand-written memory file's, never
 /// above it, and still decayable. Its concepts are `me_types`' `HOW_TO_TAGS`, by which a nightly

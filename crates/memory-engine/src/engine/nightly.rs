@@ -840,7 +840,7 @@ fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<Fac
         if rank(keep) < rank(best) {
             *best = keep;
         }
-        // A copy the user wrote ranks behind another only when that one is the user's too.
+        // A copy the user wrote is never retired, nor an import: the pair is only observed.
         if MemoryKind::of(copy).is_captured() {
             retired.insert(copy.id, text);
         } else {
