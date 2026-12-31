@@ -1467,7 +1467,7 @@ async fn a_decision_kept_through_the_way_back_is_not_reverted_once_its_memory_is
     drop(engine);
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(include_str!(
-        "../crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql"
+        "../crates/me-backend-sqlite/src/store/schema/downgrade_v25_to_v19.sql"
     ))
     .unwrap();
     let version: String = conn
@@ -2024,4 +2024,36 @@ async fn a_promoted_import_is_no_import_any_more() {
     let file = Value::Text("merge.md".into());
     assert_eq!(metadata(copy), [Value::Null, file.clone()]);
     assert_eq!(metadata(note), [Value::Text("memory-dir".into()), file]);
+}
+
+/// No message a session said is retired for an identical import: no session start offers the
+/// import, so the text would leave every start (#1431). Of two such messages one still goes.
+#[tokio::test]
+async fn no_message_is_retired_for_an_identical_import() {
+    let store = Store::new().await;
+    let imported = |source: &str| AddFactOptions {
+        metadata: Some(json!({ "source": source })),
+        t_valid: captured_since("2025-01-01T00:00:00Z").t_valid,
+        ..AddFactOptions::default()
+    };
+    // Older than the messages, and first in the store.
+    let file = store.add("use ninja", E2, imported("memory-dir")).await;
+    let message = store.add("use ninja", E2, captured()).await;
+    let record = store.unit(run(1)).await;
+    assert_eq!(record.held, []);
+    let alone = [(vec![file, message], "identical text")];
+    assert_eq!(observed(&record), alone);
+
+    let again = store.add("Use  ninja", E2, captured()).await;
+    let other = store.add("use Ninja", E2, imported("claude-mem")).await;
+    let record = store.unit(run(2)).await;
+    assert_eq!(record.held, [held(again, message)]);
+    assert!([file, message].iter().all(|id| *id < other));
+
+    // A memory somebody wrote, with a `source` of its own, is no import: it stays the one kept.
+    let store = Store::new().await;
+    let theirs = store.add("use ninja", E2, imported("a wiki")).await;
+    let message = store.add("use ninja", E2, captured()).await;
+    let record = store.unit(run(1)).await;
+    assert_eq!(record.held, [held(message, theirs)]);
 }

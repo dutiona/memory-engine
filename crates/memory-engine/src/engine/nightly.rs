@@ -15,7 +15,7 @@ use crate::types::nightly::{
     ProposalAct, ProposalChange, ProposalRefusal, ReportedDelta, RunLine, RunNames, RunReport,
     RunUnit, SegmentWork, UnitRecord, Waiting, folded,
 };
-use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass};
+use crate::types::{Fact, FactId, MemoryKind, Timestamp, VisibilityClass, is_import};
 
 use super::MemoryEngine;
 use super::embed_queue::open_status_connection;
@@ -807,10 +807,12 @@ fn reported(delta: CycleDelta, ground: impl Into<String>) -> ReportedDelta {
 /// Hold the retirement of each identical copy and observe the other pairs (ADR-0022 §5).
 /// `members` holds the pairs' memories as read after the listing: a pair without one is dropped.
 fn sort_pairs(record: &mut UnitRecord, pairs: &[NearPair], members: &HashMap<FactId, Fact>) {
-    // The copy to keep ranks first: the user's, then the one valid first.
+    // The copy to keep ranks first: the user's, then the one valid first. An import comes last: no
+    // session start offers it, so it stands for no other copy (#1431).
     let rank = |fact: &Fact| {
         let captured = MemoryKind::of(fact).is_captured();
-        (captured, fact.t_valid.unwrap_or(fact.t_created), fact.id)
+        let valid = fact.t_valid.unwrap_or(fact.t_created);
+        (is_import(&fact.metadata), captured, valid, fact.id)
     };
     let texts: HashMap<FactId, String> = members
         .iter()

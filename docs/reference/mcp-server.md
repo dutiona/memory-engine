@@ -669,10 +669,10 @@ in the bucket, the user level is listed by importance, as for any Home without a
 still finds every message.
 
 **No session is shown an imported note** (#1431), in a project or outside: a memory that an importer wrote, from the
-harness's memory files or another tool's store, which carries `source` in its metadata. They are old copies or records
-nobody chose to save. A project that holds nothing else reads as an empty Home: `memory: OK, nothing relevant`, unless
-the user level has something. The pinned copy of an import that the owner [promoted](#deciding-a-held-proposal) is
-shown: it carries no `source`. `recall` still finds every imported note.
+harness's memory files or another tool's store, whose `source` is `memory-dir` or `claude-mem`. They are old copies or
+records nobody chose to save. A project that holds nothing else reads as an empty Home: `memory: OK, nothing relevant`,
+unless the user level has something. The pinned copy of an import that the owner [promoted](#deciding-a-held-proposal)
+is shown: it carries no `source`. `recall` still finds every imported note.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
@@ -1195,7 +1195,7 @@ What a unit does with what it found:
 |---|---|
 | Rescoring, outcome tag | applied |
 | Promotion (a memory standing for a dense cluster of at least three different texts; copies of one text count once) | held as a proposal |
-| A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
+| A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first; an import is kept for no captured one, since no start offers it |
 | Any other near pair, an identical copy the user wrote included | observed |
 | 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
 | The same on a memory the user wrote | refused, and listed |

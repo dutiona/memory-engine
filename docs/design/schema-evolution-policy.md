@@ -251,11 +251,17 @@ index. The oracles are `migrate_v23_to_v24_adds_the_decisions`, `fresh_vs_migrat
 `the_downgrade_gives_back_v19_and_migrates_again`; `all_nine_indexes_created` stays at **49**. Postgres does not mirror
 it. A v23 binary refuses a v24 store.
 
-Rolling an image back from 24, 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
+Schema 25 (#1431) replaces one index, no data move: `idx_facts_home` holds a memory's `source` beside its `capture`, so
+that a session start, which leaves imported notes out, still finds a Home's memories without reading a fact row. The step
+reads every fact once, on top of the pre-migration copy. The oracles are `migrate_v24_to_v25_widens_the_home_index`,
+`a_home_full_text_search_reads_no_fact_row`, the goldens and `the_downgrade_gives_back_v19_and_migrates_again`;
+`all_nine_indexes_created` stays at **49**. Postgres does not mirror it. A v24 binary refuses a v25 store.
+
+Rolling an image back from 25, 24, 23, 22, 21 or 20 to 19 does not need the `memory.db.v19.bak`, which loses every event delivered
 since. With the server stopped:
 
 ```bash
-sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql
+sqlite3 -bail memory.db < crates/me-backend-sqlite/src/store/schema/downgrade_v25_to_v19.sql
 ```
 
 The file says what its exit code means, why `-bail` stays (without it `sqlite3` goes on after a failed statement, and the
@@ -270,7 +276,7 @@ tombstone. After a restore from one, the prompts are built again from the events
 erased texts stay hidden, and a prompt forgotten before can no longer be brought back. Whoever needs more stops the
 server and copies the store's files before going back.
 
-There is no direct way back from 23 to 22, nor from 22 to 21. A release at 21 is given the store at 19 and migrates it forward by itself at
+There is no direct way back from 25 to 24, nor for any other single step. A release at 21 is given the store at 19 and migrates it forward by itself at
 its start: its pre-migration copy, where a backup directory is set, then the index of step 20 over every fact. Its read-only commands refuse the store
 until it has. Nothing captured since the upgrade is lost.
 

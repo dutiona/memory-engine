@@ -22,7 +22,7 @@ lifecycle_receipts: []
 lifecycle_segments: []
 prompts: []
 config:
-  schema_version: "24"
+  schema_version: "25"
   storage_epoch: "1"
 sequences:
   scopes: 1

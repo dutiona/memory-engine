@@ -602,10 +602,57 @@ async fn a_project_of_imported_notes_says_nothing_relevant() {
     let first = start().header("ME-Event-Id", "start-1");
     let answer = server.read_context("laptop", &first, None).await;
     assert_eq!(answer.status_line(), "memory: OK, nothing relevant");
+    assert!(answer.block().unwrap().contains("`recall`"), "{answer:?}");
     let row = &injections(&server, 1).await[0];
     assert_eq!(row.settings["mode"], "listing");
     assert_eq!(row.settings["seed"]["facts"], json!([]));
     assert_eq!(row.candidates, json!([]));
+
+    // The user level is listed, without its imports.
+    let id = server
+        .seed(Some("user:alice"), "kestrel user level", json!({}))
+        .await;
+    for (metadata, fact_type) in imported() {
+        let text = "the kestrel, imported at the user level";
+        server
+            .seed_as(Some("user:alice"), text, metadata, fact_type, None)
+            .await;
+    }
+    let second = start().header("ME-Event-Id", "start-2");
+    let answer = server.read_context("laptop", &second, None).await;
+    assert_eq!(answer.status_line(), "memory: OK");
+    let rows = injections(&server, 2).await;
+    let row = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(offered(row), [id]);
+}
+
+/// The copy of an import that the owner promotes is offered: it is their choice (#1431).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_import_is_offered() {
+    let server = TestServer::start_nightly().await;
+    let (metadata, fact_type) = imported()[0].clone();
+    for text in ["squash the merge", "one commit a merge", "merge by squash"] {
+        let metadata = metadata.clone();
+        server
+            .seed_as(Some(PROJECT_HOME), text, metadata, fact_type, None)
+            .await;
+    }
+    server.backlog(PROJECT_HOME).await;
+    let run = server.operator("/nightly/run").send().await.unwrap();
+    let run: memory_engine::types::nightly::RunReport = run.json().await.unwrap();
+    let unit = run.units.iter().find(|u| !u.record.held.is_empty());
+    let unit = unit.and_then(|unit| unit.id).expect("a promotion is held");
+    let apply = server.operator(&format!("/nightly/apply/{unit}/0"));
+    let applied: Value = apply.send().await.unwrap().json().await.unwrap();
+    assert_eq!(applied["change"], "promote", "{applied}");
+
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    let offered = offered(row);
+    let copy = applied["made"].as_i64().unwrap();
+    assert!(offered.contains(&copy), "{offered:?}");
+    assert!(!offered.contains(&applied["fact_id"].as_i64().unwrap()));
 }
 
 #[tokio::test]

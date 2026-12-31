@@ -256,6 +256,32 @@ impl Fact {
 /// holds an unread one earlier (ADR-0022 §7).
 pub const HOW_TO_TAGS: [&str; 3] = ["problem-solution", "pattern", "gotcha"];
 
+/// What an importer names itself in a memory's `source`: the harness's memory files, and another
+/// memory tool's store.
+///
+/// A session start offers no imported note (ADR-0020 §10, the #1431 amendment).
+pub const IMPORT_SOURCES: [&str; 2] = ["memory-dir", "claude-mem"];
+
+/// Whether `metadata` is an imported note's: its `source` is one of [`IMPORT_SOURCES`].
+///
+/// # Examples
+///
+/// ```
+/// use me_types::types::is_import;
+/// use serde_json::json;
+///
+/// assert!(is_import(&json!({ "source": "memory-dir", "file": "merge.md" })));
+/// assert!(!is_import(&json!({ "source": "a deployment" })));
+/// assert!(!is_import(&json!({ "capture": "final_message" })));
+/// ```
+#[must_use]
+pub fn is_import(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|source| IMPORT_SOURCES.contains(&source))
+}
+
 /// What a memory is (ADR-0020 §8): a captured one names its source, any other was remembered.
 ///
 /// `recall` shows it to the model, and a consolidation unit retires only what was captured
