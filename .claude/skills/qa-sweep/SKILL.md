@@ -106,7 +106,7 @@ The gate reported pass while tests were dark or never ran.
 
 ### Class 2 — Gate incompleteness (local gate ≠ CI gate)
 
-- **Doc-links need BOTH gates**: `rustdoc -D broken_intra_doc_links` _and_ `clippy --all-features`
+- **Doc-links need BOTH gates**: `cargo doc --workspace` in both feature sets with `RUSTDOCFLAGS="-D warnings"`, _and_ `clippy --all-features`
   (the nursery `doc_link_with_quotes` lint). `cargo test --doc` checks failing examples, **not
   broken links** (#739/#259).
 - **`clippy --fix` runs default features** and silently breaks `--all-features` (it `const fn`-ed a

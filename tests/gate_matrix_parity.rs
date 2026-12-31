@@ -108,11 +108,11 @@ fn ci_gate_commands(ci_yml: &str) -> BTreeSet<String> {
     cmds
 }
 
-/// The `cargo` lines from a doc's gate-matrix fenced block. Fenced code blocks are the
-/// odd-indexed chunks of a ```` ``` ````-split; select the single one carrying the
-/// `cargo fmt --all --check` anchor (require exactly one, so a prose mention or a second
-/// example block can't silently substitute for the canonical gate block).
-fn doc_matrix_commands(doc: &str, doc_name: &str) -> BTreeSet<String> {
+/// A doc's gate-matrix fenced block. Fenced code blocks are the odd-indexed chunks of a
+/// ```` ``` ````-split; select the single one carrying the `cargo fmt --all --check` anchor (require
+/// exactly one, so a prose mention or a second example block can't silently substitute for the
+/// canonical gate block).
+fn doc_matrix<'a>(doc: &'a str, doc_name: &str) -> &'a str {
     let gate_blocks: Vec<&str> = doc
         .split("```")
         .skip(1)
@@ -127,6 +127,11 @@ fn doc_matrix_commands(doc: &str, doc_name: &str) -> BTreeSet<String> {
         gate_blocks.len()
     );
     gate_blocks[0]
+}
+
+/// The `cargo` lines of a gate-matrix block.
+fn doc_matrix_commands(matrix: &str) -> BTreeSet<String> {
+    matrix
         .lines()
         .map(norm)
         .filter(|c| c.starts_with("cargo "))
@@ -143,6 +148,12 @@ fn docs_gate_matrix_is_a_superset_of_ci() {
         "parsed zero cargo gate commands from ci.yml — the parser broke, not the docs"
     );
 
+    // The flags that make a rustdoc warning fail are no part of the command.
+    let flags = ci
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("RUSTDOCFLAGS: "))
+        .expect("ci.yml's docs job sets RUSTDOCFLAGS");
+
     for doc_name in [
         "CLAUDE.md",
         "AGENTS.md",
@@ -151,7 +162,12 @@ fn docs_gate_matrix_is_a_superset_of_ci() {
     ] {
         let doc = std::fs::read_to_string(root.join(doc_name))
             .unwrap_or_else(|e| panic!("read {doc_name}: {e}"));
-        let doc_cmds = doc_matrix_commands(&doc, doc_name);
+        let matrix = doc_matrix(&doc, doc_name);
+        assert!(
+            matrix.contains(&format!("export RUSTDOCFLAGS={flags}\n")),
+            "{doc_name}'s gate matrix does not export ci.yml's RUSTDOCFLAGS ({flags})"
+        );
+        let doc_cmds = doc_matrix_commands(matrix);
         let missing: Vec<&String> = ci_cmds.difference(&doc_cmds).collect();
         assert!(
             missing.is_empty(),
