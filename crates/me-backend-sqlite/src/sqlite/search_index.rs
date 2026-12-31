@@ -1579,4 +1579,101 @@ mod hnsw_tests {
         assert_eq!(be.hnsw.as_ref().unwrap().active_count(), 3);
         assert_eq!(be.hnsw.as_ref().unwrap().tombstone_count(), 0);
     }
+
+    /// The owner's decision on a nightly proposal reaches the vector index: after each `apply` and
+    /// each revert it holds the active memories and no other. A search would not tell: the store
+    /// filters what the index offers, and answers alone when that is too little.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the write guard is held for the transaction it owns"
+    )]
+    #[tokio::test]
+    async fn a_nightly_decision_reaches_the_index() {
+        use me_storage::ConsolidationStore as _;
+        use me_types::types::cycle_report::CycleDelta;
+        use me_types::types::nightly::{ProposalAct, ReportedDelta, UnitRecord};
+        use me_types::types::{EmbeddingFingerprint, PromotionProvenance};
+
+        let mut copy = fact("Use  ninja", [1.0, 0.0, 0.0, 0.0]);
+        copy.metadata = serde_json::json!({ "capture": "final_message" });
+        let pool = seeded(&[
+            fact("use ninja", [1.0, 0.0, 0.0, 0.0]),
+            copy,
+            fact("squash the merge", [0.0, 0.0, 1.0, 0.0]),
+        ]);
+        let now = Timestamp::now();
+        let provenance = PromotionProvenance {
+            source_count: 3,
+            session_count: 1,
+            date_range_start: now,
+            date_range_end: now,
+            confidence: 1.0,
+            method_version: "test".into(),
+            representative_ids: vec![3],
+        };
+        let held = [
+            CycleDelta::Supersede {
+                old_id: 2,
+                new_id: 1,
+            },
+            CycleDelta::Promote {
+                fact_id: 3,
+                provenance,
+            },
+        ]
+        .map(|delta| ReportedDelta {
+            delta,
+            ground: "test".into(),
+            before: None,
+        });
+        let record = UnitRecord {
+            run: "2026-12-31T01:00:00.000000Z".into(),
+            home: 1,
+            backend: "test".into(),
+            started_at: now,
+            ended_at: now,
+            failed: None,
+            read: Vec::new(),
+            more: false,
+            segments: Vec::new(),
+            no_summary: Vec::new(),
+            applied: Vec::new(),
+            held: held.into(),
+            refused: Vec::new(),
+            observed: Vec::new(),
+            observed_total: 0,
+            pairs_complete: true,
+        };
+        let unit = {
+            let conn = pool.write();
+            let model = EmbeddingFingerprint::new("mock", "test", DIM);
+            let tx = conn.unchecked_transaction().unwrap();
+            crate::store::embedding_meta::record_if_absent(&tx, &model, DIM).unwrap();
+            let unit = crate::store::nightly::insert_unit(&tx, &record).unwrap();
+            tx.commit().unwrap();
+            unit
+        };
+        let be = backend_with_ann(pool, 0);
+        let decide = async |position, act| {
+            let decided = be.decide_nightly_proposal(unit, position, act, DIM).await;
+            decided.unwrap().decision.made
+        };
+        let indexed = || {
+            let (_, slots) = be.hnsw.as_ref().unwrap().mapping_snapshot();
+            let mut ids: Vec<i64> = slots.into_keys().collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        assert_eq!(indexed(), [1, 2, 3]);
+        decide(0, ProposalAct::Apply).await;
+        assert_eq!(indexed(), [1, 3]);
+        decide(0, ProposalAct::Revert).await;
+        assert_eq!(indexed(), [1, 2, 3]);
+
+        let pinned = decide(1, ProposalAct::Apply).await.unwrap();
+        assert_eq!(indexed(), [1, 2, 3, pinned]);
+        decide(1, ProposalAct::Revert).await;
+        assert_eq!(indexed(), [1, 2, 3]);
+    }
 }
