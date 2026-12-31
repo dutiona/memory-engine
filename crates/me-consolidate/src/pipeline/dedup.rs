@@ -1011,9 +1011,10 @@ mod tests {
             .collect()
     }
 
-    /// A memory that is merged away takes no other with it: a third one near it alone stays.
+    /// Once merged away, a memory is compared no further: one it has not met yet stays. One it
+    /// took before that is gone, so the order counts: here it meets `kept` first.
     #[test]
-    fn a_memory_merged_away_takes_no_other() {
+    fn a_memory_merged_away_is_compared_no_further() {
         let (conn, dim) = setup();
         // 20 degrees apart: each is near its neighbour, the two ends are not near each other.
         let kept = insert_fact(&conn, dim, "kept", vec![1.0, 0.0, 0.0, 0.0], 0.9);
