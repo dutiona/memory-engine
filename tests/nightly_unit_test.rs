@@ -1925,27 +1925,41 @@ async fn a_revert_reaches_through_a_chain_of_copies() {
 }
 
 /// A promotion is reverted also after its source was retired as a copy: the text keeps the
-/// memory the source was retired for.
+/// memory the source was retired for. Not once that memory's text was forgotten elsewhere.
 #[tokio::test]
 async fn a_promotion_is_reverted_after_its_source_was_retired_as_a_copy() {
-    let store = Store::new().await;
-    let (unit, note) = store.held_promotion().await;
-    let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
-    let own = store
-        .add("How to rebase: fetch first", E1, remembered())
-        .await;
-    let next = store.prepare(run(2)).await;
-    let next = store.engine.commit_unit(&next, &[]).await.unwrap();
-    let retire = held(note, own);
-    let position = next.record.held.iter().position(|held| *held == retire);
-    let retire = store.decide(next.id.unwrap(), position.unwrap(), ProposalAct::Apply);
-    retire.await.unwrap();
+    for forgotten in [false, true] {
+        let store = Store::new().await;
+        let (unit, note) = store.held_promotion().await;
+        let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        let copy = applied.made.unwrap();
+        let own = store
+            .add("How to rebase: fetch first", E1, remembered())
+            .await;
+        let next = store.prepare(run(2)).await;
+        let next = store.engine.commit_unit(&next, &[]).await.unwrap();
+        let retire = held(note, own);
+        let position = next.record.held.iter().position(|held| *held == retire);
+        let retire = store.decide(next.id.unwrap(), position.unwrap(), ProposalAct::Apply);
+        retire.await.unwrap();
+        if forgotten {
+            store.sql(&format!(
+                "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+                 SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {own}"
+            ));
+        }
 
-    let reverted = store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+        let reverted = store.decide(unit, 0, ProposalAct::Revert).await;
 
-    assert_eq!(reverted.state(), "reverted");
-    assert!(store.expired(applied.made.unwrap()) && store.expired(note));
-    assert!(!store.expired(own));
+        if forgotten {
+            let refused = refusal(reverted);
+            assert_eq!(refused, ProposalRefusal::AppliedChanged("memory", copy));
+            continue;
+        }
+        assert_eq!(reverted.unwrap().state(), "reverted");
+        assert!(store.expired(copy) && store.expired(note));
+        assert!(!store.expired(own));
+    }
 }
 
 /// A text that two runs propose for one Home takes one place: a decision on either closes both.

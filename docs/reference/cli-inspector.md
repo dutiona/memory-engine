@@ -317,7 +317,8 @@ held 17/0: promote memory 812: the most important of 4 similar memories
 - A proposal waits while it is undecided and the store still holds what its `apply` needs. One whose memory was retired,
   moved, pinned or forgotten since is neither shown nor counted; `nightly show <unit>/<position>` still prints it.
 - One check of `apply` needs the server's denylist, which this command does not read: a promotion whose text today's
-  redaction would change is shown, and `apply` refuses it with that reason. `reject` closes it.
+  redaction would change is shown, and `apply` refuses it with that reason. `reject` closes it, and with it any other
+  promotion of the same text in that Home, also one whose metadata is clean: `nightly show <run>` lists them.
 - A text that two runs propose for one Home is shown once: a decision on either closes both.
 - A copy that a waiting promotion would pin is not counted until that promotion is decided: retired first, it would take
   the promotion with it.

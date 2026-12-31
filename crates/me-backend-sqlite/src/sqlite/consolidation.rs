@@ -259,6 +259,16 @@ struct IndexNotice {
     expire: Option<i64>,
 }
 
+/// Whether a forget blocks one of `texts`.
+fn any_blocked(conn: &rusqlite::Connection, texts: &[String]) -> Result<bool> {
+    for text in texts {
+        if tombstones::blocks(conn, text)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Decide the proposal at `unit`/`position` inside the caller's transaction (#1396): check,
 /// write the change and keep the decision, or refuse and write nothing.
 ///
@@ -296,9 +306,9 @@ fn decide(
         match held.delta {
             CycleDelta::Promote { fact_id, .. } => {
                 // The text must not lose its last memory: the source, or its copy, still stands.
-                if texts_kept(conn, fact_id, home, now)?.is_none() {
+                let Some(mut texts) = texts_kept(conn, fact_id, home, now)? else {
                     return refused(ProposalRefusal::Changed(fact_id));
-                }
+                };
                 // The pinned copy stands as the decision wrote it, or the revert is refused.
                 let Some(copy) = still(standing(conn, made, home, now))? else {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
@@ -306,7 +316,8 @@ fn decide(
                 if !copy.is_pinned {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 }
-                if tombstones::blocks(conn, &copy.content)? {
+                texts.push(copy.content);
+                if any_blocked(conn, &texts)? {
                     return refused(ProposalRefusal::AppliedChanged("memory", made));
                 }
                 facts.expire(made, now)?;
@@ -341,10 +352,8 @@ fn decide(
                 };
                 // A forget of any of these texts since then stays a forget, whatever the case.
                 texts.push(copy.content);
-                for text in &texts {
-                    if tombstones::blocks(conn, text)? {
-                        return changed(old_id);
-                    }
+                if any_blocked(conn, &texts)? {
+                    return changed(old_id);
                 }
                 let restored = conn
                     .execute(
