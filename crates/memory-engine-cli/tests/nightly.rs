@@ -1172,7 +1172,7 @@ async fn copies_are_applied_one_by_one() {
             copies[1]
         ))
         .stderr(predicate::str::contains(format!(
-            "stopped at {}, 1 not decided; run the same command to go on",
+            "stopped at {}, 1 not confirmed; run the same command to go on",
             copies[2]
         )))
         .stderr(predicate::str::contains("the server answered 503"));

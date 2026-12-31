@@ -47,8 +47,8 @@ error: the store is in use by another process (/data/memory.db.store-lock is loc
   `relane`, `unforget`. Stop the server first.
 - **Never take it** (read-only, safe beside a live server): `stats`, `inspect`, `explain`, `query`, `dump`,
   `outcome-counts`, `export` in every format, `schema`, `migrate --check`, `status`, `nightly list`, `nightly show`,
-  `nightly next`, and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`), which opens no store: the running
-  server does its writing.
+  `nightly next`, and what `nightly` asks of the server (a run, `apply`, `reject`, `revert`): the running server does
+  its writing, and the command at most reads the store.
 
 The lock is released when its holder exits, even when killed. The lock file is never deleted. It holds between
 processes and containers on one host that share the store's volume, never across hosts or on a network filesystem.
@@ -318,6 +318,7 @@ held 17/0: promote memory 812: the most important of 4 similar memories
   moved, pinned or forgotten since is neither shown nor counted; `nightly show <unit>/<position>` still prints it.
 - One check of `apply` needs the server's denylist, which this command does not read: a promotion whose text today's
   redaction would change is shown, and `apply` refuses it with that reason. `reject` closes it.
+- A text that two runs propose for one Home is shown once: a decision on either closes both.
 - A copy that a waiting promotion would pin is not counted until that promotion is decided: retired first, it would take
   the promotion with it.
 - `--format plain`: the lines of `nightly show` and `shown_at=` for each, then `promotions=` and `copies=`.
@@ -333,11 +334,12 @@ memory-engine-cli --db <db> nightly revert 17/1
 memory-engine-cli --db <db> nightly apply --copies
 ```
 
-Each asks the running server and opens no store. `apply` makes the change the proposal names, after the server has
-checked it against the store as it is now; `reject` records the refusal, and the same change is not held again; `revert`
-undoes an applied proposal while what it wrote still stands as written. Each prints the decision
-(`applied 17/1 (<when>)`; the whole record with `--format json`). A refusal exits 1 with the server's sentence, such as
-`memory 77 changed since the report` or `the proposal is already applied`.
+Each asks the running server; only `apply --copies` also reads the store's file, for what waits, as `next` does.
+`apply` makes the change the proposal names, after the server has checked it against the store as it is now; `reject`
+records the refusal, and the same change is not held again; `revert` undoes an applied proposal while what it wrote
+still stands as written. Given an address, each prints the decision (`applied 17/1 (<when>)`; the whole record with
+`--format json`). A refusal exits 1 with the server's sentence, such as `memory 77 changed since the report` or `the
+proposal is already applied`.
 
 `apply --copies` asks the server to apply every retirement that `nightly next` counts, one after the other, as `apply`
 does for one: the server compares the two texts again each time, lets a session start go first, and keeps one decision
@@ -345,7 +347,7 @@ each. `revert` undoes any of them alone, also when the memory it was retired for
 copy. It prints the ones refused, then `207 applied, 1 refused`; `nightly list`
 names each one applied. `--format plain` prints `refused.<unit>/<position>=<sentence>`, `applied=` and `refused=`,
 `--format json` `{applied, refused}` with the decisions and the sentences by address. A refusal does not end it. When
-the server goes away in the middle, it prints what was done, then says how many are left and exits 1: what was done
+the server goes away in the middle, it prints what was done, then says how many were not confirmed and exits 1: what was done
 stays, and the same command does the rest.
 
 Every `nightly` command needs `--db`. `list`, `show` and `next` read the store and ask the server nothing. A run request and

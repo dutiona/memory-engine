@@ -10,7 +10,7 @@ use me_types::types::nightly::{
 };
 use me_types::types::{FactId, HOW_TO_TAGS, MemoryKind, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{ScopeStore, classify, tombstones};
 
@@ -289,12 +289,15 @@ pub fn waiting(conn: &Connection, now: Timestamp) -> Result<Waiting> {
 
     let worth = worth(conn, &ids)?;
     promotions.sort_by(|(a, a_unit, a_position, _), (b, b_unit, b_position, _)| {
-        let ((a_shown, a_importance), (b_shown, b_importance)) = (worth[a], worth[b]);
-        b_shown
-            .cmp(&a_shown)
-            .then(b_importance.total_cmp(&a_importance))
+        let (a, b) = (&worth[a], &worth[b]);
+        b.shown_at
+            .cmp(&a.shown_at)
+            .then(b.importance.total_cmp(&a.importance))
             .then((a_unit, a_position).cmp(&(b_unit, b_position)))
     });
+    // A decision on one promotion speaks for its text in its Home ([`decided`]): shown once.
+    let mut texts = HashSet::new();
+    promotions.retain(|(id, ..)| texts.insert(&worth[id].text));
     let waiting = promotions.len();
     let next = promotions
         .into_iter()
@@ -302,7 +305,7 @@ pub fn waiting(conn: &Connection, now: Timestamp) -> Result<Waiting> {
         .map(|(id, unit, position, held)| {
             Ok(NextProposal {
                 proposal: proposal(conn, unit, position, held)?,
-                shown_at: worth[&id].0,
+                shown_at: worth[&id].shown_at,
             })
         })
         .collect::<Result<_>>()?;
@@ -313,9 +316,18 @@ pub fn waiting(conn: &Connection, now: Timestamp) -> Result<Waiting> {
     })
 }
 
-/// What orders the promotions of the memories `ids`: when a session start was last served each,
-/// and its importance. One scan of `recall_injections`, read as [`signals`] reads it.
-fn worth(conn: &Connection, ids: &[FactId]) -> Result<HashMap<FactId, (Option<Timestamp>, f64)>> {
+/// What orders the promotions that wait, and tells which are of one text.
+struct Worth {
+    /// When a session start was last served the memory.
+    shown_at: Option<Timestamp>,
+    importance: f64,
+    /// Its Home and the hash of its text.
+    text: (i64, String),
+}
+
+/// The [`Worth`] of each memory of `ids`. One scan of `recall_injections`, read as [`signals`]
+/// reads it.
+fn worth(conn: &Connection, ids: &[FactId]) -> Result<HashMap<FactId, Worth>> {
     let mut stmt = conn
         .prepare(
             "WITH served AS (
@@ -323,15 +335,19 @@ fn worth(conn: &Connection, ids: &[FactId]) -> Result<HashMap<FactId, (Option<Ti
                    FROM recall_injections r, json_each(r.items) i
                   WHERE json_type(r.items, i.fullkey || '.fact') = 'integer'
                   GROUP BY 1)
-             SELECT f.id, s.at, f.importance
+             SELECT f.id, s.at, f.importance, f.scope_id, f.content_hash
                FROM facts f LEFT JOIN served s ON s.fact = f.id
               WHERE f.id IN (SELECT value FROM json_each(?1))",
         )
         .map_err(classify)?;
     stmt.query_map([serde_json::to_string(ids)?], |row| {
         let shown: Option<String> = row.get(1)?;
-        let shown = super::parse_optional_timestamp(shown.as_deref())?;
-        Ok((row.get(0)?, (shown, row.get(2)?)))
+        let worth = Worth {
+            shown_at: super::parse_optional_timestamp(shown.as_deref())?,
+            importance: row.get(2)?,
+            text: (row.get(3)?, row.get(4)?),
+        };
+        Ok((row.get(0)?, worth))
     })
     .map_err(classify)?
     .collect::<rusqlite::Result<_>>()
@@ -944,7 +960,7 @@ mod tests {
             "another concept",
             r#"{"concepts":["what-changed"]}"#,
         );
-        // The cycle reads the tags from a list only, and so does the signal.
+        // The signal reads the tags from a list only.
         memory(&conn, 9, "no list", r#"{"concepts":"gotcha"}"#);
         memory(
             &conn,

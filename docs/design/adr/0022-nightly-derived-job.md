@@ -220,7 +220,8 @@ it. The decisions above stand; this note records how they were read and what is 
     the memory kept still stands and no forget blocks either text.
   - The vector index is told after the commit; if it fails, the decision stands and the answer says so.
 - §7 and §9 (#1429, 2026-12-31): a rehearsal of one night on a real store held 995 proposals, of which 698 for a tag
-  alone, 208 retirements of identical copies and 89 groups. So the tag's own proposal (`how-to-tag-v1`) is gone, and
+  alone, 208 retirements of identical copies and 89 groups. So the tag's own proposal (`how-to-tag-v1`) is gone (that
+  night was dry, and the job had not run in service, so no kept report holds one), and
   - `nightly next` reads the queue over every kept run, ten at a time. Nothing is dropped and no state is kept for it: a
     proposal waits while it is undecided and the store still holds what `apply` checks. The denylist is the server's:
     a promotion that today's redaction would change is shown until the owner rejects it.
@@ -229,8 +230,8 @@ it. The decisions above stand; this note records how they were read and what is 
   - A copy that leads a waiting promotion is held back until that is decided. Retired first, it would end the promotion,
     whose text would then stay unpromoted without anybody having said so.
   - **Revert (#1396) reaches through a chain.** "The memory kept still stands" also holds when an applied decision
-    retired it since for an identical one that stands: a copy comes back alone, whatever the other copies' state. The
-    same goes for the source of a promotion.
+    retired it since for an identical one that stands. So a copy comes back alone while others of its text stay
+    retired by a decision; a forget of one of these texts still ends it. The same goes for the source of a promotion.
 
 ## Evidence
 

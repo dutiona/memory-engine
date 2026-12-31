@@ -1947,3 +1947,37 @@ async fn a_promotion_is_reverted_after_its_source_was_retired_as_a_copy() {
     assert!(store.expired(applied.made.unwrap()) && store.expired(note));
     assert!(!store.expired(own));
 }
+
+/// A text that two runs propose for one Home takes one place: a decision on either closes both.
+#[tokio::test]
+async fn a_text_proposed_twice_is_shown_once() {
+    let store = Store::new().await;
+    let lead = async |hour, vector, importance, similar: [&str; 2]| {
+        let opts = AddFactOptions {
+            base_importance: Some(importance),
+            ..captured()
+        };
+        let lead = store.add("use ninja", vector, opts).await;
+        for text in similar {
+            store.add(text, vector, captured()).await;
+        }
+        let unit = store.prepare(run(hour)).await;
+        let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(promotions(&unit.record)[0].0, lead);
+        lead
+    };
+    lead(1, E1, 0.8, ["ninja builds it", "we build with ninja"]).await;
+    let second = lead(2, E2, 0.9, ["ninja, never make", "build by ninja"]).await;
+
+    let waiting = read_nightly_next(&store.db).unwrap();
+
+    assert_eq!((waiting.promotions, waiting.next.len()), (1, 1));
+    let shown = &waiting.next[0].proposal;
+    assert_eq!(shown.memories[0].id, second, "the one that comes first");
+    let (unit, position) = (shown.unit, shown.position);
+    store
+        .decide(unit, position, ProposalAct::Reject)
+        .await
+        .unwrap();
+    assert_eq!(read_nightly_next(&store.db).unwrap().promotions, 0);
+}

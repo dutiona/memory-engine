@@ -396,7 +396,7 @@ async fn apply_copies(args: &NightlyArgs, db: &Path, format: OutputFormat) -> an
             Ok(Err(why)) => refused.push((format!("{unit}/{position}"), why)),
             Err(error) => {
                 stopped = Err(error.context(format!(
-                    "stopped at {unit}/{position}, {} not decided; run the same command to go on",
+                    "stopped at {unit}/{position}, {} not confirmed; run the same command to go on",
                     copies.len() - done
                 )));
                 break;

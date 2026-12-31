@@ -398,7 +398,7 @@ fn decide(
             else {
                 return refused(ProposalRefusal::Changed(*fact_id));
             };
-            // The copy carries its source's tags: no unit proposes it in its turn.
+            // Marked as read: no unit groups the copy with its source, or proposes it in its turn.
             facts.mark_dream_cycled(&[copy], 0, now)?;
             notice.insert = Some((copy, embedding));
             Some(copy)
