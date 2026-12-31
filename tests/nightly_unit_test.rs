@@ -4,8 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use memory_engine::error::{CycleError, MemoryError};
+use memory_engine::traits::{
+    ConsolidationConfig, EmbeddingProvider, SummarizableContent, SummaryGenerator,
+};
 use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
 use memory_engine::types::nightly::{
     Decision, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, ProposalChange, ProposalRefusal,
@@ -58,11 +62,21 @@ impl Store {
     }
 
     async fn add(&self, content: &str, vector: [f32; DIM], opts: AddFactOptions) -> i64 {
+        self.add_at(P, content, vector, opts).await
+    }
+
+    async fn add_at(
+        &self,
+        home: &str,
+        content: &str,
+        vector: [f32; DIM],
+        opts: AddFactOptions,
+    ) -> i64 {
         let request = AddFactRequest {
             content: content.into(),
             fact_type: FactType::Semantic,
             source_event_id: None,
-            scope: Some(P.into()),
+            scope: Some(home.into()),
             opts: Some(opts),
         };
         let declared = EmbeddingFingerprint::new("mock", "test", DIM);
@@ -79,8 +93,13 @@ impl Store {
     }
 
     async fn class(&self) -> VisibilityClass {
+        self.class_of(P).await
+    }
+
+    async fn class_of(&self, home: &str) -> VisibilityClass {
         let id = |path| self.engine.resolve_scope_path(path).unwrap();
-        self.engine.visibility_class(id(P), id(USER)).await.unwrap()
+        let (home, user) = (id(home), id(USER));
+        self.engine.visibility_class(home, user).await.unwrap()
     }
 
     async fn prepare(&self, run: Timestamp) -> PreparedUnit {
@@ -290,6 +309,21 @@ async fn the_same_text_is_held_and_a_changed_number_is_only_observed() {
     );
     assert!(record.observed[0].similarity.unwrap() > 0.99);
     assert_eq!((record.observed_total, record.pairs_complete), (1, true));
+}
+
+/// A unit whose memories have more near pairs than one listing returns says so (#1277).
+#[tokio::test]
+async fn a_unit_says_when_its_list_of_pairs_was_cut() {
+    let store = Store::new().await;
+    for i in 0..512 {
+        store.add(&format!("memory {i}"), E1, captured()).await;
+    }
+    // The first 256 have 32,640 pairs among them; the next 256 have as many, and 65,536 with the
+    // first: more than the 50,000 of one listing.
+    let first = store.unit(run(1)).await;
+    let second = store.unit(run(2)).await;
+    assert_eq!((first.read.len(), second.read.len()), (256, 256));
+    assert_eq!((first.pairs_complete, second.pairs_complete), (true, false));
 }
 
 #[tokio::test]
@@ -1139,6 +1173,89 @@ async fn a_reverted_retirement_is_active_again_and_its_edge_expired() {
     }
 }
 
+/// A revert undoes its own decision, whatever else is applied: beside it in its unit, or at the
+/// same position of another.
+#[tokio::test]
+async fn a_revert_leaves_the_other_applied_decisions() {
+    let store = Store::new().await;
+    let mut applied = Vec::new();
+    for (hour, pairs) in [(1, vec![E2, E4]), (2, vec![E3])] {
+        for vector in &pairs {
+            for _ in 0..2 {
+                let text = format!("a memory along {vector:?}");
+                store.add(&text, *vector, captured()).await;
+            }
+        }
+        let unit = store.prepare(run(hour)).await;
+        let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(unit.record.held.len(), pairs.len(), "{:?}", unit.record);
+        for position in 0..pairs.len() {
+            let decision = store.decide(unit.id.unwrap(), position, ProposalAct::Apply);
+            applied.push(decision.await.unwrap());
+        }
+    }
+
+    for n in 0..applied.len() {
+        let Decision { unit, position, .. } = applied[n];
+        let reverted = store.decide(unit, position, ProposalAct::Revert).await;
+        assert_eq!(reverted.unwrap().state(), "reverted");
+        for (m, decision) in applied.iter().enumerate() {
+            let stands = m > n;
+            let (unit, position) = (decision.unit, decision.position);
+            let kept = store.rows(&format!(
+                "SELECT reverted_at IS NULL FROM nightly_decisions
+                  WHERE unit = {unit} AND position = {position}"
+            ));
+            assert_eq!(
+                kept,
+                [vec![Value::Integer(stands.into())]],
+                "{unit}/{position}"
+            );
+            assert_eq!(store.expired(decision.fact_id), stands, "{unit}/{position}");
+        }
+    }
+}
+
+/// What a consolidation asks for its summaries, which these tests never reach.
+struct NoSummaries;
+impl SummaryGenerator for NoSummaries {
+    fn summarize(&self, _: &[SummarizableContent<'_>]) -> Result<String, MemoryError> {
+        unreachable!("no cluster is that large")
+    }
+}
+impl EmbeddingProvider for NoSummaries {
+    fn embed(&self, _: &str) -> Result<Vec<f32>, MemoryError> {
+        unreachable!("no summary to embed")
+    }
+    fn fingerprint(&self) -> EmbeddingFingerprint {
+        EmbeddingFingerprint::new("mock", "test", DIM)
+    }
+}
+
+/// A retired memory that comes back lies below what the last consolidation compared: the next one
+/// compares it again (#1080).
+#[tokio::test]
+async fn a_reverted_retirement_is_compared_again() {
+    let store = Store::new().await;
+    let consolidated = async || {
+        let config = ConsolidationConfig::builder().min_cluster_size(100).build();
+        let (generator, embedder) = (Arc::new(NoSummaries), Arc::new(NoSummaries));
+        let stats = store.engine.consolidate(generator, embedder, &config).await;
+        stats.unwrap().duplicates_removed
+    };
+    // Below and above the pair, so that what was compared neither begins nor ends with it.
+    store.add("never force push", E3, captured()).await;
+    let (unit, copy, first) = store.held_retirement().await;
+    store.add("use ninja", E4, captured()).await;
+    store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    assert_eq!(consolidated().await, 0, "the copy is retired");
+
+    store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+    assert_eq!(consolidated().await, 1);
+    assert_ne!(store.expired(copy), store.expired(first));
+    assert_eq!(consolidated().await, 0);
+}
+
 #[tokio::test]
 async fn revert_refuses_what_changed_since_and_writes_nothing() {
     // After the apply: what happened to the retired copy (2), the kept memory (1) or the edge.
@@ -1201,6 +1318,34 @@ async fn revert_refuses_what_changed_since_and_writes_nothing() {
         );
         assert_eq!(store.state(), before, "{change}");
     }
+}
+
+/// A promotion looks for a pinned memory with its text, active and in its own Home: no other
+/// pinned memory stands in its way.
+#[tokio::test]
+async fn a_promotion_is_refused_for_a_pinned_copy_in_its_home_alone() {
+    let pinned = || AddFactOptions {
+        pinned: Some(true),
+        ..remembered()
+    };
+    let text = "how to rebase: fetch first";
+    let store = Store::new().await;
+    let (unit, note) = store.held_promotion().await;
+    store.add_at(USER, text, E1, pinned()).await;
+    store.add("another pinned text", E2, pinned()).await;
+    let gone = store.add(text, E1, pinned()).await;
+    let twin = store.add(text, E1, pinned()).await;
+    let expire = |id| format!("UPDATE facts SET t_expired = t_created WHERE id = {id}");
+    store.sql(&expire(gone));
+
+    let before = store.state();
+    let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
+    assert_eq!(refused, ProposalRefusal::Changed(note));
+    assert_eq!(store.state(), before);
+
+    store.sql(&expire(twin));
+    let decision = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+    assert_eq!(decision.state(), "applied");
 }
 
 /// Two asks at once decide once: one is done, the other is refused, and one copy is pinned.
@@ -1459,4 +1604,90 @@ async fn an_erased_memory_takes_its_refusal_with_it() {
     let record = store.unit(run(2)).await;
     assert_eq!(record.held, [held(again, first)]);
     assert_eq!(record.refused, []);
+}
+
+/// A rejected promotion speaks for its text in its Home: a copy of that text is not held there
+/// again. Another text there, the same text in another Home, and a text of which only a retirement
+/// was rejected still are.
+#[tokio::test]
+async fn a_decided_promotion_counts_for_its_text_in_its_home_alone() {
+    const OTHER: &str = "user:alice/project:other";
+    let store = Store::new().await;
+    store.engine.ensure_scope_path(OTHER).await.unwrap();
+    // Three similar memories, of which the first is the most important: a unit proposes it.
+    let group = async |home: &str, vector, texts: [&str; 3]| {
+        let mut first = None;
+        for (text, importance) in texts.into_iter().zip([0.9, 0.5, 0.5]) {
+            let opts = AddFactOptions {
+                base_importance: Some(importance),
+                ..captured()
+            };
+            let id = store.add_at(home, text, vector, opts).await;
+            first.get_or_insert(id);
+        }
+        first.unwrap()
+    };
+    let unit_of = async |home: &str, hour| {
+        let class = store.class_of(home).await;
+        let unit = store.engine.prepare_unit(class, run(hour)).await.unwrap();
+        store.engine.commit_unit(&unit, &[]).await.unwrap()
+    };
+    let promoted = |deltas: &[ReportedDelta]| -> BTreeMap<i64, usize> {
+        let at = deltas.iter().enumerate();
+        at.filter_map(|(position, reported)| match reported.delta {
+            CycleDelta::Promote { fact_id, .. } => Some((fact_id, position)),
+            _ => None,
+        })
+        .collect()
+    };
+
+    let ninja = group(
+        P,
+        E1,
+        ["use ninja", "ninja builds it", "we build with ninja"],
+    )
+    .await;
+    let port = group(
+        P,
+        E3,
+        ["the port is 8080", "it serves on 8080", "8080 is its port"],
+    )
+    .await;
+    for _ in 0..2 {
+        store.add("run the linter", E4, captured()).await;
+    }
+    let first = unit_of(P, 1).await;
+    let (unit, at) = (first.id.unwrap(), promoted(&first.record.held));
+    assert_eq!(at.keys().collect::<Vec<_>>(), [&ninja, &port]);
+    let is_retirement = |held: &ReportedDelta| matches!(held.delta, CycleDelta::Supersede { .. });
+    let copy = first.record.held.iter().position(is_retirement).unwrap();
+    for position in [at[&ninja], copy] {
+        store
+            .decide(unit, position, ProposalAct::Reject)
+            .await
+            .unwrap();
+    }
+
+    let again = group(P, E1, ["use ninja", "ninja it is", "ninja, never make"]).await;
+    let new = group(
+        P,
+        E2,
+        ["squash the merge", "one commit a merge", "merge by squash"],
+    )
+    .await;
+    let linter = group(P, E4, ["run the linter", "lint first", "the linter runs"]).await;
+    let second = unit_of(P, 2).await.record;
+    let held = promoted(&second.held);
+    assert_eq!(held.keys().collect::<Vec<_>>(), [&new, &linter]);
+    let refused = promoted(&second.refused);
+    assert_eq!(refused.keys().collect::<Vec<_>>(), [&again]);
+    let elsewhere = group(OTHER, E1, ["use ninja", "ninja it is", "ninja, never make"]).await;
+    let other = promoted(&unit_of(OTHER, 3).await.record.held);
+    assert_eq!(other.keys().collect::<Vec<_>>(), [&elsewhere]);
+
+    let applied = store
+        .decide(unit, at[&port], ProposalAct::Apply)
+        .await
+        .unwrap();
+    assert_eq!((applied.fact_id, applied.state()), (port, "applied"));
 }
