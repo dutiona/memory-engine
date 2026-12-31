@@ -56,8 +56,8 @@ jobs:
     name: Docs (rustdoc warnings)
     runs-on: ubuntu-latest
     # `cargo test --doc` runs doc examples but never checks links; rustdoc's lints do (broken and
-    # public-to-private intra-doc links among them), and -D warnings makes each one fatal. Workspace-wide
-    # here only: the local gate keeps the core-crate rows (Michaël, 2026-12-10: "in CI yes, in local gates no").
+    # public-to-private intra-doc links among them), and -D warnings makes each one fatal. The local
+    # gate runs the same two commands.
     env:
       RUSTDOCFLAGS: "-D warnings"
     steps:

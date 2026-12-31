@@ -35,9 +35,9 @@ cargo test -p memory-engine                                            # Test th
 cargo check -p memory-engine                                           # Facade-alone, default — the TRUE archive-OFF gate (#978)
 cargo check -p memory-engine --no-default-features --features backend-sqlite  # Facade-alone, no-default
 cargo check --locked --all-targets --all-features -p me-backend-postgres -p memory-engine-embed  # Mixed backend packages: one feature set unified across sqlite and postgres (#1224)
-export RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
-cargo doc --no-deps -p memory-engine                                   # Docs, default features (core crate only; #915 widens to --workspace)
-cargo doc --no-deps -p memory-engine --all-features                    # Docs, all features
+export RUSTDOCFLAGS="-D warnings"
+cargo doc --no-deps --workspace --locked                               # Docs, default features: a rustdoc warning fails it, in every crate
+cargo doc --no-deps --workspace --all-features --locked                # Docs, all features
 cargo deny check                                                       # Supply-chain
 uv run --locked sphinx-build -b html -W --keep-going -E docs docs/_build  # Sphinx site: a warning fails it (#1046); local only, no CI job runs Sphinx
 sh utils/scripts/check-shared-adrs.sh                                  # ADR-0015 and ADR-0017 match knowledge-base's copies (#948); for a pair of changes, pass the other branch's commit
