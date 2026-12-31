@@ -1,6 +1,6 @@
 //! `nightly` asks the running server for a run of the nightly job (#1289). Its report is shown
 //! as `status` shows the last run. `nightly list` and `nightly show` read what the store keeps of
-//! every run (#1365), read-only, as `status` does.
+//! every run (#1365), and `nightly next` what waits (#1429), read-only, as `status` does.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,8 +9,8 @@ use anyhow::Context as _;
 use memory_engine::CycleDelta;
 use memory_engine::types::Timestamp;
 use memory_engine::types::nightly::{
-    Decision, KeptRun, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine, RunNames,
-    RunReport, RunUnit,
+    Decision, KeptRun, NextProposal, NightlyTrigger, NoSummary, Proposal, ReportedDelta, RunLine,
+    RunNames, RunReport, RunUnit, Waiting,
 };
 use reqwest::{Client, StatusCode, redirect};
 
@@ -51,11 +51,19 @@ enum Review {
         /// A run's key, or a proposal's address `<unit>/<position>`
         what: String,
     },
+    /// Show the next ten promotions to judge, of every kept run, with their memories: first
+    /// what a session start was served last, then the most important
+    Next,
     /// Apply one held proposal: asked of the running server, which checks it against the store
     /// as it is now
     Apply {
         /// The proposal's address `<unit>/<position>`, as `show` prints it
-        proposal: String,
+        #[arg(required_unless_present = "copies")]
+        proposal: Option<String>,
+
+        /// Apply every waiting retirement of an identical copy instead, one decision each
+        #[arg(long, conflicts_with = "proposal")]
+        copies: bool,
     },
     /// Refuse one held proposal: the same change is not held again
     Reject {
@@ -84,12 +92,14 @@ fn address(what: &str) -> anyhow::Result<(i64, usize)> {
     ))
 }
 
-/// Ask the server for a run, or read the store's kept runs for `list` and `show`.
+/// Ask the server for a run or a decision, or read the store's kept runs for `list`, `show` and
+/// `next`.
 ///
 /// # Errors
 ///
-/// No `--db`. As [`request`] for a run. For `list` and `show`: `--dry-run`, a store that cannot
-/// be read or is at another schema, an address that is none, or nothing kept at it.
+/// No `--db`. As [`request`] for a run, [`decide`] for a decision and [`apply_copies`] for
+/// `apply --copies`. For the others: `--dry-run`, a store that cannot be read or is at another
+/// schema, an address that is none, or nothing kept at it.
 pub async fn run(
     args: &NightlyArgs,
     db: Option<&Path>,
@@ -101,16 +111,23 @@ pub async fn run(
     };
     anyhow::ensure!(
         !args.dry_run,
-        "--dry-run goes with a run request, not with `list` or `show`"
+        "--dry-run goes with a run request, not with a subcommand"
     );
     let db = db.context("every `nightly` command needs the store: give --db")?;
     let (act, proposal) = match review {
-        Review::Apply { proposal } => ("apply", proposal),
+        Review::Apply { proposal, .. } => match proposal {
+            Some(proposal) => ("apply", proposal),
+            None => return apply_copies(args, db, format).await,
+        },
         Review::Reject { proposal } => ("reject", proposal),
         Review::Revert { proposal } => ("revert", proposal),
         Review::List => {
             crate::db::ensure_store_exists(db)?;
             return print_runs(&memory_engine::read_nightly_runs(db)?, format);
+        }
+        Review::Next => {
+            crate::db::ensure_store_exists(db)?;
+            return print_next(&memory_engine::read_nightly_next(db)?, format);
         }
         Review::Show { what } => {
             crate::db::ensure_store_exists(db)?;
@@ -127,6 +144,40 @@ pub async fn run(
     };
     let (unit, position) = address(proposal)?;
     decide(args, db, act, unit, position, format).await
+}
+
+/// `nightly next`: each proposal as `show` prints it, then when its memory was last shown and
+/// how many wait.
+fn print_next(waiting: &Waiting, format: OutputFormat) -> anyhow::Result<()> {
+    if matches!(format, OutputFormat::Json) {
+        return output::print_json(waiting);
+    }
+    let table = matches!(format, OutputFormat::Table);
+    for NextProposal { proposal, shown_at } in &waiting.next {
+        print_proposal(proposal, format)?;
+        let shown = shown_at.map(Timestamp::to_utc_seconds);
+        if table {
+            let shown = shown.as_deref().unwrap_or("never");
+            println!("  last shown to a session: {shown}");
+        } else {
+            println!("shown_at={}", shown.unwrap_or_default());
+        }
+    }
+    let (promotions, copies) = (waiting.promotions, waiting.copies.len());
+    if table {
+        println!(
+            "{} of {promotions} waiting promotions; {copies} identical copies wait{}",
+            waiting.next.len(),
+            if copies == 0 {
+                ""
+            } else {
+                ": `nightly apply --copies` retires them"
+            }
+        );
+    } else {
+        println!("promotions={promotions}\ncopies={copies}");
+    }
+    Ok(())
 }
 
 /// `nightly list`: one line per kept run.
@@ -296,8 +347,8 @@ fn print_proposal(proposal: &Proposal, format: OutputFormat) -> anyhow::Result<(
 ///
 /// # Errors
 ///
-/// The key beside `db` cannot be read, no server answers, it refuses the key, there is no such
-/// proposal, or the server refuses the decision: its sentence is the error.
+/// The key beside `db` cannot be read, or as [`Operator::ask`]; a refusal's sentence is the
+/// error.
 async fn decide(
     args: &NightlyArgs,
     db: &Path,
@@ -306,41 +357,10 @@ async fn decide(
     position: usize,
     format: OutputFormat,
 ) -> anyhow::Result<()> {
-    let port = args.operator_port;
-    let key = operator_key(db)?;
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(redirect::Policy::none())
-        .build()?;
-    let answer = client
-        .post(format!(
-            "http://{HOST}:{port}/nightly/{act}/{unit}/{position}"
-        ))
-        .bearer_auth(key)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_connect() {
-                anyhow::anyhow!("no server answers on {HOST}:{port}: is the nightly job on?")
-            } else {
-                error.into()
-            }
-        })?;
-    match answer.status() {
-        StatusCode::OK => {}
-        StatusCode::NOT_FOUND => anyhow::bail!("no proposal at {unit}/{position}"),
-        StatusCode::UNAUTHORIZED => anyhow::bail!(
-            "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
-        ),
-        // A refusal answers with its sentence, any other failure with the class of its error.
-        status => match answer.text().await.unwrap_or_default().trim() {
-            "" => anyhow::bail!("the server answered {status}"),
-            said if status == StatusCode::CONFLICT => anyhow::bail!("{}", escape_controls(said)),
-            said => anyhow::bail!("the server answered {status}: {}", escape_controls(said)),
-        },
-    }
-    let decision: Decision = serde_json::from_slice(&answer.bytes().await?)
-        .context("the server's answer is not a decision")?;
+    let decision = Operator::new(args, db)?
+        .ask(act, unit, position)
+        .await?
+        .map_err(anyhow::Error::msg)?;
     match format {
         OutputFormat::Json => output::print_json(&decision)?,
         OutputFormat::Table => println!("{}", decided(&decision)),
@@ -353,6 +373,122 @@ async fn decide(
         ),
     }
     Ok(())
+}
+
+/// `nightly apply --copies` (#1429): ask the server to apply each waiting retirement of an
+/// identical copy, as `apply` asks for one, and print how many it applied and each one it
+/// refused. The server checks each against the store at that moment.
+///
+/// # Errors
+///
+/// The store cannot be read, the key beside it neither, or as [`Operator::ask`]: that ends it,
+/// after what was done is printed. It stays done, and the same command goes on.
+async fn apply_copies(args: &NightlyArgs, db: &Path, format: OutputFormat) -> anyhow::Result<()> {
+    crate::db::ensure_store_exists(db)?;
+    let copies = memory_engine::read_nightly_next(db)?.copies;
+    let server = Operator::new(args, db)?;
+    let mut applied = Vec::new();
+    let mut refused = Vec::new();
+    let mut stopped = Ok(());
+    for (done, &(unit, position)) in copies.iter().enumerate() {
+        match server.ask("apply", unit, position).await {
+            Ok(Ok(decision)) => applied.push(decision),
+            Ok(Err(why)) => refused.push((format!("{unit}/{position}"), why)),
+            Err(error) => {
+                stopped = Err(error.context(format!(
+                    "stopped at {unit}/{position}, {} not confirmed; run the same command to go on",
+                    copies.len() - done
+                )));
+                break;
+            }
+        }
+    }
+    match format {
+        OutputFormat::Json => output::print_json(&serde_json::json!({
+            "applied": applied,
+            "refused": refused.into_iter().collect::<BTreeMap<_, _>>(),
+        }))?,
+        OutputFormat::Table => {
+            for (address, why) in &refused {
+                println!("refused {address}: {why}");
+            }
+            println!("{} applied, {} refused", applied.len(), refused.len());
+        }
+        OutputFormat::Plain => {
+            for (address, why) in &refused {
+                println!("refused.{address}={why}");
+            }
+            println!("applied={}\nrefused={}", applied.len(), refused.len());
+        }
+    }
+    stopped
+}
+
+/// The running server's operator listener, asked for decisions.
+struct Operator {
+    client: Client,
+    port: u16,
+    key: String,
+}
+
+impl Operator {
+    fn new(args: &NightlyArgs, db: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            key: operator_key(db)?,
+            port: args.operator_port,
+            client: Client::builder()
+                .no_proxy()
+                .redirect(redirect::Policy::none())
+                .build()?,
+        })
+    }
+
+    /// Ask for `act` on the proposal at `unit`/`position`: the decision, or the sentence the
+    /// server refuses it with.
+    ///
+    /// # Errors
+    ///
+    /// No server answers, it refuses the key, there is no such proposal, or it answers anything
+    /// but a decision or a refusal.
+    async fn ask(
+        &self,
+        act: &str,
+        unit: i64,
+        position: usize,
+    ) -> anyhow::Result<Result<Decision, String>> {
+        let port = self.port;
+        let answer = self
+            .client
+            .post(format!(
+                "http://{HOST}:{port}/nightly/{act}/{unit}/{position}"
+            ))
+            .bearer_auth(&self.key)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() {
+                    anyhow::anyhow!("no server answers on {HOST}:{port}: is the nightly job on?")
+                } else {
+                    error.into()
+                }
+            })?;
+        match answer.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => anyhow::bail!("no proposal at {unit}/{position}"),
+            StatusCode::UNAUTHORIZED => anyhow::bail!(
+                "the server refused the operator key: is --db the store of the server on {HOST}:{port}?"
+            ),
+            // A refusal answers with its sentence, any other failure with the class of its error.
+            status => match answer.text().await.unwrap_or_default().trim() {
+                "" => anyhow::bail!("the server answered {status}"),
+                said if status == StatusCode::CONFLICT => return Ok(Err(escape_controls(said))),
+                said => anyhow::bail!("the server answered {status}: {}", escape_controls(said)),
+            },
+        }
+        serde_json::from_slice(&answer.bytes().await?)
+            .context("the server's answer is not a decision")
+            .map(Ok)
+    }
 }
 
 /// The key the running server published beside `db` (#1396). Only the server's user reads it.

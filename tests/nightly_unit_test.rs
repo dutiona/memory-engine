@@ -12,14 +12,14 @@ use memory_engine::traits::{
 };
 use memory_engine::types::lifecycle::{Actor, Content, Delivery, NeutralRecord};
 use memory_engine::types::nightly::{
-    Decision, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, ProposalChange, ProposalRefusal,
-    ReportedDelta, RunNames, RunUnit, SegmentName, UnitRecord, Verdict,
+    Decision, NextProposal, NightlyRun, NightlyTrigger, NoSummary, ProposalAct, ProposalChange,
+    ProposalRefusal, ReportedDelta, RunNames, RunUnit, SegmentName, UnitRecord, Verdict, Waiting,
 };
 use memory_engine::types::{Duration, Timestamp};
 use memory_engine::{
     AddFactOptions, AddFactRequest, CycleDelta, EmbeddingFingerprint, EventType, FactType,
     MemoryEngine, NewEvent, Outcome, PreparedUnit, VisibilityClass, read_last_nightly,
-    read_nightly_proposal, read_nightly_run, read_nightly_runs,
+    read_nightly_next, read_nightly_proposal, read_nightly_run, read_nightly_runs,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -718,22 +718,30 @@ fn promotions(record: &UnitRecord) -> Vec<(i64, &str)> {
         .collect()
 }
 
-/// ADR-0022 §7: an imported how-to note is held for promotion by itself, with its own ground.
+/// #1429: a how-to tag alone proposes nothing. The note is proposed when it leads a group of
+/// similar memories, on the group's ground.
 #[tokio::test]
-async fn a_how_to_note_is_held_with_its_ground() {
+async fn a_how_to_note_is_held_only_when_it_leads_a_group() {
     let store = Store::new().await;
-    let note = store
-        .add("flush before the fork", E2, how_to(captured()))
-        .await;
-    store.add("the port is 8080", E3, captured()).await;
+    let alone = how_to(captured());
+    store.add("flush before the fork", E2, alone).await;
+    let dry = store.prepare(run(1)).await;
+    assert_eq!(dry.record().held, []);
+    let record = store.engine.commit_unit(&dry, &[]).await.unwrap().record;
+    assert_eq!((record.held, record.read.len()), (Vec::new(), 1));
 
-    let record = store.unit(run(1)).await;
-    assert_eq!(promotions(&record), [(note, "an imported how-to note")]);
-    assert_eq!(record.held.len(), 1, "{:?}", record.held);
+    let note = store.add("squash the merge", E3, how_to(captured())).await;
+    store.add("one commit a merge", E3, captured()).await;
+    store.add("merge by squash", E3, captured()).await;
+    let record = store.unit(run(2)).await;
+    assert_eq!(
+        promotions(&record),
+        [(note, "the most important of 3 similar memories")]
+    );
 }
 
-/// The tag is read on any memory: one the user wrote is proposed too, and is still never the
-/// copy retired.
+/// The tag changes nothing for the retirement rule: a memory the user wrote is never the copy
+/// retired.
 #[tokio::test]
 async fn a_tagged_user_memory_is_not_treated_otherwise() {
     let store = Store::new().await;
@@ -743,13 +751,7 @@ async fn a_tagged_user_memory_is_not_treated_otherwise() {
         .await;
 
     let record = store.unit(run(1)).await;
-    assert_eq!(promotions(&record), [(theirs, "an imported how-to note")]);
-    let retirements: Vec<&ReportedDelta> = record
-        .held
-        .iter()
-        .filter(|h| matches!(h.delta, CycleDelta::Supersede { .. }))
-        .collect();
-    assert_eq!(retirements, [&held(copy, theirs)]);
+    assert_eq!(record.held, [held(copy, theirs)]);
     assert_eq!(record.refused, []);
 }
 
@@ -893,6 +895,9 @@ async fn apply_refuses_what_changed_and_writes_nothing() {
         let refused = refusal(store.decide(unit, 0, ProposalAct::Apply).await);
         assert_eq!(refused, ProposalRefusal::Changed(named), "{change}");
         assert_eq!(store.state(), before, "{change}");
+        // To refuse it, the owner needs nothing of it to stand.
+        let rejected = store.decide(unit, 0, ProposalAct::Reject).await;
+        assert_eq!(rejected.unwrap().state(), "rejected", "{change}");
     }
 
     // An address that is none: not a unit, not a position of it.
@@ -944,12 +949,13 @@ async fn reject_records_and_changes_nothing_else() {
 }
 
 impl Store {
-    /// A captured how-to note and the kept unit that holds its promotion at position 0.
-    /// Returns `(unit, note)`.
+    /// A captured note, two similar ones, and the kept unit that holds its promotion at
+    /// position 0. Returns `(unit, note)`.
     async fn held_promotion(&self) -> (i64, i64) {
-        let note = self
-            .add("how to rebase: fetch first", E1, how_to(captured()))
-            .await;
+        let note = self.add("how to rebase: fetch first", E1, captured()).await;
+        for similar in ["fetch, then rebase", "rebase after a fetch"] {
+            self.add(similar, E1, captured()).await;
+        }
         let unit = self.prepare(run(1)).await;
         let kept = self.engine.commit_unit(&unit, &[]).await.unwrap();
         assert_eq!(promotions(&kept.record).len(), 1);
@@ -985,7 +991,7 @@ async fn an_applied_promotion_pins_one_copy_with_its_lineage() {
             Value::Integer(1),
             Value::Integer(1),
             Value::Integer(1),
-            Value::Text("how-to-tag-v1".into()),
+            Value::Text("dbscan-v1".into()),
         ]]
     );
     let lineage = store.rows(&format!(
@@ -1061,12 +1067,12 @@ async fn a_promotion_refuses_what_changed_and_writes_nothing() {
     // After an apply: the copy unpinned or expired, or its source gone, and no revert.
     let later = [
         (
-            "UPDATE facts SET is_pinned = 0 WHERE id = 2",
-            ProposalRefusal::AppliedChanged("memory", 2),
+            "UPDATE facts SET is_pinned = 0 WHERE id = 4",
+            ProposalRefusal::AppliedChanged("memory", 4),
         ),
         (
-            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 2",
-            ProposalRefusal::AppliedChanged("memory", 2),
+            "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 4",
+            ProposalRefusal::AppliedChanged("memory", 4),
         ),
         (
             "UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = 1",
@@ -1077,7 +1083,7 @@ async fn a_promotion_refuses_what_changed_and_writes_nothing() {
         let store = Store::new().await;
         let (unit, _) = store.held_promotion().await;
         let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
-        assert_eq!(applied.made, Some(2), "the statements name the rows");
+        assert_eq!(applied.made, Some(4), "the statements name the rows");
         store.sql(change);
         let before = store.state();
         let refused = refusal(store.decide(unit, 0, ProposalAct::Revert).await);
@@ -1531,14 +1537,17 @@ async fn a_decided_proposal_is_not_held_again() {
     let _ = third;
 }
 
-/// What is not embedded is copied too: a how-to note whose metadata today's redaction would
+/// What is not embedded is copied too: a memory whose metadata today's redaction would
 /// change is refused as one whose text would.
 #[tokio::test]
 async fn a_promotion_whose_metadata_redaction_now_changes_is_refused() {
     let store = Store::new().await;
-    let mut opts = how_to(captured());
+    let mut opts = captured();
     opts.metadata.as_mut().unwrap()["tool"] = json!("kestrel");
     let note = store.add("how to merge: fetch first", E1, opts).await;
+    for similar in ["fetch, then merge", "merge after a fetch"] {
+        store.add(similar, E1, captured()).await;
+    }
     let prepared = store.prepare(run(1)).await;
     let kept = store.engine.commit_unit(&prepared, &[]).await.unwrap();
     assert_eq!(promotions(&kept.record).len(), 1);
@@ -1690,4 +1699,299 @@ async fn a_decided_promotion_counts_for_its_text_in_its_home_alone() {
         .await
         .unwrap();
     assert_eq!((applied.fact_id, applied.state()), (port, "applied"));
+}
+
+// ── What waits, ten at a time (#1429) ────────────────────────────────────────
+
+impl Store {
+    /// A session start at `at` was shown `facts`.
+    fn shown(&self, at: &str, facts: &[i64]) {
+        let items: Vec<_> = facts.iter().map(|fact| json!({ "fact": fact })).collect();
+        self.sql(&format!(
+            "INSERT INTO recall_injections
+                 (machine, event_id, session_id, start_key, read_at, duration_ms, settings,
+                  candidates, items, block_bytes, status)
+             VALUES ('laptop', '{at}', '{SESSION}', '{at}', '{at}', 1, '{{}}', '[]', '{}', 1, 'ok')",
+            json!(items)
+        ));
+    }
+
+    /// Five similar memories along each of `vectors`, the first of each the most important, in
+    /// one kept unit. Returns the unit and the first ones.
+    async fn groups(&self, hour: u8, vectors: &[([f32; DIM], f64)]) -> (i64, Vec<i64>) {
+        let mut leads = Vec::new();
+        for (vector, importance) in vectors {
+            for n in 0..5 {
+                let opts = AddFactOptions {
+                    base_importance: Some(if n == 0 { *importance } else { 0.1 }),
+                    ..captured()
+                };
+                let text = format!("text {n} of {vector:?}");
+                let id = self.add(&text, *vector, opts).await;
+                if n == 0 {
+                    leads.push(id);
+                }
+            }
+        }
+        let unit = self.prepare(run(hour)).await;
+        let unit = self.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(promotions(&unit.record).len(), vectors.len());
+        (unit.id.unwrap(), leads)
+    }
+}
+
+/// Ten at a time from every kept run: what a session was shown last comes first, then the most
+/// important. What is decided or no longer stands neither shows nor counts.
+#[tokio::test]
+async fn the_next_ten_proposals_come_in_order_and_the_rest_is_counted() {
+    let store = Store::new().await;
+    assert_eq!(read_nightly_next(&store.db).unwrap(), Waiting::default());
+    let minus = |vector: [f32; DIM]| vector.map(|x| -x);
+    let half = |signs: [f32; DIM]| signs.map(|x| x * 0.5);
+    let old = [(E1, 0.3), (E2, 0.9), (E3, 0.5), (E4, 0.4), (minus(E1), 0.6)];
+    let new = [
+        (minus(E2), 0.7),
+        (minus(E3), 0.8),
+        (minus(E4), 0.35),
+        (half([1.0, 1.0, 1.0, 1.0]), 0.55),
+        (half([1.0, 1.0, -1.0, -1.0]), 0.45),
+        (half([-1.0, 1.0, -1.0, 1.0]), 0.65),
+        (half([1.0, -1.0, -1.0, 1.0]), 0.5),
+    ];
+    let (first, a) = store.groups(1, &old).await;
+    let (second, b) = store.groups(2, &new).await;
+    store.shown("2026-12-01T00:00:00Z", &[b[2], a[3]]);
+    store.shown("2026-12-02T00:00:00Z", &[a[0], a[0] + 1]);
+    store.shown("2026-11-01T00:00:00Z", &[b[2]]);
+
+    let waiting = read_nightly_next(&store.db).unwrap();
+    assert_eq!((waiting.promotions, waiting.copies.len()), (12, 0));
+    let ids = |waiting: &Waiting| -> Vec<i64> {
+        let lead = |next: &NextProposal| next.proposal.memories[0].id;
+        waiting.next.iter().map(lead).collect()
+    };
+    // The two of one importance come by address.
+    let order = [
+        a[0], a[3], b[2], a[1], b[1], b[0], b[5], a[4], b[3], a[2], b[6], b[4],
+    ];
+    assert_eq!(ids(&waiting), order[..10]);
+    let top = &waiting.next[0];
+    assert_eq!(top.proposal.unit, first);
+    let held = read_nightly_proposal(&store.db, first, top.proposal.position).unwrap();
+    assert_eq!(held.as_ref(), Some(&top.proposal), "as `show` reads it");
+    let shown: Vec<_> = waiting.next.iter().map(|next| next.shown_at).collect();
+    let day = |day| Timestamp::from_ymd_hms(2026, 12, day, 0, 0, 0);
+    assert_eq!(shown[..4], [day(2), day(1), day(1), None]);
+
+    // One rejected, one applied, and since the run one expired, one pinned and one whose text
+    // was forgotten elsewhere: the next ones move up.
+    let position = |id: i64| {
+        let mut all = waiting.next.iter().map(|next| &next.proposal);
+        all.find(|p| p.memories[0].id == id).unwrap().position
+    };
+    let reject = store.decide(first, position(a[0]), ProposalAct::Reject);
+    reject.await.unwrap();
+    let apply = store.decide(second, position(b[2]), ProposalAct::Apply);
+    apply.await.unwrap();
+    store.sql(&format!(
+        "UPDATE facts SET t_expired = '2026-12-27T00:00:00Z' WHERE id = {};
+         UPDATE facts SET is_pinned = 1 WHERE id = {};
+         INSERT INTO fact_tombstones (content_hash, forgotten_at)
+         SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {}",
+        a[1], b[1], b[0]
+    ));
+    let waiting = read_nightly_next(&store.db).unwrap();
+    assert_eq!(waiting.promotions, 7);
+    let rest = [a[3], b[5], a[4], b[3], a[2], b[6], b[4]];
+    assert_eq!(ids(&waiting), rest);
+}
+
+/// An identical copy waits once, at its latest address, while the two texts are still the same.
+#[tokio::test]
+async fn an_identical_copy_waits_until_it_is_retired_or_changed() {
+    let store = Store::new().await;
+    let (_, copy, first) = store.held_retirement().await;
+    // The user writes the text too: both captured ones are proposed again, for theirs.
+    let own = store.add("the port is 8080", E2, remembered()).await;
+    let unit = store.prepare(run(2)).await;
+    let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+    assert_eq!(unit.record.held, [held(first, own), held(copy, own)]);
+    let unit = unit.id.unwrap();
+
+    let copies = || read_nightly_next(&store.db).unwrap().copies;
+    assert_eq!(copies(), [(unit, 0), (unit, 1)]);
+    for position in [0, 1] {
+        let applied = store.decide(unit, position, ProposalAct::Apply).await;
+        assert_eq!(applied.unwrap().state(), "applied");
+    }
+    assert_eq!(copies(), []);
+    // Each comes back alone, while the other stays retired.
+    store.decide(unit, 0, ProposalAct::Revert).await.unwrap();
+    assert!(!store.expired(first) && store.expired(copy));
+    assert_eq!(copies(), [], "a reverted one is closed");
+
+    let store = Store::new().await;
+    let (unit, copy, _first) = store.held_retirement().await;
+    assert_eq!(read_nightly_next(&store.db).unwrap().copies, [(unit, 0)]);
+    store.sql(&format!(
+        "UPDATE facts SET content = 'the port is 9090' WHERE id = {copy}"
+    ));
+    assert_eq!(read_nightly_next(&store.db).unwrap(), Waiting::default());
+}
+
+/// A copy that leads a waiting promotion is not offered for retirement: retired, it would take
+/// the promotion with it. Once that is decided, the copy waits like any other.
+#[tokio::test]
+async fn a_copy_that_leads_a_waiting_promotion_is_held_back() {
+    let store = Store::new().await;
+    store.add("use ninja", E1, captured()).await;
+    let lead = AddFactOptions {
+        base_importance: Some(0.9),
+        ..captured()
+    };
+    let lead = store.add("Use  ninja", E1, lead).await;
+    for similar in ["ninja builds it", "we build with ninja"] {
+        store.add(similar, E1, captured()).await;
+    }
+    let unit = store.prepare(run(1)).await;
+    let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+    assert_eq!(promotions(&unit.record).len(), 1);
+    assert_eq!(unit.record.held.len(), 2, "{:?}", unit.record.held);
+    let unit = unit.id.unwrap();
+
+    let waiting = read_nightly_next(&store.db).unwrap();
+    assert_eq!(waiting.next[0].proposal.memories[0].id, lead);
+    assert_eq!(waiting.copies, []);
+
+    store.decide(unit, 0, ProposalAct::Reject).await.unwrap();
+    let waiting = read_nightly_next(&store.db).unwrap();
+    assert_eq!((waiting.promotions, waiting.copies), (0, vec![(unit, 1)]));
+}
+
+/// A copy comes back alone also when the memory it was retired for was itself retired since, for
+/// a third one: the text still has a memory at the end of the chain.
+#[tokio::test]
+async fn a_revert_reaches_through_a_chain_of_copies() {
+    // What happened since to the memory in the middle (1) or at the end (3), and whether the
+    // revert still goes through.
+    let forgotten = |id: i64| {
+        format!(
+            "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+             SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {id}"
+        )
+    };
+    let later =
+        |id: i64| format!("UPDATE facts SET t_expired = '2027-01-01T00:00:00Z' WHERE id = {id}");
+    let cases = [
+        (String::new(), None),
+        (later(1), Some(ProposalRefusal::AppliedChanged("memory", 1))),
+        (later(3), Some(ProposalRefusal::AppliedChanged("memory", 1))),
+        (
+            forgotten(1),
+            Some(ProposalRefusal::AppliedChanged("memory", 2)),
+        ),
+        (
+            forgotten(3),
+            Some(ProposalRefusal::AppliedChanged("memory", 2)),
+        ),
+    ];
+    for (change, refused) in cases {
+        let store = Store::new().await;
+        let (unit, copy, first) = store.held_retirement().await;
+        store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        let own = store.add("The port is 8080", E2, remembered()).await;
+        assert_eq!(
+            (first, copy, own),
+            (1, 2, 3),
+            "the statements name the rows"
+        );
+        let next = store.prepare(run(2)).await;
+        let next = store.engine.commit_unit(&next, &[]).await.unwrap();
+        assert_eq!(next.record.held, [held(first, own)]);
+        let next = next.id.unwrap();
+        store.decide(next, 0, ProposalAct::Apply).await.unwrap();
+        store.sql(&change);
+
+        let reverted = store.decide(unit, 0, ProposalAct::Revert).await;
+        if let Some(refused) = refused {
+            assert_eq!(refusal(reverted), refused, "{change}");
+            continue;
+        }
+        assert_eq!(reverted.unwrap().state(), "reverted");
+        assert!(!store.expired(copy) && store.expired(first));
+        store.decide(next, 0, ProposalAct::Revert).await.unwrap();
+        assert!(!store.expired(first));
+    }
+}
+
+/// A promotion is reverted also after its source was retired as a copy: the text keeps the
+/// memory the source was retired for. Not once that memory's text was forgotten elsewhere.
+#[tokio::test]
+async fn a_promotion_is_reverted_after_its_source_was_retired_as_a_copy() {
+    for forgotten in [false, true] {
+        let store = Store::new().await;
+        let (unit, note) = store.held_promotion().await;
+        let applied = store.decide(unit, 0, ProposalAct::Apply).await.unwrap();
+        let copy = applied.made.unwrap();
+        let own = store
+            .add("How to rebase: fetch first", E1, remembered())
+            .await;
+        let next = store.prepare(run(2)).await;
+        let next = store.engine.commit_unit(&next, &[]).await.unwrap();
+        let retire = held(note, own);
+        let position = next.record.held.iter().position(|held| *held == retire);
+        let retire = store.decide(next.id.unwrap(), position.unwrap(), ProposalAct::Apply);
+        retire.await.unwrap();
+        if forgotten {
+            store.sql(&format!(
+                "INSERT INTO fact_tombstones (content_hash, forgotten_at)
+                 SELECT content_hash, '2026-12-27T00:00:00Z' FROM facts WHERE id = {own}"
+            ));
+        }
+
+        let reverted = store.decide(unit, 0, ProposalAct::Revert).await;
+
+        if forgotten {
+            let refused = refusal(reverted);
+            assert_eq!(refused, ProposalRefusal::AppliedChanged("memory", copy));
+            continue;
+        }
+        assert_eq!(reverted.unwrap().state(), "reverted");
+        assert!(store.expired(copy) && store.expired(note));
+        assert!(!store.expired(own));
+    }
+}
+
+/// A text that two runs propose for one Home takes one place: a decision on either closes both.
+#[tokio::test]
+async fn a_text_proposed_twice_is_shown_once() {
+    let store = Store::new().await;
+    let lead = async |hour, vector, importance, similar: [&str; 2]| {
+        let opts = AddFactOptions {
+            base_importance: Some(importance),
+            ..captured()
+        };
+        let lead = store.add("use ninja", vector, opts).await;
+        for text in similar {
+            store.add(text, vector, captured()).await;
+        }
+        let unit = store.prepare(run(hour)).await;
+        let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+        assert_eq!(promotions(&unit.record)[0].0, lead);
+        lead
+    };
+    lead(1, E1, 0.8, ["ninja builds it", "we build with ninja"]).await;
+    let second = lead(2, E2, 0.9, ["ninja, never make", "build by ninja"]).await;
+
+    let waiting = read_nightly_next(&store.db).unwrap();
+
+    assert_eq!((waiting.promotions, waiting.next.len()), (1, 1));
+    let shown = &waiting.next[0].proposal;
+    assert_eq!(shown.memories[0].id, second, "the one that comes first");
+    let (unit, position) = (shown.unit, shown.position);
+    store
+        .decide(unit, position, ProposalAct::Reject)
+        .await
+        .unwrap();
+    assert_eq!(read_nightly_next(&store.db).unwrap().promotions, 0);
 }

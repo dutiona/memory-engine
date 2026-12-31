@@ -163,12 +163,9 @@ gone, and the flattening is a strict ergonomic improvement, not just a refactor.
 1. **Select** un-dream-cycled facts in the window. A fact without a vector, or waiting in the
    embedding queue for one, is left out for every caller of `list_undreamt_in_period`; it stays
    unmarked, so the first cycle after its embedding takes it.
-2. **Propose** each imported how-to note by itself: a fact whose metadata `concepts` hold
-   `problem-solution`, `pattern` or `gotcha` yields a `Promote` whose provenance names it alone
-   (`method_version: "how-to-tag-v1"`). Then **cluster** per `FactType` with DBSCAN over
-   embeddings (cosine distance, `eps=0.15`, `min_pts=3`). A cluster whose highest-importance
-   member clears the per-type **P75** importance threshold yields a `Promote`, unless that
-   member is a how-to note already proposed.
+2. **Cluster** per `FactType` with DBSCAN over embeddings (cosine distance, `eps=0.15`,
+   `min_pts=3`). A cluster whose highest-importance member clears the per-type **P75**
+   importance threshold yields a `Promote`.
 3. **Rescore** from outcome history: net `positive − negative` (clamped to ±2) becomes
    an `AdjustScore`; a fact with a strong consistently-negative signal is `Quarantine`d.
 

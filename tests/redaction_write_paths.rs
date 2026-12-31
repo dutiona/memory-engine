@@ -185,6 +185,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("read_nightly_runs", "read"),
     ("read_nightly_run", "read"),
     ("read_nightly_proposal", "read"),
+    ("read_nightly_next", "read"),
     ("of_metadata", "pure: it reads a marker"),
     ("newest_facts_where", "a read: no write"),
     ("link_session_facts", "edges between existing facts"),

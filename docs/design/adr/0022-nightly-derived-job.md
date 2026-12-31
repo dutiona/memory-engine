@@ -133,13 +133,17 @@ library keeps all three passes for embedded consumers.
 - Units are ordered by recall history (ADR-0020 §9), age and how-to tags, not by the registry of #771, which tracks
   derived geometric structures. #1123's acceptance line is amended to say so. *(owner)*
 - An imported how-to tag (`problem-solution`, `pattern`, `gotcha`) makes a memory a promotion candidate by itself. The
-  window's importance percentile no longer decides alone. *(owner, #1123)*
+  window's importance percentile no longer decides alone. *(owner, #1123; until #1429, below)*
 - "Promoted" means pinned, with a recorded gate trace (ADR-0010) and the owner's approval. The adversarial check of
   #161 runs before a candidate is shown. The git corpus of #955 is not part of this record. *(owner)*
 - **Amended for the first version (owner, 2026-12-30, #1396):** asked "When you accept one of the nightly job's
   proposals, is your own yes enough?", the owner answered yes. Their `apply` is the gate of a promotion, and the checks
   the server ran at that moment are its recorded trace. ADR-0010's policy evaluation and the check of #161 are not run
   and stay owed; "As built" says so.
+- **Amended (owner, 2026-12-30, #1429):** a how-to tag alone proposes nothing any more. A tagged memory is a candidate
+  as any other is, when it leads a group of similar memories. The owner is shown ten promotions at a time: what a
+  session was shown last first, then the most important; the tag gives no advantage. One command applies the retirement
+  of every identical copy.
 
 ### 8. The model
 
@@ -182,7 +186,7 @@ it. The decisions above stand; this note records how they were read and what is 
   write refuses every delta but `AdjustScore` and `TagOutcome`.
 - §7 (#1366, 2026-12-29): "recall history" is read as what session starts were served, since a model's own recalls are
   still rare. The order is: served most recently, then the oldest segment of the run, then a how-to note still to read,
-  then the scope ID. A how-to tag proposes its memory with a provenance of its own (`how-to-tag-v1`).
+  then the scope ID. A how-to tag proposes its memory with a provenance of its own (`how-to-tag-v1`; until #1429).
 - §7 (#1403, 2026-12-30): a group of "similar memories" counts distinct texts, folded as §5 folds them (whitespace and
   case): copies of one text are one member, carried by the most important of them, and a group needs three texts. On a
   first dry night of a real store, 41 of 124 group promotions rested on one text saved several times; those are the
@@ -215,6 +219,19 @@ it. The decisions above stand; this note records how they were read and what is 
     lineage stay); a retired copy is active again and its edge expired, when its expiry is still the decision's own,
     the memory kept still stands and no forget blocks either text.
   - The vector index is told after the commit; if it fails, the decision stands and the answer says so.
+- §7 and §9 (#1429, 2026-12-31): a rehearsal of one night on a real store held 995 proposals, of which 698 for a tag
+  alone, 208 retirements of identical copies and 89 groups. So the tag's own proposal (`how-to-tag-v1`) is gone (that
+  night was dry, and the job had not run in service, so no kept report holds one), and
+  - `nightly next` reads the queue over every kept run, ten at a time. Nothing is dropped and no state is kept for it: a
+    proposal waits while it is undecided and the store still holds what `apply` checks. The denylist is the server's:
+    a promotion that today's redaction would change is shown until the owner rejects it.
+  - `nightly apply --copies` asks the operator route for each waiting copy, one decision each. It has no route of its
+    own, so every check and the precedence of session starts are those of `apply`.
+  - A copy that leads a waiting promotion is held back until that is decided. Retired first, it would end the promotion,
+    whose text would then stay unpromoted without anybody having said so.
+  - **Revert (#1396) reaches through a chain.** "The memory kept still stands" also holds when an applied decision
+    retired it since for an identical one that stands. So a copy comes back alone while others of its text stay
+    retired by a decision; a forget of one of these texts still ends it. The same goes for the source of a promotion.
 
 ## Evidence
 

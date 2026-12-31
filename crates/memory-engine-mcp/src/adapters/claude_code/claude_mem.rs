@@ -24,8 +24,8 @@ use crate::adapters::{
 const KIND: &str = "claude-mem";
 
 /// A how-to note's starting importance (#1026 decision 2): a hand-written memory file's, never
-/// above it, and still decayable. Its concepts are `me_types`' `HOW_TO_TAGS`, which also make it
-/// a promotion candidate of the nightly job.
+/// above it, and still decayable. Its concepts are `me_types`' `HOW_TO_TAGS`, by which a nightly
+/// run also takes its Home earlier.
 const HOW_TO_IMPORTANCE: f64 = 0.6;
 
 /// Every other observation's and summary's: the builder's default, a final message's.

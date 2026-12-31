@@ -1143,8 +1143,9 @@ First use:
    read it. The answer is the only
    copy of a dry run's report.
 3. `memory-engine-cli --db <db> nightly`.
-4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly list`
-   lists every kept run, and `nightly show` prints one of them or one held proposal with the memories it names.
+4. Leave the schedule on, and read `memory-engine-cli status` after the first night. `memory-engine-cli nightly next`
+   shows what to decide, ten at a time; `nightly list` lists every kept run, and `nightly show` prints one of them or one
+   held proposal with the memories it names.
 
 The first run reads every event of each session that has an ended segment, once. On a host with a slow disk, compare session starts during a
 run with a baseline before leaving the schedule on ([Recall log](#recall-log)).
@@ -1169,7 +1170,8 @@ The Homes run in the order that matters when a run cannot finish:
    served comes after them;
 2. then the Home with the oldest segment of this run, by the time of the segment's first event; a Home that is here
    only because its last unit was full or failed comes after them;
-3. then a Home that holds an imported how-to note no unit has read yet;
+3. then a Home that holds an imported how-to note (a memory whose `concepts` hold `problem-solution`, `pattern` or
+   `gotcha`) no unit has read yet;
 4. then the scope ID.
 
 A segment is marked by the unit of its Home that runs last, once all of them ran.
@@ -1187,16 +1189,16 @@ What a unit does with what it found:
 |---|---|
 | Rescoring, outcome tag | applied |
 | Promotion (a memory standing for a dense cluster of at least three different texts; copies of one text count once) | held as a proposal |
-| An imported how-to note (a memory whose `concepts` hold `problem-solution`, `pattern` or `gotcha`) | its promotion held as a proposal, whatever the memories around it weigh |
 | A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
 | Any other near pair, an identical copy the user wrote included | observed |
 | 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
 | The same on a memory the user wrote | refused, and listed |
 
 A run expires, supersedes, merges and pins nothing. The owner decides each held proposal: `memory-engine-cli nightly
-apply`, `reject` and `revert` ask the server ([deciding a proposal](#deciding-a-held-proposal)); `status` shows the last
-run's proposals, and `nightly list` and `nightly show` read those of every run with what was decided
-([CLI reference](cli-inspector.md), under `nightly`).
+apply`, `reject` and `revert` ask the server ([deciding a proposal](#deciding-a-held-proposal)). `nightly next` shows
+the next ten promotions to judge, over every run, and says how many more wait; `nightly apply --copies` retires every
+identical copy that waits. `status` shows the last run's proposals, and `nightly list` and `nightly show` read those of
+every run with what was decided ([CLI reference](cli-inspector.md), under `nightly`).
 
 A unit writes once, in one transaction: what it applies, a `dream_cycle` mark on every memory it read, the mark of each
 segment it finishes, and its report. A segment is marked once all its Homes have run. A late event does not clear the
@@ -1274,7 +1276,7 @@ The server logs each unit's failure at WARN. The line that ends a run is INFO, s
 - **Rescoring has no input.** The server records no outcome signal; only `memory-engine-cli record-outcome` does, with the
   server stopped. A unit reads a memory once, so a signal recorded after that rescores nothing.
 - **Expect many promotions.** Where the memories a unit read have equal importance, as captured ones mostly do, every
-  dense cluster passes the 75th-percentile gate. Every imported how-to note is proposed too, one proposal each.
+  dense cluster passes the 75th-percentile gate. None is dropped: `nightly next` shows ten at a time.
 - **The order reads the whole recall log once per run:** no index serves a search by served memory.
 - A segment with a memory still in the [embedding queue](#embedding-queue) waits, and the run counts it (`waiting`). A
   server with no embedder never drains the queue, so such a segment waits for good.
