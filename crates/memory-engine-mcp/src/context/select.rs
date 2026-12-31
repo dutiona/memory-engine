@@ -16,8 +16,8 @@
 //! search: after a compaction or a resume, the session's context already holds it. The searches of
 //! such a start leave those messages out before they rank; this rule takes what still comes.
 //!
-//! A session without a project is offered no final message at all (#1426): the store leaves them out
-//! of its searches and its seed.
+//! A session without a project is offered no final message at all (#1426), and no session an imported
+//! note (#1431): the store leaves them out of its searches and its seed.
 //!
 //! Memories of one Home whose text is the same after whitespace and case folding take one place
 //! (#1246): the log names the one that stands for each of the others.
@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 
 use memory_engine::types::nightly::folded;
 use memory_engine::types::search::SearchResult;
-use memory_engine::types::{Fact, MemoryKind, MetadataPredicate};
+use memory_engine::types::{Fact, IMPORT_SOURCES, MemoryKind, MetadataPredicate};
 use serde_json::{Value, json};
 
 use crate::home::is_bucket;
@@ -85,15 +85,20 @@ pub(super) fn left_out(fact: &Fact) -> Option<&'static str> {
 }
 
 /// What the store leaves out before ranking for a session whose own Home is `own`: compaction
-/// summaries, and outside a project the final messages too (#1426). A bucket holds what every such
-/// session of its machine said last, which has no subject in common.
+/// summaries, imported notes (#1431), and outside a project the final messages too (#1426). A
+/// bucket holds what every such session of its machine said last, which has no subject in common.
+///
+/// The keys are those the store's Home index holds: with another one, a start would read each memory
+/// of its Homes from the disk (#1243).
 pub(super) fn candidate_filter(own: &str) -> Vec<MetadataPredicate> {
     let mut kinds = vec!["compaction_summary"];
     if is_bucket(own) {
         kinds.push("final_message");
     }
     let not = |kind| MetadataPredicate::KeyNotEquals("capture".into(), json!(kind));
-    kinds.into_iter().map(not).collect()
+    let import = |source| MetadataPredicate::KeyNotEquals("source".into(), json!(source));
+    let imports = IMPORT_SOURCES.into_iter().map(import);
+    kinds.into_iter().map(not).chain(imports).collect()
 }
 
 /// What the seed read keeps: a memory the block may show whose text no newer one of its kind holds.
@@ -477,6 +482,14 @@ mod tests {
         assert_eq!(project, [2, 3, 4, 5]);
         // Outside a project a final message is refused whatever it says (#1426).
         assert_eq!(passing("unscoped:laptop"), [4, 5]);
+        // The Home index holds these two keys and no other (#1243).
+        for predicate in candidate_filter("unscoped:laptop") {
+            assert!(
+                matches!(&predicate, MetadataPredicate::KeyNotEquals(key, _)
+                    if ["capture", "source"].contains(&key.as_str())),
+                "{predicate:?}"
+            );
+        }
     }
 
     #[test]

@@ -514,6 +514,148 @@ async fn a_bucket_of_final_messages_says_nothing_relevant() {
     assert_eq!(offered(row), [id]);
 }
 
+/// The metadata of an imported note: a memory file of the harness, and another tool's record.
+fn imported() -> [(Value, FactType); 2] {
+    [
+        (
+            json!({ "machine": "laptop", "source": "memory-dir", "file": "cliff.md" }),
+            FactType::Semantic,
+        ),
+        (
+            json!({ "machine": "laptop", "source": "claude-mem", "memory_type": "observation" }),
+            FactType::Episodic,
+        ),
+    ]
+}
+
+/// No start is offered an imported note or seeded by one (#1431), in a project or outside, however
+/// many there are and however new. What was remembered is, and in a project what a session said.
+#[tokio::test]
+async fn no_start_is_offered_an_imported_note() {
+    let server = TestServer::start().await;
+    let (semantic, episodic) = (FactType::Semantic, FactType::Episodic);
+    let machine = json!({ "machine": "laptop" });
+    let mut kept = Vec::new();
+    for home in [PROJECT_HOME, BUCKET, "user:alice"] {
+        let text = format!("the kestrel nests on the north cliff, noted in {home}");
+        let (metadata, at) = (machine.clone(), Some(ago(1_000)));
+        kept.push(
+            server
+                .seed_as(Some(home), &text, metadata, semantic, at)
+                .await,
+        );
+        for i in 0..35 {
+            for (metadata, fact_type) in imported() {
+                let text = format!("the kestrel left the north cliff, import {i} {fact_type:?}");
+                server
+                    .seed_as(Some(home), &text, metadata, fact_type, Some(ago(i)))
+                    .await;
+            }
+        }
+    }
+    let said = "the kestrel was seen on the north cliff today";
+    let (metadata, at) = (captured("final_message"), Some(ago(500)));
+    let said = server
+        .seed_as(Some(PROJECT_HOME), said, metadata, episodic, at)
+        .await;
+
+    let project = start().header("ME-Event-Id", "in-the-project");
+    let bucket = keyless(start()).header("ME-Event-Id", "outside");
+    for (n, (start, id, offers, seed)) in [
+        (
+            project,
+            "in-the-project",
+            vec![kept[0], kept[2], said],
+            vec![said, kept[0]],
+        ),
+        (bucket, "outside", vec![kept[1], kept[2]], vec![kept[1]]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = server.read_context("laptop", &start, None).await;
+        assert_eq!(answer.status_line(), "memory: OK", "{id}");
+        assert!(!answer.block().unwrap().contains("import"), "{id}");
+        let rows = injections(&server, n + 1).await;
+        let row = rows.iter().find(|r| r.event_id == id).unwrap();
+        assert_eq!(offered(row), offers, "{id}");
+        assert_eq!(row.settings["seed"]["facts"], json!(seed), "{id}");
+        let candidates = row.candidates.as_array().unwrap();
+        assert_eq!(candidates.len(), offers.len(), "{id}");
+    }
+
+    let found = json!({ "query": "kestrel left the north cliff, import 7" });
+    let found = server.tool("laptop", "recall", found).await;
+    assert!(found.body.contains("import 7"), "{found:?}");
+}
+
+/// A project that holds imported notes alone reads as an empty Home does.
+#[tokio::test]
+async fn a_project_of_imported_notes_says_nothing_relevant() {
+    let server = TestServer::start().await;
+    for (metadata, fact_type) in imported() {
+        let text = format!("the kestrel left the north cliff, import {fact_type:?}");
+        server
+            .seed_as(Some(PROJECT_HOME), &text, metadata, fact_type, None)
+            .await;
+    }
+    let first = start().header("ME-Event-Id", "start-1");
+    let answer = server.read_context("laptop", &first, None).await;
+    assert_eq!(answer.status_line(), "memory: OK, nothing relevant");
+    assert_eq!(answer.status, 200);
+    assert!(answer.block().unwrap().contains("`recall`"), "{answer:?}");
+    let row = &injections(&server, 1).await[0];
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(row.settings["seed"]["facts"], json!([]));
+    assert_eq!(row.candidates, json!([]));
+
+    // The user level is listed, without its imports.
+    let id = server
+        .seed(Some("user:alice"), "kestrel user level", json!({}))
+        .await;
+    for (metadata, fact_type) in imported() {
+        let text = "the kestrel, imported at the user level";
+        server
+            .seed_as(Some("user:alice"), text, metadata, fact_type, None)
+            .await;
+    }
+    let second = start().header("ME-Event-Id", "start-2");
+    let answer = server.read_context("laptop", &second, None).await;
+    assert_eq!(answer.status_line(), "memory: OK");
+    let rows = injections(&server, 2).await;
+    let row = rows.iter().find(|r| r.event_id == "start-2").unwrap();
+    assert_eq!(row.settings["mode"], "listing");
+    assert_eq!(offered(row), [id]);
+}
+
+/// The copy of an import that the owner promotes is offered: it is their choice (#1431).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_import_is_offered() {
+    let server = TestServer::start_nightly().await;
+    let (metadata, fact_type) = imported()[0].clone();
+    for text in ["squash the merge", "one commit a merge", "merge by squash"] {
+        let metadata = metadata.clone();
+        server
+            .seed_as(Some(PROJECT_HOME), text, metadata, fact_type, None)
+            .await;
+    }
+    server.backlog(PROJECT_HOME).await;
+    let run = server.operator("/nightly/run").send().await.unwrap();
+    let run: memory_engine::types::nightly::RunReport = run.json().await.unwrap();
+    let unit = run.units.iter().find(|u| !u.record.held.is_empty());
+    let unit = unit.and_then(|unit| unit.id).expect("a promotion is held");
+    let apply = server.operator(&format!("/nightly/apply/{unit}/0"));
+    let applied: Value = apply.send().await.unwrap().json().await.unwrap();
+    assert_eq!(applied["change"], "promote", "{applied}");
+
+    server.read_context("laptop", &start(), None).await;
+    let row = &injections(&server, 1).await[0];
+    let offered = offered(row);
+    let copy = applied["made"].as_i64().unwrap();
+    assert!(offered.contains(&copy), "{offered:?}");
+    assert!(!offered.contains(&applied["fact_id"].as_i64().unwrap()));
+}
+
 #[tokio::test]
 async fn a_second_read_gets_the_status_line_alone() {
     let server = TestServer::start().await;

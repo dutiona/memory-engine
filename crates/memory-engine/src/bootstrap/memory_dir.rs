@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::types::Timestamp;
 
-use crate::types::FactType;
 use crate::types::lifecycle::{ImportItem, ImportMemory, MemoryItem};
+use crate::types::{FactType, MEMORY_DIR};
 
 use super::records::Mapped;
 
@@ -249,7 +249,7 @@ pub const METADATA_NAMES: &[&str] = &[
 /// Build the provenance metadata object for a memory-dir fact.
 fn build_metadata(file: &str, parsed: &ParsedMemory, route_kb: bool) -> serde_json::Value {
     let mut metadata = serde_json::json!({
-        "source": "memory-dir",
+        "source": MEMORY_DIR,
         "file": file,
     });
     if let Some(name) = &parsed.name {

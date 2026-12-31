@@ -32,7 +32,7 @@ use me_types::types::nightly::{
 use me_types::types::{
     ConsolidationLevel, EventType, Fact, LineageRecord, LineageSnapshotEntry, NewEvent,
     NewLineageRecord, NewSummary, Outcome, PromotionProvenance, Summary, Timestamp,
-    VisibilityClass,
+    VisibilityClass, is_import,
 };
 
 /// The fact `id` names: it must exist, or the report is refused as `missing`, and with a class it
@@ -193,6 +193,10 @@ fn promote_copy(
         _ => serde_json::json!({}),
     };
     if let serde_json::Value::Object(ref mut map) = metadata {
+        // The copy of an import is the owner's choice, no import; its lineage names the note.
+        if is_import(&source.metadata) {
+            map.remove("source");
+        }
         map.insert(
             "promotion_provenance".to_owned(),
             serde_json::to_value(provenance)

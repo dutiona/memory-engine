@@ -1467,7 +1467,7 @@ async fn a_decision_kept_through_the_way_back_is_not_reverted_once_its_memory_is
     drop(engine);
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(include_str!(
-        "../crates/me-backend-sqlite/src/store/schema/downgrade_v24_to_v19.sql"
+        "../crates/me-backend-sqlite/src/store/schema/downgrade_v25_to_v19.sql"
     ))
     .unwrap();
     let version: String = conn
@@ -1994,4 +1994,66 @@ async fn a_text_proposed_twice_is_shown_once() {
         .await
         .unwrap();
     assert_eq!(read_nightly_next(&store.db).unwrap().promotions, 0);
+}
+
+/// The copy the owner promotes of an imported note is their choice, no import any more: it carries
+/// no `source`, by which a session start leaves imports out (#1431). Its lineage names the note.
+#[tokio::test]
+async fn a_promoted_import_is_no_import_any_more() {
+    let store = Store::new().await;
+    let import = || AddFactOptions {
+        metadata: Some(json!({ "source": "memory-dir", "file": "merge.md" })),
+        ..AddFactOptions::default()
+    };
+    let note = store.add("squash the merge", E1, import()).await;
+    for similar in ["one commit a merge", "merge by squash"] {
+        store.add(similar, E1, import()).await;
+    }
+    let unit = store.prepare(run(1)).await;
+    let unit = store.engine.commit_unit(&unit, &[]).await.unwrap();
+    assert_eq!(promotions(&unit.record)[0].0, note);
+
+    let applied = store.decide(unit.id.unwrap(), 0, ProposalAct::Apply).await;
+
+    let copy = applied.unwrap().made.unwrap();
+    let metadata = |id| {
+        let sql = "SELECT json_extract(metadata, '$.source'), json_extract(metadata, '$.file')
+                     FROM facts WHERE id = ";
+        store.rows(&format!("{sql}{id}")).remove(0)
+    };
+    let file = Value::Text("merge.md".into());
+    assert_eq!(metadata(copy), [Value::Null, file.clone()]);
+    assert_eq!(metadata(note), [Value::Text("memory-dir".into()), file]);
+}
+
+/// No message a session said is retired for an identical import: no session start offers the
+/// import, so the text would leave every start (#1431). Of two such messages one still goes.
+#[tokio::test]
+async fn no_message_is_retired_for_an_identical_import() {
+    let store = Store::new().await;
+    let imported = |source: &str| AddFactOptions {
+        metadata: Some(json!({ "source": source })),
+        t_valid: captured_since("2025-01-01T00:00:00Z").t_valid,
+        ..AddFactOptions::default()
+    };
+    // Older than the messages, and first in the store.
+    let file = store.add("use ninja", E2, imported("memory-dir")).await;
+    let message = store.add("use ninja", E2, captured()).await;
+    let record = store.unit(run(1)).await;
+    assert_eq!(record.held, []);
+    let alone = [(vec![file, message], "identical text")];
+    assert_eq!(observed(&record), alone);
+
+    let again = store.add("Use  ninja", E2, captured()).await;
+    let other = store.add("use Ninja", E2, imported("claude-mem")).await;
+    let record = store.unit(run(2)).await;
+    assert_eq!(record.held, [held(again, message)]);
+    assert!([file, message].iter().all(|id| *id < other));
+
+    // A memory somebody wrote, with a `source` of its own, is no import: it stays the one kept.
+    let store = Store::new().await;
+    let theirs = store.add("use ninja", E2, imported("a wiki")).await;
+    let message = store.add("use ninja", E2, captured()).await;
+    let record = store.unit(run(1)).await;
+    assert_eq!(record.held, [held(message, theirs)]);
 }

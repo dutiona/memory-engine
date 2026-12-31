@@ -1642,7 +1642,7 @@ CREATE INDEX idx_facts_expired ON facts(t_expired);
 CREATE INDEX idx_facts_hash ON facts(content_hash);
 
 -- index: idx_facts_home
-CREATE INDEX idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"')) WHERE t_expired IS NULL;
+CREATE INDEX idx_facts_home ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC, fact_type, json_extract(metadata, '$.\"capture\"'), json_extract(metadata, '$.\"source\"')) WHERE t_expired IS NULL;
 
 -- index: idx_facts_importance_score
 CREATE INDEX idx_facts_importance_score ON facts(importance_score);
@@ -3315,7 +3315,7 @@ fn fresh_vs_migrated_recall_log_converge() {
 /// release: the tests execute the documented file.
 fn simulate_v19(conn: &Connection) {
     init_schema(conn).unwrap();
-    conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
+    conn.execute_batch(include_str!("downgrade_v25_to_v19.sql"))
         .unwrap();
 }
 
@@ -3426,7 +3426,7 @@ fn the_way_back_refuses_a_schema_it_does_not_know() {
         }
         let trigger = normalized_object_sql(&conn, "facts_fts_au");
 
-        conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v25_to_v19.sql"))
             .expect_err("an unknown schema is refused");
         if !conn.is_autocommit() {
             conn.execute_batch("ROLLBACK").unwrap();
@@ -3474,7 +3474,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     )
     .unwrap();
 
-    for version in ["24", "23", "22", "21", "20", "19"] {
+    for version in ["25", "24", "23", "22", "21", "20", "19"] {
         set_config(&conn, "schema_version", version).unwrap();
         // A text changed behind the trigger's back.
         conn.execute_batch(
@@ -3483,7 +3483,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
         .unwrap();
         check_text_index(&conn).expect_err("the index is out of step");
 
-        conn.execute_batch(include_str!("downgrade_v24_to_v19.sql"))
+        conn.execute_batch(include_str!("downgrade_v25_to_v19.sql"))
             .unwrap();
         assert_eq!(
             get_config(&conn, "schema_version").unwrap().as_deref(),
@@ -3515,7 +3515,7 @@ fn the_downgrade_gives_back_v19_and_migrates_again() {
     let content: String = conn
         .query_row("SELECT content FROM facts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(content, "kestrel nest nest nest nest nest nest");
+    assert_eq!(content, "kestrel nest nest nest nest nest nest nest");
     assert_eq!(
         dreamt_at(&conn, "marked").as_deref(),
         Some("2026-01-02T00:00:00Z")
@@ -3884,4 +3884,38 @@ fn fresh_vs_migrated_decisions_converge() {
         normalized_object_sql(&fresh, "nightly_decisions"),
         normalized_object_sql(&migrated, "nightly_decisions"),
     );
+}
+
+// --- v24 → v25 (the Home index holds an import's source, #1431) ---
+
+/// Roll a fresh DB back to a simulated v24 state: schema 25 widened one index.
+fn simulate_v24(conn: &Connection) {
+    init_schema(conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_facts_home;
+         CREATE INDEX idx_facts_home
+             ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC,
+             fact_type, json_extract(metadata, '$.\"capture\"'))
+             WHERE t_expired IS NULL;",
+    )
+    .unwrap();
+    set_config(conn, "schema_version", "24").unwrap();
+}
+
+#[test]
+fn migrate_v24_to_v25_widens_the_home_index() {
+    let conn = open_memory().unwrap();
+    simulate_v24(&conn);
+    insert_fact(&conn, "kestrel");
+    assert!(!normalized_object_sql(&conn, "idx_facts_home").contains("source"));
+
+    migrate(&conn, None).unwrap();
+
+    assert_eq!(
+        get_config(&conn, "schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
+    let fresh = open_memory().unwrap();
+    init_schema(&fresh).unwrap();
+    assert_eq!(schema_objects(&fresh), schema_objects(&conn));
 }

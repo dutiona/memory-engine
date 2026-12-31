@@ -708,7 +708,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_injections_session ON recall_injections(ma
 
 /// The Home index (#1228): each scope's active facts, newest work first (`t_valid` when it is
 /// earlier than the receipt), with the two columns a session start filters on, so that finding a
-/// Home's facts reads no fact row. One index, no data move; `downgrade_v24_to_v19.sql` undoes it.
+/// Home's facts reads no fact row. One index, no data move; `downgrade_v25_to_v19.sql` undoes it.
 pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v20 index, never the live DDL constant.
     tx.execute_batch(
@@ -723,7 +723,7 @@ pub(super) fn migrate_v19_to_v20(tx: &Transaction) -> Result<()> {
 
 /// The full-text index follows a fact's text and id only (#1250): an update of any other column
 /// (a vector, a score, an expiry) no longer deletes and re-adds the whole text. One trigger
-/// replaced, no data move; `downgrade_v24_to_v19.sql` undoes it.
+/// replaced, no data move; `downgrade_v25_to_v19.sql` undoes it.
 pub(super) fn migrate_v20_to_v21(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v21 trigger, never the live DDL constant.
     tx.execute_batch(
@@ -741,7 +741,7 @@ END;",
 /// (`lifecycle_segments.dreamt_at`), one report per unit (`nightly_units`) with its index by Home,
 /// and the partial index that keeps the outcome count off the rest of the event log. No data move:
 /// `ADD COLUMN` only if `pragma_table_info` lacks it and the rest is `IF NOT EXISTS`, because
-/// `downgrade_v24_to_v19.sql` leaves all of it in place.
+/// `downgrade_v25_to_v19.sql` leaves all of it in place.
 pub(super) fn migrate_v21_to_v22(tx: &Transaction) -> Result<()> {
     let present: bool = tx
         .query_row(
@@ -773,7 +773,7 @@ CREATE INDEX IF NOT EXISTS idx_events_outcome ON events(event_type) WHERE event_
 /// full-text index, triggers and indexes, and the name a forget's tombstone gives its prompt
 /// (`fact_tombstones.prompt_event_id`). No data move: the prompts already stored are added by
 /// `index-prompts`. `ADD COLUMN` only if `pragma_table_info` lacks it and the rest is `IF NOT
-/// EXISTS`, because `downgrade_v24_to_v19.sql` leaves all of it in place.
+/// EXISTS`, because `downgrade_v25_to_v19.sql` leaves all of it in place.
 pub(super) fn migrate_v22_to_v23(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v23 objects, never the live DDL constants.
     tx.execute_batch(
@@ -838,7 +838,7 @@ CREATE INDEX IF NOT EXISTS idx_prompts_stamped ON prompts(embedded_by, next_atte
 /// The owner's decisions on the nightly job's held proposals (#1396): one row per decided
 /// proposal, by its address; no row means held. `fact_id` is the memory acted on and `made` the
 /// pinned copy or the edge, with no foreign key, so that an erasure stays possible. One table,
-/// no data move, `IF NOT EXISTS` because `downgrade_v24_to_v19.sql` leaves it in place.
+/// no data move, `IF NOT EXISTS` because `downgrade_v25_to_v19.sql` leaves it in place.
 pub(super) fn migrate_v23_to_v24(tx: &Transaction) -> Result<()> {
     // Frozen snapshot of the v24 table, never the live DDL constant.
     tx.execute_batch(
@@ -856,6 +856,22 @@ pub(super) fn migrate_v23_to_v24(tx: &Transaction) -> Result<()> {
     CHECK((decision = 'applied') = (made IS NOT NULL)),
     CHECK(reverted_at IS NULL OR decision = 'applied')
 ) WITHOUT ROWID;",
+    )
+    .map_err(StorageError::backend)?;
+    Ok(())
+}
+
+/// The Home index holds a memory's `source` too (#1431): a session start leaves imported notes out,
+/// and finding a Home's memories still reads no fact row. One index replaced, no data move;
+/// `downgrade_v25_to_v19.sql` drops it.
+pub(super) fn migrate_v24_to_v25(tx: &Transaction) -> Result<()> {
+    // Frozen snapshot of the v25 index, never the live DDL constant.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_facts_home;
+CREATE INDEX idx_facts_home
+    ON facts(scope_id, min(coalesce(t_valid, t_created), t_created) DESC,
+    fact_type, json_extract(metadata, '$.\"capture\"'), json_extract(metadata, '$.\"source\"'))
+    WHERE t_expired IS NULL;",
     )
     .map_err(StorageError::backend)?;
     Ok(())

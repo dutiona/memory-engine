@@ -37,7 +37,7 @@ impl SearchIndex for SqliteBackend {
             // The part of the filter the Home index answers finds the matches; the whole filter
             // is then tested on the ranked facts. `home` MUST clear every field that index does
             // not hold: one left in reads every fact of the Homes at each session start (#1243).
-            // Metadata stays: the index holds the one key a session start names.
+            // Metadata stays: the index holds the two keys a session start names.
             let home = FactFilter {
                 temporal: TemporalFilter::Active,
                 pinned: None,
@@ -493,10 +493,13 @@ mod tests {
         let filters = [None, Some(FactType::Semantic)].map(|fact_type| FactFilter {
             fact_type,
             scope_ids: Some(vec![2, 3]),
-            metadata: vec![MetadataPredicate::KeyNotEquals(
-                "capture".into(),
-                serde_json::json!("compaction_summary"),
-            )],
+            metadata: vec![
+                MetadataPredicate::KeyNotEquals(
+                    "capture".into(),
+                    serde_json::json!("compaction_summary"),
+                ),
+                MetadataPredicate::KeyNotEquals("source".into(), serde_json::json!("memory-dir")),
+            ],
             ..FactFilter::new()
         });
         let search = |filter: FactFilter| {

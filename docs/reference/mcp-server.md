@@ -634,27 +634,27 @@ under one sentence that says the items are claims an earlier session saved, not 
 **What the block retrieves.** At session start the query uses the text of the own Home's three newest eligible memories,
 cut to 1,024 bytes. Eligibility admits remembered memories of any length and final messages with at least four distinct
 case-folded alphanumeric words, using the same word splitter as full-text recall; outside a project it admits remembered
-memories alone (below). Compaction summaries remain stored and available through `recall`. The seed holds a text once
+memories alone, and an imported note nowhere (below). Compaction summaries remain stored and available through `recall`. The seed holds a text once
 per kind: a copy of a newer memory of the same kind is skipped for the next text.
 
 Two searches run concurrently over the own Home and the user level. The durable search restricts candidates to Semantic
-facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types except compaction
-summaries, and outside a project final messages, which the store excludes before ranking (from the seed too); it reads
-60 deep and offers its first 20 eligible, so sub-floor messages take no slot (`caps.retrieved` is `[20, 60]`). Both use
-the same text and, if available within 2,000 ms (an absolute deadline that ends every HTTP attempt and failover step;
-`recall`'s is 500 ms), the same embedding. At most one query embed call is outstanding on the server: a read or a
-`recall` that finds it taken answers `embedder slow` at once and sends nothing. A start whose seed text and embedding
-space match its Home's last ones reuses that vector (`settings.embed` `cached`). Concurrent starts of new sessions in
-one Home share one retrieval; each writes its own row (a joiner's says `coalesced: true`). Each search's full-text
-channel runs while the embed is pending and its vector channel starts when the embedding arrives; one embed serves both
-searches. With neither text terms nor a vector, both list by importance. The combined candidates start with the durable
-results, followed by general results not already included. The block offers eligible remembered memories first, then
-eligible final messages. Each group keeps its order from the combined candidates, within the 9,000-byte block cap. A
-candidate is offered only on evidence of relevance to the seed: in a read that ran its vector search, a cosine at or
-above the vector floor (0.50, policy 1, provisional), or a full-text match for a memory whose embedding was still to
-come when the search read it (not one the embedder refused for good); in a read without a vector, a full-text match. The
-full-text query ORs every seed word, so in a vector read a lexical match alone is no evidence. The seed's own memories
-and a listing are exempt.
+facts, the type written by `remember`, and returns up to 20. The general search accepts all fact types. The store
+excludes from both, and from the seed, before ranking: compaction summaries, imported notes, and outside a project final
+messages. The general search reads 60 deep and offers its first 20 eligible, so sub-floor messages take no slot
+(`caps.retrieved` is `[20, 60]`). Both use the same text and, if available within 2,000 ms (an absolute deadline that
+ends every HTTP attempt and failover step; `recall`'s is 500 ms), the same embedding. At most one query embed call is
+outstanding on the server: a read or a `recall` that finds it taken answers `embedder slow` at once and sends nothing. A
+start whose seed text and embedding space match its Home's last ones reuses that vector (`settings.embed` `cached`).
+Concurrent starts of new sessions in one Home share one retrieval; each writes its own row (a joiner's says `coalesced:
+true`). Each search's full-text channel runs while the embed is pending and its vector channel starts when the embedding
+arrives; one embed serves both searches. With neither text terms nor a vector, both list by importance. The combined
+candidates start with the durable results, followed by general results not already included. The block offers eligible
+remembered memories first, then eligible final messages. Each group keeps its order from the combined candidates, within
+the 9,000-byte block cap. A candidate is offered only on evidence of relevance to the seed: in a read that ran its
+vector search, a cosine at or above the vector floor (0.50, policy 1, provisional), or a full-text match for a memory
+whose embedding was still to come when the search read it (not one the embedder refused for good); in a read without a
+vector, a full-text match. The full-text query ORs every seed word, so in a vector read a lexical match alone is no
+evidence. The seed's own memories and a listing are exempt.
 
 **A session is shown nothing that names it as its own, on whatever machine it goes on; what you ask to `remember` names no
 session and is always shown** (#1382). Its own messages may still seed the search. After a compaction or a resume, both
@@ -667,6 +667,13 @@ session said last, on any subject. The store leaves those messages out before ra
 and at the user level, so none is among the logged candidates. The block then holds remembered memories only; with none
 in the bucket, the user level is listed by importance, as for any Home without a memory to seed the search. `recall`
 still finds every message.
+
+**No session is shown an imported note** (#1431), in a project or outside: a memory that an importer wrote, from the
+harness's memory files or another tool's store, whose `source` is `memory-dir` or `claude-mem`. They are old copies or
+records nobody chose to save. A project that holds nothing else reads as an empty Home: `memory: OK, nothing relevant`,
+unless the user level has something. The pinned copy of an import that the owner [promoted](#deciding-a-held-proposal)
+is shown: it carries no `source`. `recall` still finds every imported note. A block that a client kept before the
+upgrade (below) can still show some, for a day at most and only while the server gives no usable answer.
 
 Memories of one Home whose text is the same after whitespace and case folding take one place, that of the best-ranked
 copy, and one general slot at most. Among the copies the block may offer, a remembered one is shown before a captured
@@ -1189,7 +1196,7 @@ What a unit does with what it found:
 |---|---|
 | Rescoring, outcome tag | applied |
 | Promotion (a memory standing for a dense cluster of at least three different texts; copies of one text count once) | held as a proposal |
-| A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first |
+| A captured memory whose text is identical, up to whitespace and case, to another of the Home | its retirement held as a proposal; the copy kept is one the user wrote, else the one valid first; an import is kept for no captured one, since no start offers it |
 | Any other near pair, an identical copy the user wrote included | observed |
 | 3 or more negative outcomes and no positive one, on a captured memory | observed; never proposed |
 | The same on a memory the user wrote | refused, and listed |
