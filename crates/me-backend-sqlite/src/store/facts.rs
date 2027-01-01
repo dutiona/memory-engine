@@ -1455,31 +1455,56 @@ impl<'a> FactStore<'a> {
         let mut filter = FilterSql::active("", None, (!scope_ids.is_empty()).then_some(scope_ids))?;
         filter.where_clause.push_str(" AND importance_score >= ?");
         filter.params.push(Box::new(min_score));
-        self.list_by_importance_filter(limit, exclude, &filter)
+        self.list_by_importance_filter(limit, exclude, &filter, None)
+    }
+
+    /// The SQL of [`list_by_importance_filter`](Self::list_by_importance_filter), which binds the
+    /// parameters of `home`, those of `filter`, the excluded IDs and the limit.
+    pub(crate) fn by_importance_sql(filter: &FilterSql, home: Option<&FilterSql>) -> String {
+        let from = home.map_or_else(
+            || format!("{} WHERE", filter.home_index()),
+            // No other index: one that finds the scope alone would read every fact of it.
+            |home| {
+                format!(
+                    " NOT INDEXED WHERE id IN (SELECT id FROM facts{} WHERE {}) AND",
+                    home.home_index(),
+                    home.where_clause
+                )
+            },
+        );
+        format!(
+            "SELECT {FACT_COLUMNS} FROM facts{from} ({})
+               AND id NOT IN (SELECT value FROM json_each(?))
+             ORDER BY importance_score DESC, id LIMIT ?",
+            filter.where_clause,
+        )
     }
 
     /// Facts `filter` admits, minus `exclude`, by descending importance, at most `limit`.
+    ///
+    /// `home` is the part of `filter` that the Home index answers by itself, when there is more in
+    /// `filter`: it finds the facts, and only those are read.
     pub(crate) fn list_by_importance_filter(
         &self,
         limit: usize,
         exclude: &std::collections::HashSet<i64>,
         filter: &FilterSql,
+        home: Option<&FilterSql>,
     ) -> Result<Vec<Fact>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let exclude = serde_json::to_string(&exclude.iter().copied().collect::<Vec<_>>())
             .expect("serialize exclude_ids");
-        let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts{} WHERE ({})
-               AND id NOT IN (SELECT value FROM json_each(?))
-             ORDER BY importance_score DESC, id LIMIT ?",
-            filter.home_index(),
-            filter.where_clause,
-        );
+        let sql = Self::by_importance_sql(filter, home);
         let tail: [&dyn rusqlite::ToSql; 2] = [&exclude, &limit];
         let mut stmt = self.conn.prepare(&sql).map_err(StorageError::backend)?;
         let rows = stmt
             .query_map(
-                rusqlite::params_from_iter(filter.bind_refs().chain(tail)),
+                rusqlite::params_from_iter(
+                    home.into_iter()
+                        .flat_map(FilterSql::bind_refs)
+                        .chain(filter.bind_refs())
+                        .chain(tail),
+                ),
                 |row| row_to_fact(row, self.embed_dim),
             )
             .map_err(StorageError::backend)?;

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use me_types::types::Timestamp;
 
-use super::convert::build_filter_sql;
+use super::convert::{build_filter_sql, home_part};
 use super::{SqliteBackend, stream_consumer_dropped};
 use crate::store::edges::EdgeStore;
 use crate::store::facts::FactStore;
@@ -418,8 +418,14 @@ impl FactGraph for SqliteBackend {
         let filter = filter.clone();
         let dim = self.embed_dim;
         self.block_read(move |c| {
+            let home = home_part(&filter, "")?;
             let filter = build_filter_sql(&filter, "")?;
-            FactStore::new(c, dim).list_by_importance_filter(limit, &HashSet::new(), &filter)
+            FactStore::new(c, dim).list_by_importance_filter(
+                limit,
+                &HashSet::new(),
+                &filter,
+                home.as_ref(),
+            )
         })
         .await
     }
