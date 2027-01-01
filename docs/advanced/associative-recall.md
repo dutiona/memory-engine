@@ -139,7 +139,7 @@ A different-dim promote fences the engine handle via `AtomicUsize reopen_require
 
 **Effect on derived structures:** All embedding-derived structures are fully invalidated. The whitened/isotropic space (dim D) is meaningless at dim D' — the `projection_matrices` rows must be deleted and recomputed from scratch. The eigenbasis, diffusion-map coordinates, Nyström kernel, GW couplings, and all spectral structures (epoch-keyed) are deleted on epoch mismatch. The cost is equivalent to a fresh store for the geometric operator layer, absorbed into the reopen / next dream-cycle pass.
 
-**RMT effective-rank guard.** Before committing the HNSW reindex at D' (inside `rebuild_from_db`), the engine computes the Marchenko-Pastur threshold λ₊ = σ²(1 + √γ)² where γ = D'/N, and the Gavish-Donoho optimal truncation threshold τ* <WARNING! missing provenance: the specific constant "2.858" in the original draft is attributed to Gavish-Donoho (2014), which is confirmed as a verified paper, but the exact constant cannot be confirmed from the bibliography entry alone — the formula should be verified against the primary source before asserting the coefficient>. If the effective rank k* = #{λ > λ₊} collapses toward 1 (the new space is degenerate — too few facts for the new dimension), the promote is refused. This directly hardens the #742 fence path. The scalars are O(1) given γ; the guard is free (Marchenko, Pastur 1967; Gavish, Donoho 2014; Baik, Ben Arous, Péché 2005).
+**RMT effective-rank guard (planned, #776).** Before committing the HNSW reindex at D' (inside `rebuild_from_db`), the engine computes the Marchenko-Pastur threshold λ₊ = σ²(1 + √γ)² where γ = D'/N, and the Gavish-Donoho optimal truncation threshold τ* = ω(β)·y_med, which cuts the singular values of the data matrix when the noise level is unknown: y_med is their median, and β ≤ 1 is the matrix's short side over its long one (Gavish, Donoho 2014, eq. 4, p. 3 of arXiv:1305.5870). The constant 2.858 is ω(1), for a square matrix only; Table IV (p. 8) gives ω for other shapes. If the effective rank k* = #{λ > λ₊} collapses toward 1 (the new space is degenerate — too few facts for the new dimension), the promote is refused. This directly hardens the #742 fence path. The coefficients are O(1) given γ; the guard is free once the spectrum is known (Marchenko, Pastur 1967; Gavish, Donoho 2014; Baik, Ben Arous, Péché 2005).
 
 ### 3.3 Planned full reindex (#624)
 
@@ -366,7 +366,7 @@ All citations are from the verified bibliography (`37-geometric-associative-memo
 - Conneau, Lample, Ranzato, Denoyer, Jégou (2018). _Word Translation Without Parallel Data (CSLS)._ ICLR 2018.
 - Drineas, Mahoney (2005). _On the Nystrom Method for Approximating a Gram Matrix._ JMLR 6.
 - Ethayarajh (2019). _How Contextual are Contextualized Word Representations?_ EMNLP-IJCNLP 2019.
-- Gavish, Donoho (2014). _The optimal hard threshold for singular values is 4/sqrt(3)._ IEEE Trans. Inf. Theory 60(8).
+- Gavish, Donoho (2014). _The optimal hard threshold for singular values is 4/sqrt(3)._ IEEE Trans. Inf. Theory 60(8):5040–5053. arXiv:1305.5870.
 - Gasteiger (Klicpera), Bojchevski, Günnemann (2019). _APPNP: Predict then Propagate._ ICLR 2019.
 - Hawkes (1971). _Spectra of some self-exciting and mutually exciting point processes._ Biometrika 58(1).
 - Houle (2017). _Local Intrinsic Dimensionality I._ SISAP 2017.
