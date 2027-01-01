@@ -35,7 +35,7 @@ directions inflate every pairwise cosine, and a small set of **hub** points appe
 everyone's top-k regardless of relevance (Ethayarajh 2019; the anisotropy a textbook
 whitening removes; the hubness phenomenon corrected by CSLS, Conneau-Lample et al. 2018).
 The All-but-the-Top (ABT) `method` of §1 is one of the two whitening forms `W` may take;
-its provenance is being confirmed in the E0 PoC before it enters a paper (see References).
+whether it helps on contextual embeddings is for the E0 PoC to measure (see References).
 The consequence is the same class of failure ADR-0015 removed at the identity level — **numerically valid,
 semantically corrupt retrieval** — but it is _invisible_ to ADR-0015: two stores can
 carry **identical identity tuples** and still rank differently because they de-bias the
@@ -330,9 +330,9 @@ need **not** match. Share the axes; keep the assignments local.
   EMNLP-IJCNLP 2019, 55–65 (ACL D19-1006). _(Anisotropy of contextual embeddings —
   the bias `W` removes.)_
 - Mu & Viswanath (2018). _All-but-the-Top: Simple and Effective Postprocessing for
-  Word Representations._ ICLR 2018. _(The ABT `method` of §1.)_
-  `<WARNING! missing provenance>`: citation unconfirmed — on note 34's suspect blocklist;
-  validate in E0 PoC #1 before this reference is relied on in a paper. The anisotropy claim
+  Word Representations._ ICLR 2018, arXiv:1702.01417. _(The ABT `method` of §1: Algorithm 1, p. 4.)_
+  The paper tests word vectors such as word2vec and GloVe (§2, p. 3), not contextual embeddings:
+  validate the method in E0 PoC #1 before this reference is relied on for ours. The anisotropy claim
   in Context rests on Ethayarajh (2019) + textbook whitening, not on this entry.
 - Conneau, Lample, Ranzato, Denoyer, Jégou (2018). _Word Translation Without Parallel
   Data._ ICLR 2018, arXiv:1710.04087. _(CSLS hubness correction — the `csls_k` step.)_
