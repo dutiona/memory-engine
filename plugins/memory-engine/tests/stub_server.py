@@ -13,6 +13,9 @@ POST /lifecycle/context (#1030) is the session-start read. It is recorded as DIR
 DIR/log, and answered from DIR/context.status (default 200), DIR/context.body and DIR/context.type (default
 application/json), after DIR/context.delay seconds when that file is present. The token check applies as above.
 
+POST /lifecycle/memory-files (#1432) is recorded as DIR/files/<n>.headers and DIR/files/<n>.body, never in DIR/log, and answered
+with the status in DIR/files.status (default 204), after DIR/files.delay seconds. The token check applies as above.
+
 Any other request (another path, or GET) is answered 404 and recorded as DIR/other/<k>.headers and a
 "<ms since epoch> <method> <path>" line in DIR/other.log, never in DIR/log.
 
@@ -69,6 +72,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/lifecycle/context":
             self.context(body, token)
             return
+        if self.path == "/lifecycle/memory-files":
+            self.memory_files(body, token)
+            return
         if self.path != "/lifecycle/events":
             self.record_other()
             self.answer(404)
@@ -97,6 +103,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if 300 <= status < 400:
             extra.append(("Location", "/moved"))
         self.answer(status, extra)
+
+    def memory_files(self, body, token):
+        with LOCK:
+            STATE["files"] = STATE.get("files", 0) + 1
+            n = STATE["files"]
+            os.makedirs(os.path.join(DIR, "files"), exist_ok=True)
+            with open(os.path.join(DIR, "files", "%d.headers" % n), "w") as f:
+                f.write(str(self.headers))
+            with open(os.path.join(DIR, "files", "%d.body" % n), "wb") as f:
+                f.write(body)
+        if token is not None and self.headers.get("Authorization") != "Bearer " + token:
+            self.answer(401)
+            return
+        time.sleep(float(read("files.delay", "0")))
+        self.answer(int(read("files.status", "204")))
 
     def context(self, body, token):
         with LOCK:

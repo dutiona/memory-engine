@@ -515,8 +515,12 @@ async fn a_bucket_of_final_messages_says_nothing_relevant() {
 }
 
 /// The metadata of an imported note: a memory file of the harness, and another tool's record.
-fn imported() -> [(Value, FactType); 2] {
+fn imported() -> [(Value, FactType); 3] {
     [
+        (
+            json!({ "machine": "laptop", "source": "memory-file", "file": "reef.md" }),
+            FactType::Procedural,
+        ),
         (
             json!({ "machine": "laptop", "source": "memory-dir", "file": "cliff.md" }),
             FactType::Semantic,

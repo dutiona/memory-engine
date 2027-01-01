@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::types::{Duration as TimeDelta, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -669,6 +669,94 @@ pub struct ImportMemory {
     pub body_size: u64,
     /// The memory, unredacted.
     pub item: MemoryItem,
+}
+
+/// A project's memory folder on one machine, for the store to bring in step (#1432).
+#[derive(Debug, Clone)]
+pub struct FolderWrite {
+    /// The machine that holds the folder.
+    pub machine: String,
+    /// What tells the folder from another of the same project on that machine: two checkouts of
+    /// one repository have a folder each. Its memories hold it under `folder`.
+    pub folder: String,
+    /// The scope path its memories are filed under.
+    pub home: String,
+    /// When the client began to read the folder. A sending older than the last one applied for
+    /// this folder changes nothing.
+    pub sent_at: Timestamp,
+    /// When the server received it: every time written.
+    pub received_at: Timestamp,
+    /// The event that records a sending that changed something, already redacted. The store adds
+    /// what it did.
+    pub event: NewEvent,
+    /// The metadata names that the files' reader writes: what two readings of a file differ in.
+    pub names: &'static [&'static str],
+    /// Every file that holds a memory; `None` for a folder too large to send, which is counted.
+    pub files: Option<Vec<FileWrite>>,
+}
+
+/// One file of a [`FolderWrite`].
+#[derive(Debug, Clone)]
+pub struct FileWrite {
+    /// The name its memory holds under `file`.
+    pub file: String,
+    /// Its memory, already redacted, without a vector; `None` when it cannot be stored, and then
+    /// what the store holds of the file stays.
+    pub memory: Option<NewFact>,
+    /// How many secrets redaction took out of it.
+    pub redacted: u64,
+}
+
+/// What a [`FolderWrite`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderApplied {
+    /// A newer sending was applied before it: nothing was done.
+    pub stale: bool,
+    /// New memories, those in the place of an earlier text included.
+    pub stored: usize,
+    /// Earlier texts that a new one took the place of.
+    pub replaced: usize,
+    /// Memories of files that are gone.
+    pub set_aside: usize,
+    /// Files that could not be stored.
+    pub refused: usize,
+    /// Memories that came along from another project, where the folder was before.
+    pub moved: usize,
+    /// How many secrets redaction took out of the memories stored.
+    pub redacted: u64,
+    /// The memories replaced and set aside, which are active no more.
+    pub expired: Vec<i64>,
+    /// The scope nodes of the Home's path.
+    pub chain: Vec<ScopeNode>,
+}
+
+/// What the store knows of one machine's memory folders (#1432).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineFolders {
+    /// The last sending applied for each folder, by its name.
+    pub folders: BTreeMap<String, FolderInStep>,
+    /// Earlier texts replaced since the beginning.
+    pub replaced: u64,
+    /// Memories set aside since the beginning, because their file was gone.
+    pub set_aside: u64,
+    /// Sendings of a folder too large to send.
+    pub too_large: u64,
+    /// Session ends without a project, which send nothing.
+    pub ends_without_project: u64,
+}
+
+/// One folder as its last sending left it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderInStep {
+    /// The scope of its project.
+    pub home: i64,
+    /// When the client began to read it, also when it was too large to send.
+    pub sent_at: Timestamp,
+    /// The files whose current text the store holds.
+    pub files: usize,
+    /// The files that could not be stored.
+    pub refused: usize,
 }
 
 /// What became of one item of an import.

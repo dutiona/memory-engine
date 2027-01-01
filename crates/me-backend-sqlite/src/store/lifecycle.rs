@@ -18,9 +18,10 @@ use super::activities::ActivityStore;
 use super::events::{EventStore, event_type_to_str};
 use super::scopes::ScopeStore;
 use super::upcaster::UpcasterRegistry;
-use super::{classify, embed_queue, parse_optional_timestamp, parse_timestamp, tombstones};
+use super::{
+    classify, embed_queue, memory_folder, parse_optional_timestamp, parse_timestamp, tombstones,
+};
 use me_types::error::{MemoryError, Result, StorageError};
-use me_types::types::EventType;
 use me_types::types::inspect::{LifecycleReceiptSnapshot, LifecycleSegmentSnapshot};
 use me_types::types::lifecycle::{
     Applied, Batch, BatchMode, CaptureWrite, DeliveryWrite, EndedBy, Injection, InjectionStanding,
@@ -28,6 +29,7 @@ use me_types::types::lifecycle::{
     step,
 };
 use me_types::types::nightly::{NoSummary, SegmentWork};
+use me_types::types::{EventType, machine_bucket};
 
 /// The idempotency key of one delivery, with the digest of its body and the time it arrived.
 pub(crate) struct ReceiptKey<'a> {
@@ -464,6 +466,12 @@ fn capture_event(
     };
     step_segments(tx, key, &capture.session_id, &capture.key, &seen)?;
     insert_receipt(tx, key, Some(event_row), call_event, None)?;
+    if capture.kind == Kind::SessionEnd
+        && capture.event.source == "lifecycle"
+        && capture.home == machine_bucket(key.machine)
+    {
+        memory_folder::count_end_without_project(tx, key.machine)?;
+    }
     Ok(Applied::Stored {
         event: event_row,
         fact: fact_row,

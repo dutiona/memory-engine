@@ -404,6 +404,8 @@ impl Fixture {
 pub struct Context {
     pub status: u16,
     pub content_type: Option<String>,
+    /// The body as it came.
+    pub raw: String,
     pub body: Option<Value>,
     /// The second line, which only a client that asks for a block to keep gets.
     pub kept: Option<String>,
@@ -1071,9 +1073,14 @@ impl TestServer {
 
     /// Post `fixture` to `/lifecycle/events` as `machine`.
     pub async fn post_event(&self, machine: &str, fixture: &Fixture) -> Posted {
+        self.post_to("/lifecycle/events", machine, fixture).await
+    }
+
+    /// Post `fixture` to `path` as `machine`.
+    pub async fn post_to(&self, path: &str, machine: &str, fixture: &Fixture) -> Posted {
         let mut request = self
             .client
-            .post(format!("{}/lifecycle/events", self.url))
+            .post(format!("{}{path}", self.url))
             .bearer_auth(token(machine))
             .body(fixture.body.clone());
         for (name, value) in &fixture.headers {
@@ -1125,6 +1132,7 @@ impl TestServer {
             content_type,
             body: output.map(|line| serde_json::from_str(line).unwrap()),
             kept: lines.next().map(str::to_owned),
+            raw: text.clone(),
         }
     }
 

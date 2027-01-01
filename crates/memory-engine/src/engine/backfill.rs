@@ -23,7 +23,7 @@ use crate::redact;
 use crate::types::lifecycle::{
     Actor, Applied, BackfillEventSample, BatchMode, Delivery, DeliveryWrite, FactPreview,
     ImportEvent, ImportItem, ImportMemory, ImportOutcome, Imported, ItemSummary, Keyed, Kind,
-    MemoryWrite, OrderKey, Upload, json_digest,
+    MemoryItem, MemoryWrite, OrderKey, Upload, json_digest,
 };
 use crate::types::{EventType, NewEvent, NewFact};
 
@@ -803,6 +803,44 @@ fn summarize(summary: &mut ItemSummary, payload: &Value, stub: bool) {
     count_placeholders(payload, &mut summary.placeholders);
 }
 
+/// One native memory of `machine`, redacted and within the write limits, with how many secrets it
+/// lost; or why it cannot be stored.
+pub(super) fn memory_fact(
+    item: MemoryItem,
+    machine: &str,
+    received_at: Timestamp,
+    denylist: &[String],
+) -> Result<std::result::Result<(NewFact, u64), &'static str>> {
+    let mut metadata = item.metadata;
+    let scrubbed = redact::scrub_with(&item.text, denylist).and_then(|(text, found)| {
+        let names = redact::scrub_metadata(&mut metadata, denylist, METADATA_NAMES)?;
+        Ok((text, found + names))
+    });
+    let (text, found) = match scrubbed {
+        Ok(scrubbed) => scrubbed,
+        Err(MemoryError::Conflict(ConflictError::Redaction(_))) => return Ok(Err(UNSETTLED)),
+        Err(e) => return Err(e),
+    };
+    if check_str_size(&text, "fact content").is_err()
+        || check_json_size(&metadata, "fact metadata").is_err()
+    {
+        return Ok(Err("the memory is over the write limit"));
+    }
+    if me_ingest::validate_importance(Some(item.importance)).is_err() {
+        return Ok(Err("the memory's importance is outside [0, 1]"));
+    }
+    if let Value::Object(members) = &mut metadata {
+        members.insert("machine".to_owned(), json!(machine));
+    }
+    let fact = NewFact::builder(text, Vec::new(), item.fact_type)
+        .base_importance(item.importance)
+        .t_created(item.time)
+        .t_valid(item.time.min(received_at))
+        .metadata(metadata)
+        .build();
+    Ok(Ok((fact, found)))
+}
+
 fn prepare_memory(
     upload: &Upload,
     source: &str,
@@ -833,34 +871,13 @@ fn prepare_memory(
         let why = Unstored::Refused("the event ID holds a machine token");
         return Ok(Prepared::untaken(None, summary, why));
     }
-    let mut metadata = item.metadata;
-    let scrub_metadata = |m: &mut Value| redact::scrub_metadata(m, denylist, METADATA_NAMES);
-    let scrubbed = redact::scrub_with(&item.text, denylist)
-        .and_then(|(text, found)| Ok((text, found + scrub_metadata(&mut metadata)?)));
-    let (text, found) = match scrubbed {
-        Ok(scrubbed) => scrubbed,
-        Err(MemoryError::Conflict(ConflictError::Redaction(_))) => {
-            return Ok(Prepared::untaken(
-                None,
-                summary,
-                Unstored::Refused(UNSETTLED),
-            ));
+    let prepared = memory_fact(item, &upload.machine, upload.received_at, denylist)?;
+    let (fact, found) = match prepared {
+        Ok(prepared) => prepared,
+        Err(why) => {
+            return Ok(Prepared::untaken(None, summary, Unstored::Refused(why)));
         }
-        Err(e) => return Err(e),
     };
-    if check_str_size(&text, "fact content").is_err()
-        || check_json_size(&metadata, "fact metadata").is_err()
-    {
-        let why = Unstored::Refused("the memory is over the write limit");
-        return Ok(Prepared::untaken(None, summary, why));
-    }
-    if me_ingest::validate_importance(Some(item.importance)).is_err() {
-        let why = Unstored::Refused("the memory's importance is outside [0, 1]");
-        return Ok(Prepared::untaken(None, summary, why));
-    }
-    if let Value::Object(members) = &mut metadata {
-        members.insert("machine".to_owned(), json!(upload.machine));
-    }
     let mut payload = json!({
         "machine": upload.machine,
         "kind": upload.kind,
@@ -870,14 +887,8 @@ fn prepare_memory(
         redact::PROVENANCE_KEY: upload.provenance,
     });
     let payload_found = redact::scrub_capture_payload(&mut payload, denylist)?;
-    let hint = (metadata.get("memory_type").and_then(Value::as_str) == Some("user"))
+    let hint = (fact.metadata.get("memory_type").and_then(Value::as_str) == Some("user"))
         .then_some("set_level");
-    let fact = NewFact::builder(text, Vec::new(), item.fact_type)
-        .base_importance(item.importance)
-        .t_created(item.time)
-        .t_valid(item.time.min(upload.received_at))
-        .metadata(metadata)
-        .build();
     count_placeholders(&payload, &mut summary.placeholders);
     count_placeholders(
         &json!([fact.content, fact.metadata]),
@@ -885,7 +896,7 @@ fn prepare_memory(
     );
     let preview = preview_of(&event_id, "memory", upload, &fact, hint);
     let event = NewEvent {
-        timestamp: item.time,
+        timestamp: fact.t_created,
         event_type: EventType::SystemEvent,
         payload,
         source: origin.source().to_owned(),

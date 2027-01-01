@@ -48,6 +48,7 @@ mod inspect;
 pub(crate) mod lane_corrections;
 pub(crate) mod lifecycle;
 mod lineage;
+pub(crate) mod memory_folder;
 pub(crate) mod nightly;
 mod outcome;
 pub mod prompts;

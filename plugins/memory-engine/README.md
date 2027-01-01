@@ -44,8 +44,9 @@ The `SessionStart` hook queues its event like every other hook, starts the flush
 `POST <me_url>/lifecycle/context` with the queued event's headers, the machine's queued and parked counts and the hook
 input as its body. What the hook prints is the status line the interface shows, and, when the server answers, the block of
 recalled memories that goes into the model's context (the block is the server's: see Session-start context in
-[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 4 s in
-all, one try and no redirect, inside the hook's 8 s. Exactly one of these comes out:
+[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 3 s to connect and 4 s in
+all, one try and no redirect, inside the hook's 8 s. The connection, its TLS handshake included, gets that much because the first one
+after a laptop wakes also waits for the VPN tunnel. So a start waits at most 3 s for a server that is away. Exactly one of these comes out:
 
 | Output | When |
 |---|---|
@@ -75,6 +76,28 @@ the same server and with a token. It is deleted when the server answers that it 
 are deleted when the server rejects the token, and as soon as a session on this machine calls the plugin's `forget`. A forget
 made on another machine, or an administrator's erasure, does not reach the file: the memory can still show here for up to
 24 hours, only while the server gives no answer. To drop every kept block by hand: `rm -r ~/.local/state/memory-engine/blocks`.
+
+## The memory files
+
+Claude Code keeps what a session saves for later in a folder of `.md` files, one folder for each repository, on that machine
+only. When a session ends in a repository, the plugin brings the server in step with that folder:
+
+- It sends the folder when a file in it changed since the server last confirmed it, and once a week in any case. It always
+  sends the whole folder, so that a lost sending is put right by the next. The index `MEMORY.md`, subfolders and symlinks are left out.
+- A changed file replaces its earlier text on the server, which stays as history. A deleted file is set aside, not erased.
+- **No session start shows any of it.** `recall` finds it.
+- The hook only leaves a note under `files/`. The background flush reads the folder, after the events. Without an answer the
+  note stays, and is tried again after ten minutes, five times in all.
+- A folder over 8 MB is not sent, and neither is one that was always empty. A session outside a repository sends nothing,
+  and neither does a repository with no remote outside the dev root, which the server could file nowhere.
+
+`memory-engine-cli status` on the server says for each machine how many files are in step, refused, replaced and set aside, and
+when the last folder was sent. That date standing still is the sign to look for: the plugin finds the folder by Claude Code's
+own rule for its name (`~/.claude/projects/<path with dashes>/memory`, or under `CLAUDE_CONFIG_DIR`). It does not find
+one that a setting puts elsewhere, or whose repository path is over 200 characters.
+
+Memory files hold personal notes. They go to the same server, with the same token and the same redaction there, as every
+message of a session does.
 
 ## The lane
 
@@ -137,6 +160,7 @@ Everything lives under `~/.local/state/memory-engine/`, directories 0700 and fil
 | `outbox/endpoint` | The server URL the hooks recorded |
 | `outbox/seq/`, `outbox/tmp/`, `outbox/lock/` | Seq reservations, files being written, the flusher's lock |
 | `blocks/<hash>` | One project's kept block: a line with its time, the server and the project facts, then the memories. The name is git's hash of the project root |
+| `files/<hash>/` | One memory folder: its path, the note that it is to be sent, and the fingerprint of what the server last confirmed. No text of a file |
 | `forgot` | The time of the last `forget` on this machine: no block of an earlier start is kept or shown |
 
 `<id>` is `<epoch>-<seq>-<pid>`, so the queue lists in delivery order. Queued bodies are not redacted (the server
@@ -166,6 +190,14 @@ A per-machine timer, installed by my-dotfiles, delivers what a machine queued wh
 
 It needs no argument and no environment, and exits 0; 1 only when it can find no state root (no HOME, and not run from
 the stable path).
+
+## Upgrading from 0.5.3
+
+`claude plugin update memory-engine@memory-engine` with no session open, once the server runs the release after
+memory-engine 0.2.0-rc.21: an older one answers 404 to the [memory files](#the-memory-files), and each session's end asks
+again. 0.6.0 sends them, and gives a session start's connection up to 3 s of its 4 (#1438), so a laptop that just woke
+gets its memories; a server that is away costs a start up to 3 s instead of 1. The options, the token file and the outbox
+are unchanged.
 
 ## Upgrading from 0.5.2
 
@@ -238,7 +270,7 @@ forgets and call records stay on the server, and the outbox is untouched.
 ## Requirements
 
 Claude Code 2.1.332 or later for the MCP servers. POSIX `sh`, git 2.31 or later (`--path-format`), curl 7.55 or later
-(`-H @file`). The tests also need `python3` and `pgrep`.
+(`-H @file`). The tests also need `python3`, `pgrep` and `openssl`.
 
 ## Tests
 

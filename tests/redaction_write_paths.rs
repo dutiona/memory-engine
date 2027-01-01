@@ -72,6 +72,10 @@ const GATED: &[(&str, &str)] = &[
     ),
     ("import_backfill", "an_import_redacts_with_the_denylist"),
     (
+        "sync_memory_folder",
+        "a_secret_is_redacted_and_the_file_stays_one_file (crates/memory-engine-mcp/tests/memory_files.rs)",
+    ),
+    (
         "import_backfill_from",
         "an_import_redacts_with_the_denylist",
     ),
@@ -284,6 +288,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("read_redaction_counts", "read"),
     ("read_quarantined", "read"),
     ("read_capture_skips", "read"),
+    ("read_memory_folders", "read"),
     (
         "check_injection_identifiers",
         "identifier rules; stores nothing",

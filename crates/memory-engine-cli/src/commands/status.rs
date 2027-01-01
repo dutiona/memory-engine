@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use memory_engine::types::Timestamp;
+use memory_engine::types::lifecycle::MachineFolders;
 use memory_engine::types::nightly::RunReport;
 use memory_engine::{DenylistAtStart, DenylistState};
 use serde::Serialize;
@@ -32,7 +34,9 @@ struct StatusReport {
     quarantined: u64,
     /// Deliveries the capture contract did not keep, by reason (#1171): store-wide, and it
     /// survives `erase --machine`.
-    skipped: std::collections::BTreeMap<String, u64>,
+    skipped: BTreeMap<String, u64>,
+    /// The memory files that each machine keeps in step (#1432); `erase --machine` drops its line.
+    memory_files: BTreeMap<String, MachineFiles>,
     /// What became of the author denylist at the last start of a server; `null` before one (#1356).
     hidden_names: Option<DenylistAtStart>,
     /// The nightly job's last run with the units it kept; `null` before the first (#1289).
@@ -42,6 +46,44 @@ struct StatusReport {
     /// How many of that run's proposals still wait: `nightly` keeps each unit's report as the
     /// run wrote it, so its `held` lists the decided ones too. `null` before the first run.
     nightly_held: Option<usize>,
+}
+
+/// One machine's memory files, over all its folders.
+#[derive(Serialize)]
+struct MachineFiles {
+    /// When the client began to read the folder of the last sending applied.
+    last_sent_at: Option<String>,
+    /// Files whose current text the store holds, as of each folder's last sending.
+    in_step: usize,
+    /// Files that could not be stored, as of each folder's last sending.
+    refused: usize,
+    replaced: u64,
+    set_aside: u64,
+    too_large: u64,
+    ends_without_project: u64,
+}
+
+impl MachineFiles {
+    /// Every machine's, by name.
+    fn read(db: &Path) -> anyhow::Result<BTreeMap<String, Self>> {
+        let machines = memory_engine::read_memory_folders(db)?.into_iter();
+        Ok(machines
+            .map(|(name, folders)| (name, Self::of(&folders)))
+            .collect())
+    }
+
+    fn of(folders: &MachineFolders) -> Self {
+        let each = || folders.folders.values();
+        Self {
+            last_sent_at: each().map(|f| f.sent_at).max().map(|t| t.to_rfc3339()),
+            in_step: each().map(|f| f.files).sum(),
+            refused: each().map(|f| f.refused).sum(),
+            replaced: folders.replaced,
+            set_aside: folders.set_aside,
+            too_large: folders.too_large,
+            ends_without_project: folders.ends_without_project,
+        }
+    }
 }
 
 /// The nightly job's last run, what the owner decided on its proposals, and how many of them
@@ -85,6 +127,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
     let counts = memory_engine::read_redaction_counts(db)?;
     let quarantined = memory_engine::read_quarantined(db)?;
     let skipped = memory_engine::read_capture_skips(db)?;
+    let memory_files = MachineFiles::read(db)?;
     let hidden_names = memory_engine::read_denylist_state(db)?;
     let (nightly, nightly_decided, nightly_held) = last_night(db)?;
     let time = |t: Option<Timestamp>| t.map(|t| t.to_rfc3339());
@@ -104,6 +147,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         stubbed: counts.stubbed,
         quarantined,
         skipped,
+        memory_files,
         hidden_names,
         nightly_held,
         nightly,
@@ -166,6 +210,7 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
             for (reason, total) in &report.skipped {
                 println!("skipped.{reason}={total}");
             }
+            print_memory_files(&report.memory_files);
             nightly::print(
                 report.nightly.as_ref(),
                 false,
@@ -175,6 +220,24 @@ pub fn run(db: &Path, format: OutputFormat) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The plain lines of each machine's memory files.
+fn print_memory_files(machines: &BTreeMap<String, MachineFiles>) {
+    for (machine, files) in machines {
+        let last = files.last_sent_at.as_deref().unwrap_or_default();
+        println!("memory_files.{machine}.last_sent_at={last}");
+        for (name, count) in [
+            ("in_step", files.in_step as u64),
+            ("refused", files.refused as u64),
+            ("replaced", files.replaced),
+            ("set_aside", files.set_aside),
+            ("too_large", files.too_large),
+            ("ends_without_project", files.ends_without_project),
+        ] {
+            println!("memory_files.{machine}.{name}={count}");
+        }
+    }
 }
 
 fn print_table(report: &StatusReport) {
@@ -237,6 +300,19 @@ fn print_table(report: &StatusReport) {
         print!("; skipped: {reason} {total}");
     }
     println!();
+    for (machine, files) in &report.memory_files {
+        println!(
+            "memory files, {machine}: {} in step, {} refused; last sent {}; {} replaced, {} set \
+             aside; {} folders too large; {} session ends without a project",
+            files.in_step,
+            files.refused,
+            files.last_sent_at.as_deref().unwrap_or("never"),
+            files.replaced,
+            files.set_aside,
+            files.too_large,
+            files.ends_without_project
+        );
+    }
 }
 
 /// ADR-0020 §10's age: the largest whole unit of minutes, hours or days.

@@ -1,11 +1,11 @@
 #!/bin/sh
 # me-hook: the memory-engine client for Claude Code (ADR-0020 §12). Run by a shell, never executed directly.
-# Utilities: mkdir mv rm cat date git curl, and the shell's builtins. It never parses JSON.
+# Utilities: mkdir mv rm cat date wc git curl, and the shell's builtins. It never parses JSON.
 LC_ALL=C
 export LC_ALL
 umask 077
 unset GIT_DIR GIT_WORK_TREE
-ME_VERSION=0.5.3
+ME_VERSION=0.6.0
 NL='
 '
 
@@ -27,7 +27,7 @@ O=$S/outbox
 TOKEN=$H/.config/memory-engine/secrets/token
 
 usage() {
-	printf 'usage: me-hook capture|session-start|forgot|flush|headers me|kb\n' >&2
+	printf 'usage: me-hook capture|session-start|session-end|forgot|flush|headers me|kb\n' >&2
 	exit 1
 }
 
@@ -93,9 +93,10 @@ strip_userinfo() {
 	esac
 }
 
-# facts DIR: F_ROOT F_UPSTREAM F_ORIGIN F_BRANCH of the project directory DIR; F_OK when there is a project at all.
+# facts DIR: F_ROOT F_UPSTREAM F_ORIGIN F_BRANCH of the project directory DIR; F_OK when there is a project at all, F_GIT
+# when it is a repository.
 facts() {
-	F_OK= F_ROOT= F_UPSTREAM= F_ORIGIN= F_BRANCH=
+	F_OK= F_GIT= F_ROOT= F_UPSTREAM= F_ORIGIN= F_BRANCH=
 	_dir=$1
 	case $_dir in /*) ;; *) return 0 ;; esac
 	case $_dir in *"$NL"*) return 0 ;; esac
@@ -125,6 +126,7 @@ facts() {
 		esac
 	fi
 	F_OK=1
+	F_GIT=1
 	_b=$(git -C "$_dir" symbolic-ref -q HEAD </dev/null 2>/dev/null) && case $_b in refs/heads/?*) F_BRANCH=${_b#refs/heads/} ;; esac
 	_u=$(git -C "$_dir" remote get-url upstream </dev/null 2>/dev/null) && [ -n "$_u" ] && strip_userinfo "$_u" && F_UPSTREAM=$R
 	_u=$(git -C "$_dir" remote get-url origin </dev/null 2>/dev/null) && [ -n "$_u" ] && strip_userinfo "$_u" && F_ORIGIN=$R
@@ -332,7 +334,7 @@ ctx_answer() {
 	esac
 }
 
-# context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 1 s to connect and
+# context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 3 s to connect and
 # 4 s in all. The body of a 200 whose media type is application/json is printed as it is, less the second line the
 # request asked for, which ctx_answer obeys; anything else is one fixed line, with the kept block when there is one. A
 # session-start hook's plain output goes into the model's context, so nothing else is ever printed.
@@ -345,7 +347,7 @@ context_read() {
 		return 0
 	fi
 	_r=$(printf 'Authorization: Bearer %s\n' "$TOK" |
-		curl -q -g -s --noproxy '*' --connect-timeout 1 --max-time 4 -o "$O/tmp/$$.ctx.out" \
+		curl -q -g -s --noproxy '*' --connect-timeout 3 --max-time 4 -o "$O/tmp/$$.ctx.out" \
 			-w '%{http_code} %{content_type}' -H @- -H "@$O/tmp/$$.ctx.headers" \
 			--data-binary "@$O/tmp/$$.ctx.body" "$URL/lifecycle/context") || _r=000
 	_code=${_r%% *}
@@ -426,6 +428,7 @@ capture() {
 	fi
 	mv "$_t" "$O/$_id" || abandon
 	[ "$SUB" = session-start ] && [ -z "$TOK" ] && ctx_line 'no token file'
+	[ "$SUB" = session-end ] && files_due
 	# The stable copy the watcher runs; best effort, after publication, so that it never costs the event.
 	{ cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
 		{ heal && cat "$0" >"$O/tmp/$$.me-hook" && mv "$O/tmp/$$.me-hook" "$S/bin/me-hook"; } ||
@@ -434,6 +437,173 @@ capture() {
 	/bin/sh "$0" flush </dev/null >/dev/null 2>&1 &
 	[ -n "${CTX-}" ] && context_read
 	exit 0
+}
+
+# ---------------------------------------------------------------- the memory files (#1432, ADR-0020 §12)
+
+# files/<hash of the folder's path>/ is about one memory folder that Claude Code keeps. `due` is the note of a session's end that
+# it is to be looked at: the headers of the sending, without what changes each time. A flusher makes it `taken`, so that it
+# never removes a later note; one it leaves behind is the next flusher's. `dir` is the folder's path, `sent` the fingerprint
+# of what the server last confirmed, `tried` how many tries failed and when the last one did.
+
+# files_name ROOT: R := the name Claude Code gives a repository's folder: each character of its path that is no ASCII letter
+# or digit is a -, one beyond U+FFFF two (measured with 2.1.358). Claude Code cuts one over 200 characters and adds a hash, so its folder is not found.
+files_name() {
+	_s=$1
+	R=
+	while [ -n "$_s" ]; do
+		_r=${_s#?}
+		_c=${_s%"$_r"}
+		_s=$_r
+		case $_c in
+		[0-9A-Za-z]) R=$R$_c ;;
+		[!!-~])
+			_h=$(printf %02X "'$_c")
+			case ${_h#"${_h%??}"} in
+			[89AB]?) ;;
+			F?) R=$R-- ;;
+			*) R=$R- ;;
+			esac
+			;;
+		*) R=$R- ;;
+		esac
+	done
+}
+
+# files_remote URL: the server takes a project key from URL: a scheme but file, or host:path, no local path and no helper's.
+files_remote() {
+	case $1 in
+	*::*)
+		# <helper>::<address>; the :: of an IPv6 host has more before it than a helper's name.
+		case ${1%%::*} in *[!0-9A-Za-z+.-]*) ;; *) return 1 ;; esac
+		;;
+	esac
+	case $1 in
+	file:*) return 1 ;;
+	*://*) return 0 ;;
+	*:*) case ${1%%:*} in */*) return 1 ;; esac ;;
+	*) return 1 ;;
+	esac
+}
+
+# files_due: note that this repository's memory folder is to be looked at. It reads nothing of the folder, and whatever fails
+# costs nothing: the next session's end leaves the note again. Without a remote or a place under the dev root the server has
+# no project to file the folder under.
+files_due() {
+	[ -n "$F_GIT" ] || return 0
+	files_remote "$F_UPSTREAM" || files_remote "$F_ORIGIN" || {
+		dev_root_ok || return 0
+		case $F_ROOT in "${DEV%/}"/?*) ;; *) return 0 ;; esac
+	}
+	files_name "$F_ROOT"
+	_cf=${CLAUDE_CONFIG_DIR:-$H/.claude}
+	case $_cf in *"$NL"*) return 0 ;; /*) ;; *) return 0 ;; esac
+	_cf=$_cf/projects/$R/memory
+	_k=$(printf %s "$_cf" | git -C / hash-object --stdin) && mkdir -p "$S/files/$_k" || return 0
+	# A project spans branches: another one must not make the folder another sending.
+	F_BRANCH=
+	{
+		printf 'ME-Harness: claude-code\n' &&
+			printf 'ME-Client-Version: %s\n' "$ME_VERSION" &&
+			printf 'ME-Memory-Folder: %s\n' "$_k" &&
+			fact_lines '%s: %s\n'
+	} >"$O/tmp/$$.due" && printf '%s\n' "$_cf" >"$O/tmp/$$.dir" &&
+		mv "$O/tmp/$$.dir" "$S/files/$_k/dir" && mv "$O/tmp/$$.due" "$S/files/$_k/due"
+}
+
+# files_body DIR: write what the folder DIR holds to tmp/$$.files as the server reads it (docs/reference/mcp-server.md, Memory
+# files); N := the number of files. Fails when something cannot be read, because a file left out is one set aside there. A
+# folder over FILES_MAX bytes is the one line `too-large`, and N too.
+FILES_MAX=8388608
+files_body() {
+	N=0
+	_sum=0
+	[ -r "$1" ] && [ -x "$1" ] && : >"$O/tmp/$$.list" || return 1
+	for _f in "$1"/*.md; do
+		[ -f "$_f" ] && [ ! -L "$_f" ] || continue
+		_b=${_f##*/}
+		[ "$_b" != MEMORY.md ] || continue
+		# A copy, so that the size and the bytes are of one moment.
+		cat "$_f" >"$O/tmp/$$.file" && _n=$(wc -c <"$O/tmp/$$.file") && _m=$(date -u -r "$_f" +%Y-%m-%dT%H:%M:%SZ) || return 1
+		_n=$(($_n))
+		_sum=$((_sum + _n))
+		[ "$_sum" -le "$FILES_MAX" ] || {
+			N=too-large
+			printf '%s\n' "$N" >"$O/tmp/$$.files"
+			return
+		}
+		pct "$_b"
+		printf '%s %s %s\n' "$R" "$_n" "$_m" >>"$O/tmp/$$.list" && cat "$O/tmp/$$.file" >>"$O/tmp/$$.list" &&
+			printf '\n' >>"$O/tmp/$$.list" || return 1
+		N=$((N + 1))
+	done
+	printf 'files %s\n' "$N" >"$O/tmp/$$.files" && cat "$O/tmp/$$.list" >>"$O/tmp/$$.files"
+}
+
+# files_read K DIR: files_body, and FP := the fingerprint of the sending: the server, the project's facts, the week and the body.
+# With the week in it each folder goes again once a week, which puts right a server whose store was restored, and a file refused
+# for a reason that has passed.
+files_read() {
+	files_body "$2" && FP=$({ printf '%s %s\n' "$URL" $((NOW / 604800)) && cat "$1/taken" "$O/tmp/$$.files"; } | git -C / hash-object --stdin)
+}
+
+# files_send K: bring the server in step with the folder of files/K; fails when that is to be tried again. The time is taken
+# before the folder is read, so that of two sendings the one that read later wins. An empty folder is sent only when the server
+# confirmed one before: Claude Code makes one for every repository it is opened in, and only a folder that had files says
+# that they are gone.
+files_send() {
+	read_line "$1/dir" && [ -d "$RL" ] || return 0
+	_fd=$RL
+	now && _at=$(date -u +%Y-%m-%dT%H:%M:%SZ) && files_read "$1" "$_fd" || return 1
+	RL=
+	read_line "$1/sent"
+	[ "$RL" != "$FP" ] && { [ "$N" != 0 ] || [ -n "$RL" ]; } || return 0
+	# A file in the middle of a write would take the place of its text: two readings must agree.
+	_fp=$FP
+	files_read "$1" "$_fd" && [ "$FP" = "$_fp" ] && ready || return 1
+	post lifecycle/memory-files --max-time 120 -H "@$1/taken" -H "ME-Event-Id: files-$NOW-$$" -H 'ME-Event-Seq: 0' \
+		-H "ME-Event-Time: $_at" --data-binary "@$O/tmp/$$.files"
+	case $CODE in
+	204) printf '%s\n' "$FP" >"$O/tmp/$$.sent" && mv "$O/tmp/$$.sent" "$1/sent" ;;
+	# A server without the route, one that will not take this body, or one that holds a later reading by the clocks: the next
+	# session's end asks again.
+	400 | 404 | 405 | 409 | 413 | 422) ;;
+	*) return 1 ;;
+	esac
+}
+
+# files_drain: every noted folder, once the events are out; an event that comes meanwhile goes first. A try that failed is
+# repeated after ten minutes, and after the fifth the note goes: a folder that gets no answer must not hold up the events again
+# and again. The next session's end leaves another.
+files_drain() {
+	for _k in "$S"/files/*; do
+		set -- "$O"/[0-9]*
+		[ ! -d "$1" ] || break
+		[ ! -f "$_k/due" ] || mv "$_k/due" "$_k/taken"
+		[ -f "$_k/taken" ] || continue
+		_n=0
+		if read_line "$_k/tried"; then
+			case $RL in
+			[1-4]' '[1-9]*[!0-9]*) ;;
+			[1-4]' '[1-9]*)
+				_n=${RL%% *}
+				now && [ "$NOW" -ge "${RL#* }" ] && [ $((NOW - ${RL#* })) -lt 600 ] && continue
+				;;
+			esac
+		fi
+		_tries=$((_n + 1))
+		if files_send "$_k"; then
+			rm -f "$_k/taken" "$_k/tried"
+		else
+			lock_check || break
+			if [ "$_tries" -ge 5 ]; then
+				rm -f "$_k/taken" "$_k/tried"
+			else
+				now && printf '%s %s\n' "$_tries" "$NOW" >"$_k/tried"
+			fi
+		fi
+	done
+	rm -f "$O/tmp/$$.list" "$O/tmp/$$.file" "$O/tmp/$$.files"
 }
 
 # ---------------------------------------------------------------- the MCP channel (ADR-0020 §12)
@@ -571,11 +741,13 @@ lock_release() {
 	lock_check && rm -rf "$O/lock"
 }
 
-# post CURL-ARGUMENT...: one request to the event route; CODE := its status, 000 when nothing answered.
+# post ROUTE CURL-ARGUMENT...: one request to a route of the server; CODE := its status, 000 when nothing answered.
 post() {
+	_route=$1
+	shift
 	CODE=$(printf 'Authorization: Bearer %s\n' "$TOK" |
 		curl -q -g -s --noproxy '*' -o /dev/null -w '%{http_code}' --connect-timeout 5 --speed-limit 8192 \
-			--speed-time 60 -H @- "$@" "$URL/lifecycle/events") || CODE=000
+			--speed-time 60 -H @- "$@" "$URL/$_route") || CODE=000
 }
 
 # ready: this flusher still holds the lock, stamped now, and the endpoint is the one it read.
@@ -628,10 +800,10 @@ drain() {
 		ready || return 1
 		if read_head "$_id"; then
 			[ "$N" -gt 0 ] && [ "$NOW" -ge "$AT" ] && [ $((NOW - AT)) -lt 60 ] && return 1
-			post --data-binary ''
+			post lifecycle/events --data-binary ''
 			[ "$CODE" = 400 ] && ready || return 1
 		fi
-		post -H "@$_ev/headers" --data-binary "@$_ev/body"
+		post lifecycle/events -H "@$_ev/headers" --data-binary "@$_ev/body"
 		case $CODE in
 		204)
 			leave || return 1
@@ -654,23 +826,29 @@ flush() {
 	}
 	exec 2>/dev/null
 	[ -d "$O" ] || exit 0
+	_looked=
 	while :; do
 		lock_take || exit 0
 		prune
 		if read_line "$O/endpoint" && URL=$RL && read_line "$TOKEN" && TOK=$RL && drain; then
+			files_drain
 			lock_release
 		else
 			lock_release
 			exit 0
 		fi
-		# The queue was empty when the lock was released: look once more, for an event published meanwhile.
+		# The queue was empty when the lock was released: look once more, for an event published meanwhile, or the note that
+		# a session's end leaves just after its event.
 		set -- "$O"/[0-9]*
-		[ -d "$1" ] || exit 0
+		[ -d "$1" ] && continue
+		set -- "$S"/files/*/due
+		[ -z "$_looked" ] && [ -f "$1" ] || exit 0
+		_looked=1
 	done
 }
 
 case ${1-} in
-capture | session-start)
+capture | session-start | session-end)
 	SUB=$1
 	# The options come from the environment Claude Code exports for every option that is set. Referencing an unset
 	# option as ${user_config.*} in the hook's args stops the hook from running at all.

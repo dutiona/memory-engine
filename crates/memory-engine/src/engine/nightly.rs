@@ -290,39 +290,43 @@ impl MemoryEngine {
     async fn settle_decision(&self, decided: Decided) -> Result<Decision> {
         let Decided { decision, index } = decided;
         if decision.change == ProposalChange::Retire && decision.made.is_some() {
-            let id = decision.fact_id;
-            let edges = async {
-                let mut edges = self.storage.list_active_edges_by_source(id).await?;
-                edges.extend(self.storage.list_active_edges_by_target(id).await?);
-                Ok::<_, MemoryError>(edges)
-            };
-            let edges = edges.await.map_err(|_| MemoryError::IndexInconsistent {
-                fact_id: id,
-                detail: "the decision is kept; the graph was not read again".into(),
-            })?;
-            let mut graph = self.graph.write();
-            let mut touched = graph.neighbors_undirected(id);
-            touched.push(id);
-            graph.remove_edges_by_fact(id);
-            for edge in edges {
-                graph.add_edge(
-                    edge.source_fact_id,
-                    edge.target_fact_id,
-                    EdgeData {
-                        edge_id: edge.id,
-                        relation_type: edge.relation_type,
-                        weight: edge.weight,
-                    },
-                );
-            }
-            // A reopen loads edges only: a memory left with none is no node of the graph.
-            for node in touched {
-                if graph.degree(node) == 0 {
-                    graph.remove_node(node);
+            self.reread_edges(decision.fact_id).await.map_err(|_| {
+                MemoryError::IndexInconsistent {
+                    fact_id: decision.fact_id,
+                    detail: "the decision is kept; the graph was not read again".into(),
                 }
-            }
+            })?;
         }
         index.map(|()| decision)
+    }
+
+    /// Make the edges of memory `id` in the graph what a reopen would load from the store.
+    pub(super) async fn reread_edges(&self, id: FactId) -> Result<()> {
+        let mut edges = self.storage.list_active_edges_by_source(id).await?;
+        edges.extend(self.storage.list_active_edges_by_target(id).await?);
+        let mut graph = self.graph.write();
+        let mut touched = graph.neighbors_undirected(id);
+        touched.push(id);
+        graph.remove_edges_by_fact(id);
+        for edge in edges {
+            graph.add_edge(
+                edge.source_fact_id,
+                edge.target_fact_id,
+                EdgeData {
+                    edge_id: edge.id,
+                    relation_type: edge.relation_type,
+                    weight: edge.weight,
+                },
+            );
+        }
+        // A reopen loads edges only: a memory left with none is no node of the graph.
+        for node in touched {
+            if graph.degree(node) == 0 {
+                graph.remove_node(node);
+            }
+        }
+        drop(graph);
+        Ok(())
     }
 
     /// Add to `record` what the near pairs of the memories it read say.
