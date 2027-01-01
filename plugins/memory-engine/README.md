@@ -44,8 +44,9 @@ The `SessionStart` hook queues its event like every other hook, starts the flush
 `POST <me_url>/lifecycle/context` with the queued event's headers, the machine's queued and parked counts and the hook
 input as its body. What the hook prints is the status line the interface shows, and, when the server answers, the block of
 recalled memories that goes into the model's context (the block is the server's: see Session-start context in
-[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 1 s to connect and 4 s in
-all, one try and no redirect, inside the hook's 8 s. Exactly one of these comes out:
+[`docs/reference/mcp-server.md`](../../docs/reference/mcp-server.md)). The read has `curl` limits of 3 s to connect and 4 s in
+all, one try and no redirect, inside the hook's 8 s. The connection, its TLS handshake included, gets that much because the first one
+after a laptop wakes also waits for the VPN tunnel. So a start waits at most 3 s for a server that is away. Exactly one of these comes out:
 
 | Output | When |
 |---|---|

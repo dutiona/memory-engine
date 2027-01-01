@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN=${HERE%/tests}
 REPO=${PLUGIN%/plugins/memory-engine}
 
-for tool in python3 git pgrep curl; do
+for tool in python3 git pgrep curl openssl; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		printf 'missing prerequisite: %s\n' "$tool" >&2
 		exit 2
@@ -690,11 +690,12 @@ t_facts_layouts() {
 
 # ---------------------------------------------------------------- item 5: delivery
 
-# stub_start NAME: start tests/stub_server.py in $C/NAME (its files steer it), with the token check on; prints the port.
+# stub_start NAME [PROGRAM]: start tests/stub_server.py, or tests/PROGRAM, in $C/NAME (its files steer it), with the token check
+# on; prints the port.
 stub_start() {
 	mkdir -p "$C/$1"
 	printf '%s' "$TOKV" >"$C/$1/token"
-	python3 -I "$HERE/stub_server.py" "$C/$1" </dev/null >/dev/null 2>&1 &
+	python3 -I "$HERE/${2-stub_server.py}" "$C/$1" </dev/null >/dev/null 2>&1 &
 	printf '%s\n' "$!" >"$C/$1.pid"
 	_i=0
 	while [ ! -s "$C/$1/port" ]; do
@@ -1653,7 +1654,7 @@ t_context_success() {
 	cmp "$C/in" "$FAKE_CURL_DIR/calls/1/body" || fail "the delivered body is not the hook input"
 	eq "$(cat "$R/stdin")" "Authorization: Bearer $TOKV" "stdin"
 	! grep -q "$TOKV" "$R/argv" || fail "the token is on the command line"
-	for want in --connect-timeout 1 --max-time 4 "http://127.0.0.1:9/lifecycle/context"; do
+	for want in --connect-timeout 3 --max-time 4 "http://127.0.0.1:9/lifecycle/context"; do
 		grep -qxF -e "$want" "$R/argv" || fail "argv lacks $want"
 	done
 	for no in -L --location --retry --retry-all-errors; do
@@ -1816,6 +1817,39 @@ t_context_real_timeout() {
 	grep -q "^Authorization: Bearer $TOKV" "$C/stub/ctx/2.headers" || fail "the real request lacks the token"
 	cmp "$C/in" "$C/stub/ctx/2.body" || fail "the real request's body is not the hook input"
 	settle
+}
+
+# ms: milliseconds of a clock that only goes on.
+ms() {
+	py 'import time; print(time.monotonic_ns() // 1000000)'
+}
+
+# A healthy server that is slow to connect to, as just after a laptop wakes (#1438): the connection, TLS included, may use 3 s
+# of the 4. And the longest wait for a server that takes the connection and then says nothing.
+t_context_slow_connection() {
+	rm "$RB/curl"
+	ln -s "$(command -v curl)" "$RB/curl"
+	mkdir "$C/slow"
+	openssl req -x509 -newkey rsa:2048 -nodes -keyout "$C/slow/key.pem" -out "$C/slow/cert.pem" -days 2 \
+		-subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null || fail "no certificate"
+	CURL_CA_BUNDLE=$C/slow/cert.pem
+	export CURL_CA_BUNDLE
+	printf '%s' "$CTX_BODY" >"$C/slow/context.body"
+	printf 2 >"$C/slow/delay"
+	port=$(stub_start slow slow_tls.py)
+	URL=https://localhost:$port
+	token
+	session_start_out
+	printf '%s' "$CTX_BODY" >"$C/want"
+	cmp "$C/want" "$C/out" || fail "a start whose connection took 2 s shows no memories: $(cat "$C/out")"
+	settle
+	printf 30 >"$C/slow/delay"
+	t0=$(ms)
+	session_start_out
+	t1=$(ms)
+	ctx_line_is '{"systemMessage":"memory: unreachable"}' "a server that says nothing"
+	[ $((t1 - t0)) -ge 2900 ] && [ $((t1 - t0)) -lt 4500 ] || fail "waited $((t1 - t0)) ms for a server that says nothing"
+	pkill -f "$C/plugin/libexec/me-hook"
 }
 
 t_context_no_token() {
@@ -2841,7 +2875,7 @@ lock_live lock_dead lock_age lock_unreadable lock_stamp lock_killed lock_broken_
 release_race second_look no_second_look simultaneous prune
 stable_copy stable_copy_fails watcher_env_i watcher_no_plugin watcher_path no_root
 session_start_no_token session_start_empty_token session_start_token
-context_success context_media_type context_fallbacks context_counts context_counts_only_stale context_once_and_queued context_real_timeout
+context_success context_media_type context_fallbacks context_counts context_counts_only_stale context_once_and_queued context_real_timeout context_slow_connection
 context_no_token context_cleanup context_token_once
 kept_block_stored kept_block_old_server kept_block_none_clears kept_block_forget kept_block_forget_race
 kept_block_rejected_token kept_block_pruned kept_block_shown kept_block_never_shown

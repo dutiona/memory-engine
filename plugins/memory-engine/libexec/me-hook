@@ -334,7 +334,7 @@ ctx_answer() {
 	esac
 }
 
-# context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 1 s to connect and
+# context_read: one read of $ME_URL/lifecycle/context, once, no retry, no redirect: ADR-0020's limits are 3 s to connect and
 # 4 s in all. The body of a 200 whose media type is application/json is printed as it is, less the second line the
 # request asked for, which ctx_answer obeys; anything else is one fixed line, with the kept block when there is one. A
 # session-start hook's plain output goes into the model's context, so nothing else is ever printed.
@@ -347,7 +347,7 @@ context_read() {
 		return 0
 	fi
 	_r=$(printf 'Authorization: Bearer %s\n' "$TOK" |
-		curl -q -g -s --noproxy '*' --connect-timeout 1 --max-time 4 -o "$O/tmp/$$.ctx.out" \
+		curl -q -g -s --noproxy '*' --connect-timeout 3 --max-time 4 -o "$O/tmp/$$.ctx.out" \
 			-w '%{http_code} %{content_type}' -H @- -H "@$O/tmp/$$.ctx.headers" \
 			--data-binary "@$O/tmp/$$.ctx.body" "$URL/lifecycle/context") || _r=000
 	_code=${_r%% *}
