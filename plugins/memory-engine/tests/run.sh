@@ -2669,6 +2669,11 @@ assert body == want, (body, want)
 
 t_files_sent() {
 	files_setup
+	odd=$(printf 'c\td\ne.md')
+	printf 'odd' >"$MEM/$odd"
+	session_end
+	body_is 1 "$odd"
+	rm "$MEM/$odd" "$C"/stub/files/* "$S"/files/*/sent
 	printf 'one' >"$MEM/a.md"
 	printf 'two\n\n' >"$MEM/b \"é.md"
 	printf '%s' '- [a](a.md)' >"$MEM/MEMORY.md"
@@ -2678,28 +2683,28 @@ t_files_sent() {
 	mkdir "$MEM/sub.md" "$MEM/sub"
 	printf 'below' >"$MEM/sub/c.md"
 	session_end
-	eq "$(stub_lines stub)" 1 "the event"
+	eq "$(stub_lines stub)" 2 "the events"
 	eq "$(sent_n)" 1 "sendings"
-	body_is 1 a.md 'b "é.md'
+	body_is 2 a.md 'b "é.md'
 	for h in "ME-Event-Id: files-" "ME-Event-Seq: 0" "ME-Harness: claude-code" "ME-Project-Root: " \
 		"Authorization: Bearer $TOKV" "ME-Event-Time: 20" "ME-Client-Version: $(sed -n 's/^ME_VERSION=//p' "$HB")"; do
-		grep -q "^$h" "$C/stub/files/1.headers" || fail "no header $h"
+		grep -q "^$h" "$C/stub/files/2.headers" || fail "no header $h"
 	done
-	grep -Eq '^ME-Memory-Folder: [0-9a-f]{40}$' "$C/stub/files/1.headers" || fail "no folder name"
+	grep -Eq '^ME-Memory-Folder: [0-9a-f]{40}$' "$C/stub/files/2.headers" || fail "no folder name"
 	eq "$(notes)" 0 "notes after the 204"
 	# Unchanged: nothing more is sent. One file changed: the whole folder is.
 	session_end
 	eq "$(sent_n)" 1 "sendings of an unchanged folder"
 	printf 'one, now' >"$MEM/a.md"
 	session_end
-	body_is 2 a.md 'b "é.md'
+	body_is 3 a.md 'b "é.md'
 	mv "$MEM/a.md" "$MEM/z.md"
 	session_end
-	body_is 3 'b "é.md' z.md
+	body_is 4 'b "é.md' z.md
 	# The last file goes: the empty folder is sent, because the server holds files of it.
 	rm "$MEM/z.md" "$MEM"/b*.md
 	session_end
-	body_is 4
+	body_is 5
 	session_end
 	eq "$(sent_n)" 4 "sendings after the empty one"
 	eq "$(for f in "$O"/tmp/* "$S"/files/*/due; do [ -e "$f" ] && echo "$f"; done)" "" "files left behind"
@@ -2878,6 +2883,14 @@ t_files_event_first() {
 	eq "$(tr '\n' ' ' <"$C/order")" "event event files event files " "the order of the requests"
 }
 
+# waited: ten minutes have passed since the last failed try.
+waited() {
+	for _f in "$S"/files/*/tried; do
+		read -r _tn _ta <"$_f"
+		printf '%s %s\n' "$_tn" $((_ta - 601)) >"$_f"
+	done
+}
+
 # retry: let a folder whose last try failed be tried again now.
 retry() {
 	rm -f "$S"/files/*/tried
@@ -2908,6 +2921,12 @@ t_files_no_key() {
 	session_end
 	DEV=/elsewhere
 	session_end
+	# Remotes that give no key: a path, a file URL, a helper's.
+	for u in /nas/r.git ../r.git "file:///nas/r.git" ext::x /a:b; do
+		git -C "$REPO_DIR" remote add origin "$u"
+		session_end
+		git -C "$REPO_DIR" remote remove origin
+	done
 	eq "$(sent_n) $(notes)" "0 0" "sendings and notes without a key"
 	# The case's own folder holds a space, which no dev root may.
 	d=$(cd "$(mktemp -d /tmp/me-hook-dev.XXXXXX)" && pwd -P) && mkrepo "$d/p" && MEM=$(mem_of "$d/p") && mkdir -p "$MEM" &&
@@ -2917,6 +2936,11 @@ t_files_no_key() {
 	session_end
 	rm -rf "$d"
 	eq "$(sent_n)" 1 "sendings of a repository under the dev root"
+	DEV=
+	CLAUDE_PROJECT_DIR=$REPO_DIR
+	git -C "$REPO_DIR" remote add origin git@example.com:x/r.git
+	session_end
+	eq "$(sent_n)" 2 "sendings with an scp remote"
 }
 
 # Once a week the folder goes again though nothing changed: a store that was restored, or a file refused for a passing reason,
@@ -2955,10 +2979,23 @@ t_files_held_back() {
 	hook capture <"$C/in"
 	settle
 	eq "$(sent_n) $(notes) $(count)" "1 1 0" "sendings, notes and events"
-	for f in "$S"/files/*/tried; do printf '%s\n' $(($(date +%s) - 601)) >"$f"; done
+	waited
 	printf 204 >"$C/stub/files.status"
 	flush_fg
 	eq "$(sent_n) $(notes)" "2 0" "sendings and notes after ten minutes"
+	# Five failed tries: the note goes, and the next session's end leaves another.
+	printf 'two' >"$MEM/a.md"
+	printf 503 >"$C/stub/files.status"
+	session_end
+	for n in 2 3 4 5; do
+		eq "$(notes)" 1 "notes before try $n"
+		waited
+		flush_fg
+	done
+	eq "$(sent_n) $(notes)" "7 0" "sendings and notes after five failures"
+	printf 204 >"$C/stub/files.status"
+	session_end
+	body_is 8 a.md
 }
 
 # A flusher that dies over a folder leaves its note to the next one.

@@ -716,10 +716,12 @@ pub struct FolderApplied {
     pub stored: usize,
     /// Earlier texts that a new one took the place of.
     pub replaced: usize,
-    /// Memories of files that are gone, or that this folder left in another project.
+    /// Memories of files that are gone.
     pub set_aside: usize,
     /// Files that could not be stored.
     pub refused: usize,
+    /// Memories that came along from another project, where the folder was before.
+    pub moved: usize,
     /// How many secrets redaction took out of the memories stored.
     pub redacted: u64,
     /// The memories replaced and set aside, which are active no more.
@@ -732,7 +734,7 @@ pub struct FolderApplied {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineFolders {
-    /// The last sending applied for each folder, by its Home's scope, a `/` and its name.
+    /// The last sending applied for each folder, by its name.
     pub folders: BTreeMap<String, FolderInStep>,
     /// Earlier texts replaced since the beginning.
     pub replaced: u64,
@@ -747,6 +749,8 @@ pub struct MachineFolders {
 /// One folder as its last sending left it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderInStep {
+    /// The scope of its project.
+    pub home: i64,
     /// When the client began to read it.
     pub sent_at: Timestamp,
     /// The files whose current text the store holds.

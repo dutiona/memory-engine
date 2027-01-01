@@ -628,8 +628,8 @@ compared with the current memories of that project, machine and folder, those of
 | Not in the body, or holds no memory (an empty body, an activity log, the index) | Its current memory expires |
 | Not UTF-8 in its text or name, a control character in its name, over the write limit, or a text that a forget blocks | Refused and counted; its earlier memory stays, and the other files go on |
 
-A folder that comes under another project than the last time has left the earlier one, as when its repository gets another
-remote: its memories there expire too.
+A folder that comes under another project than the last time takes its memories along first, as when its repository gets
+another remote.
 
 Its memories carry `source` `memory-file`, `file`, `machine` and `folder`. `recall` finds them; no session start is offered
 one. A sending that changed something is one `system_event` whose payload holds the counts. `status` reports each machine's

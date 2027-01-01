@@ -444,7 +444,7 @@ capture() {
 # files/<hash of the folder's path>/ is about one memory folder that Claude Code keeps. `due` is the note of a session's end that
 # it is to be looked at: the headers of the sending, without what changes each time. A flusher makes it `taken`, so that it
 # never removes a later note; one it leaves behind is the next flusher's. `dir` is the folder's path, `sent` the fingerprint
-# of what the server last confirmed, `tried` the time of a try that failed.
+# of what the server last confirmed, `tried` how many tries failed and when the last one did.
 
 # files_name ROOT: R := the name Claude Code gives a repository's folder: each character of its path that is no ASCII letter
 # or digit is a -, one beyond U+FFFF two (measured with 2.1.358). Claude Code cuts one over 200 characters and adds a hash, so its folder is not found.
@@ -470,12 +470,23 @@ files_name() {
 	done
 }
 
+# files_remote URL: the server takes a project key from URL: a scheme but file, or host:path, no local path and no helper's.
+files_remote() {
+	case $1 in
+	file:*) return 1 ;;
+	*://*) return 0 ;;
+	*::*) return 1 ;;
+	*:*) case ${1%%:*} in */*) return 1 ;; esac ;;
+	*) return 1 ;;
+	esac
+}
+
 # files_due: note that this repository's memory folder is to be looked at. It reads nothing of the folder, and whatever fails
 # costs nothing: the next session's end leaves the note again. Without a remote or a place under the dev root the server has
 # no project to file the folder under.
 files_due() {
 	[ -n "$F_GIT" ] || return 0
-	[ -n "$F_UPSTREAM$F_ORIGIN" ] || {
+	files_remote "$F_UPSTREAM" || files_remote "$F_ORIGIN" || {
 		dev_root_ok || return 0
 		case $F_ROOT in "${DEV%/}"/?*) ;; *) return 0 ;; esac
 	}
@@ -557,21 +568,34 @@ files_send() {
 }
 
 # files_drain: every noted folder, once the events are out; an event that comes meanwhile goes first. A try that failed is
-# repeated after ten minutes, so that a folder that gets no answer does not hold up the events again and again.
+# repeated after ten minutes, and after the fifth the note goes: a folder that gets no answer must not hold up the events again
+# and again. The next session's end leaves another.
 files_drain() {
 	for _k in "$S"/files/*; do
 		set -- "$O"/[0-9]*
 		[ ! -d "$1" ] || break
 		[ ! -f "$_k/due" ] || mv "$_k/due" "$_k/taken"
 		[ -f "$_k/taken" ] || continue
+		_n=0
 		if read_line "$_k/tried"; then
-			case $RL in *[!0-9]*) ;; *) now && [ "$NOW" -ge "$RL" ] && [ $((NOW - RL)) -lt 600 ] && continue ;; esac
+			case $RL in
+			[1-4]' '[1-9]*[!0-9]*) ;;
+			[1-4]' '[1-9]*)
+				_n=${RL%% *}
+				now && [ "$NOW" -ge "${RL#* }" ] && [ $((NOW - ${RL#* })) -lt 600 ] && continue
+				;;
+			esac
 		fi
+		_tries=$((_n + 1))
 		if files_send "$_k"; then
 			rm -f "$_k/taken" "$_k/tried"
 		else
 			lock_check || break
-			now && printf '%s\n' "$NOW" >"$_k/tried"
+			if [ "$_tries" -ge 5 ]; then
+				rm -f "$_k/taken" "$_k/tried"
+			else
+				now && printf '%s %s\n' "$_tries" "$NOW" >"$_k/tried"
+			fi
 		fi
 	done
 	rm -f "$O/tmp/$$.list" "$O/tmp/$$.file" "$O/tmp/$$.files"

@@ -61,24 +61,37 @@ pub(crate) fn sync(
 ) -> Result<FolderApplied> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(classify)?;
     let mut known = read_machine(&tx, &folder.machine)?;
-    let Some(files) = &folder.files else {
-        known.too_large += 1;
-        write_machine(&tx, &folder.machine, &known)?;
-        tx.commit().map_err(classify)?;
-        return Ok(FolderApplied::default());
-    };
     let scopes = ScopeStore::new(&tx);
     let home = scopes.ensure_path(&folder.home)?;
     // A client's clock that runs ahead would hold back every later sending.
     let sent_at = folder.sent_at.min(folder.received_at);
-    let key = format!("{home}/{}", folder.folder);
-    let last = known.folders.get(&key);
+    let last = known.folders.get(&folder.folder);
     if last.is_some_and(|last| sent_at < last.sent_at) {
         return Ok(FolderApplied {
             stale: true,
             ..FolderApplied::default()
         });
     }
+    let moved = match last {
+        Some(last) if last.home != home => bring_along(&tx, last.home, home, folder)?,
+        _ => 0,
+    };
+    let Some(files) = &folder.files else {
+        known.too_large += 1;
+        let mut applied = FolderApplied {
+            moved,
+            chain: scopes.chain(home)?,
+            ..FolderApplied::default()
+        };
+        if let Some(last) = known.folders.get_mut(&folder.folder) {
+            last.home = home;
+        }
+        let none = Changes::default();
+        write(&tx, registry, embed_dim, folder, home, &none, &mut applied)?;
+        write_machine(&tx, &folder.machine, &known)?;
+        tx.commit().map_err(classify)?;
+        return Ok(applied);
+    };
 
     let mut names: BTreeMap<String, Named<'_>> = BTreeMap::new();
     let (mut in_step, mut refused) = (0, 0);
@@ -98,19 +111,14 @@ pub(crate) fn sync(
     for (name, memory) in held(&tx, home, folder)? {
         names.entry(name).or_default().held.push(memory);
     }
-    let mut changes = compare(names, folder.names);
-    let left = format!("/{}", folder.folder);
-    let others = |at: &String| *at != key && at.ends_with(&left);
-    if known.folders.keys().any(others) {
-        changes.gone.extend(left_behind(&tx, home, folder)?);
-        known.folders.retain(|at, _| !others(at));
-    }
+    let changes = compare(names, folder.names);
     let mut applied = FolderApplied {
         stale: false,
         stored: changes.new.len(),
         replaced: changes.replaced.len(),
         set_aside: changes.gone.len(),
         refused,
+        moved,
         redacted: changes.redacted,
         expired: Vec::new(),
         chain: scopes.chain(home)?,
@@ -127,11 +135,12 @@ pub(crate) fn sync(
     known.replaced += applied.replaced as u64;
     known.set_aside += applied.set_aside as u64;
     let in_step = FolderInStep {
+        home,
         sent_at,
         files: in_step,
         refused,
     };
-    known.folders.insert(key, in_step);
+    known.folders.insert(folder.folder.clone(), in_step);
     write_machine(&tx, &folder.machine, &known)?;
     tx.commit().map_err(classify)?;
     Ok(applied)
@@ -182,7 +191,7 @@ fn write(
         let marks = json!({ "source": fact.metadata["source"], "folder": folder.folder });
         store.merge_metadata(*id, &marks)?;
     }
-    if applied.stored + applied.replaced + applied.set_aside == 0 {
+    if applied.stored + applied.replaced + applied.set_aside + applied.moved == 0 {
         return Ok(());
     }
     let mut event = folder.event.clone();
@@ -191,6 +200,7 @@ fn write(
         payload.insert("stored".into(), applied.stored.into());
         payload.insert("replaced".into(), applied.replaced.into());
         payload.insert("set_aside".into(), applied.set_aside.into());
+        payload.insert("moved".into(), applied.moved.into());
         payload.insert("refused".into(), applied.refused.into());
     }
     let event = EventStore::new(tx, registry).insert(&event)?;
@@ -272,25 +282,18 @@ fn held(tx: &Transaction<'_>, home: i64, folder: &FolderWrite) -> Result<Vec<(St
     .collect()
 }
 
-/// The current memories of `folder` in other scopes than `home`.
-fn left_behind(tx: &Transaction<'_>, home: i64, folder: &FolderWrite) -> Result<Vec<i64>> {
-    let mut stmt = tx
-        .prepare_cached(
-            "SELECT id FROM facts
-              WHERE scope_id <> ?1 AND t_expired IS NULL
-                AND json_extract(metadata, '$.\"source\"') = ?2
-                AND json_extract(metadata, '$.machine') = ?3
-                AND json_extract(metadata, '$.folder') = ?4
-              ORDER BY id",
+/// Move the current memories of `folder` from the scope `from` to the scope `to`; how many.
+fn bring_along(tx: &Transaction<'_>, from: i64, to: i64, folder: &FolderWrite) -> Result<usize> {
+    Ok(tx
+        .execute(
+            "UPDATE facts SET scope_id = ?2
+              WHERE scope_id = ?1 AND t_expired IS NULL
+                AND json_extract(metadata, '$.\"source\"') = ?3
+                AND json_extract(metadata, '$.machine') = ?4
+                AND json_extract(metadata, '$.folder') = ?5",
+            params![from, to, MEMORY_FILE, folder.machine, folder.folder],
         )
-        .map_err(classify)?;
-    let rows = stmt
-        .query_map(
-            params![home, MEMORY_FILE, folder.machine, folder.folder],
-            |r| r.get(0),
-        )
-        .map_err(classify)?;
-    Ok(rows.collect::<rusqlite::Result<_>>().map_err(classify)?)
+        .map_err(classify)?)
 }
 
 fn read_machine(conn: &Connection, machine: &str) -> Result<MachineFolders> {
@@ -658,33 +661,57 @@ mod tests {
         assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
     }
 
-    /// A repository that gets a remote is another project: its folder goes there whole.
+    /// The active memories as `project text`, in ID order.
+    fn placed(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT s.label || ' ' || f.content FROM facts f JOIN scopes s ON s.id = f.scope_id
+              WHERE f.t_expired IS NULL ORDER BY f.id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect()
+    }
+
+    /// A repository that gets a remote is another project: its memories go there with the folder,
+    /// those of a file that is refused just then too, and nobody else's.
     #[test]
-    fn a_folder_that_changes_its_project_leaves_nothing_behind() {
+    fn a_folder_that_changes_its_project_takes_its_memories_along() {
         let conn = setup_memory_db();
-        let files: &[(&str, Option<&str>)] = &[("a.md", Some("one")), ("b.md", Some("two"))];
-        send(&conn, &folder(0, files));
-        let mut elsewhere = folder(0, &[("a.md", Some("the other checkout's"))]);
-        elsewhere.folder = "clone".into();
-        elsewhere.files.as_mut().unwrap()[0]
+        send(
+            &conn,
+            &folder(0, &[("a.md", Some("one")), ("b.md", Some("two"))]),
+        );
+        let mut clone = folder(0, &[("a.md", Some("the other checkout's"))]);
+        clone.folder = "clone".into();
+        clone.files.as_mut().unwrap()[0]
             .memory
             .as_mut()
             .unwrap()
             .metadata["folder"] = json!("clone");
-        send(&conn, &elsewhere);
-        let mut moved = folder(1, files);
+        send(&conn, &clone);
+        let mut moved = folder(1, &[("a.md", Some("one")), ("b.md", None)]);
         moved.home = "user:alice/project:q".into();
         let done = send(&conn, &moved);
-        assert_eq!((done.stored, done.set_aside), (2, 2));
-        let homes = "SELECT group_concat(s.label || ' ' || f.content, ', ') FROM facts f
-                       JOIN scopes s ON s.id = f.scope_id WHERE f.t_expired IS NULL";
-        let left: String = conn.query_row(homes, [], |r| r.get(0)).unwrap();
-        assert_eq!(
-            left,
-            "project:p the other checkout's, project:q one, project:q two"
-        );
-        let known = &read(&conn).unwrap()["laptop"];
-        assert_eq!(known.folders.values().map(|f| f.files).sum::<usize>(), 3);
+        assert_eq!((done.stored, done.set_aside, done.moved), (0, 0, 2));
+        let all = [
+            "project:q one",
+            "project:q two",
+            "project:p the other checkout's",
+        ];
+        assert_eq!(placed(&conn), all);
+        let recorded = "SELECT COUNT(*) FROM events WHERE payload ->> '$.moved' = 2";
+        assert_eq!(count(&conn, recorded), 1);
+        // An older sending for the earlier project does not bring them back.
+        assert!(send(&conn, &folder(0, &[("a.md", Some("one"))])).stale);
+        assert_eq!(placed(&conn), all);
+        // A folder that became too large goes along as well.
+        let mut large = folder(2, &[]);
+        large.files = None;
+        assert_eq!(send(&conn, &large).moved, 2);
+        assert_eq!(placed(&conn)[0], "project:p one");
+        assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
     }
 
     /// Only what is stored counts as redacted, however often the folder is sent.
@@ -790,9 +817,9 @@ mod tests {
         let done = send(&conn, &folder(4, &[("a.md", Some("old"))]));
         assert!(done.stale);
         assert_eq!(tables(&conn), before);
-        let mut elsewhere = folder(4, &[("a.md", Some("old"))]);
-        elsewhere.home = "user:alice/project:q".into();
-        assert!(!send(&conn, &elsewhere).stale, "the order is one Home's");
+        let mut other = folder(4, &[("a.md", Some("old"))]);
+        other.folder = "clone".into();
+        assert!(!send(&conn, &other).stale, "the order is one folder's");
     }
 
     #[test]

@@ -97,8 +97,8 @@ pub trait Lifecycle: Send + Sync {
     /// expires. A file that cannot be stored, or whose text a forget blocks, is refused and
     /// its current memories stay. No twin is reinforced: each machine keeps its own.
     ///
-    /// A folder that the store last saw in another Home has left it, as when its repository gets
-    /// another remote: its memories there expire too.
+    /// A folder that the store last saw in another Home takes its memories along first, as when
+    /// its repository gets another remote.
     ///
     /// A sending older than the last one applied for the folder does nothing. The
     /// event is stored only when a memory changed. The machine's [`MachineFolders`] is written

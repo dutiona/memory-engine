@@ -7,6 +7,8 @@
 //! bytes and its modification time, with single spaces and a line feed, then its bytes and a line
 //! feed. A folder too large to send is the one line `too-large`.
 
+use std::collections::BTreeSet;
+
 use axum::extract::{Extension, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -46,11 +48,15 @@ pub fn read_body(body: &[u8]) -> Option<Option<Vec<MemoryFile>>> {
     }
     let (head, mut rest) = line(body)?;
     let count: usize = head.strip_prefix("files ").and_then(number)?;
-    let mut files: Vec<MemoryFile> = Vec::new();
+    let (mut files, mut seen) = (Vec::new(), BTreeSet::new());
     for _ in 0..count {
         let (head, tail) = line(rest)?;
         let mut fields = head.split(' ');
         let (name, size, mtime) = (fields.next()?, fields.next()?, fields.next()?);
+        // The encoding gives each name one form, so the names as sent tell two files apart.
+        if !seen.insert(name) {
+            return None;
+        }
         let (name, kept) = match decode(name.as_bytes()) {
             Ok(name) => (name, true),
             Err(Flaw::NotUtf8 | Flaw::Control) => (name.to_owned(), false),
@@ -60,7 +66,7 @@ pub fn read_body(body: &[u8]) -> Option<Option<Vec<MemoryFile>>> {
         let bytes = tail.get(..size)?;
         rest = tail.get(size..)?.strip_prefix(b"\n")?;
         let named = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
-        if !named || fields.next().is_some() || files.iter().any(|f| f.name == name) {
+        if !named || fields.next().is_some() {
             return None;
         }
         files.push(MemoryFile {
@@ -164,6 +170,7 @@ impl MemoryMcpServer {
                     stored = done.stored,
                     replaced = done.replaced,
                     set_aside = done.set_aside,
+                    moved = done.moved,
                     refused = done.refused,
                     "memory files"
                 );

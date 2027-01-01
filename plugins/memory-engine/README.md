@@ -87,7 +87,7 @@ only. When a session ends in a repository, the plugin brings the server in step 
 - A changed file replaces its earlier text on the server, which stays as history. A deleted file is set aside, not erased.
 - **No session start shows any of it.** `recall` finds it.
 - The hook only leaves a note under `files/`. The background flush reads the folder, after the events. Without an answer the
-  note stays, and is tried again after ten minutes.
+  note stays, and is tried again after ten minutes, five times in all.
 - A folder over 8 MB is not sent, and neither is one that was always empty. A session outside a repository sends nothing,
   and neither does a repository with no remote outside the dev root, which the server could file nowhere.
 

@@ -125,15 +125,17 @@ async fn a_file_that_cannot_be_stored_keeps_its_earlier_memory() {
         ("c.md", b"three"),
         // Names that no memory can hold: Latin-1, a line feed, a C1 control.
         ("caf%E9.md", b"four"),
+        ("caf%25E9.md", b"a name that reads like the one above"),
         ("a%0Ab.md", b"five"),
         ("a%C2%80.md", b"six"),
     ];
     send(&server, 10, sent).await;
     let texts: Vec<String> = current(&server).into_iter().map(|row| row.1).collect();
-    assert_eq!(texts, ["one", "two", "three"]);
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert_eq!(texts[..2], ["one", "two"]);
     let known = memory_engine::read_memory_folders(&server.db()).unwrap();
     let folder = known["laptop"].folders.values().next().unwrap();
-    assert_eq!((folder.files, folder.refused), (1, 5));
+    assert_eq!((folder.files, folder.refused), (2, 5));
 }
 
 /// A machine token in a file goes as it goes from a message, in the text and in the file's name.

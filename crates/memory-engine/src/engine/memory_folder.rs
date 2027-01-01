@@ -69,7 +69,8 @@ impl MemoryEngine {
     ///   whose text a forget blocks is refused, and its earlier memory stays.
     ///
     /// Memories of the one-time import (`memory-dir`) are such earlier memories; no other
-    /// memory, machine, project or folder is touched. A folder read before the last sending
+    /// memory, machine or folder is touched. A folder that was in another project takes its
+    /// memories along, as when its repository gets another remote. One read before the last sending
     /// applied for it changes nothing. A folder too large to send is only counted.
     ///
     /// # Errors
@@ -129,7 +130,7 @@ impl MemoryEngine {
         if applied.stored > 0 {
             self.embed_work.notify_one();
         }
-        if applied.stored + applied.expired.len() > 0 {
+        if applied.stored + applied.expired.len() + applied.moved > 0 {
             self.tally(applied.redacted + found, 0).await;
         }
         me_index::insert_scope_chain(&self.scope_tree, applied.chain.clone());
