@@ -83,10 +83,14 @@ pub(crate) fn sync(
             chain: scopes.chain(home)?,
             ..FolderApplied::default()
         };
-        if let Some(last) = known.folders.get_mut(&folder.folder) {
-            last.home = home;
-            last.sent_at = sent_at;
-        }
+        let entry = known.folders.entry(folder.folder.clone());
+        let in_step = entry.or_insert(FolderInStep {
+            home,
+            sent_at,
+            files: 0,
+            refused: 0,
+        });
+        (in_step.home, in_step.sent_at) = (home, sent_at);
         let none = Changes::default();
         write(&tx, registry, embed_dim, folder, home, &none, &mut applied)?;
         write_machine(&tx, &folder.machine, &known)?;
@@ -715,7 +719,12 @@ mod tests {
         // And it counts in the order: a sending between the two comes too late.
         moved.sent_at = at(1) + Duration::seconds(30);
         assert!(send(&conn, &moved).stale);
-        assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
+        // So does one that is the first of its folder.
+        large.folder = "new".into();
+        send(&conn, &large);
+        moved.folder = "new".into();
+        assert!(send(&conn, &moved).stale);
+        assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 3);
     }
 
     /// Only what is stored counts as redacted, however often the folder is sent.
