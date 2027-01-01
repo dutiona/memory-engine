@@ -129,7 +129,13 @@ pub(super) fn home_part(filter: &FactFilter, prefix: &str) -> Result<Option<Filt
         metadata: filter
             .metadata
             .iter()
-            .filter(|p| matches!(p, MetadataPredicate::KeyNotEquals(key, _) if HOME_KEYS.contains(&key.as_str())))
+            .filter(|predicate| match predicate {
+                // Against a null the predicate asks for the key's type, which is not in the index.
+                MetadataPredicate::KeyNotEquals(key, value) => {
+                    !value.is_null() && HOME_KEYS.contains(&key.as_str())
+                }
+                _ => false,
+            })
             .cloned()
             .collect(),
         ..filter.clone()

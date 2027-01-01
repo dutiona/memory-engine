@@ -539,6 +539,10 @@ mod tests {
     /// each one costs a disk read. Only the rows it may read are left in the table: the index
     /// finds them without any other, or `SQLite` reports a row that is missing.
     #[tokio::test]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the plan is read while its statement and connection are held"
+    )]
     async fn a_listing_reads_only_the_rows_it_may_return() {
         use me_storage::{FactGraph as _, MetadataPredicate, TemporalFilter};
 
@@ -621,6 +625,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read, kept);
+        // And each is looked up by its ID: a scan of the table would meet no missing row above.
+        let whole = super::super::convert::build_filter_sql(&filter, "").unwrap();
+        let plan: Vec<String> = {
+            let conn = pool.read().unwrap();
+            let sql = FactStore::by_importance_sql(&whole, Some(&home));
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.raw_query()
+                .mapped(|r| r.get(3))
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH facts USING INTEGER PRIMARY KEY")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN facts")),
+            "{plan:?}"
+        );
     }
 
     #[tokio::test]
