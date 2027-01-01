@@ -312,6 +312,35 @@ old-dated fact too (#1108, preliminary).
 - **Not decided here:** what a start shows of the harness's memory files once the store is kept in step with them
   (#1108). Until then they carry `source`, and are not offered.
 
+### The #1432 amendment
+
+Accepted by the owner on 2027-01-01. Sessions save facts in the harness's memory files, and none in this store: 19 of 43
+working sessions of a person on one machine wrote such a file, and the store held no memory saved with `remember`. The
+harness shows those files on their own machine only. The store now follows them, and shows nothing new.
+
+- **§3: one more authenticated route, `POST /lifecycle/memory-files`,** takes a project's memory folder whole. Each sending
+  is complete, so one that is lost is put right by the next, and the client keeps one fingerprint for a folder, no list.
+- **§6: a file is one current memory** of its project, machine and folder. A changed text takes its place, with a
+  `supersedes` edge; the memory of a file that is gone expires. Nothing is deleted. A file that cannot be stored is refused
+  and its earlier memory stays. Redaction is that of every write.
+- **The folder is part of the identity,** as a hash of its path. Two checkouts of one repository on one machine have a folder
+  each: counted on one machine, 2 projects of 307 folders with a known checkout. Without it, each sending set aside the
+  files of the other.
+- **§10: no start is offered one.** They carry a `source` of their own, `memory-file`, which a start leaves out as it does
+  the imports' (the #1431 amendment). A later reader can tell the three kinds apart. Words are weighed over the whole store,
+  so a stored file can change the order of a block, as any text stored in any project does.
+- **§12: the client reads the folder after the session,** in the detached flush, once the events are out. The hook only
+  leaves a note. A folder over 8 MB is not sent, and the server counts it.
+- **Accepted:** the folder's place follows the harness's own rule, which can change. Then nothing is found and nothing is
+  sent; `status` shows each machine's last sending. A checkout that moves gets another folder, and what the store holds of
+  the earlier one stays current.
+
+### The #1438 amendment
+
+Accepted by the owner on 2027-01-01 ("ok 3 seconds is good"). The first start after a laptop woke showed `memory: unreachable`
+with a healthy server. The connection, its TLS handshake included, had 1 s, and right after a wake it also waits for the VPN
+tunnel. §10: it may now use 3 s of the client's 4. A server that is away costs a start up to 3 s instead of 1.
+
 ## Decision
 
 ### 1. Layers
@@ -348,12 +377,13 @@ A neutral record has:
 |---|---|
 | `POST /lifecycle/events` | Record one event |
 | `POST /lifecycle/context` | Read the context for the lifecycle event in the body. Today it serves a session start only |
+| `POST /lifecycle/memory-files` | Bring the store in step with a project's memory folder on one machine (the #1432 amendment) |
 
 - The read is a POST because it carries the hook input as its body.
 - **Requesting the context is a read, separate from recording the event** (owner's decision). The context route never records the event; the event arrives through the client's queue. The only thing the read writes is its recall-log entry (§9), keyed by the machine and the event ID; the first read wins, and its entry is never replaced. The entry is written after the answer (the second #1228 amendment). A client reads once per session-start event and never retries. A second read for the same event is answered with the status line alone and no block, unless the first one's entry was lost with the server.
-- Both routes sit behind the same Bearer layer as the MCP route (#1018). No route is unauthenticated.
+- All three sit behind the same Bearer layer as the MCP route (#1018). No route is unauthenticated.
 - There is no version in the path and no version header. A later incompatible envelope adds an `ME-Envelope-Version` header, and its absence means this ADR's envelope. A version in the path would be wrong: queued events outlive a plugin upgrade, so a version has to travel with the event.
-- The backfill upload is a third authenticated route. Its path, limits and statuses belong to #1026; this ADR only requires the same Bearer layer and the same redaction.
+- The backfill upload is one more authenticated route. Its path, limits and statuses belong to #1026; this ADR only requires the same Bearer layer and the same redaction.
 
 #### Envelope
 
@@ -800,7 +830,7 @@ The outcome records which hook fired. When the user interrupts a running tool, t
 
 Only what both sides rely on. The rest belongs to #1019.
 
-- **Utilities.** POSIX `sh`, `mkdir`, `mv`, `rm`, `cat`, `date`, `git` and `curl`, plus the shell's own builtins. The client never parses JSON.
+- **Utilities.** POSIX `sh`, `mkdir`, `mv`, `rm`, `cat`, `date`, `wc`, `git` and `curl`, plus the shell's own builtins. The client never parses JSON.
 - **Outbox.** `~/.local/state/memory-engine/outbox/`, with directories at mode 0700 and files at 0600: queued bodies are not redacted, and `outbox/rejected/` is kept. An event is the hook input as its body and a header file, published by rename. It leaves the outbox only after a 204. `outbox/rejected/` holds what the server refused and what it never answered; `outbox/head` holds the count of the latter (the #1363 amendment).
 - **The token** is read from its file at send time. It is never in a queued or parked file, so a rotated token needs no requeue. It never reaches a command line either: `curl` reads the `Authorization` header from its standard input. It is never in the plugin's configuration.
 - **Seq and event ID.** With the body already on disk, the client takes the time, then reserves `<outbox>/seq/<epoch>.<n>` by an exclusive create from n = 0 upward: the first success is the seq. The loop is bounded. Not `mkdir`: uutils `mkdir`, the default on Ubuntu 26.04, reported success to two concurrent callers 9 times in 180 reservations, against 0 for the shell's noclobber create. Reservations are pruned after an hour, which is where the exception to an event ID's uniqueness (§3) comes from: a re-minted ID is parked on a 409 when its body differs, and acknowledged as a `duplicate` when it does not. The event ID is `<epoch>-<seq as 6 digits>-<pid>`, so file names sort in order-key order under a plain glob. One `date` call gives the epoch and the header time, so the two cannot straddle a second.
@@ -809,6 +839,7 @@ Only what both sides rely on. The rest belongs to #1019.
 - **Flush order.** Oldest first by order key, one request at a time, with the reactions of §3. A park moves the event to `outbox/rejected/` and the flush goes on. A retry or a hold ends the flush at once; the next flush, started by the next hook or by the watcher, begins again from that event. Once an event got no answer, a flush sends the empty request before it, and sends the event only after a 400 (the #1363 amendment).
 - **No lost wakeup.** A hook publishes its event before it tries the lock. A flush that ends because the queue is empty releases the lock, then looks once more, and starts again if an event is there. A flush that ended on a retry or a hold does not look again.
 - **Transfer limits.** A flush bounds stalls, not total time (`--connect-timeout`, `--speed-limit`, `--speed-time`), so a 16 MiB event on a slow link still gets through; the speed limit is set so that it does within the lock's hour. The detached flush redirects its input and output; otherwise Claude Code waits up to 10 s for the hook.
+- **The memory files** (plugin 0.6.0, the #1432 amendment). At a session's end in a repository the hook leaves a note under `~/.local/state/memory-engine/files/`. The flush that finds the queue of events empty reads each noted folder and sends it, unless its fingerprint is the last one the server confirmed. No answer, or a 5xx, keeps the note for the next flush; any other refusal drops it, and the next session's end asks again. An empty folder is sent only after one that was not: the harness makes a folder for every repository it is opened in.
 - **The watcher** is a per-machine timer that runs the flush with no session open (dutiona/my-dotfiles#1911), so an offline machine's events arrive later without another session.
 - **The context read.** The session-start hook counts the queue, enqueues its own event, starts the flush, then posts the same body and header file plus the counts, once and with no retry, and prints as §3 and §10 say.
 - **The kept block** (plugin 0.5.0, the second #1228 amendment). The read sends `ME-Keep-Block: 1`, and the client keeps the memories line of the answer, one 0600 file per project root under `~/.local/state/memory-engine/blocks/`, published by rename. With it goes what must be the same at use: the server's URL and the project facts, without the branch, because a Home spans branches. A start with no project directory, or a machine without git, keeps nothing.

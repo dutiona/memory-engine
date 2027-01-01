@@ -138,6 +138,8 @@ async fn a_secret_is_redacted_and_the_file_stays_one_file() {
         let text = format!("{text}{tail}");
         send(&server, secs, &[("hiddenname.md", text.as_bytes())]).await;
     }
+    // Refused now, the file is still known by its redacted name: its memory stays.
+    send(&server, 20, &[("hiddenname.md", b"\xff")]).await;
     let held = current(&server);
     assert_eq!(held.len(), 1, "{held:?}");
     assert!(!format!("{held:?}").contains("hiddenname"), "{held:?}");

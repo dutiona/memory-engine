@@ -350,6 +350,10 @@ client's own session.
 - **Counters.** Each captured event adds its findings to `redact_count` and each stub to `stub_count`, once its
   transaction has committed; a duplicate or a refusal counts nothing.
 
+**Memory files** (#1432). `POST /lifecycle/memory-files` ([MCP server](mcp-server.md#memory-files)) hands the engine a whole
+memory folder, and `MemoryEngine::sync_memory_folder` redacts each file's text, its name and its description with the built-in rules and
+the denylist before anything is compared, stored or queued. So two names that differ in a listed name only count as one.
+
 ## Backfill uploads
 
 `POST /backfill/uploads` ([MCP server](mcp-server.md#backfill-uploads)) imports a machine's copied history through

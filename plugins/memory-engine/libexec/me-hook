@@ -446,7 +446,7 @@ capture() {
 # server last confirmed.
 
 # files_name ROOT: R := the name Claude Code gives a repository's folder: each character of its path that is no ASCII letter
-# or digit is a -, one beyond U+FFFF two (measured with 2.1.337). Fails over 200 characters, which Claude Code cuts and hashes.
+# or digit is a -, one beyond U+FFFF two (measured with 2.1.358). Claude Code cuts one over 200 characters and adds a hash, so its folder is not found.
 files_name() {
 	_s=$1
 	R=
@@ -467,13 +467,13 @@ files_name() {
 		*) R=$R- ;;
 		esac
 	done
-	[ "${#R}" -le 200 ]
 }
 
 # files_due: note that this repository's memory folder is to be looked at. It reads nothing of the folder, and whatever fails
 # costs nothing: the next session's end leaves the note again.
 files_due() {
-	[ -n "$F_GIT" ] && files_name "$F_ROOT" || return 0
+	[ -n "$F_GIT" ] || return 0
+	files_name "$F_ROOT"
 	_cf=${CLAUDE_CONFIG_DIR:-$H/.claude}
 	case $_cf in *"$NL"*) return 0 ;; /*) ;; *) return 0 ;; esac
 	_cf=$_cf/projects/$R/memory

@@ -152,11 +152,18 @@ nightly job: never ran
 - `skipped`: appended to the `lifecycle:` line, one `; skipped: <reason> <n>` per reason of a delivery the capture
   contract did not keep (ADR-0020 §6, #1171), and nothing when nothing was skipped; store-wide, it survives `erase --machine` as the redaction totals do, and it counts skipped
   deliveries (a delivery whose 204 was lost counts again).
+- `memory files, <machine>`: one line for each machine that sent [memory files](mcp-server.md#memory-files) or ended a
+  session without a project (#1432), which sends none. `in step` and `refused` count files as of each folder's last sending;
+  `last sent` is the latest of these. `replaced` (an earlier text gave way to a new one), `set aside` (its file was gone),
+  `folders too large` and `session ends without a project` count since the beginning. `erase --machine` drops the line.
+  JSON: `memory_files`, an object of machine to
+  `{"last_sent_at","in_step","refused","replaced","set_aside","too_large","ends_without_project"}`; plain: one
+  `memory_files.<machine>.<key>=` line each.
 - `nightly job`: the last run of [the nightly job](mcp-server.md#the-nightly-job), with the units it kept, printed as
   `nightly` (below) prints a report, or `never ran`. A run with no end reads
   `did not finish`: it was stopped or failed, or is still going. `status` shows the last run only.
 
-`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","prompts","redacted","stubbed","quarantined","skipped","hidden_names","nightly","nightly_decided","nightly_held"}`,
+`--format json` prints `{"waiting","oldest_age_secs","failed","paused_since","pause_error","last_success_at","last_error_at","last_error","prompts","redacted","stubbed","quarantined","skipped","memory_files","hidden_names","nightly","nightly_decided","nightly_held"}`,
 `skipped` an object of reason to count (plain: one `skipped.<reason>=<n>` line each), `nightly` the last run's report or
 `null` (plain: the `nightly.*` lines listed under `nightly` below, `nightly.run=` alone before a first
 run), `nightly_decided` the owner's decisions on that run by address, `{}` when there is none (plain: under each

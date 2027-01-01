@@ -595,6 +595,52 @@ machine's receipts, quarantine records, segments and captured activities with it
 `export`/`import` carries the receipts and segments, so a restored store still answers a resend with `duplicate`
 ([CLI reference](cli-inspector.md)).
 
+### Memory files
+
+`POST /lifecycle/memory-files` brings the store in step with one memory folder of a harness: the `.md` files that Claude Code
+keeps for a repository on one machine ([ADR-0020](../design/adr/0020-harness-neutral-lifecycle-api.md), the #1432 amendment).
+The Claude Code plugin sends it after a session's end. The token, the five envelope headers, the project facts, the body
+limit and the first checks are those of [Lifecycle events](#lifecycle-events). One header more is required: `ME-Memory-Folder`,
+1 to 64 lowercase hex digits that tell the folder from another of the same project on that machine, such as a second
+checkout's. `ME-Event-Time` is when the client began to read the folder; the event ID is only logged.
+
+**The body** holds every file of the folder, not only the changed ones:
+
+```text
+files 2
+merge.md 20 2027-01-02T09:00:00Z
+Merge after a green.
+my%20notes.md 5 2027-01-02T09:10:00Z
+Notes
+```
+
+The first line gives the number of files. For each file come its name (percent-encoded as the project facts are), its size
+in bytes and its modification time, with single spaces; then its bytes and a line feed. `files 0` is an empty folder. The
+one line `too-large` says that the folder is over the client's limit: it is counted, and nothing else happens.
+
+**What it does,** in one transaction. Each file is read and redacted as a [backfill upload](#backfill-uploads) reads it, and
+compared with the current memories of that project, machine and folder, those of the one-time import included:
+
+| The file | The store |
+|---|---|
+| Same text, type and description | Nothing is written; a memory of the one-time import gets the new `source` |
+| New, or changed | Its memory is stored and queued for its vector; the earlier one expires, with a `supersedes` edge to it |
+| Not in the body, or holds no memory (an empty body, an activity log, the index) | Its current memory expires |
+| Not UTF-8, over the write limit, or a text that a forget blocks | Refused and counted; its earlier memory stays, and the other files go on |
+
+Its memories carry `source` `memory-file`, `file`, `machine` and `folder`. `recall` finds them; no session start is offered
+one. A sending that changed something is one `system_event` whose payload holds the counts. `status` reports each machine's
+([status](cli-inspector.md)).
+
+| Answer | When |
+|---|---|
+| 204, `ME-Event-Outcome: in-step` | Applied |
+| 204, `stale` | A sending that read the folder later was applied before: nothing changed |
+| 204, `too-large` | Counted |
+| 400 | An envelope header or `ME-Memory-Folder` is missing or off its grammar |
+| 422 | No project, an unknown harness, or a body off its form (a name with a `/`, a name twice, a size that does not fit): nothing was written |
+| 408, 413, 503 | As for an event |
+
 ### Session-start context
 
 `POST /lifecycle/context` answers a session start with the harness's finished hook output
@@ -1309,6 +1355,7 @@ Backfill driver → HTTP POST /backfill/uploads → auth layer → adapters/clau
 memory-engine-cli nightly → HTTP POST /nightly/{run,dry-run,apply,reject,revert} → 127.0.0.1 operator listener → nightly.rs → MemoryEngine
                                          ├── auth.rs (token-hash file, Bearer check)
                                          ├── http.rs (router, auth layer, drain + sweep + flush)
+                                         ├── memory_files.rs (POST /lifecycle/memory-files: the body's reader, a memory folder kept in step)
                                          ├── lifecycle.rs (POST /lifecycle/events: envelope, body reader, admission, statuses, the seam, the idle sweep)
                                          ├── context.rs (POST /lifecycle/context: the block, the status line, the recall-log row)
                                          ├── backfill.rs (POST /backfill/uploads: headers, the upload slot, statuses, the seam, the report)

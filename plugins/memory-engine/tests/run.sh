@@ -2832,7 +2832,7 @@ header_of() {
 	sed -n 's/^ME-Memory-Folder: //p' "$C/stub/files/$1.headers"
 }
 
-# What Claude Code does with a path that is not plain ASCII, as measured with 2.1.337; over 200 characters none is found.
+# What Claude Code does with a path that is not plain ASCII, as measured with 2.1.358; over 200 characters none is found.
 t_files_folder_name() {
 	files_setup "$C/d é_a.b😀z"
 	case $MEM in *-d---a-b--z/memory) ;; *) fail "the test's own rule: $MEM" ;; esac
