@@ -473,9 +473,14 @@ files_name() {
 # files_remote URL: the server takes a project key from URL: a scheme but file, or host:path, no local path and no helper's.
 files_remote() {
 	case $1 in
+	*::*)
+		# <helper>::<address>; the :: of an IPv6 host has more before it than a helper's name.
+		case ${1%%::*} in *[!0-9A-Za-z+.-]*) ;; *) return 1 ;; esac
+		;;
+	esac
+	case $1 in
 	file:*) return 1 ;;
 	*://*) return 0 ;;
-	*::*) return 1 ;;
 	*:*) case ${1%%:*} in */*) return 1 ;; esac ;;
 	*) return 1 ;;
 	esac

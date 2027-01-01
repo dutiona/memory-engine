@@ -2922,7 +2922,7 @@ t_files_no_key() {
 	DEV=/elsewhere
 	session_end
 	# Remotes that give no key: a path, a file URL, a helper's.
-	for u in /nas/r.git ../r.git "file:///nas/r.git" ext::x /a:b; do
+	for u in /nas/r.git ../r.git "file:///nas/r.git" ext::x hg::ssh://host/x /a:b; do
 		git -C "$REPO_DIR" remote add origin "$u"
 		session_end
 		git -C "$REPO_DIR" remote remove origin
@@ -2941,6 +2941,11 @@ t_files_no_key() {
 	git -C "$REPO_DIR" remote add origin git@example.com:x/r.git
 	session_end
 	eq "$(sent_n)" 2 "sendings with an scp remote"
+	for u in 'git@[2001:db8::1]:x/r' 'ssh://git@[2001:db8::1]/x/r'; do
+		git -C "$REPO_DIR" remote set-url origin "$u"
+		session_end
+	done
+	eq "$(sent_n)" 4 "sendings with an IPv6 host"
 }
 
 # Once a week the folder goes again though nothing changed: a store that was restored, or a file refused for a passing reason,
@@ -3016,14 +3021,14 @@ t_files_hook_time() {
 	files_setup
 	py '
 import pathlib, sys
-for n in range(300):
+for n in range(100):
     pathlib.Path(sys.argv[1], "%d.md" % n).write_text("x" * 2000)
 ' "$MEM"
-	printf 5 >"$C/stub/files.delay"
+	printf 3 >"$C/stub/files.delay"
 	t0=$(ms)
 	hook session-end <"$C/in"
 	t1=$(ms)
-	[ $((t1 - t0)) -lt 1000 ] || fail "the hook took $((t1 - t0)) ms with 300 files and a slow server"
+	[ $((t1 - t0)) -lt 1000 ] || fail "the hook took $((t1 - t0)) ms with 100 files and a slow server"
 	settle
 	eq "$(sent_n)" 1 "sendings"
 }

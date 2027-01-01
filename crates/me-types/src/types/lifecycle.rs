@@ -751,7 +751,7 @@ pub struct MachineFolders {
 pub struct FolderInStep {
     /// The scope of its project.
     pub home: i64,
-    /// When the client began to read it.
+    /// When the client began to read it, also when it was too large to send.
     pub sent_at: Timestamp,
     /// The files whose current text the store holds.
     pub files: usize,

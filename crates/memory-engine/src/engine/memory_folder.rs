@@ -71,7 +71,8 @@ impl MemoryEngine {
     /// Memories of the one-time import (`memory-dir`) are such earlier memories; no other
     /// memory, machine or folder is touched. A folder that was in another project takes its
     /// memories along, as when its repository gets another remote. One read before the last sending
-    /// applied for it changes nothing. A folder too large to send is only counted.
+    /// applied for it changes nothing. A folder too large to send is
+    /// counted, and nothing else happens but for a change of project.
     ///
     /// # Errors
     ///

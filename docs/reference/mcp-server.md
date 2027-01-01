@@ -616,7 +616,8 @@ Notes
 
 The first line gives the number of files. For each file come its name (percent-encoded as the project facts are), its size
 in bytes and its modification time, with single spaces; then its bytes and a line feed. `files 0` is an empty folder. The
-one line `too-large` says that the folder is over the client's limit: it is counted, and nothing else happens.
+one line `too-large` says that the folder is over the client's limit: it is counted, and nothing else happens but for
+a change of project (below).
 
 **What it does,** in one transaction. Each file is read and redacted as a [backfill upload](#backfill-uploads) reads it, and
 compared with the current memories of that project, machine and folder, those of the one-time import included:

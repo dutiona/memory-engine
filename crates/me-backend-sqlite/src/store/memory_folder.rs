@@ -85,6 +85,7 @@ pub(crate) fn sync(
         };
         if let Some(last) = known.folders.get_mut(&folder.folder) {
             last.home = home;
+            last.sent_at = sent_at;
         }
         let none = Changes::default();
         write(&tx, registry, embed_dim, folder, home, &none, &mut applied)?;
@@ -711,6 +712,9 @@ mod tests {
         large.files = None;
         assert_eq!(send(&conn, &large).moved, 2);
         assert_eq!(placed(&conn)[0], "project:p one");
+        // And it counts in the order: a sending between the two comes too late.
+        moved.sent_at = at(1) + Duration::seconds(30);
+        assert!(send(&conn, &moved).stale);
         assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
     }
 
@@ -882,7 +886,7 @@ mod tests {
         let in_step = laptop.folders.values().next().unwrap();
         assert_eq!(
             (in_step.sent_at, in_step.files, in_step.refused),
-            (at(1), 1, 1)
+            (at(2), 1, 1)
         );
         assert_eq!((laptop.replaced, laptop.set_aside), (1, 1));
         assert_eq!((laptop.too_large, laptop.ends_without_project), (1, 1));

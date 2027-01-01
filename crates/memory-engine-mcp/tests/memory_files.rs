@@ -259,7 +259,7 @@ async fn status_counts_each_machine() {
     let folder = laptop.folders.values().next().unwrap();
     assert_eq!(laptop.folders.len(), 1);
     assert_eq!((folder.files, folder.refused), (1, 1));
-    assert_eq!(folder.sent_at.to_utc_seconds(), at(10));
+    assert_eq!(folder.sent_at.to_utc_seconds(), at(20));
     assert_eq!((laptop.replaced, laptop.set_aside), (1, 1));
     assert_eq!((laptop.too_large, laptop.ends_without_project), (1, 1));
 }
