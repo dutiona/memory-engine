@@ -108,13 +108,16 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
     })
 }
 
+/// The metadata keys that `idx_facts_home` holds.
+const HOME_KEYS: [&str; 2] = ["capture", "source"];
+
 /// The part of `filter` that the Home index answers by itself, to find the facts before any is
 /// read; the whole filter is then tested on those. `None` when the whole filter is that part, or
 /// when the index does not serve it.
 ///
-/// It MUST clear every field that index does not hold: one left in reads every fact of the Homes
-/// at each session start (#1243). Metadata stays: the index holds the two keys a session start
-/// names.
+/// It MUST clear every condition that index does not hold: one left in reads every fact of the
+/// Homes at each session start (#1243). Of the metadata it keeps what [`HOME_KEYS`] answer, and not
+/// the session, which a start that goes on leaves out (#1382).
 ///
 /// # Errors
 /// As [`build_filter_sql`].
@@ -123,6 +126,12 @@ pub(super) fn home_part(filter: &FactFilter, prefix: &str) -> Result<Option<Filt
         temporal: TemporalFilter::Active,
         pinned: None,
         min_importance: None,
+        metadata: filter
+            .metadata
+            .iter()
+            .filter(|p| matches!(p, MetadataPredicate::KeyNotEquals(key, _) if HOME_KEYS.contains(&key.as_str())))
+            .cloned()
+            .collect(),
         ..filter.clone()
     };
     if home == *filter || !build_filter_sql(filter, prefix)?.by_home {

@@ -498,12 +498,17 @@ mod tests {
         for filter in &filters {
             before.push(search(filter.clone()).await.unwrap());
         }
-        // What the index does not hold is tested on the ranked facts, never to find them (#1243).
+        // What the index does not hold is tested on the ranked facts, never to find them (#1243):
+        // the session among them, which a start that goes on leaves out (#1382).
         let on_the_row = filters[0]
             .clone()
             .temporal(TemporalFilter::AsOf(Timestamp::now()))
             .pinned(true)
-            .min_importance(0.1);
+            .min_importance(0.1)
+            .with_metadata(MetadataPredicate::KeyNotEquals(
+                "session_id".into(),
+                serde_json::json!("s1"),
+            ));
         before.push(search(on_the_row.clone()).await.unwrap());
         assert!(before.iter().all(|found| !found.is_empty()));
 
