@@ -1,6 +1,8 @@
 //! `POST /lifecycle/memory-files` (#1432): a project's memory folder on one machine, whole.
 //!
-//! The envelope, the project facts, the token and the answers are the event route's. The body is
+//! The envelope, the project facts, the token and the answers are the event route's, with one header
+//! more: `ME-Memory-Folder`, 1 to 64 lowercase hex digits that tell the folder from another of the
+//! same project on that machine. The body is
 //! `files <count>` and a line feed, then for each file its name (percent-encoded), its size in
 //! bytes and its modification time, with single spaces and a line feed, then its bytes and a line
 //! feed. A folder too large to send is the one line `too-large`.
@@ -13,7 +15,9 @@ use memory_engine::{MemoryFile, MemoryFolder};
 
 use crate::auth::Machine;
 use crate::home::Home;
-use crate::lifecycle::{Admitted, Answer, admit, error_class, event_time, logged, status_of};
+use crate::lifecycle::{
+    Admitted, Answer, admit, error_class, event_time, field, logged, status_of,
+};
 use crate::project::{ProjectFacts, decode};
 use crate::server::MemoryMcpServer;
 
@@ -75,6 +79,11 @@ fn number(text: &str) -> Option<usize> {
         .then(|| text.parse().ok())?
 }
 
+/// The name of a folder: 1 to 64 lowercase hex digits.
+fn is_folder(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The route: [`admit`], then [`MemoryMcpServer::sync_memory_files`] in a task of its own, so a
 /// client that hangs up never cancels the steps after the commit.
 pub(crate) async fn memory_files(
@@ -96,7 +105,8 @@ pub(crate) async fn memory_files(
 }
 
 impl MemoryMcpServer {
-    /// Everything after the admission: 204 with `in-step`, `stale` or `too-large`, 422 for a
+    /// Everything after the admission: 204 with `in-step`, `stale` or `too-large`, 400 without a
+    /// folder's name, 422 for a
     /// harness this route does not know, a session without a project or a body off its form, and
     /// 503 when the store cannot take the write now.
     async fn sync_memory_files(&self, machine: &Machine, admitted: Admitted) -> Answer {
@@ -125,9 +135,13 @@ impl MemoryMcpServer {
         let Some(files) = read_body(&body) else {
             return refuse("the body is off its form");
         };
+        let Ok(name) = field(&headers, "ME-Memory-Folder", is_folder) else {
+            return Answer::status(StatusCode::BAD_REQUEST);
+        };
         let sent = files.is_some();
         let folder = MemoryFolder {
             machine: machine.as_str().to_owned(),
+            folder: name.to_owned(),
             provenance: facts.provenance(Some(&key)),
             home: Home::Project(key).path(&self.user),
             harness: envelope.harness.clone(),

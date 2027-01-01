@@ -22,6 +22,9 @@ use super::{MemoryEngine, spawn_join_err};
 pub struct MemoryFolder {
     /// The machine's name.
     pub machine: String,
+    /// What tells the folder from another of the same project on that machine, such as a second
+    /// checkout's: a hash of its path.
+    pub folder: String,
     /// The scope path of the project.
     pub home: String,
     /// The harness that keeps the folder.
@@ -66,8 +69,8 @@ impl MemoryEngine {
     ///   whose text a forget blocks is refused, and its earlier memory stays.
     ///
     /// Memories of the one-time import (`memory-dir`) are such earlier memories; no other
-    /// memory, machine or project is touched. A folder read before the last one applied for the
-    /// project and machine changes nothing. A folder too large to send is only counted.
+    /// memory, machine, project or folder is touched. A folder read before the last sending
+    /// applied for it changes nothing. A folder too large to send is only counted.
     ///
     /// # Errors
     ///
@@ -88,6 +91,7 @@ impl MemoryEngine {
     /// let now = Timestamp::now();
     /// let mut folder = MemoryFolder {
     ///     machine: "laptop".into(),
+    ///     folder: "0a1b2c".into(),
     ///     home: "user:alice/project:demo".into(),
     ///     harness: "claude-code".into(),
     ///     client_version: "0.6.0".into(),
@@ -144,16 +148,18 @@ impl MemoryEngine {
 /// What the store is asked to write, and how many secrets redaction removed.
 fn prepare(folder: MemoryFolder, denylist: &[String]) -> Result<(FolderWrite, u64)> {
     let mut found = 0;
+    let (machine, name, at) = (&folder.machine, &folder.folder, folder.received_at);
     let files = folder
         .files
         .map(|files| {
             let mut writes = Vec::with_capacity(files.len());
             for file in files {
-                let Some((write, lost)) =
-                    read(&file, &folder.machine, folder.received_at, denylist)?
-                else {
+                let Some((mut write, lost)) = read(&file, machine, at, denylist)? else {
                     continue;
                 };
+                if let Some(fact) = &mut write.memory {
+                    fact.metadata["folder"] = json!(name);
+                }
                 found += lost;
                 writes.push(write);
             }
@@ -181,6 +187,7 @@ fn prepare(folder: MemoryFolder, denylist: &[String]) -> Result<(FolderWrite, u6
     };
     let write = FolderWrite {
         machine: folder.machine,
+        folder: folder.folder,
         home: folder.home,
         sent_at: folder.sent_at,
         received_at: folder.received_at,
@@ -266,4 +273,44 @@ pub fn read_memory_folders(db: &Path) -> Result<BTreeMap<String, MachineFolders>
         .map_err(StorageError::backend)?;
     crate::store::schema::validate_schema_version(&tx)?;
     crate::store::memory_folder::read(&tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Duration;
+
+    fn folder(secs: i64, text: &str) -> MemoryFolder {
+        let now = Timestamp::from_ymd_hms(2027, 1, 2, 9, 0, 0).unwrap() + Duration::seconds(secs);
+        MemoryFolder {
+            machine: "laptop".into(),
+            folder: "a1".into(),
+            home: "user:alice/project:p".into(),
+            harness: "claude-code".into(),
+            client_version: "0.6.0".into(),
+            provenance: json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+            sent_at: now,
+            received_at: now,
+            files: Some(vec![MemoryFile {
+                name: "a.md".into(),
+                mtime: now,
+                bytes: text.as_bytes().to_vec(),
+            }]),
+        }
+    }
+
+    /// The graph in memory holds after a sending what a reopened store would load.
+    #[tokio::test]
+    async fn the_graph_follows_a_replaced_memory() {
+        let engine = MemoryEngine::builder(4).build().unwrap();
+        for (secs, text) in [(0, "one"), (1, "one, now")] {
+            engine
+                .sync_memory_folder(folder(secs, text), &[])
+                .await
+                .unwrap();
+        }
+        let active = engine.storage.list_active_edges_by_target(1).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(engine.graph.read().neighbors_undirected(1), [2]);
+    }
 }

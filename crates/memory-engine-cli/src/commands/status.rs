@@ -48,14 +48,14 @@ struct StatusReport {
     nightly_held: Option<usize>,
 }
 
-/// One machine's memory files, over all its projects.
+/// One machine's memory files, over all its folders.
 #[derive(Serialize)]
 struct MachineFiles {
     /// When the client began to read the folder of the last sending applied.
     last_sent_at: Option<String>,
-    /// Files whose current text the store holds, as of each project's last sending.
+    /// Files whose current text the store holds, as of each folder's last sending.
     in_step: usize,
-    /// Files that could not be stored, as of each project's last sending.
+    /// Files that could not be stored, as of each folder's last sending.
     refused: usize,
     replaced: u64,
     set_aside: u64,
@@ -73,11 +73,11 @@ impl MachineFiles {
     }
 
     fn of(folders: &MachineFolders) -> Self {
-        let homes = || folders.homes.values();
+        let each = || folders.folders.values();
         Self {
-            last_sent_at: homes().map(|f| f.sent_at).max().map(|t| t.to_rfc3339()),
-            in_step: homes().map(|f| f.files).sum(),
-            refused: homes().map(|f| f.refused).sum(),
+            last_sent_at: each().map(|f| f.sent_at).max().map(|t| t.to_rfc3339()),
+            in_step: each().map(|f| f.files).sum(),
+            refused: each().map(|f| f.refused).sum(),
             replaced: folders.replaced,
             set_aside: folders.set_aside,
             too_large: folders.too_large,

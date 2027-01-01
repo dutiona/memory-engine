@@ -676,10 +676,13 @@ pub struct ImportMemory {
 pub struct FolderWrite {
     /// The machine that holds the folder.
     pub machine: String,
+    /// What tells the folder from another of the same project on that machine: two checkouts of
+    /// one repository have a folder each. Its memories hold it under `folder`.
+    pub folder: String,
     /// The scope path its memories are filed under.
     pub home: String,
     /// When the client began to read the folder. A sending older than the last one applied for
-    /// this Home and machine changes nothing.
+    /// this folder changes nothing.
     pub sent_at: Timestamp,
     /// When the server received it: every time written.
     pub received_at: Timestamp,
@@ -725,8 +728,8 @@ pub struct FolderApplied {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineFolders {
-    /// The last sending applied for each Home, by the Home's scope.
-    pub homes: BTreeMap<i64, FolderInStep>,
+    /// The last sending applied for each folder, by its Home's scope, a `/` and its name.
+    pub folders: BTreeMap<String, FolderInStep>,
     /// Earlier texts replaced since the beginning.
     pub replaced: u64,
     /// Memories set aside since the beginning, because their file was gone.
@@ -737,7 +740,7 @@ pub struct MachineFolders {
     pub ends_without_project: u64,
 }
 
-/// One Home's folder as its last sending left it.
+/// One folder as its last sending left it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderInStep {
     /// When the client began to read it.

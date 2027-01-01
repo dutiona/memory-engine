@@ -718,3 +718,64 @@ async fn status_reports_the_state_of_the_list_of_hidden_names() {
         }
     }
 }
+
+/// Each machine's memory files in every format, until the machine is erased (#1432).
+#[tokio::test]
+async fn status_reports_each_machines_memory_files() {
+    use memory_engine::{MemoryFile, MemoryFolder};
+
+    let (_dir, db, mut engine) = store(&[]).await;
+    let now = Timestamp::now();
+    let folder = |machine: &str, folder: &str, files: &[(&str, &[u8])]| MemoryFolder {
+        machine: machine.into(),
+        folder: folder.into(),
+        home: "user:alice/project:demo".into(),
+        harness: "claude-code".into(),
+        client_version: "0.6.0".into(),
+        provenance: serde_json::json!({ "facts": {}, "dropped": {}, "key": null, "rules": 1 }),
+        sent_at: now,
+        received_at: now,
+        files: Some(
+            files
+                .iter()
+                .map(|(name, text)| MemoryFile {
+                    name: (*name).into(),
+                    mtime: now,
+                    bytes: text.to_vec(),
+                })
+                .collect(),
+        ),
+    };
+    for sent in [
+        folder("laptop", "a1", &[("a.md", b"one"), ("b.md", b"\xff")]),
+        folder("laptop", "b2", &[("a.md", b"two")]),
+        folder("desktop", "a1", &[]),
+    ] {
+        engine.sync_memory_folder(sent, &[]).await.unwrap();
+    }
+    engine.close().await.unwrap();
+
+    let json = stdout_json(cli(&db).args(["--format", "json", "status"]));
+    let laptop = &json["memory_files"]["laptop"];
+    assert_eq!(
+        (&laptop["in_step"], &laptop["refused"]),
+        (&2.into(), &1.into())
+    );
+    assert_eq!(laptop["last_sent_at"], now.to_rfc3339());
+    cli(&db)
+        .args(["--format", "plain", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("memory_files.laptop.in_step=2\n"))
+        .stdout(predicate::str::contains("memory_files.desktop.in_step=0\n"));
+    cli(&db)
+        .args(["erase", "--machine", "laptop"])
+        .assert()
+        .success();
+    cli(&db)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("memory files, desktop: 0 in step"))
+        .stdout(predicate::str::contains("laptop").not());
+}

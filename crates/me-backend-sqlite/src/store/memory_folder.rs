@@ -46,8 +46,8 @@ struct Changes<'a> {
     replaced: Vec<(usize, i64)>,
     /// Memories that no file accounts for.
     gone: Vec<i64>,
-    /// Memories of the one-time import that a file still says: the `source` they get.
-    marked: Vec<(i64, &'a Value)>,
+    /// Memories of the one-time import that a file still says, which get its marks.
+    marked: Vec<(i64, &'a NewFact)>,
 }
 
 /// See [`me_storage::lifecycle::Lifecycle::sync_memory_folder`].
@@ -69,7 +69,8 @@ pub(crate) fn sync(
     let home = scopes.ensure_path(&folder.home)?;
     // A client's clock that runs ahead would hold back every later sending.
     let sent_at = folder.sent_at.min(folder.received_at);
-    let last = known.homes.get(&home);
+    let key = format!("{home}/{}", folder.folder);
+    let last = known.folders.get(&key);
     if last.is_some_and(|last| sent_at < last.sent_at) {
         return Ok(FolderApplied {
             stale: true,
@@ -92,7 +93,7 @@ pub(crate) fn sync(
             }
         }
     }
-    for (name, memory) in held(&tx, home, &folder.machine)? {
+    for (name, memory) in held(&tx, home, folder)? {
         names.entry(name).or_default().held.push(memory);
     }
     let changes = compare(names, folder.names);
@@ -121,7 +122,7 @@ pub(crate) fn sync(
         files: in_step,
         refused,
     };
-    known.homes.insert(home, in_step);
+    known.folders.insert(key, in_step);
     write_machine(&tx, &folder.machine, &known)?;
     tx.commit().map_err(classify)?;
     Ok(applied)
@@ -138,9 +139,8 @@ fn compare<'a>(names: BTreeMap<String, Named<'a>>, own: &[&str]) -> Changes<'a> 
                 continue;
             };
             let kept = name.held.swap_remove(at);
-            let source = &fact.metadata["source"];
-            if kept.metadata["source"] != *source {
-                changes.marked.push((kept.id, source));
+            if kept.metadata["source"] != fact.metadata["source"] {
+                changes.marked.push((kept.id, fact));
             }
         }
         let left = name.held.iter().map(|held| held.id);
@@ -168,8 +168,9 @@ fn write(
 ) -> Result<()> {
     let store = FactStore::new(tx, embed_dim);
     let now = folder.received_at;
-    for (id, source) in &changes.marked {
-        store.merge_metadata(*id, &json!({ "source": source }))?;
+    for (id, fact) in &changes.marked {
+        let marks = json!({ "source": fact.metadata["source"], "folder": folder.folder });
+        store.merge_metadata(*id, &marks)?;
     }
     if applied.stored + applied.replaced + applied.set_aside == 0 {
         return Ok(());
@@ -219,8 +220,8 @@ fn says(held: &Held, fact: &NewFact, names: &[&str]) -> bool {
             .all(|&name| name == "source" || held.metadata.get(name) == fact.metadata.get(name))
 }
 
-/// The current memories of `machine`'s files in the scope `home`, by file name, in ID order.
-fn held(tx: &Transaction<'_>, home: i64, machine: &str) -> Result<Vec<(String, Held)>> {
+/// The current memories of `folder`'s files in the scope `home`, by file name, in ID order.
+fn held(tx: &Transaction<'_>, home: i64, folder: &FolderWrite) -> Result<Vec<(String, Held)>> {
     let mut stmt = tx
         .prepare_cached(
             "SELECT json_extract(metadata, '$.file'), id, content, fact_type, metadata
@@ -228,18 +229,22 @@ fn held(tx: &Transaction<'_>, home: i64, machine: &str) -> Result<Vec<(String, H
               WHERE scope_id = ?1 AND t_expired IS NULL
                 AND json_extract(metadata, '$.\"source\"') IN (?2, ?3)
                 AND json_extract(metadata, '$.machine') = ?4
+                AND coalesce(json_extract(metadata, '$.folder'), ?5) = ?5
                 AND json_type(metadata, '$.file') = 'text'
               ORDER BY id",
         )
         .map_err(classify)?;
     let rows = stmt
-        .query_map(params![home, MEMORY_FILE, MEMORY_DIR, machine], |r| {
-            Ok((
-                r.get(0)?,
-                (r.get(1)?, r.get(2)?, r.get(3)?),
-                r.get::<_, String>(4)?,
-            ))
-        })
+        .query_map(
+            params![home, MEMORY_FILE, MEMORY_DIR, folder.machine, folder.folder],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?),
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
         .map_err(classify)?;
     rows.map(|row| {
         let (name, (id, text, kind), metadata) = row.map_err(classify)?;
@@ -361,10 +366,18 @@ mod tests {
         }
     }
 
+    /// A file's memory as a sending of the folder `main` holds it.
+    fn sent(file: &str, text: &str, machine: &str) -> NewFact {
+        let mut fact = memory(file, text, machine, MEMORY_FILE);
+        fact.metadata["folder"] = json!("main");
+        fact
+    }
+
     /// One sending by `laptop`, read `minutes` after nine; a file without a text is refused.
     fn folder(minutes: i64, files: &[(&str, Option<&str>)]) -> FolderWrite {
         FolderWrite {
             machine: "laptop".into(),
+            folder: "main".into(),
             home: HOME.into(),
             sent_at: at(minutes),
             received_at: at(minutes),
@@ -375,7 +388,7 @@ mod tests {
                     .iter()
                     .map(|(file, text)| FileWrite {
                         file: (*file).into(),
-                        memory: text.map(|text| memory(file, text, "laptop", MEMORY_FILE)),
+                        memory: text.map(|text| sent(file, text, "laptop")),
                     })
                     .collect(),
             ),
@@ -582,14 +595,35 @@ mod tests {
         send(&conn, &folder(0, &[("a.md", Some("one"))]));
         let mut other = folder(0, &[("a.md", Some("one"))]);
         other.machine = "desktop".into();
-        other.files.as_mut().unwrap()[0].memory =
-            Some(memory("a.md", "one", "desktop", MEMORY_FILE));
+        other.files.as_mut().unwrap()[0].memory = Some(sent("a.md", "one", "desktop"));
         assert_eq!(send(&conn, &other).stored, 1);
         assert_eq!(current(&conn).len(), 2);
         send(&conn, &folder(1, &[]));
         let left = current(&conn);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].3, "desktop");
+    }
+
+    /// Two checkouts of one repository on one machine: neither sets the other's files aside.
+    #[test]
+    fn two_folders_of_one_project_stay_apart() {
+        let conn = setup_memory_db();
+        seed(&conn, HOME, memory("a.md", "one", "laptop", MEMORY_DIR));
+        send(&conn, &folder(5, &[("a.md", Some("one"))]));
+        let mut clone = folder(0, &[("a.md", Some("one")), ("b.md", Some("two"))]);
+        clone.folder = "clone".into();
+        for file in clone.files.as_mut().unwrap() {
+            file.memory.as_mut().unwrap().metadata["folder"] = json!("clone");
+        }
+        let done = send(&conn, &clone);
+        assert!(!done.stale, "the order is one folder's");
+        assert_eq!((done.stored, done.replaced, done.set_aside), (2, 0, 0));
+        clone.sent_at = at(6);
+        clone.received_at = at(6);
+        clone.files = Some(Vec::new());
+        assert_eq!(send(&conn, &clone).set_aside, 2);
+        assert_eq!(texts(&conn), [pair("a.md", "one")]);
+        assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
     }
 
     #[test]
@@ -745,7 +779,7 @@ mod tests {
         let known = read(&conn).unwrap();
         assert_eq!(known.keys().collect::<Vec<_>>(), ["desktop", "laptop"]);
         let laptop = &known["laptop"];
-        let in_step = laptop.homes.values().next().unwrap();
+        let in_step = laptop.folders.values().next().unwrap();
         assert_eq!(
             (in_step.sent_at, in_step.files, in_step.refused),
             (at(1), 1, 1)

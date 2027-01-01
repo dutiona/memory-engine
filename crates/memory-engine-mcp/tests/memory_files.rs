@@ -23,7 +23,9 @@ fn folder(files: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// A sending read `secs` into the client's clock.
 fn sending(secs: i64, body: impl Into<Vec<u8>>) -> Fixture {
-    event("session-end", "files-1", secs, 0).body(body)
+    event("session-end", "files-1", secs, 0)
+        .header("ME-Memory-Folder", "0a1b")
+        .body(body)
 }
 
 async fn send(server: &TestServer, secs: i64, files: &[(&str, &[u8])]) -> Option<String> {
@@ -193,7 +195,29 @@ async fn a_session_without_a_project_and_another_harness_are_refused() {
     for refused in [keyless, whole.header("ME-Harness", "other")] {
         assert!(server.post_to(PATH, "laptop", &refused).await.is(422, None));
     }
+    for name in ["", "0A1B", "../x", &"a".repeat(65)] {
+        let sent = sending(0, folder(&[("a.md", b"one")])).header("ME-Memory-Folder", name);
+        let posted = server.post_to(PATH, "laptop", &sent).await;
+        assert!(posted.is(400, None), "{name}: {posted:?}");
+    }
     assert_eq!(server.fact_count().await, 0);
+}
+
+/// Two checkouts of one repository have a folder each, and neither touches the other's files.
+#[tokio::test]
+async fn a_second_checkout_keeps_its_own_files() {
+    let server = TestServer::start().await;
+    send(&server, 10, &[("a.md", b"one")]).await;
+    let clone = sending(0, folder(&[("b.md", b"two")])).header("ME-Memory-Folder", "ffff");
+    assert!(
+        server
+            .post_to(PATH, "laptop", &clone)
+            .await
+            .is(204, Some("in-step"))
+    );
+    assert_eq!(names(&server), ["a.md", "b.md"]);
+    send(&server, 20, &[]).await;
+    assert_eq!(names(&server), ["b.md"]);
 }
 
 #[tokio::test]
@@ -222,9 +246,10 @@ async fn status_counts_each_machine() {
     let known = memory_engine::read_memory_folders(&server.db()).unwrap();
     assert_eq!(known.keys().collect::<Vec<_>>(), ["laptop"]);
     let laptop = &known["laptop"];
-    let home = laptop.homes.values().next().unwrap();
-    assert_eq!((laptop.homes.len(), home.files, home.refused), (1, 1, 1));
-    assert_eq!(home.sent_at.to_utc_seconds(), at(10));
+    let folder = laptop.folders.values().next().unwrap();
+    assert_eq!(laptop.folders.len(), 1);
+    assert_eq!((folder.files, folder.refused), (1, 1));
+    assert_eq!(folder.sent_at.to_utc_seconds(), at(10));
     assert_eq!((laptop.replaced, laptop.set_aside), (1, 1));
     assert_eq!((laptop.too_large, laptop.ends_without_project), (1, 1));
 }
