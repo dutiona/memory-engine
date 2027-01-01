@@ -8,10 +8,12 @@ use me_types::types::Timestamp;
 
 use super::SqliteBackend;
 use crate::store::lifecycle::{self, ReceiptKey};
+use crate::store::memory_folder;
 use me_storage::lifecycle::Lifecycle;
 use me_types::error::Result;
 use me_types::types::lifecycle::{
-    Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
+    Applied, Batch, BatchMode, DeliveryWrite, FolderApplied, FolderWrite, Injection,
+    InjectionStanding, Keyed,
 };
 use me_types::types::nightly::{HomeSignal, SegmentWork};
 
@@ -68,6 +70,20 @@ impl Lifecycle for SqliteBackend {
             )
         })
         .await
+    }
+
+    // WRITE
+    async fn sync_memory_folder(&self, folder: FolderWrite) -> Result<FolderApplied> {
+        let registry = Arc::clone(&self.upcaster_registry);
+        let dim = self.embed_dim;
+        let applied = self
+            .block_write(move |c| memory_folder::sync(c, &registry, dim, &folder))
+            .await?;
+        #[cfg(feature = "ann")]
+        for id in &applied.expired {
+            self.hnsw_notify_expire(*id);
+        }
+        Ok(applied)
     }
 
     // WRITE

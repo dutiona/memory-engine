@@ -1071,9 +1071,14 @@ impl TestServer {
 
     /// Post `fixture` to `/lifecycle/events` as `machine`.
     pub async fn post_event(&self, machine: &str, fixture: &Fixture) -> Posted {
+        self.post_to("/lifecycle/events", machine, fixture).await
+    }
+
+    /// Post `fixture` to `path` as `machine`.
+    pub async fn post_to(&self, path: &str, machine: &str, fixture: &Fixture) -> Posted {
         let mut request = self
             .client
-            .post(format!("{}/lifecycle/events", self.url))
+            .post(format!("{}{path}", self.url))
             .bearer_auth(token(machine))
             .body(fixture.body.clone());
         for (name, value) in &fixture.headers {

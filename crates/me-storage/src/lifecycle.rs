@@ -6,7 +6,8 @@ use me_types::types::Timestamp;
 
 use me_types::error::Result;
 use me_types::types::lifecycle::{
-    Applied, Batch, BatchMode, DeliveryWrite, Injection, InjectionStanding, Keyed,
+    Applied, Batch, BatchMode, DeliveryWrite, FolderApplied, FolderWrite, Injection,
+    InjectionStanding, Keyed,
 };
 use me_types::types::nightly::{HomeSignal, SegmentWork};
 
@@ -82,6 +83,29 @@ pub trait Lifecycle: Send + Sync {
         context: [u8; 32],
         mode: BatchMode,
     ) -> Result<Batch>;
+
+    /// Bring the memories of one memory folder in step with its files, in one transaction (#1432).
+    ///
+    /// A file's current memories are the active ones of the Home whose `source` is
+    /// [`MEMORY_FILE`](me_types::types::MEMORY_FILE) or
+    /// [`MEMORY_DIR`](me_types::types::MEMORY_DIR), whose `machine` is the folder's and whose
+    /// `file` is the file's name; nothing else is read or changed. A file whose text, type and
+    /// description one of them holds keeps it, and a one-time import's gets the new `source`.
+    /// Any other file's memory is stored and queued for its vector, and takes the place of the
+    /// current one: that one expires, with a `supersedes` edge. What no file accounts for
+    /// expires. A file that cannot be stored, or whose text a forget blocks, is refused and
+    /// its current memories stay. No twin is reinforced: each machine keeps its own.
+    ///
+    /// A sending older than the last one applied for the Home and machine does nothing. The
+    /// event is stored only when a memory changed. The machine's [`MachineFolders`] is written
+    /// in the same transaction.
+    ///
+    /// [`MachineFolders`]: me_types::types::lifecycle::MachineFolders
+    ///
+    /// # Contract
+    ///
+    /// `Ok ⟹ committed whole; Err ⟹ store unchanged`.
+    async fn sync_memory_folder(&self, folder: FolderWrite) -> Result<FolderApplied>;
 
     /// End, as idle, every open segment whose latest event was received before `idle_before`,
     /// in one transaction; returns how many. A second call ends none of them again.

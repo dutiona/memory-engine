@@ -273,6 +273,9 @@ fn delete(conn: &Connection, dim: usize, sel: &Selection) -> Result<BTreeMap<Str
         )?,
         None => 0,
     };
+    if let Some(machine) = &sel.machine {
+        super::memory_folder::forget_machine(conn, machine)?;
+    }
     // A machine's receipts name its events, which go below; a segment names a fact.
     let (receipts, quarantined, segments, injections, uptake) = if let Some(machine) = &sel.machine
     {

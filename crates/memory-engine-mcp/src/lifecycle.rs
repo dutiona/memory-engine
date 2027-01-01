@@ -233,19 +233,20 @@ where
 pub struct Answer {
     /// The status.
     pub status: StatusCode,
-    /// `stored`, `duplicate` or `quarantined`: the `ME-Event-Outcome` of a 204.
+    /// The `ME-Event-Outcome` of a 204: `stored`, `duplicate`, `quarantined` or `skipped` for an
+    /// event, `in-step`, `stale` or `too-large` for memory files.
     pub outcome: Option<&'static str>,
 }
 
 impl Answer {
-    const fn status(status: StatusCode) -> Self {
+    pub(crate) const fn status(status: StatusCode) -> Self {
         Self {
             status,
             outcome: None,
         }
     }
 
-    const fn done(outcome: &'static str) -> Self {
+    pub(crate) const fn done(outcome: &'static str) -> Self {
         Self {
             status: StatusCode::NO_CONTENT,
             outcome: Some(outcome),
