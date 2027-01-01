@@ -234,7 +234,7 @@ pub struct Answer {
     /// The status.
     pub status: StatusCode,
     /// The `ME-Event-Outcome` of a 204: `stored`, `duplicate`, `quarantined` or `skipped` for an
-    /// event, `in-step`, `stale` or `too-large` for memory files.
+    /// event, `in-step` or `too-large` for memory files.
     pub outcome: Option<&'static str>,
 }
 

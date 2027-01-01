@@ -441,9 +441,10 @@ capture() {
 
 # ---------------------------------------------------------------- the memory files (#1432, ADR-0020 §12)
 
-# files/<hash of the folder's path>/ is about one memory folder that Claude Code keeps: `due`, a note left at a session's end,
-# is the headers of the sending that the flusher owes; `dir` is the folder's path; `sent` is the fingerprint of what the
-# server last confirmed.
+# files/<hash of the folder's path>/ is about one memory folder that Claude Code keeps. `due` is the note of a session's end that
+# it is to be looked at: the headers of the sending, without what changes each time. A flusher makes it `taken`, so that it
+# never removes a later note; one it leaves behind is the next flusher's. `dir` is the folder's path, `sent` the fingerprint
+# of what the server last confirmed, `tried` the time of a try that failed.
 
 # files_name ROOT: R := the name Claude Code gives a repository's folder: each character of its path that is no ASCII letter
 # or digit is a -, one beyond U+FFFF two (measured with 2.1.358). Claude Code cuts one over 200 characters and adds a hash, so its folder is not found.
@@ -470,18 +471,23 @@ files_name() {
 }
 
 # files_due: note that this repository's memory folder is to be looked at. It reads nothing of the folder, and whatever fails
-# costs nothing: the next session's end leaves the note again.
+# costs nothing: the next session's end leaves the note again. Without a remote or a place under the dev root the server has
+# no project to file the folder under.
 files_due() {
 	[ -n "$F_GIT" ] || return 0
+	[ -n "$F_UPSTREAM$F_ORIGIN" ] || {
+		dev_root_ok || return 0
+		case $F_ROOT in "${DEV%/}"/?*) ;; *) return 0 ;; esac
+	}
 	files_name "$F_ROOT"
 	_cf=${CLAUDE_CONFIG_DIR:-$H/.claude}
 	case $_cf in *"$NL"*) return 0 ;; /*) ;; *) return 0 ;; esac
 	_cf=$_cf/projects/$R/memory
 	_k=$(printf %s "$_cf" | git -C / hash-object --stdin) && mkdir -p "$S/files/$_k" || return 0
+	# A project spans branches: another one must not make the folder another sending.
+	F_BRANCH=
 	{
-		printf 'ME-Event-Id: files-%s\n' "$_id" &&
-			printf 'ME-Event-Seq: %s\n' "$_seq" &&
-			printf 'ME-Harness: claude-code\n' &&
+		printf 'ME-Harness: claude-code\n' &&
 			printf 'ME-Client-Version: %s\n' "$ME_VERSION" &&
 			printf 'ME-Memory-Folder: %s\n' "$_k" &&
 			fact_lines '%s: %s\n'
@@ -500,8 +506,7 @@ files_body() {
 	for _f in "$1"/*.md; do
 		[ -f "$_f" ] && [ ! -L "$_f" ] || continue
 		_b=${_f##*/}
-		# The server refuses a whole body for a name with a control character.
-		case $_b in MEMORY.md | *[[:cntrl:]]*) continue ;; esac
+		[ "$_b" != MEMORY.md ] || continue
 		# A copy, so that the size and the bytes are of one moment.
 		cat "$_f" >"$O/tmp/$$.file" && _n=$(wc -c <"$O/tmp/$$.file") && _m=$(date -u -r "$_f" +%Y-%m-%dT%H:%M:%SZ) || return 1
 		_n=$(($_n))
@@ -519,43 +524,57 @@ files_body() {
 	printf 'files %s\n' "$N" >"$O/tmp/$$.files" && cat "$O/tmp/$$.list" >>"$O/tmp/$$.files"
 }
 
-# files_send NOTE: bring the server in step with one folder; fails when the note must stay, for a later flush. The time is taken
+# files_read K DIR: files_body, and FP := the fingerprint of the sending: the server, the project's facts, the week and the body.
+# With the week in it each folder goes again once a week, which puts right a server whose store was restored, and a file refused
+# for a reason that has passed.
+files_read() {
+	files_body "$2" && FP=$({ printf '%s %s\n' "$URL" $((NOW / 604800)) && cat "$1/taken" "$O/tmp/$$.files"; } | git -C / hash-object --stdin)
+}
+
+# files_send K: bring the server in step with the folder of files/K; fails when that is to be tried again. The time is taken
 # before the folder is read, so that of two sendings the one that read later wins. An empty folder is sent only when the server
 # confirmed one before: Claude Code makes one for every repository it is opened in, and only a folder that had files says
 # that they are gone.
 files_send() {
-	_k=${1%/due}
-	read_line "$_k/dir" && [ -d "$RL" ] || {
-		rm -f "$1"
-		return 0
-	}
+	read_line "$1/dir" && [ -d "$RL" ] || return 0
 	_fd=$RL
-	cat "$1" >"$O/tmp/$$.note" && _at=$(date -u +%Y-%m-%dT%H:%M:%SZ) && files_body "$_fd" || return 1
-	_fp=$(git -C / hash-object --stdin <"$O/tmp/$$.files") || return 1
+	now && _at=$(date -u +%Y-%m-%dT%H:%M:%SZ) && files_read "$1" "$_fd" || return 1
 	RL=
-	read_line "$_k/sent"
-	if [ "$RL" != "$_fp" ] && { [ "$N" != 0 ] || [ -n "$RL" ]; }; then
-		ready || return 1
-		post lifecycle/memory-files -H "@$O/tmp/$$.note" -H "ME-Event-Time: $_at" --data-binary "@$O/tmp/$$.files"
-		case $CODE in
-		204) printf '%s\n' "$_fp" >"$O/tmp/$$.sent" && mv "$O/tmp/$$.sent" "$_k/sent" ;;
-		# A server without the route, or one that will not take this body: the next session's end asks again.
-		400 | 404 | 405 | 413 | 422) ;;
-		*) return 1 ;;
-		esac
-	fi
-	# A session that ended meanwhile left a note of its own.
-	_old=$(cat "$O/tmp/$$.note") && [ "$(cat "$1")" = "$_old" ] && rm -f "$1"
-	return 0
+	read_line "$1/sent"
+	[ "$RL" != "$FP" ] && { [ "$N" != 0 ] || [ -n "$RL" ]; } || return 0
+	# A file in the middle of a write would take the place of its text: two readings must agree.
+	_fp=$FP
+	files_read "$1" "$_fd" && [ "$FP" = "$_fp" ] && ready || return 1
+	post lifecycle/memory-files --max-time 120 -H "@$1/taken" -H "ME-Event-Id: files-$NOW-$$" -H 'ME-Event-Seq: 0' \
+		-H "ME-Event-Time: $_at" --data-binary "@$O/tmp/$$.files"
+	case $CODE in
+	204) printf '%s\n' "$FP" >"$O/tmp/$$.sent" && mv "$O/tmp/$$.sent" "$1/sent" ;;
+	# A server without the route, one that will not take this body, or one that holds a later reading by the clocks: the next
+	# session's end asks again.
+	400 | 404 | 405 | 409 | 413 | 422) ;;
+	*) return 1 ;;
+	esac
 }
 
-# files_drain: every note, once the events are out. A folder that fails waits for the next flush, and the others go on.
+# files_drain: every noted folder, once the events are out; an event that comes meanwhile goes first. A try that failed is
+# repeated after ten minutes, so that a folder that gets no answer does not hold up the events again and again.
 files_drain() {
-	for _note in "$S"/files/*/due; do
-		[ -f "$_note" ] || continue
-		files_send "$_note"
+	for _k in "$S"/files/*; do
+		set -- "$O"/[0-9]*
+		[ ! -d "$1" ] || break
+		[ ! -f "$_k/due" ] || mv "$_k/due" "$_k/taken"
+		[ -f "$_k/taken" ] || continue
+		if read_line "$_k/tried"; then
+			case $RL in *[!0-9]*) ;; *) now && [ "$NOW" -ge "$RL" ] && [ $((NOW - RL)) -lt 600 ] && continue ;; esac
+		fi
+		if files_send "$_k"; then
+			rm -f "$_k/taken" "$_k/tried"
+		else
+			lock_check || break
+			now && printf '%s\n' "$NOW" >"$_k/tried"
+		fi
 	done
-	rm -f "$O/tmp/$$.list" "$O/tmp/$$.file" "$O/tmp/$$.files" "$O/tmp/$$.note"
+	rm -f "$O/tmp/$$.list" "$O/tmp/$$.file" "$O/tmp/$$.files"
 }
 
 # ---------------------------------------------------------------- the MCP channel (ADR-0020 §12)
@@ -778,6 +797,7 @@ flush() {
 	}
 	exec 2>/dev/null
 	[ -d "$O" ] || exit 0
+	_looked=
 	while :; do
 		lock_take || exit 0
 		prune
@@ -788,9 +808,13 @@ flush() {
 			lock_release
 			exit 0
 		fi
-		# The queue was empty when the lock was released: look once more, for an event published meanwhile.
+		# The queue was empty when the lock was released: look once more, for an event published meanwhile, or the note that
+		# a session's end leaves just after its event.
 		set -- "$O"/[0-9]*
-		[ -d "$1" ] || exit 0
+		[ -d "$1" ] && continue
+		set -- "$S"/files/*/due
+		[ -z "$_looked" ] && [ -f "$1" ] || exit 0
+		_looked=1
 	done
 }
 

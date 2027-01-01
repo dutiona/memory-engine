@@ -48,8 +48,8 @@ pub struct MemoryFile {
     pub name: String,
     /// When it was last modified.
     pub mtime: Timestamp,
-    /// What it holds.
-    pub bytes: Vec<u8>,
+    /// What it holds; `None` for a file whose name no memory can hold, which is refused.
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl MemoryEngine {
@@ -101,7 +101,7 @@ impl MemoryEngine {
     ///     files: Some(vec![MemoryFile {
     ///         name: "tests.md".into(),
     ///         mtime: now,
-    ///         bytes: b"Write the test first.".to_vec(),
+    ///         bytes: Some(b"Write the test first.".to_vec()),
     ///     }]),
     /// };
     /// assert_eq!(engine.sync_memory_folder(folder.clone(), &[]).await?.stored, 1);
@@ -129,8 +129,8 @@ impl MemoryEngine {
         if applied.stored > 0 {
             self.embed_work.notify_one();
         }
-        if !applied.stale {
-            self.tally(found, 0).await;
+        if applied.stored + applied.expired.len() > 0 {
+            self.tally(applied.redacted + found, 0).await;
         }
         me_index::insert_scope_chain(&self.scope_tree, applied.chain.clone());
         for &id in &applied.expired {
@@ -145,22 +145,20 @@ impl MemoryEngine {
     }
 }
 
-/// What the store is asked to write, and how many secrets redaction removed.
+/// What the store is asked to write, and how many secrets redaction took out of its event.
 fn prepare(folder: MemoryFolder, denylist: &[String]) -> Result<(FolderWrite, u64)> {
-    let mut found = 0;
     let (machine, name, at) = (&folder.machine, &folder.folder, folder.received_at);
     let files = folder
         .files
         .map(|files| {
             let mut writes = Vec::with_capacity(files.len());
             for file in files {
-                let Some((mut write, lost)) = read(&file, machine, at, denylist)? else {
+                let Some(mut write) = read(&file, machine, at, denylist)? else {
                     continue;
                 };
                 if let Some(fact) = &mut write.memory {
                     fact.metadata["folder"] = json!(name);
                 }
-                found += lost;
                 writes.push(write);
             }
             Ok::<_, MemoryError>(writes)
@@ -173,7 +171,7 @@ fn prepare(folder: MemoryFolder, denylist: &[String]) -> Result<(FolderWrite, u6
         "client_version": folder.client_version,
         redact::PROVENANCE_KEY: folder.provenance,
     });
-    found += redact::scrub_capture_payload(&mut payload, denylist)?;
+    let found = redact::scrub_capture_payload(&mut payload, denylist)?;
     let event = NewEvent {
         timestamp: folder.sent_at.min(folder.received_at),
         event_type: EventType::SystemEvent,
@@ -198,14 +196,14 @@ fn prepare(folder: MemoryFolder, denylist: &[String]) -> Result<(FolderWrite, u6
     Ok((write, found))
 }
 
-/// One file as the store takes it, with the secrets it lost; `None` for a file that holds no
+/// One file as the store takes it; `None` for a file that holds no
 /// memory.
 fn read(
     file: &MemoryFile,
     machine: &str,
     received_at: Timestamp,
     denylist: &[String],
-) -> Result<Option<(FileWrite, u64)>> {
+) -> Result<Option<FileWrite>> {
     // The name as its memory holds it: redacted, like every value of the metadata.
     let mut name = json!({ "file": file.name });
     match redact::scrub_metadata(&mut name, denylist, METADATA_NAMES) {
@@ -219,15 +217,16 @@ fn read(
             why,
             "a memory file is refused; its earlier memory stays"
         );
-        Ok(Some((
-            FileWrite {
-                file: name.clone(),
-                memory: None,
-            },
-            0,
-        )))
+        Ok(Some(FileWrite {
+            file: name.clone(),
+            memory: None,
+            redacted: 0,
+        }))
     };
-    let Ok(text) = std::str::from_utf8(&file.bytes) else {
+    let Some(bytes) = &file.bytes else {
+        return refused("a name that is not UTF-8 or holds a control character");
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return refused("not UTF-8");
     };
     let Some(mut item) = memory_item(&file.name, text, file.mtime) else {
@@ -235,13 +234,11 @@ fn read(
     };
     item.metadata["source"] = json!(MEMORY_FILE);
     match memory_fact(item, machine, received_at, denylist)? {
-        Ok((fact, found)) => Ok(Some((
-            FileWrite {
-                file: name.clone(),
-                memory: Some(fact),
-            },
-            found,
-        ))),
+        Ok((fact, redacted)) => Ok(Some(FileWrite {
+            file: name.clone(),
+            memory: Some(fact),
+            redacted,
+        })),
         Err(why) => refused(why),
     }
 }
@@ -294,7 +291,7 @@ mod tests {
             files: Some(vec![MemoryFile {
                 name: "a.md".into(),
                 mtime: now,
-                bytes: text.as_bytes().to_vec(),
+                bytes: Some(text.as_bytes().to_vec()),
             }]),
         }
     }

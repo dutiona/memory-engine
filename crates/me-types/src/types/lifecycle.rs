@@ -703,6 +703,8 @@ pub struct FileWrite {
     /// Its memory, already redacted, without a vector; `None` when it cannot be stored, and then
     /// what the store holds of the file stays.
     pub memory: Option<NewFact>,
+    /// How many secrets redaction took out of it.
+    pub redacted: u64,
 }
 
 /// What a [`FolderWrite`] did.
@@ -714,10 +716,12 @@ pub struct FolderApplied {
     pub stored: usize,
     /// Earlier texts that a new one took the place of.
     pub replaced: usize,
-    /// Memories of files that are gone.
+    /// Memories of files that are gone, or that this folder left in another project.
     pub set_aside: usize,
     /// Files that could not be stored.
     pub refused: usize,
+    /// How many secrets redaction took out of the memories stored.
+    pub redacted: u64,
     /// The memories replaced and set aside, which are active no more.
     pub expired: Vec<i64>,
     /// The scope nodes of the Home's path.

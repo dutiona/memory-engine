@@ -741,7 +741,7 @@ async fn status_reports_each_machines_memory_files() {
                 .map(|(name, text)| MemoryFile {
                     name: (*name).into(),
                     mtime: now,
-                    bytes: text.to_vec(),
+                    bytes: Some(text.to_vec()),
                 })
                 .collect(),
         ),

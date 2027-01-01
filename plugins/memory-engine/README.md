@@ -82,13 +82,14 @@ made on another machine, or an administrator's erasure, does not reach the file:
 Claude Code keeps what a session saves for later in a folder of `.md` files, one folder for each repository, on that machine
 only. When a session ends in a repository, the plugin brings the server in step with that folder:
 
-- It sends the folder when a file in it changed since the server last confirmed it, and then the whole folder, so that a
-  lost sending is put right by the next. The index `MEMORY.md`, subfolders and symlinks are left out.
+- It sends the folder when a file in it changed since the server last confirmed it, and once a week in any case. It always
+  sends the whole folder, so that a lost sending is put right by the next. The index `MEMORY.md`, subfolders and symlinks are left out.
 - A changed file replaces its earlier text on the server, which stays as history. A deleted file is set aside, not erased.
 - **No session start shows any of it.** `recall` finds it.
 - The hook only leaves a note under `files/`. The background flush reads the folder, after the events. Without an answer the
-  note stays for the next flush.
-- A folder over 8 MB is not sent, and neither is one that was always empty. A session outside a repository sends nothing.
+  note stays, and is tried again after ten minutes.
+- A folder over 8 MB is not sent, and neither is one that was always empty. A session outside a repository sends nothing,
+  and neither does a repository with no remote outside the dev root, which the server could file nowhere.
 
 `memory-engine-cli status` on the server says for each machine how many files are in step, refused, replaced and set aside, and
 when the last folder was sent. That date standing still is the sign to look for: the plugin finds the folder by Claude Code's

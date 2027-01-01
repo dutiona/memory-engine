@@ -18,13 +18,15 @@ use crate::home::Home;
 use crate::lifecycle::{
     Admitted, Answer, admit, error_class, event_time, field, logged, status_of,
 };
-use crate::project::{ProjectFacts, decode};
+use crate::project::{Flaw, ProjectFacts, decode};
 use crate::server::MemoryMcpServer;
 
 /// Read a body; `None` when it is off its form, and then nothing of it is applied. The inner
 /// `None` is a folder too large to send.
 ///
-/// A name holds no `/` and is not `.` or `..`, and no name comes twice.
+/// A name holds no `/` and is not `.` or `..`, and no name comes twice. One that no memory can hold,
+/// not UTF-8 or with a control character, leaves the other files as they are: that file comes
+/// without its bytes, under its name as sent, and is refused alone.
 ///
 /// # Examples
 ///
@@ -32,7 +34,7 @@ use crate::server::MemoryMcpServer;
 /// use memory_engine_mcp::memory_files::read_body;
 ///
 /// let files = read_body(b"files 1\na%20b.md 3 2027-01-02T09:00:00Z\none\n").unwrap().unwrap();
-/// assert_eq!((files[0].name.as_str(), files[0].bytes.as_slice()), ("a b.md", &b"one"[..]));
+/// assert_eq!((files[0].name.as_str(), files[0].bytes.as_deref()), ("a b.md", Some(&b"one"[..])));
 /// assert!(read_body(b"files 0\n").unwrap().unwrap().is_empty());
 /// assert!(read_body(b"too-large\n").unwrap().is_none());
 /// assert!(read_body(b"files 2\na.md 3 2027-01-02T09:00:00Z\none\n").is_none(), "cut short");
@@ -49,7 +51,11 @@ pub fn read_body(body: &[u8]) -> Option<Option<Vec<MemoryFile>>> {
         let (head, tail) = line(rest)?;
         let mut fields = head.split(' ');
         let (name, size, mtime) = (fields.next()?, fields.next()?, fields.next()?);
-        let name = decode(name.as_bytes()).ok()?;
+        let (name, kept) = match decode(name.as_bytes()) {
+            Ok(name) => (name, true),
+            Err(Flaw::NotUtf8 | Flaw::Control) => (name.to_owned(), false),
+            Err(_) => return None,
+        };
         let size = number(size)?;
         let bytes = tail.get(..size)?;
         rest = tail.get(size..)?.strip_prefix(b"\n")?;
@@ -60,7 +66,7 @@ pub fn read_body(body: &[u8]) -> Option<Option<Vec<MemoryFile>>> {
         files.push(MemoryFile {
             name,
             mtime: event_time(mtime)?,
-            bytes: bytes.to_vec(),
+            bytes: kept.then(|| bytes.to_vec()),
         });
     }
     rest.is_empty().then_some(Some(files))
@@ -105,8 +111,8 @@ pub(crate) async fn memory_files(
 }
 
 impl MemoryMcpServer {
-    /// Everything after the admission: 204 with `in-step`, `stale` or `too-large`, 400 without a
-    /// folder's name, 422 for a
+    /// Everything after the admission: 204 with `in-step` or `too-large`, 409 when a sending that read
+    /// the folder later was applied before, 400 without a folder's name, 422 for a
     /// harness this route does not know, a session without a project or a body off its form, and
     /// 503 when the store cannot take the write now.
     async fn sync_memory_files(&self, machine: &Machine, admitted: Admitted) -> Answer {
@@ -161,11 +167,10 @@ impl MemoryMcpServer {
                     refused = done.refused,
                     "memory files"
                 );
-                Answer::done(match (done.stale, sent) {
-                    (true, _) => "stale",
-                    (false, true) => "in-step",
-                    (false, false) => "too-large",
-                })
+                if done.stale {
+                    return Answer::status(StatusCode::CONFLICT);
+                }
+                Answer::done(if sent { "in-step" } else { "too-large" })
             }
             Err(error) => {
                 tracing::warn!(

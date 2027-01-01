@@ -1,7 +1,7 @@
 //! `POST /lifecycle/memory-files` (#1432): a project's memory folder kept in step with the store.
 
 use memory_engine::types::FactType;
-use serde_json::{Value, json};
+use serde_json::json;
 
 mod common;
 
@@ -28,12 +28,11 @@ fn sending(secs: i64, body: impl Into<Vec<u8>>) -> Fixture {
         .body(body)
 }
 
-async fn send(server: &TestServer, secs: i64, files: &[(&str, &[u8])]) -> Option<String> {
+async fn send(server: &TestServer, secs: i64, files: &[(&str, &[u8])]) {
     let posted = server
         .post_to(PATH, "laptop", &sending(secs, folder(files)))
         .await;
-    assert_eq!(posted.status, 204, "{posted:?}");
-    posted.outcome
+    assert!(posted.is(204, Some("in-step")), "{posted:?}");
 }
 
 /// The active memories as `(file, text, source, machine, home)`, by file.
@@ -72,7 +71,7 @@ async fn a_folder_is_filed_under_its_project_and_machine_and_found_by_recall() {
         ("activity.md", b"- [2027-01-02 09:00] a commit\n"),
         ("stub.md", b"---\nname: stub\n---\n"),
     ];
-    assert_eq!(send(&server, 0, sent).await.as_deref(), Some("in-step"));
+    send(&server, 0, sent).await;
     let held = current(&server);
     assert_eq!(held.len(), 2, "{held:?}");
     assert_eq!(held[0].0, "a quote\"and\\.md");
@@ -106,10 +105,11 @@ async fn a_changed_and_a_deleted_file_are_followed_and_an_older_sending_is_not()
     send(&server, 20, &[("a.md", b"one, now")]).await;
     assert_eq!(names(&server), ["a.md"]);
     assert_eq!(current(&server)[0].1, "one, now");
-    let late = send(&server, 10, &[("a.md", b"late"), ("b.md", b"two")]).await;
-    assert_eq!(late.as_deref(), Some("stale"));
+    // Not a 204: the client would take the folder for confirmed.
+    let late = sending(10, folder(&[("a.md", b"late"), ("b.md", b"two")]));
+    assert!(server.post_to(PATH, "laptop", &late).await.is(409, None));
     assert_eq!(current(&server)[0].1, "one, now");
-    assert_eq!(send(&server, 30, &[]).await.as_deref(), Some("in-step"));
+    send(&server, 30, &[]).await;
     assert!(names(&server).is_empty(), "the last file was deleted");
 }
 
@@ -123,10 +123,17 @@ async fn a_file_that_cannot_be_stored_keeps_its_earlier_memory() {
         ("a.md", b"\xff\xfe"),
         ("b.md", long.as_bytes()),
         ("c.md", b"three"),
+        // Names that no memory can hold: Latin-1, a line feed, a C1 control.
+        ("caf%E9.md", b"four"),
+        ("a%0Ab.md", b"five"),
+        ("a%C2%80.md", b"six"),
     ];
     send(&server, 10, sent).await;
     let texts: Vec<String> = current(&server).into_iter().map(|row| row.1).collect();
     assert_eq!(texts, ["one", "two", "three"]);
+    let known = memory_engine::read_memory_folders(&server.db()).unwrap();
+    let folder = known["laptop"].folders.values().next().unwrap();
+    assert_eq!((folder.files, folder.refused), (1, 5));
 }
 
 /// A machine token in a file goes as it goes from a message, in the text and in the file's name.
@@ -174,7 +181,6 @@ async fn a_body_off_its_form_writes_nothing() {
         named(".."),
         named("../a.md"),
         named("sub%2Fa.md"),
-        named("a%0A.md"),
         named("a%ZZ.md"),
         "too-large".into(),
     ];
@@ -302,18 +308,11 @@ async fn a_start_shows_nothing_of_the_files() {
         "session-start-compact",
     ] {
         let start = fixture(name).header("ME-Event-Id", name);
-        let (a, b): (Value, Value) = (
-            with.read_context("laptop", &start, None)
-                .await
-                .body
-                .unwrap(),
-            without
-                .read_context("laptop", &start, None)
-                .await
-                .body
-                .unwrap(),
+        let (a, b) = (
+            with.read_context("laptop", &start, None).await.raw,
+            without.read_context("laptop", &start, None).await.raw,
         );
-        assert!(a.to_string().contains("kestrel"), "{a}");
+        assert!(a.contains("kestrel"), "{a}");
         assert_eq!(a, b, "{name}");
     }
 }

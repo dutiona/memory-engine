@@ -404,6 +404,8 @@ impl Fixture {
 pub struct Context {
     pub status: u16,
     pub content_type: Option<String>,
+    /// The body as it came.
+    pub raw: String,
     pub body: Option<Value>,
     /// The second line, which only a client that asks for a block to keep gets.
     pub kept: Option<String>,
@@ -1130,6 +1132,7 @@ impl TestServer {
             content_type,
             body: output.map(|line| serde_json::from_str(line).unwrap()),
             kept: lines.next().map(str::to_owned),
+            raw: text.clone(),
         }
     }
 

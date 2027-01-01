@@ -2615,6 +2615,7 @@ files_setup() {
 	token
 	REPO_DIR=${1-$C/r}
 	mkrepo "$REPO_DIR"
+	git -C "$REPO_DIR" remote add origin https://example.com/x/r.git
 	MEM=$(mem_of "$REPO_DIR")
 	mkdir -p "$MEM"
 	CLAUDE_PROJECT_DIR=$REPO_DIR
@@ -2644,7 +2645,7 @@ sent_n() {
 
 notes() {
 	_n=0
-	for _c in "$S"/files/*/due; do [ -f "$_c" ] && _n=$((_n + 1)); done
+	for _c in "$S"/files/*/due "$S"/files/*/taken; do [ -f "$_c" ] && _n=$((_n + 1)); done
 	printf '%s\n' "$_n"
 }
 
@@ -2680,7 +2681,7 @@ t_files_sent() {
 	eq "$(stub_lines stub)" 1 "the event"
 	eq "$(sent_n)" 1 "sendings"
 	body_is 1 a.md 'b "é.md'
-	for h in "ME-Event-Id: files-" "ME-Event-Seq: 000000" "ME-Harness: claude-code" "ME-Project-Root: " \
+	for h in "ME-Event-Id: files-" "ME-Event-Seq: 0" "ME-Harness: claude-code" "ME-Project-Root: " \
 		"Authorization: Bearer $TOKV" "ME-Event-Time: 20" "ME-Client-Version: $(sed -n 's/^ME_VERSION=//p' "$HB")"; do
 		grep -q "^$h" "$C/stub/files/1.headers" || fail "no header $h"
 	done
@@ -2733,6 +2734,7 @@ t_files_answers() {
 	session_end
 	eq "$(notes) $(count)" "1 0" "notes and events after a 503"
 	printf 204 >"$C/stub/files.status"
+	retry
 	flush_fg
 	eq "$(notes) $(sent_n)" "0 2" "notes and sendings once it is back"
 	# A server without the route: no retry until the next session's end, which asks again.
@@ -2753,6 +2755,13 @@ t_files_answers() {
 	hook capture <"$C/in"
 	settle
 	body_is 5 a.md
+	# Another sending was later, by the clocks: not confirmed, so the next session's end asks again.
+	printf 'four' >"$MEM/a.md"
+	printf 409 >"$C/stub/files.status"
+	session_end
+	printf 204 >"$C/stub/files.status"
+	session_end
+	body_is 7 a.md
 	eq "$(notes) $(count)" "0 0" "notes and events at the end"
 }
 
@@ -2800,9 +2809,11 @@ t_files_unreadable() {
 	eq "$(notes) $(sent_n)" "1 0" "notes and sendings with an unreadable file"
 	chmod 600 "$MEM/b.md"
 	chmod 000 "$MEM"
+	retry
 	flush_fg
 	eq "$(notes) $(sent_n)" "1 0" "notes and sendings with an unreadable folder"
 	chmod 700 "$MEM"
+	retry
 	flush_fg
 	body_is 1 a.md b.md
 }
@@ -2841,20 +2852,152 @@ t_files_folder_name() {
 	body_is 1 a.md
 	long=$C/$(py 'print("x" * 210)')
 	mkrepo "$long"
+	git -C "$long" remote add origin https://example.com/x/long.git
 	CLAUDE_PROJECT_DIR=$long
 	session_end
 	eq "$(notes) $(sent_n)" "0 1" "notes and sendings for a path over 200 characters"
+}
+
+# An event that is queued while one folder is on its way goes before the next folder.
+t_files_event_first() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	printf 503 >"$C/stub/status"
+	session_end
+	mkrepo "$C/q"
+	git -C "$C/q" remote add origin https://example.com/x/q.git
+	mkdir -p "$(mem_of "$C/q")"
+	printf 'two' >"$(mem_of "$C/q")/b.md"
+	CLAUDE_PROJECT_DIR=$C/q
+	session_end
+	printf 204 >"$C/stub/status"
+	ev=$(events | head -n 1)
+	cp -R "$O/$ev" "$C/event"
+	wrap curl 'case "$*" in *memory-files*) echo files >>"'"$C"'/order"; [ -e "'"$C"'/once" ] || { : >"'"$C"'/once"; /bin/cp -R "'"$C"'/event" "'"$O"'/'"$ev"'"; } ;; *) echo event >>"'"$C"'/order" ;; esac'
+	flush_fg
+	eq "$(tr '\n' ' ' <"$C/order")" "event event files event files " "the order of the requests"
+}
+
+# retry: let a folder whose last try failed be tried again now.
+retry() {
+	rm -f "$S"/files/*/tried
+}
+
+# A folder that is the same is sent again when what it is sent to changed: the project's facts or the server.
+t_files_new_destination() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	session_end
+	git -C "$REPO_DIR" remote set-url origin https://example.com/x/renamed.git
+	session_end
+	eq "$(sent_n)" 2 "sendings after another remote"
+	git -C "$REPO_DIR" checkout -q -b topic
+	session_end
+	eq "$(sent_n)" 2 "sendings after another branch"
+	other=$(stub_start other)
+	URL=http://127.0.0.1:$other
+	session_end
+	[ -f "$C/other/files/1.body" ] || fail "the other server got nothing"
+}
+
+# A repository that the server can give no project key: no remote, and not under the dev root.
+t_files_no_key() {
+	files_setup
+	git -C "$REPO_DIR" remote remove origin
+	printf 'one' >"$MEM/a.md"
+	session_end
+	DEV=/elsewhere
+	session_end
+	eq "$(sent_n) $(notes)" "0 0" "sendings and notes without a key"
+	# The case's own folder holds a space, which no dev root may.
+	d=$(cd "$(mktemp -d /tmp/me-hook-dev.XXXXXX)" && pwd -P) && mkrepo "$d/p" && MEM=$(mem_of "$d/p") && mkdir -p "$MEM" &&
+		printf 'two' >"$MEM/b.md" || fail "no repository under a dev root"
+	DEV=$d
+	CLAUDE_PROJECT_DIR=$d/p
+	session_end
+	rm -rf "$d"
+	eq "$(sent_n)" 1 "sendings of a repository under the dev root"
+}
+
+# Once a week the folder goes again though nothing changed: a store that was restored, or a file refused for a passing reason,
+# is put right.
+t_files_week() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	session_end
+	wrap date '[ "$*" != +%s ] || { echo $(($(/bin/date +%s) + 604800)); exit; }'
+	session_end
+	eq "$(sent_n)" 2 "sendings a week later"
+	session_end
+	eq "$(sent_n)" 2 "sendings in the same week"
+}
+
+# A file caught in the middle of a write: two readings differ, and nothing is sent.
+t_files_half_written() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	wrap cat 'case "$*" in */a.md) [ -e "'"$C"'/once" ] || { : >"'"$C"'/once"; exit 0; } ;; esac'
+	session_end
+	eq "$(notes) $(sent_n)" "1 0" "notes and sendings"
+	retry
+	flush_fg
+	body_is 1 a.md
+}
+
+# A folder that gets no answer is not tried again for ten minutes, and the events go on.
+t_files_held_back() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	printf 503 >"$C/stub/files.status"
+	session_end
+	flush_fg
+	flush_fg
+	hook capture <"$C/in"
+	settle
+	eq "$(sent_n) $(notes) $(count)" "1 1 0" "sendings, notes and events"
+	for f in "$S"/files/*/tried; do printf '%s\n' $(($(date +%s) - 601)) >"$f"; done
+	printf 204 >"$C/stub/files.status"
+	flush_fg
+	eq "$(sent_n) $(notes)" "2 0" "sendings and notes after ten minutes"
+}
+
+# A flusher that dies over a folder leaves its note to the next one.
+t_files_killed() {
+	files_setup
+	printf 'one' >"$MEM/a.md"
+	wrap curl 'case "$*" in *memory-files*) [ -e "'"$C"'/once" ] || { : >"'"$C"'/once"; read -r p _ <"'"$O"'/lock/owner"; kill -9 "$p"; exit; } ;; esac'
+	session_end
+	[ -e "$O/lock" ] || fail "the flusher was not killed"
+	eq "$(sent_n) $(notes)" "0 1" "sendings and notes after the kill"
+	flush_fg
+	body_is 1 a.md
+	eq "$(notes)" 0 "notes at the end"
+}
+
+# The hook reads nothing of the folder and waits for no server.
+t_files_hook_time() {
+	files_setup
+	py '
+import pathlib, sys
+for n in range(300):
+    pathlib.Path(sys.argv[1], "%d.md" % n).write_text("x" * 2000)
+' "$MEM"
+	printf 5 >"$C/stub/files.delay"
+	t0=$(ms)
+	hook session-end <"$C/in"
+	t1=$(ms)
+	[ $((t1 - t0)) -lt 1000 ] || fail "the hook took $((t1 - t0)) ms with 300 files and a slow server"
+	settle
+	eq "$(sent_n)" 1 "sendings"
 }
 
 # A session that ends while the folder is on its way leaves a note that the answer must not take with it.
 t_files_note_meanwhile() {
 	files_setup
 	printf 'one' >"$MEM/a.md"
-	wrap curl 'case "$*" in *memory-files*) [ -e "'"$C"'/once" ] || { : >"'"$C"'/once"; for d in "'"$S"'"/files/*/due; do echo "ME-Lane: later" >>"$d"; done; echo two >"'"$MEM"'/a.md"; } ;; esac'
+	wrap curl 'case "$*" in *memory-files*) [ -e "'"$C"'/once" ] || { : >"'"$C"'/once"; for d in "'"$S"'"/files/*/taken; do cat "$d" >"${d%/taken}/due"; done; echo two >"'"$MEM"'/a.md"; } ;; esac'
 	session_end
-	eq "$(notes) $(sent_n)" "1 1" "notes and sendings"
-	flush_fg
-	eq "$(notes)" 0 "notes after the next flush"
+	eq "$(notes) $(sent_n)" "0 2" "notes and sendings: the flusher looks once more"
 	body_is 2 a.md
 }
 
@@ -2883,7 +3026,7 @@ headers_match_capture headers_json headers_stdin headers_bytes headers_token hea
 hostile_git_config
 lane lane_session_id lane_queue_time lane_noop_keeps_the_event lane_foreign_owner lane_not_on_mcp
 files_sent files_not_sent files_answers files_wait_for_events files_too_large files_unreadable files_worktree files_folder_name
-files_note_meanwhile
+files_note_meanwhile files_event_first files_new_destination files_no_key files_week files_half_written files_held_back files_killed files_hook_time
 "}
 
 N=0

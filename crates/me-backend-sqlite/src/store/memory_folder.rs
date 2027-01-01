@@ -31,7 +31,7 @@ struct Held {
 /// What one file name has on both sides: the memories its files make, and those the store holds.
 #[derive(Default)]
 struct Named<'a> {
-    sent: Vec<&'a NewFact>,
+    sent: Vec<(&'a NewFact, u64)>,
     held: Vec<Held>,
     /// A file of this name could not be stored, so what the store holds of it stays.
     refused: bool,
@@ -42,6 +42,8 @@ struct Named<'a> {
 struct Changes<'a> {
     /// Memories to store.
     new: Vec<&'a NewFact>,
+    /// The secrets that redaction took out of `new`.
+    redacted: u64,
     /// Memories that one of `new` takes the place of, each with that one's position.
     replaced: Vec<(usize, i64)>,
     /// Memories that no file accounts for.
@@ -84,7 +86,7 @@ pub(crate) fn sync(
         let name = names.entry(file.file.clone()).or_default();
         match &file.memory {
             Some(fact) if !tombstones::blocks(&tx, &fact.content)? => {
-                name.sent.push(fact);
+                name.sent.push((fact, file.redacted));
                 in_step += 1;
             }
             _ => {
@@ -96,13 +98,20 @@ pub(crate) fn sync(
     for (name, memory) in held(&tx, home, folder)? {
         names.entry(name).or_default().held.push(memory);
     }
-    let changes = compare(names, folder.names);
+    let mut changes = compare(names, folder.names);
+    let left = format!("/{}", folder.folder);
+    let others = |at: &String| *at != key && at.ends_with(&left);
+    if known.folders.keys().any(others) {
+        changes.gone.extend(left_behind(&tx, home, folder)?);
+        known.folders.retain(|at, _| !others(at));
+    }
     let mut applied = FolderApplied {
         stale: false,
         stored: changes.new.len(),
         replaced: changes.replaced.len(),
         set_aside: changes.gone.len(),
         refused,
+        redacted: changes.redacted,
         expired: Vec::new(),
         chain: scopes.chain(home)?,
     };
@@ -133,9 +142,10 @@ fn compare<'a>(names: BTreeMap<String, Named<'a>>, own: &[&str]) -> Changes<'a> 
     let mut changes = Changes::default();
     for mut name in names.into_values() {
         let first = changes.new.len();
-        for fact in name.sent {
+        for (fact, redacted) in name.sent {
             let Some(at) = name.held.iter().position(|held| says(held, fact, own)) else {
                 changes.new.push(fact);
+                changes.redacted += redacted;
                 continue;
             };
             let kept = name.held.swap_remove(at);
@@ -260,6 +270,27 @@ fn held(tx: &Transaction<'_>, home: i64, folder: &FolderWrite) -> Result<Vec<(St
         ))
     })
     .collect()
+}
+
+/// The current memories of `folder` in other scopes than `home`.
+fn left_behind(tx: &Transaction<'_>, home: i64, folder: &FolderWrite) -> Result<Vec<i64>> {
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT id FROM facts
+              WHERE scope_id <> ?1 AND t_expired IS NULL
+                AND json_extract(metadata, '$.\"source\"') = ?2
+                AND json_extract(metadata, '$.machine') = ?3
+                AND json_extract(metadata, '$.folder') = ?4
+              ORDER BY id",
+        )
+        .map_err(classify)?;
+    let rows = stmt
+        .query_map(
+            params![home, MEMORY_FILE, folder.machine, folder.folder],
+            |r| r.get(0),
+        )
+        .map_err(classify)?;
+    Ok(rows.collect::<rusqlite::Result<_>>().map_err(classify)?)
 }
 
 fn read_machine(conn: &Connection, machine: &str) -> Result<MachineFolders> {
@@ -389,6 +420,7 @@ mod tests {
                     .map(|(file, text)| FileWrite {
                         file: (*file).into(),
                         memory: text.map(|text| sent(file, text, "laptop")),
+                        redacted: 0,
                     })
                     .collect(),
             ),
@@ -624,6 +656,47 @@ mod tests {
         assert_eq!(send(&conn, &clone).set_aside, 2);
         assert_eq!(texts(&conn), [pair("a.md", "one")]);
         assert_eq!(read(&conn).unwrap()["laptop"].folders.len(), 2);
+    }
+
+    /// A repository that gets a remote is another project: its folder goes there whole.
+    #[test]
+    fn a_folder_that_changes_its_project_leaves_nothing_behind() {
+        let conn = setup_memory_db();
+        let files: &[(&str, Option<&str>)] = &[("a.md", Some("one")), ("b.md", Some("two"))];
+        send(&conn, &folder(0, files));
+        let mut elsewhere = folder(0, &[("a.md", Some("the other checkout's"))]);
+        elsewhere.folder = "clone".into();
+        elsewhere.files.as_mut().unwrap()[0]
+            .memory
+            .as_mut()
+            .unwrap()
+            .metadata["folder"] = json!("clone");
+        send(&conn, &elsewhere);
+        let mut moved = folder(1, files);
+        moved.home = "user:alice/project:q".into();
+        let done = send(&conn, &moved);
+        assert_eq!((done.stored, done.set_aside), (2, 2));
+        let homes = "SELECT group_concat(s.label || ' ' || f.content, ', ') FROM facts f
+                       JOIN scopes s ON s.id = f.scope_id WHERE f.t_expired IS NULL";
+        let left: String = conn.query_row(homes, [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            left,
+            "project:p the other checkout's, project:q one, project:q two"
+        );
+        let known = &read(&conn).unwrap()["laptop"];
+        assert_eq!(known.folders.values().map(|f| f.files).sum::<usize>(), 3);
+    }
+
+    /// Only what is stored counts as redacted, however often the folder is sent.
+    #[test]
+    fn the_secrets_of_a_stored_file_are_counted_once() {
+        let conn = setup_memory_db();
+        let mut first = folder(0, &[("a.md", Some("one")), ("b.md", Some("two"))]);
+        first.files.as_mut().unwrap()[0].redacted = 3;
+        assert_eq!(send(&conn, &first).redacted, 3);
+        let mut second = folder(1, &[("a.md", Some("one")), ("b.md", Some("two, now"))]);
+        second.files.as_mut().unwrap()[0].redacted = 3;
+        assert_eq!(send(&conn, &second).redacted, 0);
     }
 
     #[test]

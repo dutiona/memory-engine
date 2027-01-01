@@ -14,7 +14,7 @@ DIR/log, and answered from DIR/context.status (default 200), DIR/context.body an
 application/json), after DIR/context.delay seconds when that file is present. The token check applies as above.
 
 POST /lifecycle/memory-files (#1432) is recorded as DIR/files/<n>.headers and DIR/files/<n>.body, never in DIR/log, and answered
-with the status in DIR/files.status (default 204). The token check applies as above.
+with the status in DIR/files.status (default 204), after DIR/files.delay seconds. The token check applies as above.
 
 Any other request (another path, or GET) is answered 404 and recorded as DIR/other/<k>.headers and a
 "<ms since epoch> <method> <path>" line in DIR/other.log, never in DIR/log.
@@ -116,6 +116,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if token is not None and self.headers.get("Authorization") != "Bearer " + token:
             self.answer(401)
             return
+        time.sleep(float(read("files.delay", "0")))
         self.answer(int(read("files.status", "204")))
 
     def context(self, body, token):

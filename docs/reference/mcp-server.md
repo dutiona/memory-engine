@@ -626,7 +626,10 @@ compared with the current memories of that project, machine and folder, those of
 | Same text, type and description | Nothing is written; a memory of the one-time import gets the new `source` |
 | New, or changed | Its memory is stored and queued for its vector; the earlier one expires, with a `supersedes` edge to it |
 | Not in the body, or holds no memory (an empty body, an activity log, the index) | Its current memory expires |
-| Not UTF-8, over the write limit, or a text that a forget blocks | Refused and counted; its earlier memory stays, and the other files go on |
+| Not UTF-8 in its text or name, a control character in its name, over the write limit, or a text that a forget blocks | Refused and counted; its earlier memory stays, and the other files go on |
+
+A folder that comes under another project than the last time has left the earlier one, as when its repository gets another
+remote: its memories there expire too.
 
 Its memories carry `source` `memory-file`, `file`, `machine` and `folder`. `recall` finds them; no session start is offered
 one. A sending that changed something is one `system_event` whose payload holds the counts. `status` reports each machine's
@@ -635,9 +638,9 @@ one. A sending that changed something is one `system_event` whose payload holds 
 | Answer | When |
 |---|---|
 | 204, `ME-Event-Outcome: in-step` | Applied |
-| 204, `stale` | A sending that read the folder later was applied before: nothing changed |
 | 204, `too-large` | Counted |
 | 400 | An envelope header or `ME-Memory-Folder` is missing or off its grammar |
+| 409 | A sending that read the folder later, by the client's clock, was applied before: nothing changed |
 | 422 | No project, an unknown harness, or a body off its form (a name with a `/`, a name twice, a size that does not fit): nothing was written |
 | 408, 413, 503 | As for an event |
 
