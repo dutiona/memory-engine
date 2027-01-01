@@ -108,6 +108,29 @@ pub(super) fn build_filter_sql(filter: &FactFilter, prefix: &str) -> Result<Filt
     })
 }
 
+/// The part of `filter` that the Home index answers by itself, to find the facts before any is
+/// read; the whole filter is then tested on those. `None` when the whole filter is that part, or
+/// when the index does not serve it.
+///
+/// It MUST clear every field that index does not hold: one left in reads every fact of the Homes
+/// at each session start (#1243). Metadata stays: the index holds the two keys a session start
+/// names.
+///
+/// # Errors
+/// As [`build_filter_sql`].
+pub(super) fn home_part(filter: &FactFilter, prefix: &str) -> Result<Option<FilterSql>> {
+    let home = FactFilter {
+        temporal: TemporalFilter::Active,
+        pinned: None,
+        min_importance: None,
+        ..filter.clone()
+    };
+    if home == *filter || !build_filter_sql(filter, prefix)?.by_home {
+        return Ok(None);
+    }
+    build_filter_sql(&home, prefix).map(Some)
+}
+
 /// Append the bi-temporal visibility predicate (and its params) for `temporal`.
 ///
 /// Transcribes the five shapes documented on [`TemporalFilter`]; `IncludeExpired`

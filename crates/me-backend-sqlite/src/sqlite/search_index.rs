@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use super::{SqliteBackend, convert};
 use crate::search::{fts_count_expired, fts_search_filtered, vector_search_filtered};
-use me_storage::{FactFilter, SearchIndex, TemporalFilter};
+use me_storage::{FactFilter, SearchIndex};
 use me_types::error::Result;
 use me_types::types::FactType;
 
@@ -34,22 +34,10 @@ impl SearchIndex for SqliteBackend {
         let query = query.to_owned();
         self.block_read(move |c| {
             let whole = convert::build_filter_sql(&filter, "f.")?;
-            // The part of the filter the Home index answers finds the matches; the whole filter
-            // is then tested on the ranked facts. `home` MUST clear every field that index does
-            // not hold: one left in reads every fact of the Homes at each session start (#1243).
-            // Metadata stays: the index holds the two keys a session start names.
-            let home = FactFilter {
-                temporal: TemporalFilter::Active,
-                pinned: None,
-                min_importance: None,
-                ..filter.clone()
-            };
-            let found = if whole.by_home && home != filter {
-                let home = convert::build_filter_sql(&home, "f.")?;
-                fts_search_filtered(c, &query, k, &home, Some(&whole))
-            } else {
-                fts_search_filtered(c, &query, k, &whole, None)
-            };
+            let found = convert::home_part(&filter, "f.")?.map_or_else(
+                || fts_search_filtered(c, &query, k, &whole, None),
+                |home| fts_search_filtered(c, &query, k, &home, Some(&whole)),
+            );
             Ok(found?.into_iter().map(|r| (r.fact_id, r.score)).collect())
         })
         .await
@@ -469,7 +457,7 @@ mod tests {
                 .await
                 .unwrap();
             let expected = FactStore::new(&pool.read().unwrap(), DIM)
-                .list_by_importance_filter(7, &HashSet::new(), &plain(""))
+                .list_by_importance_filter(7, &HashSet::new(), &plain(""), None)
                 .unwrap();
             let ids = |facts: &[me_types::types::Fact]| -> Vec<i64> {
                 facts.iter().map(|f| f.id).collect()
@@ -539,6 +527,95 @@ mod tests {
             unscoped.is_err() || unscoped.is_ok_and(|found| found.is_empty()),
             "the swap hides the facts from a search that reads them"
         );
+    }
+
+    /// A listing reads no memory but those it may return: a start outside a project lists a bucket
+    /// that holds hundreds of captured messages and next to nothing else, and on a cold store
+    /// each one costs a disk read. Only the rows it may read are left in the table: the index
+    /// finds them without any other, or `SQLite` reports a row that is missing.
+    #[tokio::test]
+    async fn a_listing_reads_only_the_rows_it_may_return() {
+        use me_storage::{FactGraph as _, MetadataPredicate, TemporalFilter};
+
+        let pool = homes();
+        let be = backend(Arc::clone(&pool));
+        let not = |key: &str, value: &str| {
+            MetadataPredicate::KeyNotEquals(key.into(), serde_json::json!(value))
+        };
+        let filter = FactFilter {
+            temporal: TemporalFilter::AsOf(Timestamp::now()),
+            scope_ids: Some(vec![2, 3]),
+            metadata: vec![
+                not("capture", "compaction_summary"),
+                not("capture", "final_message"),
+                not("source", "memory-dir"),
+            ],
+            ..FactFilter::new()
+        };
+        let before = be.list_filtered_facts_by_importance(&filter, 60).await;
+        let ids = |facts: &[me_types::types::Fact]| facts.iter().map(|f| f.id).collect::<Vec<_>>();
+        let before = ids(&before.unwrap());
+        let kept = {
+            let conn = pool.write();
+            let (held, kept): (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM facts WHERE t_expired IS NULL
+                                AND scope_id IN (2, 3)),
+                            (SELECT COUNT(*) FROM facts WHERE t_expired IS NULL
+                                AND scope_id IN (2, 3)
+                                AND json_extract(metadata, '$.capture') IS NOT 'final_message'
+                                AND json_extract(metadata, '$.capture') IS NOT 'compaction_summary'
+                                AND json_extract(metadata, '$.source') IS NOT 'memory-dir')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(
+                kept > 0 && kept < held,
+                "{kept} of {held} memories may be listed"
+            );
+            let table: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'facts'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute_batch(&table.replacen("facts", "hollow", 1))
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO hollow SELECT * FROM facts
+                  WHERE json_extract(metadata, '$.capture') IS NOT 'final_message'
+                    AND json_extract(metadata, '$.capture') IS NOT 'compaction_summary'
+                    AND json_extract(metadata, '$.source') IS NOT 'memory-dir';
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET rootpage =
+                     (SELECT rootpage FROM sqlite_master WHERE name = 'hollow')
+                  WHERE name = 'facts';
+                 PRAGMA writable_schema = RESET;",
+            )
+            .unwrap();
+            kept
+        };
+        let after = be.list_filtered_facts_by_importance(&filter, 60).await;
+        assert_eq!(ids(&after.unwrap()), before);
+        // What the index hands over is what is read: the memories that may be listed, no more.
+        let home = super::super::convert::home_part(&filter, "")
+            .unwrap()
+            .unwrap();
+        let sql = format!(
+            "SELECT COUNT(*) FROM facts{} WHERE {}",
+            home.home_index(),
+            home.where_clause
+        );
+        let read: i64 = pool
+            .read()
+            .unwrap()
+            .query_row(&sql, rusqlite::params_from_iter(home.bind_refs()), |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(read, kept);
     }
 
     #[tokio::test]
